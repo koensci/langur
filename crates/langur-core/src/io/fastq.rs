@@ -393,7 +393,7 @@ impl FastqBatchReader {
             let peek = stream.fill_buf()?;
             peek.first().copied()
         };
-        let inner = if first_byte == Some(b'@') {
+        let inner = if first_byte == Some(b'@') || first_byte.is_none() {
             BatchReaderInner::FastFastq(FastFastqReader { buf: stream })
         } else {
             let reader = parse_fastx_reader(stream).map_err(|e| {

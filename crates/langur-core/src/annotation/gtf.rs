@@ -217,6 +217,12 @@ pub fn load_gtf_reader<R: BufRead>(mut reader: R, opts: &GtfOptions) -> Result<R
             line: line_no,
             message: format!("invalid end coordinate '{end_s}'"),
         })?;
+        if start == 0 {
+            return Err(LangurError::GtfParse {
+                line: line_no,
+                message: "exon start coordinate must be >= 1 (1-based GTF)".into(),
+            });
+        }
         if end < start {
             return Err(LangurError::GtfParse {
                 line: line_no,
@@ -307,7 +313,12 @@ pub fn load_gtf_reader<R: BufRead>(mut reader: R, opts: &GtfOptions) -> Result<R
 
         let tx_s = tranacc[0];
         let tx_e = *trandon.last().unwrap();
-        let tx_len: u32 = tx.exons.iter().map(|&(s, e)| e - s + 1).sum();
+        let tx_len_u64: u64 = tx
+            .exons
+            .iter()
+            .map(|&(s, e)| (e as u64) - (s as u64) + 1)
+            .sum();
+        let tx_len: u32 = tx_len_u64.min(u32::MAX as u64) as u32;
 
         let don_internal = &trandon[..trandon.len().saturating_sub(1)];
         let acc_internal = if tranacc.len() > 1 {

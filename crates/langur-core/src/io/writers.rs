@@ -210,9 +210,9 @@ pub fn write_jnc_gz(
                 }
 
                 let (donor, acceptor) = if gene.is_pos_strand() {
-                    (u_nd.genomic_coord + u_nd.len - 1, v_nd.genomic_coord)
+                    (u_nd.genomic_coord + u_nd.len.saturating_sub(1), v_nd.genomic_coord)
                 } else {
-                    (v_nd.genomic_coord + v_nd.len - 1, u_nd.genomic_coord)
+                    (v_nd.genomic_coord + v_nd.len.saturating_sub(1), u_nd.genomic_coord)
                 };
 
                 let anno_jncs = idx.gene_anno_junctions(gid);

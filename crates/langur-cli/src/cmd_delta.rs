@@ -143,6 +143,14 @@ pub fn run(args: DeltaArgs) -> Result<()> {
         PathBuf::from(format!("{out_str}.diff.gz"))
     };
 
+    if let Some(phi) = args.fixed_dispersion {
+        if !phi.is_finite() || phi <= 0.0 || phi >= 1.0 {
+            return Err(LangurError::InvalidParam(format!(
+                "--fixed-dispersion must be strictly in (0, 1), got {phi}"
+            )));
+        }
+    }
+
     let opts = GlmOptions {
         cohort: CohortReadOptions {
             min_reads: args.min_reads,

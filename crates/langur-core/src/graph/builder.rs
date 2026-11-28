@@ -105,6 +105,18 @@ pub fn build_splice_graph(gene: &RefGene, chrom_seq: &[u8]) -> Result<BuiltSplic
     let strand = gene.strand;
     let chrom_len = chrom_seq.len() as u32;
 
+    let (span_start, span_end) = gene.genomic_span();
+    if (span_end as usize) > chrom_seq.len() {
+        return Err(LangurError::Fasta(format!(
+            "gene '{}' on '{}' has coordinate range {}..={} exceeding chromosome length {}",
+            gene.gene_id,
+            gene.chrom,
+            span_start,
+            span_end,
+            chrom_seq.len()
+        )));
+    }
+
     let novel_acc_set: FxHashSet<u32> = gene.novel_acc.iter().copied().collect();
     let novel_don_set: FxHashSet<u32> = gene.novel_don.iter().copied().collect();
 
@@ -157,25 +169,26 @@ pub fn build_splice_graph(gene: &RefGene, chrom_seq: &[u8]) -> Result<BuiltSplic
             break;
         }
 
+        let in_exon_or_novel = is_subinterval(&gene.exons, min_val, sec_val)
+            || (min_idx == 1 && novel_acc_set.contains(&min_val))
+            || (sec_idx == 2 && novel_don_set.contains(&sec_val));
+        let left_adj: u32 = if (min_idx == 0 || min_idx == 2) && min_val != sec_val {
+            1
+        } else {
+            0
+        };
+        let right_adj: u32 = if (sec_idx == 1 || sec_idx == 3) && min_val != sec_val {
+            1
+        } else {
+            0
+        };
+        let sub_size_i64 =
+            (sec_val as i64 - min_val as i64) - (left_adj as i64) - (right_adj as i64) + 1;
+
         let (push_val, node_size, edge, is_nov_acc, is_nov_don) =
-            if is_subinterval(&gene.exons, min_val, sec_val)
-                || (min_idx == 1 && novel_acc_set.contains(&min_val))
-                || (sec_idx == 2 && novel_don_set.contains(&sec_val))
-            {
-                let left_adj: u32 = if (min_idx == 0 || min_idx == 2) && min_val != sec_val {
-                    1
-                } else {
-                    0
-                };
-                let right_adj: u32 = if (sec_idx == 1 || sec_idx == 3) && min_val != sec_val {
-                    1
-                } else {
-                    0
-                };
-                let g_start = min_val + left_adj;
-                let size_i64 =
-                    (sec_val as i64 - min_val as i64) - (left_adj as i64) - (right_adj as i64) + 1;
-                let size = size_i64.max(0) as u32;
+            if in_exon_or_novel && sub_size_i64 > 0 {
+                let g_start = min_val.saturating_add(left_adj);
+                let size = sub_size_i64 as u32;
                 let e = EdgeType::from_coord_indices(min_idx, sec_idx, true, strand);
                 (
                     g_start,
@@ -211,7 +224,15 @@ pub fn build_splice_graph(gene: &RefGene, chrom_seq: &[u8]) -> Result<BuiltSplic
             };
 
         let mut node_seq = Vec::with_capacity(node_size as usize);
-        let has_ambig = extract_genomic_slice(chrom_seq, push_val, node_size, strand, &mut node_seq)?;
+        let has_ambig = extract_genomic_slice(
+            chrom_seq,
+            &gene.gene_id,
+            &gene.chrom,
+            push_val,
+            node_size,
+            strand,
+            &mut node_seq,
+        )?;
 
         raw_nodes.push(RawNode {
             genomic_coord: push_val,
@@ -452,6 +473,8 @@ fn is_subinterval(exons: &[(u32, u32)], sub_start: u32, sub_end: u32) -> bool {
 
 fn extract_genomic_slice(
     chrom_seq: &[u8],
+    gene_id: &str,
+    chrom: &str,
     coord_1based: u32,
     len: u32,
     strand: bool,
@@ -461,14 +484,14 @@ fn extract_genomic_slice(
         return Ok(false);
     }
     let start0 = (coord_1based as usize).saturating_sub(1);
-    let end0 = start0 + (len as usize);
-    if end0 > chrom_seq.len() {
+    let end0 = start0.checked_add(len as usize);
+    let end_1based = (coord_1based as u64) + (len as u64) - 1;
+    let Some(end0) = end0.filter(|&e| e <= chrom_seq.len()) else {
         return Err(LangurError::Fasta(format!(
-            "coordinate range {coord_1based}..={} exceeds chromosome length {}",
-            coord_1based + len - 1,
+            "gene '{gene_id}' on '{chrom}' has coordinate range {coord_1based}..={end_1based} exceeding chromosome length {}",
             chrom_seq.len()
         )));
-    }
+    };
     let raw = &chrom_seq[start0..end0];
     if strand {
         Ok(append_normalized(raw, dst))
@@ -531,8 +554,8 @@ fn inspect_acceptor_dinuc(
         (ASCII_NORM[chrom_seq[s] as usize], ASCII_NORM[chrom_seq[s + 1] as usize])
     } else {
         // On `-` strand, 5' end of node is genomic `coord + len - 1`; upstream intron is `[coord+len-1, coord+len]` (0-based)
-        let e = coord_1based + len - 1;
-        if e + 2 > chrom_len {
+        let e = coord_1based.saturating_add(len - 1);
+        if (e as u64) + 2 > (chrom_len as u64) {
             return AcceptorDinuc::Other;
         }
         let s = e as usize; // 0-based index of (e + 1)
@@ -558,8 +581,8 @@ fn inspect_donor_dinuc(
         return DonorDinuc::Other;
     }
     let (b0, b1) = if strand {
-        let e = coord_1based + len - 1;
-        if e + 2 > chrom_len {
+        let e = coord_1based.saturating_add(len - 1);
+        if (e as u64) + 2 > (chrom_len as u64) {
             return DonorDinuc::Other;
         }
         let s = e as usize;

@@ -3,7 +3,7 @@
 //! Benjamini-Hochberg FDR, and parallel RFC 1952 `.diff.gz` writer.
 
 use crate::delta::cohort::{read_psi_cohort, CohortReadOptions, GlmEventData};
-use crate::delta::design::{build_event_matrices, DesignSpec};
+use crate::delta::design::{build_event_matrices_scaled, DesignSpec};
 use crate::delta::math::{
     bb_loglik, bh_fdr, cholesky_decompose, cholesky_solve, estimate_eb_theta, estimate_raw_theta,
     fit_bb_beta, fit_eb_dispersion_prior, logistic, Matrix, THETA_MAX, THETA_MIN,
@@ -147,6 +147,7 @@ fn test_single_event_with_matrices(
     x_full: &Matrix,
     x_null: &Matrix,
     p0: usize,
+    test_scale: f64,
     theta_use: f64,
     df_denom: f64,
     ridge: f64,
@@ -195,24 +196,51 @@ fn test_single_event_with_matrices(
             .unwrap_or(f64::NAN)
     };
 
-    // Extract Wald log-odds ratio & SE for 1-df tests
+    // Extract Wald log-odds ratio & SE for 1-df tests (unscaled back to original covariate units)
+    let scale = if test_scale.is_finite() && test_scale > 0.0 {
+        test_scale
+    } else {
+        1.0
+    };
     let mut log_odds = f64::NAN;
     let mut se = f64::NAN;
     if df == 1 {
         let t_pos = p_full - 1;
-        log_odds = fit_full.beta[t_pos];
+        log_odds = fit_full.beta[t_pos] / scale;
         let mut h_inv = fit_full.fisher_info.clone();
         for c in 0..p_full {
             h_inv.add_assign(c, c, if c == 0 { ridge * 0.01 } else { ridge });
         }
-        if let Some(l) = cholesky_decompose(&h_inv) {
+        let chol_opt = if let Some(l) = cholesky_decompose(&h_inv) {
+            Some(l)
+        } else {
+            let mut h_reg = h_inv.clone();
+            let mut bump = 1e-6;
+            let mut found = None;
+            for _ in 0..10 {
+                for c in 0..p_full {
+                    h_reg.set(c, c, h_inv.get(c, c) + bump);
+                }
+                if let Some(l) = cholesky_decompose(&h_reg) {
+                    found = Some(l);
+                    break;
+                }
+                bump *= 10.0;
+            }
+            found
+        };
+        if let Some(l) = chol_opt {
             let mut e_vec = vec![0.0; p_full];
             e_vec[t_pos] = 1.0;
             let v_col = cholesky_solve(&l, &e_vec);
             let v_diag = v_col[t_pos];
             if v_diag >= 0.0 && v_diag.is_finite() {
-                se = v_diag.sqrt();
+                se = v_diag.sqrt() / scale;
             }
+        }
+        if !se.is_finite() {
+            let h_diag = h_inv.get(t_pos, t_pos).max(ridge);
+            se = (1.0 / h_diag.sqrt()) / scale;
         }
     }
 
@@ -248,7 +276,7 @@ fn test_single_event_with_matrices(
         let sn: f64 = n.iter().sum();
         psi_a = if sn > 0.0 { sk / sn } else { f64::NAN };
         if design.is_continuous_test && df == 1 && log_odds.is_finite() {
-            // Average marginal effect d(Psi)/dx = mean_j(mu_j * (1 - mu_j) * beta)
+            // Average marginal effect d(Psi)/dx = mean_j(mu_j * (1 - mu_j) * beta_orig)
             let mut sum_slope = 0.0;
             for j in 0..m {
                 let mut eta = 0.0;
@@ -283,12 +311,23 @@ fn test_single_event(
     df_denom: f64,
     ridge: f64,
 ) -> GlmResult {
-    let Some((x_full, x_null, p0, _keep_test)) =
-        build_event_matrices(&design.x, &ev.valid_idx, &design.test_cols)
+    let Some((x_full, x_null, p0, _keep_test, col_scales)) =
+        build_event_matrices_scaled(&design.x, &ev.valid_idx, &design.test_cols)
     else {
         return GlmResult::empty();
     };
-    test_single_event_with_matrices(ev, design, &x_full, &x_null, p0, theta_use, df_denom, ridge)
+    let test_scale = col_scales.last().copied().unwrap_or(1.0);
+    test_single_event_with_matrices(
+        ev,
+        design,
+        &x_full,
+        &x_null,
+        p0,
+        test_scale,
+        theta_use,
+        df_denom,
+        ridge,
+    )
 }
 
 /// Run the full 3-pass Cox-Reid Empirical Bayes Beta-Binomial GLM across all cohort events in parallel.
@@ -338,8 +377,8 @@ pub fn fit_glm_cohort(
 
     // Check whether any event has residual degrees of freedom (m > p)
     let has_replicates = events.iter().any(|ev| {
-        build_event_matrices(&design.x, &ev.valid_idx, &design.test_cols)
-            .is_some_and(|(xf, _, _, _)| ev.valid_idx.len() > xf.cols)
+        build_event_matrices_scaled(&design.x, &ev.valid_idx, &design.test_cols)
+            .is_some_and(|(xf, _, _, _, _)| ev.valid_idx.len() > xf.cols)
     });
 
     if !has_replicates {
@@ -375,8 +414,8 @@ pub fn fit_glm_cohort(
             if !poly {
                 return (f64::NAN, false, f64::NAN, 0, false);
             }
-            let Some((x_full, _, _, _)) =
-                build_event_matrices(&design.x, &ev.valid_idx, &design.test_cols)
+            let Some((x_full, _, _, _, _)) =
+                build_event_matrices_scaled(&design.x, &ev.valid_idx, &design.test_cols)
             else {
                 return (f64::NAN, false, f64::NAN, 0, true);
             };
@@ -483,8 +522,8 @@ pub fn fit_glm_cohort(
         .par_iter()
         .enumerate()
         .map(|(i, ev)| {
-            let Some((x_full, x_null, p0, _keep_test)) =
-                build_event_matrices(&design.x, &ev.valid_idx, &design.test_cols)
+            let Some((x_full, x_null, p0, _keep_test, col_scales)) =
+                build_event_matrices_scaled(&design.x, &ev.valid_idx, &design.test_cols)
             else {
                 return GlmResult::empty();
             };
@@ -527,8 +566,9 @@ pub fn fit_glm_cohort(
             } else {
                 f64::INFINITY
             };
+            let test_scale = col_scales.last().copied().unwrap_or(1.0);
             test_single_event_with_matrices(
-                ev, design, &x_full, &x_null, p0, th_use, df_denom, opts.ridge,
+                ev, design, &x_full, &x_null, p0, test_scale, th_use, df_denom, opts.ridge,
             )
         })
         .collect();

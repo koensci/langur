@@ -112,8 +112,13 @@ pub fn supplement_refset_from_bam(
             let rec =
                 rec_res.map_err(|e| LangurError::Bam(format!("BAM record error: {e}")))?;
             let flags = rec.flags();
-            // Skip unmapped, secondary, and supplementary alignments
-            if flags.is_unmapped() || flags.is_secondary() || flags.is_supplementary() {
+            // Skip unmapped, secondary, QC-fail, PCR-duplicate, and supplementary alignments
+            if flags.is_unmapped()
+                || flags.is_secondary()
+                || flags.is_qc_fail()
+                || flags.is_duplicate()
+                || flags.is_supplementary()
+            {
                 continue;
             }
 

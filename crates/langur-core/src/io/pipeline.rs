@@ -83,6 +83,16 @@ pub struct QuantSummary {
 
 /// Run complete end-to-end short-read quantification for one sample against an open `MmapIndex`.
 pub fn quantify_sample(idx: &MmapIndex, cfg: &QuantConfig) -> Result<QuantSummary> {
+    // Ensure output parent directory exists upfront before spending time aligning reads
+    if let Some(parent) = cfg.out_prefix.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|source| LangurError::IoPath {
+                path: parent.to_path_buf(),
+                source,
+            })?;
+        }
+    }
+
     let t_align0 = Instant::now();
     let is_paired = cfg.r2.is_some();
     let sample_counts;
@@ -689,8 +699,38 @@ fn process_paired_chunk(
     (shard, sam_lines)
 }
 
-/// Quantify a multi-sample cohort from a CSV manifest (`sample,r1,r2,out_prefix` or `sample,r1,out_prefix`)
+/// Split one CSV or TSV manifest line respecting double quotes and stripping surrounding whitespace.
+fn split_manifest_line(line: &str, delim: char) -> Vec<String> {
+    let mut fields = Vec::new();
+    let mut cur = String::new();
+    let mut in_quotes = false;
+    let mut chars = line.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '"' {
+            if in_quotes && chars.peek() == Some(&'"') {
+                cur.push('"');
+                chars.next();
+            } else {
+                in_quotes = !in_quotes;
+            }
+        } else if ch == delim && !in_quotes {
+            fields.push(cur.trim().to_owned());
+            cur.clear();
+        } else {
+            cur.push(ch);
+        }
+    }
+    fields.push(cur.trim().to_owned());
+    fields
+}
+
+/// Quantify a multi-sample cohort from a CSV/TSV manifest (`sample,r1,r2,out_prefix` or `sample,r1,out_prefix`)
 /// while holding a single zero-copy `MmapIndex` open across all samples.
+///
+/// Pre-validates the full manifest upfront: strips UTF-8 BOM, supports quoted CSV/TSV fields and
+/// mixed 3-column/4-column SE+PE rows, rejects duplicate `out_prefix` collisions before running any
+/// sample, auto-creates missing output parent directories, and annotates mid-batch errors with the
+/// offending sample name and manifest line number.
 pub fn quantify_batch_manifest(
     idx: &MmapIndex,
     manifest_path: &Path,
@@ -701,44 +741,130 @@ pub fn quantify_batch_manifest(
         source,
     })?;
     let reader = BufReader::new(f);
-    let mut results = Vec::new();
+
+    struct BatchRow {
+        row_no: usize,
+        sample_name: String,
+        cfg: QuantConfig,
+    }
+
+    let mut parsed_rows: Vec<BatchRow> = Vec::new();
+    let mut seen_prefixes: rustc_hash::FxHashMap<PathBuf, usize> =
+        rustc_hash::FxHashMap::default();
+    let mut saw_first_content = false;
+    let mut delim: Option<char> = None;
 
     for (line_idx, line_res) in reader.lines().enumerate() {
-        let line = line_res?;
+        let mut line = line_res?;
+        if line_idx == 0 {
+            if let Some(stripped) = line.strip_prefix('\u{FEFF}') {
+                line = stripped.to_owned();
+            }
+        }
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
-        let cols: Vec<&str> = trimmed.split(',').map(str::trim).collect();
-        // Skip header row if first column is "sample" / "sample_id"
-        if line_idx == 0 && matches!(cols[0].to_ascii_lowercase().as_str(), "sample" | "sample_id") {
-            continue;
+        let d = *delim.get_or_insert_with(|| if trimmed.contains('\t') { '\t' } else { ',' });
+        let cols = split_manifest_line(trimmed, d);
+
+        if !saw_first_content {
+            saw_first_content = true;
+            if matches!(
+                cols[0].to_ascii_lowercase().as_str(),
+                "sample" | "sample_id"
+            ) {
+                continue;
+            }
         }
+
+        let row_no = line_idx + 1;
         if cols.len() < 3 {
             return Err(LangurError::InvalidParam(format!(
-                "manifest line {} needs at least 3 columns (sample,r1,out_prefix or sample,r1,r2,out_prefix)",
-                line_idx + 1
+                "manifest line {row_no} needs at least 3 columns (sample,r1,out_prefix or sample,r1,r2,out_prefix)"
             )));
         }
 
-        let sample_name = cols[0].to_owned();
+        let sample_name = cols[0].clone();
+        if sample_name.is_empty() {
+            return Err(LangurError::InvalidParam(format!(
+                "manifest line {row_no} has empty sample name"
+            )));
+        }
+
         let mut scfg = base_cfg.clone();
-        scfg.r1 = PathBuf::from(cols[1]);
+        scfg.r1 = PathBuf::from(&cols[1]);
         if cols.len() >= 4 {
-            let r2s = cols[2];
+            let r2s = cols[2].as_str();
             scfg.r2 = if r2s.is_empty() || r2s == "-" || r2s.eq_ignore_ascii_case("NA") {
                 None
             } else {
                 Some(PathBuf::from(r2s))
             };
-            scfg.out_prefix = PathBuf::from(cols[3]);
+            scfg.out_prefix = PathBuf::from(&cols[3]);
         } else {
             scfg.r2 = None;
-            scfg.out_prefix = PathBuf::from(cols[2]);
+            scfg.out_prefix = PathBuf::from(&cols[2]);
         }
 
-        let summary = quantify_sample(idx, &scfg)?;
-        results.push((sample_name, summary));
+        if scfg.out_prefix.as_os_str().is_empty() {
+            return Err(LangurError::InvalidParam(format!(
+                "manifest line {row_no} (sample '{sample_name}') has empty out_prefix"
+            )));
+        }
+
+        // Detect duplicate out_prefix collisions upfront before wasting alignment work
+        let norm_prefix: PathBuf = scfg.out_prefix.components().collect();
+        if let Some(&prev_row) = seen_prefixes.get(&norm_prefix) {
+            return Err(LangurError::InvalidParam(format!(
+                "duplicate out_prefix '{}' in batch manifest (lines {prev_row} and {row_no}, sample '{sample_name}')",
+                scfg.out_prefix.display()
+            )));
+        }
+        seen_prefixes.insert(norm_prefix, row_no);
+
+        // Fail fast if an input FASTQ does not exist
+        if !scfg.r1.is_file() {
+            return Err(LangurError::InvalidParam(format!(
+                "manifest line {row_no} (sample '{sample_name}'): R1 FASTQ not found: '{}'",
+                scfg.r1.display()
+            )));
+        }
+        if let Some(ref r2p) = scfg.r2 {
+            if !r2p.is_file() {
+                return Err(LangurError::InvalidParam(format!(
+                    "manifest line {row_no} (sample '{sample_name}'): R2 FASTQ not found: '{}'",
+                    r2p.display()
+                )));
+            }
+        }
+
+        // Auto-create output parent directories upfront before aligning any sample
+        if let Some(parent) = scfg.out_prefix.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent).map_err(|source| LangurError::IoPath {
+                    path: parent.to_path_buf(),
+                    source,
+                })?;
+            }
+        }
+
+        parsed_rows.push(BatchRow {
+            row_no,
+            sample_name,
+            cfg: scfg,
+        });
+    }
+
+    let mut results = Vec::with_capacity(parsed_rows.len());
+    for row in parsed_rows {
+        let summary = quantify_sample(idx, &row.cfg).map_err(|e| {
+            LangurError::InvalidParam(format!(
+                "batch manifest line {} (sample '{}'): {e}",
+                row.row_no, row.sample_name
+            ))
+        })?;
+        results.push((row.sample_name, summary));
     }
 
     Ok(results)

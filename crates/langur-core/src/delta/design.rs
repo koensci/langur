@@ -288,9 +288,16 @@ pub fn build_design_from_table(
     let reader = BufReader::new(f);
     let mut lines = reader.lines();
 
+    let mut is_first_line = true;
     let header_line = loop {
         match lines.next() {
-            Some(Ok(l)) => {
+            Some(Ok(mut l)) => {
+                if is_first_line {
+                    is_first_line = false;
+                    if let Some(stripped) = l.strip_prefix('\u{FEFF}') {
+                        l = stripped.to_owned();
+                    }
+                }
                 let t = l.trim();
                 if !t.is_empty() && !t.starts_with('#') {
                     break l;
@@ -668,14 +675,68 @@ pub fn build_design_from_table(
     })
 }
 
-/// Full-rank event sub-matrices `(x_full, x_null, p0, keep_test)` after subsetting `design.x`
-/// to `valid_idx` and dropping collinear nuisance columns via column-pivoted Householder QR.
+/// Numerically condition a non-intercept design column by centering & scaling `(x - mean) / sd`
+/// ONLY when it is non-binary (not strictly in `{0.0, 1.0}`) and either extreme in magnitude or
+/// heavily offset relative to its spread (e.g. `[1e9, 1e9+1, ...]`, `[0, 1, ..., 1e9]`, or `[1e-8, ...]`).
+///
+/// Uses shifted two-pass arithmetic around `col[0]` to avoid catastrophic cancellation on
+/// huge-offset covariates. Returns `(conditioned_col, scale_factor)` where `x = mean + scale * z`,
+/// preserving `span(1, x) == span(1, z)` identically while leaving `{0, 1}` dummy columns untouched
+/// (`scale_factor == 1.0`).
+fn condition_non_intercept_col(col: Vec<f64>) -> (Vec<f64>, f64) {
+    let m = col.len();
+    if m == 0 {
+        return (col, 1.0);
+    }
+    let is_binary_01 = col.iter().all(|&v| v == 0.0 || v == 1.0);
+    if is_binary_01 {
+        return (col, 1.0);
+    }
+    // Two-pass shifted mean & variance around col[0] (exact even at 1e9 + {0..5}!)
+    let x0 = col[0];
+    let mut sum_d = 0.0f64;
+    let mut max_abs = 0.0f64;
+    for &v in &col {
+        sum_d += v - x0;
+        let a = v.abs();
+        if a > max_abs {
+            max_abs = a;
+        }
+    }
+    let mean_d = sum_d / (m as f64);
+    let mean = x0 + mean_d;
+    let mut ss = 0.0f64;
+    for &v in &col {
+        let diff = (v - x0) - mean_d;
+        ss += diff * diff;
+    }
+    let sd = (ss / (m as f64)).sqrt();
+    if !sd.is_finite() || sd == 0.0 {
+        // Constant non-binary column -> linearly dependent on intercept; zero it cleanly
+        return (vec![0.0; m], 1.0);
+    }
+    if max_abs > 10.0 || max_abs < 0.1 || mean.abs() > 10.0 * sd {
+        let inv_sd = 1.0 / sd;
+        let z: Vec<f64> = col.iter().map(|&v| ((v - x0) - mean_d) * inv_sd).collect();
+        (z, sd)
+    } else {
+        (col, 1.0)
+    }
+}
+
+/// Full-rank event sub-matrices `(x_full, x_null, p0, keep_test, col_scales)` returned by
+/// [`build_event_matrices_scaled`].
+pub type ScaledEventMatrices = (Matrix, Matrix, usize, Vec<usize>, Vec<f64>);
+
+/// Full-rank event sub-matrices `(x_full, x_null, p0, keep_test, col_scales)` after subsetting
+/// `design.x` to `valid_idx`, conditioning ill-scaled continuous columns, and dropping collinear
+/// nuisance columns via column-pivoted Householder QR.
 /// Always keeps `(Intercept)` (column 0) first; returns `None` if the tested contrast becomes unidentifiable.
-pub fn build_event_matrices(
+pub fn build_event_matrices_scaled(
     x: &Matrix,
     valid_idx: &[usize],
     test_cols: &[usize],
-) -> Option<(Matrix, Matrix, usize, Vec<usize>)> {
+) -> Option<ScaledEventMatrices> {
     let m = valid_idx.len();
     let p_all = x.cols;
     if m == 0 || p_all == 0 {
@@ -695,12 +756,21 @@ pub fn build_event_matrices(
         matrix_rank_pivoted_qr(&mat) > base_cols.len()
     };
 
-    // 1. Linearly independent nuisance columns (intercept first)
+    // 1. Linearly independent nuisance columns (intercept first; condition non-intercept continuous cols)
     let mut x0_cols: Vec<Vec<f64>> = Vec::new();
+    let mut col_scales: Vec<f64> = Vec::new();
+    let has_intercept = nuis_cols.first().copied() == Some(0)
+        && valid_idx.iter().all(|&r| (x.get(r, 0) - 1.0).abs() < 1e-12);
     for nc in nuis_cols {
-        let col = extract_col(nc);
+        let raw_col = extract_col(nc);
+        let (col, sc) = if has_intercept && nc > 0 {
+            condition_non_intercept_col(raw_col)
+        } else {
+            (raw_col, 1.0)
+        };
         if adds_rank(&x0_cols, &col) {
             x0_cols.push(col);
+            col_scales.push(sc);
         }
     }
     let p0 = x0_cols.len();
@@ -709,10 +779,16 @@ pub fn build_event_matrices(
     let mut cur_cols = x0_cols.clone();
     let mut keep_test = Vec::new();
     for &tc in test_cols {
-        let col = extract_col(tc);
+        let raw_col = extract_col(tc);
+        let (col, sc) = if has_intercept && tc > 0 {
+            condition_non_intercept_col(raw_col)
+        } else {
+            (raw_col, 1.0)
+        };
         if adds_rank(&cur_cols, &col) {
             keep_test.push(tc);
             cur_cols.push(col);
+            col_scales.push(sc);
         }
     }
 
@@ -722,5 +798,17 @@ pub fn build_event_matrices(
 
     let x_null = Matrix::from_cols(m, &x0_cols);
     let x_full = Matrix::from_cols(m, &cur_cols);
-    Some((x_full, x_null, p0, keep_test))
+    Some((x_full, x_null, p0, keep_test, col_scales))
+}
+
+/// Full-rank event sub-matrices `(x_full, x_null, p0, keep_test)` after subsetting `design.x`
+/// to `valid_idx` and dropping collinear nuisance columns via column-pivoted Householder QR.
+/// Always keeps `(Intercept)` (column 0) first; returns `None` if the tested contrast becomes unidentifiable.
+pub fn build_event_matrices(
+    x: &Matrix,
+    valid_idx: &[usize],
+    test_cols: &[usize],
+) -> Option<(Matrix, Matrix, usize, Vec<usize>)> {
+    let (xf, xn, p0, kt, _) = build_event_matrices_scaled(x, valid_idx, test_cols)?;
+    Some((xf, xn, p0, kt))
 }

@@ -140,7 +140,9 @@ pub fn scale_effective_reads(
         return raw_reads;
     };
     let v_nom = beta_posterior_var(psi, raw_reads);
-    if v_j.is_finite() && v_j > 1e-15 && v_nom.is_finite() && v_nom > 1e-15 {
+    // Any probability distribution on [0, 1] has variance <= 0.25 (Popoviciu's inequality);
+    // ignore malformed/corrupt Inf_Var values (0, negative, NaN, Inf, > 0.25) safely.
+    if v_j.is_finite() && v_j > 1e-15 && v_j <= 0.25 && v_nom.is_finite() && v_nom > 1e-15 {
         let ratio = (v_nom / v_j).clamp(0.1, 1.0);
         (raw_reads * ratio).max(1.0)
     } else {
@@ -279,7 +281,8 @@ fn finalize_event_from_samples(
                 sum_rb += raw_r;
             }
         }
-        if na < opts.min_samples || nb < opts.min_samples {
+        let min_s = opts.min_samples.max(1);
+        if na < min_s || nb < min_s {
             return None;
         }
         let mut vidx = Vec::with_capacity(samples.len());

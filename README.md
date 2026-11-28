@@ -152,7 +152,7 @@ Evaluated on RF-stranded ENCODE `PTBP1` shRNA knockdown vs. control in K562 (`EN
 ### Additional Production Checks
 - **3–27 bp microexons:** Unbiased across standard microexons (`90/90` captured, `-0.0024` mean bias under boundary SNPs) and 7–33× cleaner than `Whippet2-turbo` / 3.4–5.0× cleaner than `STAR + rMATS-turbo` on adversarial competing `AD`/`AA` loci.
 - **Single-end, trimmed FASTQs & `index --bam`:** Single-end WTC11 (`45.8M` reads) finishes in `76.8 s` at `0.97 GB` RAM (`r = 0.9234` vs. PacBio); variable-length `10–100 bp` trimmed FASTQs run with zero numerical failures; real ENCODE `index --bam` augmentation imports `615` novel splice nodes in `19.9 s`.
-- **Cross-platform CI:** Verified on Linux (`x86_64`) and macOS (`arm64`) with `42/42` tests and zero Clippy warnings (`-D warnings`).
+- **Cross-platform CI & memory safety:** Verified on Linux (`x86_64`) and macOS (`arm64`) with `61/61` workspace tests (including adversarial, CLI, and `proptest` fuzzing suites), zero Clippy warnings (`-D warnings`), and compiler-enforced `#![forbid(unsafe_code)]` (`langur-cli`) / `#![deny(unsafe_code)]` (`langur-core`, single read-only `Mmap::map`).
 
 ---
 

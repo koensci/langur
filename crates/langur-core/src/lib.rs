@@ -2,6 +2,8 @@
 //! minimizer + selective-decoy index, and downstream quantification/differential
 //! splicing modules.
 
+#![deny(unsafe_code)]
+
 pub mod align;
 pub mod annotation;
 pub mod delta;

@@ -2,7 +2,7 @@
 //! complexity (`K_n = ceil(log2(paths))`), and Shannon entropy, made 100%
 //! deterministic across all event complexities.
 
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 /// An input edge `(src, dst)` with observed count and effective length.
 #[derive(Copy, Clone, Debug)]
@@ -95,38 +95,72 @@ pub fn reduce_graph(edges: &[PathEdge], max_it: usize, max_iso: usize) -> Vec<Re
         })
         .collect();
 
+    // Adjacency index by endpoint avoids O(|cur| * |E|) scans on TTN-scale mega-genes
+    let mut by_src: FxHashMap<u16, Vec<usize>> = FxHashMap::default();
+    let mut by_dst: FxHashMap<u16, Vec<usize>> = FxHashMap::default();
+    for (ei, e) in base_edges.iter().enumerate() {
+        by_src.entry(e.first()).or_default().push(ei);
+        by_dst.entry(e.last()).or_default().push(ei);
+    }
+
     let mut cur = base_edges.clone();
     let mut next: Vec<ReducedPath> = Vec::new();
     let mut seen: FxHashSet<Vec<u16>> = FxHashSet::default();
 
-    for it in 1..=max_it {
-        next.clear();
-        seen.clear();
-
-        if cur.len() > max_iso {
+    let truncate_paths = |paths: &mut Vec<ReducedPath>, cap: usize| {
+        if paths.len() > cap {
             // Deterministic truncation by descending count, then lexicographic node path
-            cur.sort_by(|a, b| {
+            paths.sort_by(|a, b| {
                 b.count
                     .partial_cmp(&a.count)
                     .unwrap_or(std::cmp::Ordering::Equal)
                     .then_with(|| a.nodes.cmp(&b.nodes))
             });
-            cur.truncate(max_iso);
+            paths.truncate(cap);
         }
+    };
+
+    for it in 1..=max_it {
+        next.clear();
+        seen.clear();
+        truncate_paths(&mut cur, max_iso);
 
         for gi in &cur {
             let mut extended = false;
-            for ej in &base_edges {
-                if has_terminal_intersect(&gi.nodes, &ej.nodes) {
-                    extended = true;
-                    let joint = union_sorted(&gi.nodes, &ej.nodes);
-                    if seen.insert(joint.clone()) {
-                        next.push(ReducedPath {
-                            nodes: joint,
-                            count: gi.count + ej.count,
-                            eff_len: gi.eff_len + ej.eff_len,
-                            psi: 0.0,
-                        });
+            let g_first = gi.first();
+            let g_last = gi.last();
+
+            if let Some(left_edges) = by_dst.get(&g_first) {
+                for &eidx in left_edges {
+                    let ej = &base_edges[eidx];
+                    if has_terminal_intersect(&gi.nodes, &ej.nodes) {
+                        extended = true;
+                        let joint = union_sorted(&gi.nodes, &ej.nodes);
+                        if seen.insert(joint.clone()) {
+                            next.push(ReducedPath {
+                                nodes: joint,
+                                count: gi.count + ej.count,
+                                eff_len: gi.eff_len + ej.eff_len,
+                                psi: 0.0,
+                            });
+                        }
+                    }
+                }
+            }
+            if let Some(right_edges) = by_src.get(&g_last) {
+                for &eidx in right_edges {
+                    let ej = &base_edges[eidx];
+                    if has_terminal_intersect(&gi.nodes, &ej.nodes) {
+                        extended = true;
+                        let joint = union_sorted(&gi.nodes, &ej.nodes);
+                        if seen.insert(joint.clone()) {
+                            next.push(ReducedPath {
+                                nodes: joint,
+                                count: gi.count + ej.count,
+                                eff_len: gi.eff_len + ej.eff_len,
+                                psi: 0.0,
+                            });
+                        }
                     }
                 }
             }
@@ -144,6 +178,7 @@ pub fn reduce_graph(edges: &[PathEdge], max_it: usize, max_iso: usize) -> Vec<Re
         }
     }
 
+    truncate_paths(&mut cur, max_iso);
     cur.sort_by(|a, b| a.nodes.cmp(&b.nodes));
     cur
 }

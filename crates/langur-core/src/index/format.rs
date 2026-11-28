@@ -19,6 +19,9 @@ pub const FLAG_HAS_DECOYS: u32 = 1 << 0;
 pub const FLAG_HAS_JNC_SEEDS: u32 = 1 << 1;
 pub const FLAG_HAS_BAM_NOVEL: u32 = 1 << 2;
 pub const FLAG_HASH_MAY_COLLIDE: u32 = 1 << 3;
+/// Indicates `IndexHeader::_reserved[0]` holds the CRC32 of all payload + padding bytes
+/// following the header and section table (`mmap[hdr_len + table_bytes..]`).
+pub const FLAG_HAS_PAYLOAD_CRC32: u32 = 1 << 4;
 
 #[repr(u32)]
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
@@ -499,18 +502,40 @@ pub fn write_index_file(path: &Path, buffers: &IndexBuffers) -> Result<u64> {
         cur_offset = align_up(cur_offset + bytes.len() as u64, SECTION_ALIGN);
     }
 
+    let zeros = [0u8; SECTION_ALIGN as usize];
+
+    // Compute full-payload CRC32 over all bytes after (header + section_table), including alignment padding.
+    let mut payload_hasher = crc32fast::Hasher::new();
+    let mut sim_pos = header_size + table_size;
+    for (entry, &(_, bytes, _)) in entries.iter().zip(sections_data.iter()) {
+        if entry.byte_offset > sim_pos {
+            let pad = (entry.byte_offset - sim_pos) as usize;
+            payload_hasher.update(&zeros[..pad]);
+            sim_pos += pad as u64;
+        }
+        payload_hasher.update(bytes);
+        sim_pos += bytes.len() as u64;
+    }
+    let sim_final_len = align_up(sim_pos, SECTION_ALIGN);
+    if sim_final_len > sim_pos {
+        let pad = (sim_final_len - sim_pos) as usize;
+        payload_hasher.update(&zeros[..pad]);
+    }
+    let payload_crc32 = payload_hasher.finalize();
+
     let mut header = buffers.header;
     header.magic = LIDX_MAGIC;
     header.format_version = LIDX_VERSION;
+    header.flags |= FLAG_HAS_PAYLOAD_CRC32;
     header.section_count = entries.len() as u16;
     header.header_crc32 = 0;
+    header._reserved[0] = payload_crc32;
 
     let mut hasher = crc32fast::Hasher::new();
     hasher.update(bytemuck::bytes_of(&header));
     hasher.update(bytemuck::cast_slice(&entries));
     header.header_crc32 = hasher.finalize();
 
-    let zeros = [0u8; SECTION_ALIGN as usize];
     w.write_all(bytemuck::bytes_of(&header))?;
     w.write_all(bytemuck::cast_slice(&entries))?;
     let mut pos = header_size + table_size;
@@ -549,13 +574,28 @@ pub struct MmapIndex {
 }
 
 impl MmapIndex {
-    /// Open and validate a `.w3idx` file via `mmap` in O(1) time.
+    /// Open and validate a `.lidx` file via `mmap` with header + payload CRC32 and structural checks.
     pub fn open(path: &Path) -> Result<Self> {
         let file = File::open(path).map_err(|source| LangurError::IoPath {
             path: path.to_path_buf(),
             source,
         })?;
-        // SAFETY: Index files are immutable read-only artifacts once built.
+        // Check minimum size before mmap so 0-byte files portably return InvalidIndex (never EINVAL).
+        let file_len = file
+            .metadata()
+            .map_err(|source| LangurError::IoPath {
+                path: path.to_path_buf(),
+                source,
+            })?
+            .len();
+        if file_len < (std::mem::size_of::<IndexHeader>() as u64) {
+            return Err(LangurError::InvalidIndex(
+                "file smaller than IndexHeader".into(),
+            ));
+        }
+        // SAFETY: `.lidx` index files are immutable read-only artifacts once built;
+        // magic bytes, header version, section bounds, and CRC32 are validated immediately in `from_mmap`.
+        #[allow(unsafe_code)]
         let mmap = unsafe { Mmap::map(&file)? };
         Self::from_mmap(mmap)
     }
@@ -581,12 +621,17 @@ impl MmapIndex {
         }
 
         let sec_count = header.section_count as usize;
-        let table_bytes = sec_count * std::mem::size_of::<SectionEntry>();
-        if mmap.len() < hdr_len + table_bytes {
+        let table_bytes = sec_count
+            .checked_mul(std::mem::size_of::<SectionEntry>())
+            .ok_or_else(|| LangurError::InvalidIndex("section table size overflow".into()))?;
+        let hdr_and_table = hdr_len
+            .checked_add(table_bytes)
+            .ok_or_else(|| LangurError::InvalidIndex("header+table size overflow".into()))?;
+        if mmap.len() < hdr_and_table {
             return Err(LangurError::InvalidIndex("truncated section table".into()));
         }
         let table_slice: &[SectionEntry] =
-            bytemuck::try_cast_slice(&mmap[hdr_len..hdr_len + table_bytes])
+            bytemuck::try_cast_slice(&mmap[hdr_len..hdr_and_table])
                 .map_err(|e| LangurError::InvalidIndex(format!("section table cast error: {e}")))?;
 
         // Verify header + section table CRC32
@@ -603,7 +648,23 @@ impl MmapIndex {
             )));
         }
 
+        // Verify full payload CRC32 when recorded (FLAG_HAS_PAYLOAD_CRC32)
+        if (header.flags & FLAG_HAS_PAYLOAD_CRC32) != 0 {
+            let computed_payload = crc32fast::hash(&mmap[hdr_and_table..]);
+            if computed_payload != header._reserved[0] {
+                return Err(LangurError::InvalidIndex(format!(
+                    "payload CRC32 mismatch (expected {:#010x}, got {:#010x})",
+                    header._reserved[0], computed_payload
+                )));
+            }
+        }
+
+        let min_section_off = align_up(hdr_and_table as u64, SECTION_ALIGN);
+        let file_len_u64 = mmap.len() as u64;
+        let mut max_section_end = min_section_off;
         let mut sections = [SectionEntry::zeroed(); 18];
+        let mut seen_tags = [false; 18];
+
         for entry in table_slice {
             if entry.byte_offset % SECTION_ALIGN != 0 {
                 return Err(LangurError::InvalidIndex(format!(
@@ -611,19 +672,77 @@ impl MmapIndex {
                     entry.tag, entry.byte_offset, SECTION_ALIGN
                 )));
             }
+            if entry.byte_offset < min_section_off {
+                return Err(LangurError::InvalidIndex(format!(
+                    "section tag {} offset {} overlaps header/section table (< {})",
+                    entry.tag, entry.byte_offset, min_section_off
+                )));
+            }
             let end = entry
                 .byte_offset
                 .checked_add(entry.byte_len)
                 .ok_or_else(|| LangurError::InvalidIndex("section length overflow".into()))?;
-            if (end as usize) > mmap.len() {
+            if end > file_len_u64 {
                 return Err(LangurError::InvalidIndex(format!(
                     "section tag {} extends past EOF ({} > {})",
-                    entry.tag, end, mmap.len()
+                    entry.tag, end, file_len_u64
                 )));
             }
-            if let Some(tag) = SectionTag::from_u32(entry.tag) {
-                sections[tag as usize] = *entry;
+            let Some(tag) = SectionTag::from_u32(entry.tag) else {
+                return Err(LangurError::InvalidIndex(format!(
+                    "unknown section tag {}",
+                    entry.tag
+                )));
+            };
+            if seen_tags[tag as usize] {
+                return Err(LangurError::InvalidIndex(format!(
+                    "duplicate section tag {:?}",
+                    tag
+                )));
             }
+            seen_tags[tag as usize] = true;
+            sections[tag as usize] = *entry;
+            if end > max_section_end {
+                max_section_end = end;
+            }
+        }
+
+        for (tag_idx, &seen) in seen_tags.iter().enumerate().skip(1) {
+            if !seen {
+                return Err(LangurError::InvalidIndex(format!(
+                    "missing required section tag {tag_idx}"
+                )));
+            }
+        }
+
+        // Reject trailing garbage beyond the final 64-byte-aligned section end
+        let expected_eof = align_up(max_section_end, SECTION_ALIGN);
+        if file_len_u64 != expected_eof {
+            return Err(LangurError::InvalidIndex(format!(
+                "unexpected file length {} (expected {} aligned bytes; possible trailing garbage)",
+                file_len_u64, expected_eof
+            )));
+        }
+
+        // Validate basic header parameters
+        if header.minimizer_k < 3 || header.minimizer_k > 31 || header.minimizer_k.is_multiple_of(2)
+        {
+            return Err(LangurError::InvalidIndex(format!(
+                "invalid minimizer_k {}",
+                header.minimizer_k
+            )));
+        }
+        if header.minimizer_w == 0 || header.minimizer_w > 64 {
+            return Err(LangurError::InvalidIndex(format!(
+                "invalid minimizer_w {}",
+                header.minimizer_w
+            )));
+        }
+        if header.min_bucket_bits > 30 {
+            return Err(LangurError::InvalidIndex(format!(
+                "invalid min_bucket_bits {}",
+                header.min_bucket_bits
+            )));
         }
 
         let idx = Self {
@@ -632,23 +751,116 @@ impl MmapIndex {
             sections,
         };
 
-        // Validate every typed section casts cleanly via bytemuck
-        let _ = idx.try_slice::<ChromRecord>(SectionTag::Chroms)?;
-        let _ = idx.try_slice::<GeneRecord>(SectionTag::Genes)?;
-        let _ = idx.try_slice::<u32>(SectionTag::GenePrefixMaxEnd)?;
-        let _ = idx.try_slice::<NodeRecord>(SectionTag::Nodes)?;
-        let _ = idx.try_slice::<AnnoJunctionRecord>(SectionTag::AnnoJunctions)?;
-        let _ = idx.try_slice::<TranscriptRecord>(SectionTag::Transcripts)?;
-        let _ = idx.try_slice::<u16>(SectionTag::TxNodes)?;
-        let _ = idx.try_slice::<u32>(SectionTag::TxNodePrefixLen)?;
-        let _ = idx.try_slice::<f32>(SectionTag::TxExpectedGc)?;
-        let _ = idx.try_slice::<u32>(SectionTag::MinBucketOffsets)?;
-        let _ = idx.try_slice::<u32>(SectionTag::MinKeyLo)?;
-        let _ = idx.try_slice::<u64>(SectionTag::MinSlots)?;
-        let _ = idx.try_slice::<PackedSeedHit>(SectionTag::MinPostings)?;
-        let _ = idx.try_slice::<DecoyRecord>(SectionTag::Decoys)?;
+        // Validate every typed section casts cleanly via bytemuck and matches elem_count
+        let chroms = idx.try_slice_checked::<ChromRecord>(SectionTag::Chroms)?;
+        let genes = idx.try_slice_checked::<GeneRecord>(SectionTag::Genes)?;
+        let pmax = idx.try_slice_checked::<u32>(SectionTag::GenePrefixMaxEnd)?;
+        let _nodes = idx.try_slice_checked::<NodeRecord>(SectionTag::Nodes)?;
+        let _jncs = idx.try_slice_checked::<AnnoJunctionRecord>(SectionTag::AnnoJunctions)?;
+        let txs = idx.try_slice_checked::<TranscriptRecord>(SectionTag::Transcripts)?;
+        let tx_nodes = idx.try_slice_checked::<u16>(SectionTag::TxNodes)?;
+        let tx_pref = idx.try_slice_checked::<u32>(SectionTag::TxNodePrefixLen)?;
+        let tx_gc = idx.try_slice_checked::<f32>(SectionTag::TxExpectedGc)?;
+        let bucket_offs = idx.try_slice_checked::<u32>(SectionTag::MinBucketOffsets)?;
+        let key_lo = idx.try_slice_checked::<u32>(SectionTag::MinKeyLo)?;
+        let slots = idx.try_slice_checked::<u64>(SectionTag::MinSlots)?;
+        let _postings = idx.try_slice_checked::<PackedSeedHit>(SectionTag::MinPostings)?;
+        let _decoys = idx.try_slice_checked::<DecoyRecord>(SectionTag::Decoys)?;
+
+        if chroms.len() != header.num_chroms as usize
+            || genes.len() != header.num_genes as usize
+            || genes.len() != pmax.len()
+            || tx_nodes.len() != tx_pref.len()
+            || key_lo.len() != slots.len()
+        {
+            return Err(LangurError::InvalidIndex(
+                "inconsistent section element counts vs header".into(),
+            ));
+        }
+        let expected_buckets = (1usize << (header.min_bucket_bits as usize)) + 1;
+        if bucket_offs.len() != expected_buckets {
+            return Err(LangurError::InvalidIndex(format!(
+                "min_bucket_offsets length {} != expected {}",
+                bucket_offs.len(),
+                expected_buckets
+            )));
+        }
+        let expected_gc_len = txs
+            .len()
+            .checked_mul(header.gc_bins as usize)
+            .ok_or_else(|| LangurError::InvalidIndex("tx_expected_gc size overflow".into()))?;
+        if tx_gc.len() != expected_gc_len {
+            return Err(LangurError::InvalidIndex(format!(
+                "tx_expected_gc length {} != expected {}",
+                tx_gc.len(),
+                expected_gc_len
+            )));
+        }
+
+        // Validate cross-table slice bounds so no accessor can panic on a crafted legacy index
+        let pool_len = idx.string_pool().len();
+        let check_str = |s: StrRef| -> Result<()> {
+            let end = (s.offset as usize)
+                .checked_add(s.len as usize)
+                .ok_or_else(|| LangurError::InvalidIndex("StrRef offset+len overflow".into()))?;
+            if end > pool_len {
+                return Err(LangurError::InvalidIndex("StrRef out of string pool bounds".into()));
+            }
+            Ok(())
+        };
+        for c in chroms {
+            check_str(c.name)?;
+            let end = (c.first_gene as usize)
+                .checked_add(c.num_genes as usize)
+                .ok_or_else(|| LangurError::InvalidIndex("ChromRecord gene range overflow".into()))?;
+            if end > genes.len() {
+                return Err(LangurError::InvalidIndex("ChromRecord gene range OOB".into()));
+            }
+        }
+        let n_nodes = _nodes.len();
+        let n_jncs = _jncs.len();
+        let csg_len = idx.csg_seq().len();
+        for g in genes {
+            check_str(g.gene_id)?;
+            check_str(g.gene_name)?;
+            if (g.chrom_id as usize) >= chroms.len() {
+                return Err(LangurError::InvalidIndex("GeneRecord chrom_id OOB".into()));
+            }
+            if (g.node_offset as usize).saturating_add(g.num_nodes as usize) > n_nodes
+                || (g.tx_offset as usize).saturating_add(g.num_tx as usize) > txs.len()
+                || (g.anno_jnc_offset as usize).saturating_add(g.num_anno_jnc as usize) > n_jncs
+                || (g.seq_offset as usize).saturating_add(g.seq_len as usize) > csg_len
+            {
+                return Err(LangurError::InvalidIndex("GeneRecord sub-slice OOB".into()));
+            }
+        }
+        for t in txs {
+            check_str(t.tx_id)?;
+            if (t.gene_id as usize) >= genes.len()
+                || (t.tx_node_offset as usize).saturating_add(t.num_nodes as usize) > tx_nodes.len()
+            {
+                return Err(LangurError::InvalidIndex("TranscriptRecord sub-slice OOB".into()));
+            }
+        }
+        if bucket_offs.last().copied().unwrap_or(0) as usize > key_lo.len() {
+            return Err(LangurError::InvalidIndex("min_bucket_offsets exceeds min_key_lo".into()));
+        }
 
         Ok(idx)
+    }
+
+    fn try_slice_checked<T: Pod>(&self, tag: SectionTag) -> Result<&[T]> {
+        let s = self.try_slice::<T>(tag)?;
+        let expected = self.sections[tag as usize].elem_count;
+        if (s.len() as u64) != expected {
+            return Err(LangurError::InvalidIndex(format!(
+                "section {:?} element count {} != declared {}",
+                tag,
+                s.len(),
+                expected
+            )));
+        }
+        Ok(s)
     }
 
     #[inline]

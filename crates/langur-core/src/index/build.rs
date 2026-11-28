@@ -16,14 +16,39 @@ use crate::index::format::{
 use crate::index::minimizer::{
     build_minimizer_table, choose_bucket_bits, extract_csg_postings, RawPosting,
 };
+use flate2::read::MultiGzDecoder;
 use flate2::write::GzEncoder;
 use flate2::Compression;
-use needletail::parse_fastx_file;
+use needletail::{parse_fastx_reader, FastxReader};
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::fs::File;
-use std::io::{BufWriter, Write};
+use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
+
+/// Open a plain or gzip/bgzip/multi-member-gzip FASTA file using explicit `MultiGzDecoder`
+/// so concatenated multi-member `.fa.gz` and `bgzip` streams never silently truncate after member 1.
+fn open_fasta_reader(path: &Path) -> Result<Box<dyn FastxReader>> {
+    let mut f = File::open(path).map_err(|source| LangurError::IoPath {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let mut magic = [0u8; 2];
+    let n = f.read(&mut magic)?;
+    drop(f);
+
+    let f = File::open(path).map_err(|source| LangurError::IoPath {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let stream: Box<dyn Read + Send> = if n == 2 && magic == [0x1F, 0x8B] {
+        Box::new(MultiGzDecoder::new(BufReader::with_capacity(256 * 1024, f)))
+    } else {
+        Box::new(BufReader::with_capacity(256 * 1024, f))
+    };
+    parse_fastx_reader(stream)
+        .map_err(|e| LangurError::Fasta(format!("failed to open FASTA {}: {e}", path.display())))
+}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum DecoyMode {
@@ -167,8 +192,7 @@ pub fn build_index_from_files(
     let mut all_graphs: Vec<BuiltSpliceGraph> = Vec::new();
     let mut chrom_gene_ranges: Vec<(u32, u32)> = Vec::new();
 
-    let mut fa_reader = parse_fastx_file(fasta_path)
-        .map_err(|e| LangurError::Fasta(format!("failed to open FASTA {}: {e}", fasta_path.display())))?;
+    let mut fa_reader = open_fasta_reader(fasta_path)?;
 
     while let Some(rec_res) = fa_reader.next() {
         let rec = rec_res.map_err(|e| LangurError::Fasta(format!("FASTA record error: {e}")))?;
@@ -240,12 +264,7 @@ pub fn build_index_from_files(
                     .map(|(i, (name, _))| (name.as_str(), i))
                     .collect();
 
-                let mut fa_reader2 = parse_fastx_file(fasta_path).map_err(|e| {
-                    LangurError::Fasta(format!(
-                        "failed to reopen FASTA {} for decoy pass: {e}",
-                        fasta_path.display()
-                    ))
-                })?;
+                let mut fa_reader2 = open_fasta_reader(fasta_path)?;
 
                 while let Some(rec_res) = fa_reader2.next() {
                     let rec = rec_res
@@ -291,12 +310,7 @@ pub fn build_index_from_files(
                 }
             }
             DecoyMode::ExternalFasta(decoy_fa) => {
-                let mut d_reader = parse_fastx_file(decoy_fa).map_err(|e| {
-                    LangurError::Fasta(format!(
-                        "failed to open decoy FASTA {}: {e}",
-                        decoy_fa.display()
-                    ))
-                })?;
+                let mut d_reader = open_fasta_reader(decoy_fa)?;
                 while let Some(rec_res) = d_reader.next() {
                     let rec = rec_res.map_err(|e| {
                         LangurError::Fasta(format!("decoy FASTA record error: {e}"))
@@ -721,9 +735,9 @@ pub fn write_exons_tsv_gz(path: &Path, idx: &MmapIndex) -> Result<()> {
                     if nodes[j].right_edge().is_exon_stop() {
                         let is_anno = is_range_in_any_tx(idx, gene.tx_offset as usize, txs.len(), i as u16, j as u16);
                         let (coord_s, coord_e) = if gene.is_pos_strand() {
-                            (nodes[i].genomic_coord, nodes[j].genomic_coord + nodes[j].len - 1)
+                            (nodes[i].genomic_coord, nodes[j].genomic_coord + nodes[j].len.saturating_sub(1))
                         } else {
-                            (nodes[j].genomic_coord, nodes[i].genomic_coord + nodes[i].len - 1)
+                            (nodes[j].genomic_coord, nodes[i].genomic_coord + nodes[i].len.saturating_sub(1))
                         };
                         write!(w, "{gname}\t{chrom}:{coord_s}-{coord_e}:{strand_ch}\t")?;
                         for k in i..=j {

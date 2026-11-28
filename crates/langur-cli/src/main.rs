@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 mod cmd_delta;
 mod cmd_index;
 mod cmd_inspect;
