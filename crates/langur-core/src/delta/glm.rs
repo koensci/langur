@@ -5,8 +5,10 @@
 use crate::delta::cohort::{read_psi_cohort, CohortReadOptions, GlmEventData};
 use crate::delta::design::{build_event_matrices_scaled, DesignSpec};
 use crate::delta::math::{
-    bb_loglik, bh_fdr, cholesky_decompose, cholesky_solve, estimate_eb_theta, estimate_raw_theta,
-    fit_bb_beta, fit_eb_dispersion_prior, logistic, Matrix, THETA_MAX, THETA_MIN,
+    bb_loglik, bb_saturated_loglik, bh_fdr, cholesky_decompose, cholesky_solve,
+    estimate_raw_theta, fit_bb_beta, fit_binomial_beta, fit_depth_dispersion_trend,
+    fit_eb_dispersion_prior, fit_ql_dispersion_prior, logistic, DispersionTrendPrior, Matrix,
+    QlDispersionPrior, THETA_MAX, THETA_MIN,
 };
 use crate::error::{Result, LangurError};
 use flate2::write::GzEncoder;
@@ -201,11 +203,11 @@ fn test_single_event_with_matrices(
     theta_use: f64,
     df_denom: f64,
     ridge: f64,
-) -> GlmResult {
+) -> (GlmResult, f64, usize) {
     let p_full = x_full.cols;
     let df = p_full.saturating_sub(p0);
     if df < 1 {
-        return GlmResult::empty();
+        return (GlmResult::empty(), f64::NAN, 0);
     }
 
     let m = ev.valid_idx.len();
@@ -242,7 +244,7 @@ fn test_single_event_with_matrices(
         )
     };
 
-    // Full model fit at the same shrunk precision M, warm-started from the feasible nested
+    // Full model fit at the same precision M, warm-started from the feasible nested
     // null solution `[beta_null, 0, ...]` (falling back to cold start if needed).
     let mut fit_full = fit_bb_beta(
         &k,
@@ -263,6 +265,31 @@ fn test_single_event_with_matrices(
     }
 
     let lrt = (2.0 * (fit_full.loglik - ll_null)).max(0.0);
+    let d_res_raw = m.saturating_sub(p_full);
+    // Lun & Smyth (2017) zero-boundary effective residual df: boundary observations
+    // (`k_j == 0` with tiny fitted `n_j * mu_j < 0.5`, or symmetrically `r_j == 0` with
+    // `n_j * (1 - mu_j) < 0.5`) contribute zero residual deviance and cannot shrink `s_g^2`.
+    let mut n_zero_bnd = 0usize;
+    for j in 0..m {
+        let row_off = j * p_full;
+        let mut eta = 0.0;
+        for c in 0..p_full {
+            eta += x_full.data[row_off + c] * fit_full.beta[c];
+        }
+        let mu = logistic(eta);
+        if (k[j] < 0.5 && n[j] * mu < 0.5) || (r[j] < 0.5 && n[j] * (1.0 - mu) < 0.5) {
+            n_zero_bnd += 1;
+        }
+    }
+    let d_eff = d_res_raw.saturating_sub(n_zero_bnd);
+    let ql_s2 = if d_eff > 0 {
+        let ll_sat = bb_saturated_loglik(&k, &r, n, m_prec);
+        let dev = (2.0 * (ll_sat - fit_full.loglik)).max(0.0);
+        dev / (d_eff as f64)
+    } else {
+        f64::NAN
+    };
+
     let pvalue = if !lrt.is_finite() {
         f64::NAN
     } else if df_denom.is_finite() && df_denom > 0.0 {
@@ -369,18 +396,22 @@ fn test_single_event_with_matrices(
         }
     }
 
-    GlmResult {
-        tested: true,
-        psi_a,
-        psi_b,
-        delta_psi,
-        log_odds,
-        se,
-        dispersion: phi,
-        lrt,
-        df,
-        pvalue,
-    }
+    (
+        GlmResult {
+            tested: true,
+            psi_a,
+            psi_b,
+            delta_psi,
+            log_odds,
+            se,
+            dispersion: phi,
+            lrt,
+            df,
+            pvalue,
+        },
+        ql_s2,
+        d_eff,
+    )
 }
 
 fn test_single_event(
@@ -407,6 +438,7 @@ fn test_single_event(
         df_denom,
         ridge,
     )
+    .0
 }
 
 /// Run the full 3-pass Cox-Reid Empirical Bayes Beta-Binomial GLM across all cohort events in parallel.
@@ -484,25 +516,128 @@ pub fn fit_glm_cohort(
         );
     }
 
-    // Pass 2: Parallel raw Cox-Reid dispersion estimation strictly on polymorphic events
-    // (skipping constitutive/boundary events whose flat likelihood creates artificial phi ~ 0.64 peaks).
-    let raw_est: Vec<(f64, bool, f64, usize, bool)> = events
+    // Unshrunk Cox-Reid mode (`--no-shrink`): keep exact per-event raw Cox-Reid APL estimates.
+    if !opts.shrink_dispersion {
+        let raw_est: Vec<(f64, bool, f64, usize, bool)> = events
+            .par_iter()
+            .map(|ev| {
+                let poly = is_polymorphic_event(ev);
+                if !poly {
+                    return (f64::NAN, false, f64::NAN, 0, false);
+                }
+                let Some((x_full, _, _, _, _)) =
+                    build_event_matrices_scaled(&design.x, &ev.valid_idx, &design.test_cols)
+                else {
+                    return (f64::NAN, false, f64::NAN, 0, true);
+                };
+                let m = ev.valid_idx.len();
+                if m <= x_full.cols {
+                    return (f64::NAN, false, f64::NAN, 0, true);
+                }
+                let d_res = m - x_full.cols;
+                let n = &ev.eff_reads;
+                let mut k = Vec::with_capacity(m);
+                let mut r = Vec::with_capacity(m);
+                for j in 0..m {
+                    let kj = ev.psi[j] * n[j];
+                    k.push(kj);
+                    r.push(n[j] - kj);
+                }
+                let (th, intr, sv) = estimate_raw_theta(&k, &r, n, &x_full, opts.ridge);
+                (th, intr, sv, d_res, true)
+            })
+            .collect();
+
+        let raw_thetas: Vec<f64> = raw_est.iter().map(|x| x.0).collect();
+        let is_interior: Vec<bool> = raw_est.iter().map(|x| x.1).collect();
+        let samp_vars: Vec<f64> = raw_est.iter().map(|x| x.2).collect();
+        let res_dfs: Vec<usize> = raw_est.iter().map(|x| x.3).collect();
+        let is_poly: Vec<bool> = raw_est.iter().map(|x| x.4).collect();
+
+        let mk_stratum = |(mu, var, n_ev): (f64, f64, usize)| -> EbStratumPrior {
+            EbStratumPrior {
+                prior_mu: mu,
+                prior_var: var,
+                n_prior_events: n_ev,
+                df_prior: 0.0,
+            }
+        };
+        let combined = mk_stratum(fit_eb_dispersion_prior(
+            &raw_thetas,
+            &is_interior,
+            &samp_vars,
+            &res_dfs,
+        ));
+        let results: Vec<GlmResult> = events
+            .par_iter()
+            .enumerate()
+            .map(|(i, ev)| {
+                let Some((x_full, x_null, p0, _keep_test, col_scales)) =
+                    build_event_matrices_scaled(&design.x, &ev.valid_idx, &design.test_cols)
+                else {
+                    return GlmResult::empty();
+                };
+                let m = ev.valid_idx.len();
+                let d_res = m.saturating_sub(x_full.cols);
+                let th_use = if is_poly[i] && d_res > 0 && raw_thetas[i].is_finite() {
+                    raw_thetas[i]
+                } else {
+                    combined.prior_mu
+                };
+                let df_denom = if d_res > 0 {
+                    d_res as f64
+                } else {
+                    f64::INFINITY
+                };
+                let test_scale = col_scales.last().copied().unwrap_or(1.0);
+                test_single_event_with_matrices(
+                    ev, design, &x_full, &x_null, p0, test_scale, th_use, df_denom, opts.ridge,
+                )
+                .0
+            })
+            .collect();
+        let fdr = compute_filtered_bh(events, &results, &is_poly, opts.stratify_eb);
+        return (
+            results,
+            fdr,
+            EbPriorSummary {
+                prior_mu: combined.prior_mu,
+                prior_var: combined.prior_var,
+                n_prior_events: combined.n_prior_events,
+                df_prior: 0.0,
+                utr_prior: None,
+            },
+        );
+    }
+
+    // Default mode: Depth-Trended Beta-Binomial Quasi-Likelihood F-Test (BB-QLF),
+    // the exact Beta-Binomial analogue of `edgeR::glmQLFTest` (Lund et al. 2012;
+    // Lun, Chen & Smyth 2016; Phipson et al. 2016).
+    //
+    // Pass 1: Parallel within-design Binomial MOM depth trend `theta_trend(ln(mean_n))`.
+    let pass1: Vec<(bool, f64, f64)> = events
         .par_iter()
         .map(|ev| {
             let poly = is_polymorphic_event(ev);
-            if !poly {
-                return (f64::NAN, false, f64::NAN, 0, false);
+            let m = ev.valid_idx.len();
+            let mean_n = if m > 0 {
+                ev.eff_reads.iter().sum::<f64>() / (m as f64)
+            } else {
+                1.0
+            };
+            let ln_n = mean_n.max(1.0).ln();
+            if !poly || mean_n <= 2.0 {
+                return (poly, ln_n, f64::NAN);
             }
             let Some((x_full, _, _, _, _)) =
                 build_event_matrices_scaled(&design.x, &ev.valid_idx, &design.test_cols)
             else {
-                return (f64::NAN, false, f64::NAN, 0, true);
+                return (true, ln_n, f64::NAN);
             };
-            let m = ev.valid_idx.len();
             if m <= x_full.cols {
-                return (f64::NAN, false, f64::NAN, 0, true);
+                return (true, ln_n, f64::NAN);
             }
-            let d_res = m - x_full.cols;
+            let d_res = (m - x_full.cols) as f64;
             let n = &ev.eff_reads;
             let mut k = Vec::with_capacity(m);
             let mut r = Vec::with_capacity(m);
@@ -511,158 +646,219 @@ pub fn fit_glm_cohort(
                 k.push(kj);
                 r.push(n[j] - kj);
             }
-            let (th, intr, sv) = estimate_raw_theta(&k, &r, n, &x_full, opts.ridge);
-            (th, intr, sv, d_res, true)
+            let mus = fit_binomial_beta(&k, &r, n, &x_full, opts.ridge);
+            let mut chi2_bin = 0.0;
+            for j in 0..m {
+                let var_j = (n[j] * mus[j] * (1.0 - mus[j])).max(1e-12);
+                let diff = k[j] - n[j] * mus[j];
+                chi2_bin += (diff * diff) / var_j;
+            }
+            let s2_bin = chi2_bin / d_res;
+            if s2_bin > 1.05 {
+                let phi_mom = ((s2_bin - 1.0) / (mean_n - 1.0)).clamp(1e-5, 0.95);
+                let th_mom = ((1.0 - phi_mom) / phi_mom).ln();
+                (true, ln_n, th_mom)
+            } else {
+                (true, ln_n, f64::NAN)
+            }
         })
         .collect();
 
-    let raw_thetas: Vec<f64> = raw_est.iter().map(|x| x.0).collect();
-    let is_interior: Vec<bool> = raw_est.iter().map(|x| x.1).collect();
-    let samp_vars: Vec<f64> = raw_est.iter().map(|x| x.2).collect();
-    let res_dfs: Vec<usize> = raw_est.iter().map(|x| x.3).collect();
-    let is_poly: Vec<bool> = raw_est.iter().map(|x| x.4).collect();
+    let is_poly: Vec<bool> = pass1.iter().map(|x| x.0).collect();
+    let ln_ns: Vec<f64> = pass1.iter().map(|x| x.1).collect();
+    let mom_thetas: Vec<f64> = pass1.iter().map(|x| x.2).collect();
 
-    let mk_stratum = |(mu, var, n_ev): (f64, f64, usize)| -> EbStratumPrior {
-        let d0 = if opts.shrink_dispersion {
-            (2.0 / var).clamp(1.0, 30.0)
-        } else {
-            0.0
-        };
-        EbStratumPrior {
-            prior_mu: mu,
-            prior_var: var,
-            n_prior_events: n_ev,
-            df_prior: d0,
-        }
-    };
-
-    let combined = mk_stratum(fit_eb_dispersion_prior(
-        &raw_thetas,
-        &is_interior,
-        &samp_vars,
-        &res_dfs,
-    ));
-
-    let (spliced_prior, utr_prior_opt) = if opts.stratify_eb {
-        let mut sp_th = Vec::new();
-        let mut sp_int = Vec::new();
-        let mut sp_sv = Vec::new();
-        let mut sp_df = Vec::new();
-        let mut n_sp_int = 0usize;
-
-        let mut u_th = Vec::new();
-        let mut u_int = Vec::new();
-        let mut u_sv = Vec::new();
-        let mut u_df = Vec::new();
-        let mut n_u_int = 0usize;
-
-        for (i, ev) in events.iter().enumerate() {
-            if !is_poly[i] {
-                continue;
-            }
-            if is_utr_event(ev) {
-                u_th.push(raw_thetas[i]);
-                u_int.push(is_interior[i]);
-                u_sv.push(samp_vars[i]);
-                u_df.push(res_dfs[i]);
-                if is_interior[i] && raw_thetas[i].is_finite() {
-                    n_u_int += 1;
+    let combined_trend = fit_depth_dispersion_trend(&ln_ns, &mom_thetas);
+    let (spliced_trend, utr_trend_opt): (DispersionTrendPrior, Option<DispersionTrendPrior>) =
+        if opts.stratify_eb {
+            let (mut sp_x, mut sp_y) = (Vec::new(), Vec::new());
+            let (mut u_x, mut u_y) = (Vec::new(), Vec::new());
+            for (i, ev) in events.iter().enumerate() {
+                if !is_poly[i] || !mom_thetas[i].is_finite() {
+                    continue;
                 }
+                if is_utr_event(ev) {
+                    u_x.push(ln_ns[i]);
+                    u_y.push(mom_thetas[i]);
+                } else {
+                    sp_x.push(ln_ns[i]);
+                    sp_y.push(mom_thetas[i]);
+                }
+            }
+            let sp = if sp_y.len() >= 20 {
+                fit_depth_dispersion_trend(&sp_x, &sp_y)
             } else {
-                sp_th.push(raw_thetas[i]);
-                sp_int.push(is_interior[i]);
-                sp_sv.push(samp_vars[i]);
-                sp_df.push(res_dfs[i]);
-                if is_interior[i] && raw_thetas[i].is_finite() {
-                    n_sp_int += 1;
-                }
-            }
-        }
-
-        let sp = if n_sp_int >= 20 {
-            mk_stratum(fit_eb_dispersion_prior(&sp_th, &sp_int, &sp_sv, &sp_df))
+                combined_trend
+            };
+            let utr = if u_y.len() >= 20 {
+                Some(fit_depth_dispersion_trend(&u_x, &u_y))
+            } else {
+                None
+            };
+            (sp, utr)
         } else {
-            combined
+            (combined_trend, None)
         };
-        let utr = if n_u_int >= 20 {
-            Some(mk_stratum(fit_eb_dispersion_prior(
-                &u_th, &u_int, &u_sv, &u_df,
-            )))
-        } else {
-            None
-        };
-        (sp, utr)
-    } else {
-        (combined, None)
-    };
 
-    // Pass 3: Parallel EB MAP dispersion shrinkage + finite-sample F(df, d_res + d_0) LRT
-    let results: Vec<GlmResult> = events
+    // Pass 2: Parallel nested null & full Beta-Binomial GLM fits at `theta_trend(ln_n)`,
+    // collecting exact Beta-Binomial LRT and residual deviance `s2 = D_g / d_res`.
+    let pass2: Vec<(GlmResult, f64, usize)> = events
         .par_iter()
         .enumerate()
         .map(|(i, ev)| {
             let Some((x_full, x_null, p0, _keep_test, col_scales)) =
                 build_event_matrices_scaled(&design.x, &ev.valid_idx, &design.test_cols)
             else {
-                return GlmResult::empty();
+                return (GlmResult::empty(), f64::NAN, 0);
             };
-            let m = ev.valid_idx.len();
-            let d_res = m.saturating_sub(x_full.cols);
-
-            let stratum = if is_utr_event(ev) {
-                utr_prior_opt.unwrap_or(spliced_prior)
+            let trend = if is_utr_event(ev) {
+                utr_trend_opt.unwrap_or(spliced_trend)
             } else {
-                spliced_prior
+                spliced_trend
             };
+            let th_use = trend.eval_theta(ln_ns[i]);
+            let test_scale = col_scales.last().copied().unwrap_or(1.0);
+            let (res, s2, d_eff) = test_single_event_with_matrices(
+                ev,
+                design,
+                &x_full,
+                &x_null,
+                p0,
+                test_scale,
+                th_use,
+                f64::INFINITY,
+                opts.ridge,
+            );
+            (res, s2, d_eff)
+        })
+        .collect();
 
-            let mut th_use = stratum.prior_mu;
-            if is_poly[i] && d_res > 0 {
-                if opts.shrink_dispersion {
-                    let n = &ev.eff_reads;
-                    let mut k = Vec::with_capacity(m);
-                    let mut r = Vec::with_capacity(m);
-                    for j in 0..m {
-                        let kj = ev.psi[j] * n[j];
-                        k.push(kj);
-                        r.push(n[j] - kj);
-                    }
-                    th_use = estimate_eb_theta(
-                        &k,
-                        &r,
-                        n,
-                        &x_full,
-                        stratum.prior_mu,
-                        stratum.prior_var,
-                        opts.ridge,
-                    );
-                } else if raw_thetas[i].is_finite() {
-                    th_use = raw_thetas[i];
+    // Pass 3: Fit Smyth Empirical Bayes QL prior `(s0^2(ln_n), d0)` per stratum and apply
+    // Phipson-Smyth upper-tail outlier-protected Quasi-Likelihood F-tests.
+    let all_s2: Vec<f64> = pass2
+        .iter()
+        .enumerate()
+        .map(|(i, x)| if is_poly[i] { x.1 } else { f64::NAN })
+        .collect();
+    let all_dfs: Vec<usize> = pass2.iter().map(|x| x.2).collect();
+
+    let combined_ql = fit_ql_dispersion_prior(&ln_ns, &all_s2, &all_dfs);
+    let (spliced_ql, utr_ql_opt): (QlDispersionPrior, Option<QlDispersionPrior>) =
+        if opts.stratify_eb {
+            let (mut sp_x, mut sp_s2, mut sp_df) = (Vec::new(), Vec::new(), Vec::new());
+            let (mut u_x, mut u_s2, mut u_df) = (Vec::new(), Vec::new(), Vec::new());
+            for (i, ev) in events.iter().enumerate() {
+                if !is_poly[i] || !all_s2[i].is_finite() || all_s2[i] <= 1e-4 || all_dfs[i] == 0 {
+                    continue;
+                }
+                if is_utr_event(ev) {
+                    u_x.push(ln_ns[i]);
+                    u_s2.push(all_s2[i]);
+                    u_df.push(all_dfs[i]);
+                } else {
+                    sp_x.push(ln_ns[i]);
+                    sp_s2.push(all_s2[i]);
+                    sp_df.push(all_dfs[i]);
                 }
             }
-
-            let df_denom = if d_res > 0 || stratum.df_prior > 0.0 {
-                (d_res as f64) + stratum.df_prior
+            let sp = if sp_s2.len() >= 20 {
+                fit_ql_dispersion_prior(&sp_x, &sp_s2, &sp_df)
             } else {
-                f64::INFINITY
+                combined_ql
             };
-            let test_scale = col_scales.last().copied().unwrap_or(1.0);
-            test_single_event_with_matrices(
-                ev, design, &x_full, &x_null, p0, test_scale, th_use, df_denom, opts.ridge,
-            )
+            let utr = if u_s2.len() >= 20 {
+                Some(fit_ql_dispersion_prior(&u_x, &u_s2, &u_df))
+            } else {
+                None
+            };
+            (sp, utr)
+        } else {
+            (combined_ql, None)
+        };
+
+    let results: Vec<GlmResult> = pass2
+        .into_par_iter()
+        .enumerate()
+        .map(|(i, (mut res, s2, d_res))| {
+            if !res.tested || !res.lrt.is_finite() || res.df == 0 {
+                return res;
+            }
+            let ql = if is_utr_event(&events[i]) {
+                utr_ql_opt.unwrap_or(spliced_ql)
+            } else {
+                spliced_ql
+            };
+            let s0_sq = ql.eval_s0_sq(ln_ns[i]);
+            let d0 = ql.df_prior;
+            let (s2_post, d0_eff) = if is_poly[i] && d_res > 0 && s2.is_finite() {
+                let d_res_f = d_res as f64;
+                let mut d0_cur = d0;
+                if s2 > s0_sq {
+                    if let Ok(fdist) = FisherSnedecor::new(d_res_f, d0) {
+                        let p_var = fdist.sf(s2 / s0_sq.max(1e-12));
+                        if p_var < 0.01 {
+                            d0_cur = d0 * (p_var / 0.01);
+                        }
+                    }
+                }
+                let post = ((d0_cur * s0_sq + d_res_f * s2) / (d0_cur + d_res_f)).max(s0_sq);
+                (post, d0_cur)
+            } else {
+                (s0_sq, d0)
+            };
+
+            let s2_safe = s2_post.max(1e-12);
+            let lrt_ql = res.lrt / s2_safe;
+            let df_denom = (d_res as f64) + d0_eff;
+            res.lrt = lrt_ql;
+            if res.se.is_finite() {
+                res.se *= s2_safe.sqrt();
+            }
+            if res.dispersion.is_finite() {
+                res.dispersion = (res.dispersion * s2_safe).clamp(1e-7, 0.999_999);
+            }
+            res.pvalue = if df_denom.is_finite() && df_denom > 0.0 {
+                FisherSnedecor::new(res.df as f64, df_denom)
+                    .map(|dist| dist.sf(lrt_ql / (res.df as f64)))
+                    .unwrap_or(f64::NAN)
+            } else {
+                ChiSquared::new(res.df as f64)
+                    .map(|dist| dist.sf(lrt_ql))
+                    .unwrap_or(f64::NAN)
+            };
+            res
         })
         .collect();
 
     let fdr = compute_filtered_bh(events, &results, &is_poly, opts.stratify_eb);
 
+    let summarize_stratum = |tr: DispersionTrendPrior, ql: QlDispersionPrior| -> EbStratumPrior {
+        let th_med = tr.eval_theta(tr.med_ln_n);
+        let phi_tr = 1.0 / (1.0 + th_med.exp());
+        let phi_eff = (phi_tr * ql.eval_s0_sq(ql.med_ln_n)).clamp(1e-6, 0.999);
+        let mu_eff = ((1.0 - phi_eff) / phi_eff).ln().clamp(THETA_MIN, THETA_MAX);
+        EbStratumPrior {
+            prior_mu: mu_eff,
+            prior_var: ql.excess_var,
+            n_prior_events: ql.n_used,
+            df_prior: ql.df_prior,
+        }
+    };
+
+    let sp_summary = summarize_stratum(spliced_trend, spliced_ql);
+    let utr_summary = utr_ql_opt.map(|uql| {
+        summarize_stratum(utr_trend_opt.unwrap_or(spliced_trend), uql)
+    });
+
     (
         results,
         fdr,
         EbPriorSummary {
-            prior_mu: spliced_prior.prior_mu,
-            prior_var: spliced_prior.prior_var,
-            n_prior_events: spliced_prior.n_prior_events,
-            df_prior: spliced_prior.df_prior,
-            utr_prior: utr_prior_opt,
+            prior_mu: sp_summary.prior_mu,
+            prior_var: sp_summary.prior_var,
+            n_prior_events: sp_summary.n_prior_events,
+            df_prior: sp_summary.df_prior,
+            utr_prior: utr_summary,
         },
     )
 }

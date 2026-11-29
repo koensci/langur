@@ -4,7 +4,7 @@
 //! 1D grid + golden-section dispersion maximizer, Empirical Bayes prior estimation
 //! with Smyth finite-df log-chi2 bias correction, and Benjamini-Hochberg FDR.
 
-use statrs::distribution::{ChiSquared, ContinuousCDF};
+use statrs::distribution::{ChiSquared, ContinuousCDF, FisherSnedecor};
 use statrs::function::gamma::{digamma, ln_gamma};
 
 /// `theta = log(M)` bounds matching `Whippet2.jl/src/diff_glm.jl`:
@@ -122,6 +122,85 @@ pub fn trigamma(mut x: f64) -> f64 {
                                     * (-1.0 / 30.0
                                         + inv2 * (5.0 / 66.0 - (691.0 / 2730.0) * inv2)))));
     sum + asymp
+}
+
+/// Exact tetragamma function `psi_2(x) = d^3/dx^3 ln Gamma(x) < 0` for `x > 0`
+/// to `< 1e-13` relative accuracy via recurrence to `x >= 8` + Bernoulli series.
+#[inline]
+pub fn tetragamma(mut x: f64) -> f64 {
+    if !x.is_finite() || x <= 0.0 {
+        return f64::NAN;
+    }
+    let mut sum = 0.0;
+    while x < 8.0 {
+        sum -= 2.0 / (x * x * x);
+        x += 1.0;
+    }
+    let inv = 1.0 / x;
+    let inv2 = inv * inv;
+    // Derivative of trigamma asymptotic expansion:
+    // -1/x^2 - 1/x^3 - 1/(2x^4) + 1/(6x^6) - 1/(6x^8) + 3/(10x^10) - 5/(6x^12)
+    let asymp = -inv2
+        - inv2 * inv
+        - 0.5 * inv2 * inv2
+        + inv2
+            * inv2
+            * inv2
+            * (1.0 / 6.0
+                + inv2 * (-1.0 / 6.0 + inv2 * (0.3 - (5.0 / 6.0) * inv2)));
+    sum + asymp
+}
+
+/// Exact inverse trigamma `x > 0` solving `trigamma(x) = y` for `y > 0`
+/// (Smyth 2004 / `limma::trigammaInverse` convex Newton iteration on `1/trigamma(x) = 1/y`).
+pub fn trigamma_inverse(y: f64) -> f64 {
+    if !y.is_finite() || y <= 0.0 {
+        return f64::NAN;
+    }
+    if y > 1e7 {
+        return 1.0 / y.sqrt();
+    }
+    if y < 1e-6 {
+        return 1.0 / y;
+    }
+    let mut x = 0.5 + 1.0 / y;
+    for _ in 0..30 {
+        let tri = trigamma(x);
+        let tet = tetragamma(x);
+        if !tri.is_finite() || !tet.is_finite() || tet == 0.0 {
+            break;
+        }
+        let dif = tri * (1.0 - tri / y) / tet;
+        x += dif;
+        if x <= 0.0 {
+            x = 1e-6;
+        }
+        if (-dif / x).abs() < 1e-12 {
+            break;
+        }
+    }
+    x
+}
+
+/// Exact median of `FisherSnedecor(d1, d2)` via monotone bisection on the survival function.
+pub fn f_dist_median(d1: f64, d2: f64) -> f64 {
+    let Ok(dist) = FisherSnedecor::new(d1, d2) else {
+        return 1.0;
+    };
+    let mut lo = 0.0f64;
+    let mut hi = 1.0f64;
+    while dist.sf(hi) > 0.5 && hi < 1e6 {
+        hi *= 2.0;
+    }
+    for _ in 0..60 {
+        let mid = 0.5 * (lo + hi);
+        if dist.sf(mid) > 0.5 {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    0.5 * (lo + hi)
 }
 
 /// Lower-triangular Cholesky decomposition `A = L L^T` for symmetric positive definite `p × p` matrix.
@@ -272,6 +351,162 @@ pub fn bb_loglik(k: &[f64], r: &[f64], n: &[f64], x: &Matrix, beta: &[f64], m_pr
             - ln_gamma(b);
     }
     ll
+}
+
+/// Saturated Beta-Binomial log-likelihood at fixed precision `M` with `mu_j = clamp(k_j / n_j)`.
+pub fn bb_saturated_loglik(k: &[f64], r: &[f64], n: &[f64], m_prec: f64) -> f64 {
+    let lg_m = ln_gamma(m_prec);
+    let mut ll = 0.0;
+    for j in 0..n.len() {
+        let nj = n[j];
+        if nj <= 0.0 {
+            continue;
+        }
+        let mu = (k[j] / nj).clamp(MU_EPS, 1.0 - MU_EPS);
+        let a = m_prec * mu;
+        let b = m_prec * (1.0 - mu);
+        ll += ln_gamma(k[j] + a) + ln_gamma(r[j] + b) - ln_gamma(nj + m_prec) + lg_m
+            - ln_gamma(a)
+            - ln_gamma(b);
+    }
+    ll
+}
+
+/// Fast damped IRLS Binomial GLM fit returning fitted means `mu_j` for Pass 1 MOM dispersion.
+pub fn fit_binomial_beta(k: &[f64], r: &[f64], n: &[f64], x: &Matrix, ridge: f64) -> Vec<f64> {
+    let m = x.rows;
+    let p = x.cols;
+    let mut beta = vec![0.0; p];
+    if p >= 1 {
+        let sk: f64 = k.iter().sum();
+        let sn: f64 = n.iter().sum();
+        if sn > 0.0 {
+            beta[0] = logit((sk / sn).clamp(1e-4, 1.0 - 1e-4));
+        }
+    }
+
+    let eval_obj = |b: &[f64]| -> f64 {
+        let mut ll = 0.0;
+        for j in 0..m {
+            let row_off = j * p;
+            let mut eta = 0.0;
+            for c in 0..p {
+                eta += x.data[row_off + c] * b[c];
+            }
+            let mu = logistic(eta).clamp(MU_EPS, 1.0 - MU_EPS);
+            ll += k[j] * mu.ln() + r[j] * (1.0 - mu).ln();
+        }
+        let mut pv = 0.0;
+        for (c, &bc) in b.iter().enumerate() {
+            let lam = if c == 0 { ridge * 0.01 } else { ridge };
+            pv += 0.5 * lam * bc * bc;
+        }
+        ll - pv
+    };
+
+    let mut g = vec![0.0; p];
+    let mut h = Matrix::zeros(p, p);
+    let mut beta_try = vec![0.0; p];
+    let mut obj_cur = eval_obj(&beta);
+
+    for _ in 0..20 {
+        g.fill(0.0);
+        h.fill(0.0);
+        for j in 0..m {
+            let row_off = j * p;
+            let mut eta = 0.0;
+            for c in 0..p {
+                eta += x.data[row_off + c] * beta[c];
+            }
+            let mu = logistic(eta).clamp(MU_EPS, 1.0 - MU_EPS);
+            let sc = k[j] - n[j] * mu;
+            let wj = (n[j] * mu * (1.0 - mu)).max(1e-12);
+            for c in 0..p {
+                let xjc = x.data[row_off + c];
+                g[c] += xjc * sc;
+                let wx = wj * xjc;
+                for d in c..p {
+                    h.add_assign(c, d, wx * x.data[row_off + d]);
+                }
+            }
+        }
+        for c in 0..p {
+            let lam = if c == 0 { ridge * 0.01 } else { ridge };
+            g[c] -= lam * beta[c];
+            h.add_assign(c, c, lam);
+            for d in (c + 1)..p {
+                let val = h.get(c, d);
+                h.set(d, c, val);
+            }
+        }
+
+        let chol_opt = cholesky_decompose(&h).or_else(|| {
+            let mut h_reg = h.clone();
+            let mut bump = 1e-6;
+            for _ in 0..8 {
+                for c in 0..p {
+                    h_reg.set(c, c, h.get(c, c) + bump);
+                }
+                if let Some(l) = cholesky_decompose(&h_reg) {
+                    return Some(l);
+                }
+                bump *= 10.0;
+            }
+            None
+        });
+        let Some(l_mat) = chol_opt else {
+            break;
+        };
+        let mut step = cholesky_solve(&l_mat, &g);
+        let max_step = step.iter().map(|v| v.abs()).fold(0.0f64, f64::max);
+        if max_step > 5.0 {
+            let sc = 5.0 / max_step;
+            for v in &mut step {
+                *v *= sc;
+            }
+        }
+
+        let mut alpha = 1.0;
+        let mut accepted = false;
+        let mut obj_new = obj_cur;
+        for _ in 0..15 {
+            for c in 0..p {
+                beta_try[c] = beta[c] + alpha * step[c];
+            }
+            obj_new = eval_obj(&beta_try);
+            if obj_new.is_finite() && obj_new >= obj_cur - 1e-10 {
+                accepted = true;
+                break;
+            }
+            alpha *= 0.5;
+        }
+        if !accepted {
+            break;
+        }
+        let mut max_delta = 0.0f64;
+        for c in 0..p {
+            let d = (beta_try[c] - beta[c]).abs();
+            if d > max_delta {
+                max_delta = d;
+            }
+            beta[c] = beta_try[c];
+        }
+        obj_cur = obj_new;
+        if max_delta < 1e-6 {
+            break;
+        }
+    }
+
+    let mut mus = Vec::with_capacity(m);
+    for j in 0..m {
+        let row_off = j * p;
+        let mut eta = 0.0;
+        for c in 0..p {
+            eta += x.data[row_off + c] * beta[c];
+        }
+        mus.push(logistic(eta).clamp(1e-4, 1.0 - 1e-4));
+    }
+    mus
 }
 
 /// Result of fitting `beta` at fixed precision `M`.
@@ -756,6 +991,255 @@ pub fn fit_eb_dispersion_prior(
     }
 }
 
+/// 3-pass Huber IRLS robust linear regression `y ~ a + b * x`.
+/// Falls back to flat `(median(y), 0.0)` when `xs` has near-zero variance or `< 3` points.
+pub fn robust_huber_linreg(xs: &[f64], ys: &[f64]) -> (f64, f64) {
+    let n = xs.len().min(ys.len());
+    if n == 0 {
+        return (0.0, 0.0);
+    }
+    if n < 3 {
+        let mut yv = ys[..n].to_vec();
+        return (median_in_place(&mut yv), 0.0);
+    }
+    let nf = n as f64;
+    let mx = xs[..n].iter().sum::<f64>() / nf;
+    let my = ys[..n].iter().sum::<f64>() / nf;
+    let mut vx = 0.0;
+    let mut cov = 0.0;
+    for i in 0..n {
+        let dx = xs[i] - mx;
+        vx += dx * dx;
+        cov += dx * (ys[i] - my);
+    }
+    if vx < 1e-8 * nf {
+        let mut yv = ys[..n].to_vec();
+        return (median_in_place(&mut yv), 0.0);
+    }
+    let mut b = cov / vx;
+    let mut a = my - b * mx;
+    let mut abs_res = vec![0.0; n];
+    for _ in 0..3 {
+        for i in 0..n {
+            abs_res[i] = (ys[i] - (a + b * xs[i])).abs();
+        }
+        let mut sorted_res = abs_res.clone();
+        let scale = (1.4826 * median_in_place(&mut sorted_res)).max(1e-3);
+        let c_h = 1.345 * scale;
+        let (mut sw, mut swx, mut swy, mut swxx, mut swxy) = (0.0, 0.0, 0.0, 0.0, 0.0);
+        for i in 0..n {
+            let r = abs_res[i];
+            let w = if r <= c_h { 1.0 } else { c_h / r };
+            let xi = xs[i];
+            let yi = ys[i];
+            sw += w;
+            swx += w * xi;
+            swy += w * yi;
+            swxx += w * xi * xi;
+            swxy += w * xi * yi;
+        }
+        let det = sw * swxx - swx * swx;
+        if det <= 1e-12 {
+            break;
+        }
+        a = (swxx * swy - swx * swxy) / det;
+        b = (sw * swxy - swx * swy) / det;
+    }
+    (a, b)
+}
+
+/// Fitted mean-depth Beta-Binomial dispersion trend `theta_trend(ln_n) = intercept + slope * ln_n`.
+#[derive(Copy, Clone, Debug)]
+pub struct DispersionTrendPrior {
+    pub intercept: f64,
+    pub slope: f64,
+    pub med_ln_n: f64,
+    pub n_used: usize,
+}
+
+impl DispersionTrendPrior {
+    #[inline]
+    pub fn eval_theta(&self, ln_n: f64) -> f64 {
+        (self.intercept + self.slope * ln_n).clamp(THETA_MIN, THETA_MAX)
+    }
+}
+
+/// Fit robust depth-dependent Beta-Binomial precision trend `theta(ln_n) = a + b * ln_n`
+/// from Pass 1 within-design MOM precision estimates.
+pub fn fit_depth_dispersion_trend(ln_ns: &[f64], thetas: &[f64]) -> DispersionTrendPrior {
+    let mut xs = Vec::new();
+    let mut ys = Vec::new();
+    for (&x, &y) in ln_ns.iter().zip(thetas.iter()) {
+        if x.is_finite() && y.is_finite() {
+            xs.push(x);
+            ys.push(y);
+        }
+    }
+    let n = xs.len();
+    if n >= 20 {
+        let mut xs_med = xs.clone();
+        let med_x = median_in_place(&mut xs_med);
+        let (a_raw, b_raw) = robust_huber_linreg(&xs, &ys);
+        let slope = b_raw.clamp(0.0, 1.2);
+        // Re-center intercept via residual median at the clamped slope
+        let mut res: Vec<f64> = xs
+            .iter()
+            .zip(ys.iter())
+            .map(|(&x, &y)| y - slope * x)
+            .collect();
+        let intercept = if (slope - b_raw).abs() < 1e-9 {
+            a_raw
+        } else {
+            median_in_place(&mut res)
+        };
+        DispersionTrendPrior {
+            intercept,
+            slope,
+            med_ln_n: med_x,
+            n_used: n,
+        }
+    } else if n >= 5 {
+        let mut xs_med = xs.clone();
+        let med_x = median_in_place(&mut xs_med);
+        let mut ys_med = ys.clone();
+        let med_y = median_in_place(&mut ys_med).clamp(THETA_MIN, THETA_MAX);
+        DispersionTrendPrior {
+            intercept: med_y,
+            slope: 0.0,
+            med_ln_n: med_x,
+            n_used: n,
+        }
+    } else {
+        // Weakly informative fallback (M ≈ 20 => phi ≈ 0.047)
+        DispersionTrendPrior {
+            intercept: 3.0,
+            slope: 0.0,
+            med_ln_n: (50.0f64).ln(),
+            n_used: n,
+        }
+    }
+}
+
+/// Fitted Smyth Empirical Bayes Quasi-Likelihood dispersion prior across residual deviances `s_g^2`.
+#[derive(Copy, Clone, Debug)]
+pub struct QlDispersionPrior {
+    /// Trend intercept for `log(s0^2(ln_n))` (already shifted by `-log(median(F(d_med, d0)))`).
+    pub log_s0_intercept: f64,
+    /// Trend slope for `log(s0^2(ln_n))` vs `ln(mean_eff_reads)`.
+    pub log_s0_slope: f64,
+    /// Prior degrees of freedom `d0` from exact `2 * trigamma_inverse(excess_var)`.
+    pub df_prior: f64,
+    /// Estimated true excess log-QL-dispersion variance `Var(log s_g^2) - trigamma(d_res / 2)`.
+    pub excess_var: f64,
+    /// Median `ln(mean_eff_reads)` of events used to fit the prior.
+    pub med_ln_n: f64,
+    /// Number of positive-deviance polymorphic events used.
+    pub n_used: usize,
+}
+
+impl QlDispersionPrior {
+    #[inline]
+    pub fn eval_s0_sq(&self, ln_n: f64) -> f64 {
+        (self.log_s0_intercept + self.log_s0_slope * ln_n)
+            .exp()
+            .clamp(0.05, 20.0)
+    }
+}
+
+/// Fit Smyth Empirical Bayes Quasi-Likelihood prior `(s0^2(ln_n), d0)` on Beta-Binomial
+/// residual deviances `s_g^2 = D_g / d_eff` using Huber depth trend, exact `trigamma_inverse`,
+/// and exact `F(d_med, d0)` median debiasing. Restricts prior estimation to well-supported
+/// events (`ln_n >= ln(5)` and high `d_eff`) when available so 1-read and sparse-df events
+/// cannot distort `d0`.
+pub fn fit_ql_dispersion_prior(
+    ln_ns: &[f64],
+    s2_vals: &[f64],
+    res_dfs: &[usize],
+) -> QlDispersionPrior {
+    let max_df = res_dfs
+        .iter()
+        .enumerate()
+        .filter(|&(i, &df)| df >= 1 && s2_vals[i].is_finite() && s2_vals[i] > 1e-4)
+        .map(|(_, &df)| df)
+        .max()
+        .unwrap_or(0);
+    let min_df_hi = ((0.75 * (max_df as f64)).floor() as usize).max(1);
+    let min_ln_n = (5.0f64).ln();
+
+    let mut xs = Vec::new();
+    let mut log_s2 = Vec::new();
+    let mut dfs = Vec::new();
+    for i in 0..s2_vals.len() {
+        let x = ln_ns[i];
+        let s2 = s2_vals[i];
+        let df = res_dfs[i];
+        if x.is_finite()
+            && x >= min_ln_n
+            && s2.is_finite()
+            && s2 > 1e-4
+            && df >= min_df_hi
+        {
+            xs.push(x);
+            log_s2.push(s2.ln());
+            dfs.push(df as f64);
+        }
+    }
+    // Fallback to all positive-deviance events if cohort is shallow or small
+    if xs.len() < 20 {
+        xs.clear();
+        log_s2.clear();
+        dfs.clear();
+        for i in 0..s2_vals.len() {
+            let x = ln_ns[i];
+            let s2 = s2_vals[i];
+            let df = res_dfs[i];
+            if x.is_finite() && s2.is_finite() && s2 > 1e-4 && df >= 1 {
+                xs.push(x);
+                log_s2.push(s2.ln());
+                dfs.push(df as f64);
+            }
+        }
+    }
+    let n = xs.len();
+    if n >= 20 {
+        let mut xs_med = xs.clone();
+        let med_x = median_in_place(&mut xs_med);
+        let med_df = median_in_place(&mut dfs).max(1.0);
+        let (qa_raw, qb_raw) = robust_huber_linreg(&xs, &log_s2);
+        let qb = qb_raw.clamp(-0.5, 0.5);
+        let mut resid: Vec<f64> = xs
+            .iter()
+            .zip(log_s2.iter())
+            .map(|(&x, &y)| y - (qa_raw + qb * x))
+            .collect();
+        let med_r = median_in_place(&mut resid);
+        let mut abs_dev: Vec<f64> = resid.iter().map(|&r| (r - med_r).abs()).collect();
+        let mad_r = 1.4826 * median_in_place(&mut abs_dev);
+        let tg_dres = trigamma(0.5 * med_df);
+        let excess = (mad_r * mad_r - tg_dres).max(1e-4);
+        let d0 = (2.0 * trigamma_inverse(excess)).clamp(1.0, 20.0);
+        let log_f_med = f_dist_median(med_df, d0).max(1e-12).ln();
+        QlDispersionPrior {
+            log_s0_intercept: qa_raw + med_r - log_f_med,
+            log_s0_slope: qb,
+            df_prior: d0,
+            excess_var: excess,
+            med_ln_n: med_x,
+            n_used: n,
+        }
+    } else {
+        // Safe neutral fallback for tiny synthetic cohorts (< 20 polymorphic events)
+        QlDispersionPrior {
+            log_s0_intercept: 0.0,
+            log_s0_slope: 0.0,
+            df_prior: 10.0,
+            excess_var: 0.2,
+            med_ln_n: (50.0f64).ln(),
+            n_used: n,
+        }
+    }
+}
+
 /// Benjamini-Hochberg FDR adjustment preserving `NaN` entries identically.
 pub fn bh_fdr(pvals: &[f64]) -> Vec<f64> {
     let n = pvals.len();
@@ -821,5 +1305,25 @@ mod tests {
         assert!((x[0] - 1.25).abs() < 1e-12);
         assert!((x[1] - 1.50).abs() < 1e-12);
         assert!((cholesky_logdet(&l) - (8.0f64).ln()).abs() < 1e-12);
+    }
+
+    #[test]
+    fn test_trigamma_inverse_and_f_median() {
+        for &y in &[1e-3, 0.05, 0.25, 0.75, 1.644934, 5.0, 100.0] {
+            let x = trigamma_inverse(y);
+            let roundtrip = trigamma(x);
+            assert!(
+                (roundtrip - y).abs() / y < 1e-11,
+                "trigamma_inverse({y}) = {x}, trigamma(x) = {roundtrip}"
+            );
+        }
+        // Median of F(d, d) is identically 1.0 by symmetry
+        for &d in &[2.0, 4.0, 10.0, 30.0] {
+            let med = f_dist_median(d, d);
+            assert!((med - 1.0).abs() < 1e-10, "F({d},{d}) median = {med}");
+        }
+        // Known F(4, 10) median ≈ 0.8965
+        let m410 = f_dist_median(4.0, 10.0);
+        assert!(m410 > 0.85 && m410 < 0.95, "F(4,10) median = {m410}");
     }
 }
