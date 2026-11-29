@@ -103,7 +103,14 @@ pub struct BuiltSpliceGraph {
 /// Build the Contiguous Splice Graph for a single `RefGene` given its chromosome sequence.
 pub fn build_splice_graph(gene: &RefGene, chrom_seq: &[u8]) -> Result<BuiltSpliceGraph> {
     let strand = gene.strand;
-    let chrom_len = chrom_seq.len() as u32;
+    let chrom_len = u32::try_from(chrom_seq.len()).map_err(|_| {
+        LangurError::Fasta(format!(
+            "chromosome '{}' length {} exceeds maximum supported 32-bit coordinate ({})",
+            gene.chrom,
+            chrom_seq.len(),
+            u32::MAX
+        ))
+    })?;
 
     let (span_start, span_end) = gene.genomic_span();
     if (span_end as usize) > chrom_seq.len() {
@@ -258,6 +265,13 @@ pub fn build_splice_graph(gene: &RefGene, chrom_seq: &[u8]) -> Result<BuiltSplic
     // On `-` strand: pushfirst! reverses the node list and puts term_edge (SL) at index 0,
     // followed by the reversed node edges!
     let n_nodes = raw_nodes.len();
+    if n_nodes > u16::MAX as usize {
+        return Err(LangurError::TooManyNodes {
+            gene_id: gene.gene_id.clone(),
+            count: n_nodes,
+            max: u16::MAX as usize,
+        });
+    }
     let mut edgetypes: Vec<EdgeType> = Vec::with_capacity(n_nodes + 1);
     if strand {
         for rn in &raw_nodes {
@@ -274,6 +288,14 @@ pub fn build_splice_graph(gene: &RefGene, chrom_seq: &[u8]) -> Result<BuiltSplic
 
     // Concatenate CSG sequence and compute node offsets
     let total_seq_len: usize = raw_nodes.iter().map(|r| r.seq_slice.len()).sum();
+    if total_seq_len > u32::MAX as usize {
+        return Err(LangurError::Fasta(format!(
+            "gene '{}' CSG sequence length {} exceeds maximum supported 32-bit offset ({})",
+            gene.gene_id,
+            total_seq_len,
+            u32::MAX
+        )));
+    }
     let mut seq = Vec::with_capacity(total_seq_len);
     let mut gene_has_ambig = false;
     let mut nodes = Vec::with_capacity(n_nodes);

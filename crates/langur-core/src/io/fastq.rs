@@ -6,7 +6,7 @@ use crate::error::{Result, LangurError};
 use flate2::read::MultiGzDecoder;
 use needletail::{parse_fastx_reader, FastxReader};
 use std::fs::File;
-use std::io::{self, BufRead, BufReader, Read};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 #[cfg(unix)]
 use std::path::PathBuf;
@@ -166,17 +166,18 @@ fn open_raw_stream(path: &Path, force_gz: bool) -> Result<BufReader<Box<dyn Read
     })?;
     let mut magic = [0u8; 2];
     let n = f.read(&mut magic)?;
-    drop(f);
+    f.seek(SeekFrom::Start(0))?;
 
     let is_gz = force_gz || (n == 2 && magic == [0x1F, 0x8B]);
 
     if is_gz {
         #[cfg(unix)]
         if let Some(igzip_bin) = detect_igzip_path() {
+            // Pass the already-opened file via stdin so filenames starting with '-'
+            // can never be interpreted as CLI flags by igzip (and avoids path TOCTOU).
             if let Ok(mut child) = Command::new(igzip_bin)
                 .arg("-dc")
-                .arg(path)
-                .stdin(Stdio::null())
+                .stdin(Stdio::from(f))
                 .stdout(Stdio::piped())
                 .stderr(Stdio::null())
                 .spawn()
@@ -191,20 +192,19 @@ fn open_raw_stream(path: &Path, force_gz: bool) -> Result<BufReader<Box<dyn Read
                 let _ = child.kill();
                 let _ = child.wait();
             }
+            // Spawn failed (file handle was moved into Stdio); reopen for zlib-ng fallback.
+            let f_fallback = File::open(path).map_err(|source| LangurError::IoPath {
+                path: path.to_path_buf(),
+                source,
+            })?;
+            let dec = MultiGzDecoder::new(BufReader::with_capacity(512 * 1024, f_fallback));
+            return Ok(BufReader::with_capacity(512 * 1024, Box::new(dec)));
         }
 
         // Fallback: flate2 with `zlib-ng` SIMD decompression
-        let f = File::open(path).map_err(|source| LangurError::IoPath {
-            path: path.to_path_buf(),
-            source,
-        })?;
         let dec = MultiGzDecoder::new(BufReader::with_capacity(512 * 1024, f));
         Ok(BufReader::with_capacity(512 * 1024, Box::new(dec)))
     } else {
-        let f = File::open(path).map_err(|source| LangurError::IoPath {
-            path: path.to_path_buf(),
-            source,
-        })?;
         Ok(BufReader::with_capacity(512 * 1024, Box::new(f)))
     }
 }
@@ -510,5 +510,32 @@ impl PairedFastqBatchReader {
             }
         }
         Ok(batch)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use flate2::write::GzEncoder;
+    use flate2::Compression;
+    use std::io::Write;
+
+    #[test]
+    fn dash_prefixed_fastq_gz_is_safe_from_arg_injection() {
+        let tmp = std::env::temp_dir().join(format!("langur_dash_fq_{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).expect("mkdir");
+        let dash_path = tmp.join("-evil-flag-sample.fastq.gz");
+        {
+            let f = File::create(&dash_path).expect("create dash fastq.gz");
+            let mut enc = GzEncoder::new(f, Compression::fast());
+            enc.write_all(b"@r1\nACGTACGTACGTACGT\n+\nIIIIIIIIIIIIIIII\n")
+                .expect("write fastq");
+            enc.finish().expect("finish gz");
+        }
+        let mut reader = FastqBatchReader::open(&dash_path, true, true).expect("open dash fastq");
+        let batch = reader.next_batch(16).expect("read batch");
+        assert_eq!(batch.len(), 1);
+        assert_eq!(batch[0].seq, b"ACGTACGTACGTACGT");
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
