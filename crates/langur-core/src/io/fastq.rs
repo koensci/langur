@@ -1,4 +1,4 @@
-//! Streaming FASTQ reader backed by optional `igzip -dc` (auto-detected on Unix)
+//! Streaming FASTQ reader backed by optional `igzip -dc` / `pigz -dc` (auto-detected on Unix)
 //! with seamless fallback to `flate2` (`zlib-ng`) + `needletail`, delivering
 //! fixed-size flat-buffer read batches for deterministic `rayon` waves.
 
@@ -102,11 +102,19 @@ impl FastqChunk {
 }
 
 #[cfg(unix)]
-fn detect_igzip_path() -> Option<&'static PathBuf> {
-    static IGZIP_PATH: OnceLock<Option<PathBuf>> = OnceLock::new();
-    IGZIP_PATH
+fn detect_fast_gzip_path() -> Option<&'static PathBuf> {
+    static FAST_GZIP_PATH: OnceLock<Option<PathBuf>> = OnceLock::new();
+    FAST_GZIP_PATH
         .get_or_init(|| {
-            for cand in ["igzip", "/opt/homebrew/bin/igzip", "/usr/local/bin/igzip"] {
+            for cand in [
+                "igzip",
+                "/opt/homebrew/bin/igzip",
+                "/usr/local/bin/igzip",
+                "pigz",
+                "/opt/homebrew/bin/pigz",
+                "/usr/local/bin/pigz",
+                "/usr/bin/pigz",
+            ] {
                 if let Ok(status) = Command::new(cand)
                     .arg("--version")
                     .stdin(Stdio::null())
@@ -125,13 +133,13 @@ fn detect_igzip_path() -> Option<&'static PathBuf> {
 }
 
 #[cfg(unix)]
-struct IgzipReader {
+struct FastGzipReader {
     stdout: BufReader<ChildStdout>,
     child: Option<Child>,
 }
 
 #[cfg(unix)]
-impl Read for IgzipReader {
+impl Read for FastGzipReader {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let n = self.stdout.read(buf)?;
         if n == 0 {
@@ -140,7 +148,7 @@ impl Read for IgzipReader {
                 if !status.success() {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
-                        format!("igzip decompression failed with status {status}"),
+                        format!("gzip subprocess decompression failed with status {status}"),
                     ));
                 }
             }
@@ -150,7 +158,7 @@ impl Read for IgzipReader {
 }
 
 #[cfg(unix)]
-impl Drop for IgzipReader {
+impl Drop for FastGzipReader {
     fn drop(&mut self) {
         if let Some(mut child) = self.child.take() {
             let _ = child.kill();
@@ -172,10 +180,10 @@ fn open_raw_stream(path: &Path, force_gz: bool) -> Result<BufReader<Box<dyn Read
 
     if is_gz {
         #[cfg(unix)]
-        if let Some(igzip_bin) = detect_igzip_path() {
+        if let Some(gzip_bin) = detect_fast_gzip_path() {
             // Pass the already-opened file via stdin so filenames starting with '-'
-            // can never be interpreted as CLI flags by igzip (and avoids path TOCTOU).
-            if let Ok(mut child) = Command::new(igzip_bin)
+            // can never be interpreted as CLI flags by igzip/pigz (and avoids path TOCTOU).
+            if let Ok(mut child) = Command::new(gzip_bin)
                 .arg("-dc")
                 .stdin(Stdio::from(f))
                 .stdout(Stdio::piped())
@@ -183,7 +191,7 @@ fn open_raw_stream(path: &Path, force_gz: bool) -> Result<BufReader<Box<dyn Read
                 .spawn()
             {
                 if let Some(stdout) = child.stdout.take() {
-                    let reader = IgzipReader {
+                    let reader = FastGzipReader {
                         stdout: BufReader::with_capacity(512 * 1024, stdout),
                         child: Some(child),
                     };
