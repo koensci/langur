@@ -140,6 +140,56 @@ fn is_utr_event(ev: &GlmEventData) -> bool {
     matches!(ev.etype.as_str(), "TS" | "TE")
 }
 
+/// Compute Benjamini-Hochberg FDR using condition-blind independent filtering of
+/// non-polymorphic (constitutive) nodes (`is_poly[i] == false` receives `FDR = 1.0`)
+/// and, when `stratify_class` is `true`, separate BH families for canonical Spliced
+/// (`CE/AA/AD/RI/AF/AL/BS`) vs. Tandem UTR (`TS/TE`) events.
+///
+/// Because `is_polymorphic_event` depends solely on pooled read-weighted PSI and
+/// sample-label-blind range across all samples, excluding constitutive nodes from the
+/// BH denominator is mathematically independent of group labels under the null
+/// (Bourgon et al., PNAS 2010), preserving Type I error control while eliminating the
+/// multiple-testing penalty from ~63-75% invariant constitutive nodes.
+fn compute_filtered_bh(
+    events: &[GlmEventData],
+    results: &[GlmResult],
+    is_poly: &[bool],
+    stratify_class: bool,
+) -> Vec<f64> {
+    let nev = events.len();
+    let mut fdr = vec![1.0f64; nev];
+    let mut sp_idx = Vec::new();
+    let mut utr_idx = Vec::new();
+
+    for i in 0..nev {
+        if !results[i].tested || !results[i].pvalue.is_finite() {
+            fdr[i] = f64::NAN;
+            continue;
+        }
+        if !is_poly[i] {
+            fdr[i] = 1.0;
+            continue;
+        }
+        if stratify_class && is_utr_event(&events[i]) {
+            utr_idx.push(i);
+        } else {
+            sp_idx.push(i);
+        }
+    }
+
+    for group in [&sp_idx, &utr_idx] {
+        if group.is_empty() {
+            continue;
+        }
+        let pvals: Vec<f64> = group.iter().map(|&i| results[i].pvalue).collect();
+        let adj = bh_fdr(&pvals);
+        for (&i, a) in group.iter().zip(adj) {
+            fdr[i] = a;
+        }
+    }
+    fdr
+}
+
 #[allow(clippy::too_many_arguments)]
 fn test_single_event_with_matrices(
     ev: &GlmEventData,
@@ -171,17 +221,46 @@ fn test_single_event_with_matrices(
     let m_prec = theta_use.exp();
     let phi = 1.0 / (1.0 + m_prec);
 
-    // Full model fit at shrunk precision M
-    let fit_full = fit_bb_beta(&k, &r, n, x_full, m_prec, None, ridge, 40, 1e-8);
-
-    // Null model fit at the same M
-    let ll_null = if p0 > 0 {
-        let init_null = &fit_full.beta[..p0];
-        let fit_null = fit_bb_beta(&k, &r, n, x_null, m_prec, Some(init_null), ridge, 40, 1e-8);
-        fit_null.loglik
+    // Fit nested null model FIRST from a clean cold start (never warm-start null from
+    // fit_full.beta[..p0], which under quasi-separation can land in a clamped mu dead zone
+    // and trap fit_null at a suboptimal log-likelihood, severely inflating LRT).
+    let (ll_null, init_full_opt) = if p0 > 0 {
+        let fit_null = fit_bb_beta(&k, &r, n, x_null, m_prec, None, ridge, 60, 1e-8);
+        let init_ok = fit_null.beta.iter().all(|v| v.is_finite() && v.abs() < 10.0);
+        let init_full = if init_ok {
+            let mut b0 = vec![0.0; p_full];
+            b0[..p0].copy_from_slice(&fit_null.beta);
+            Some(b0)
+        } else {
+            None
+        };
+        (fit_null.loglik, init_full)
     } else {
-        bb_loglik(&k, &r, n, &Matrix::zeros(m, 1), &[0.0], m_prec)
+        (
+            bb_loglik(&k, &r, n, &Matrix::zeros(m, 1), &[0.0], m_prec),
+            None,
+        )
     };
+
+    // Full model fit at the same shrunk precision M, warm-started from the feasible nested
+    // null solution `[beta_null, 0, ...]` (falling back to cold start if needed).
+    let mut fit_full = fit_bb_beta(
+        &k,
+        &r,
+        n,
+        x_full,
+        m_prec,
+        init_full_opt.as_deref(),
+        ridge,
+        60,
+        1e-8,
+    );
+    if init_full_opt.is_some() && (!fit_full.converged || fit_full.loglik < ll_null - 1e-6) {
+        let fit_cold = fit_bb_beta(&k, &r, n, x_full, m_prec, None, ridge, 60, 1e-8);
+        if fit_cold.loglik > fit_full.loglik {
+            fit_full = fit_cold;
+        }
+    }
 
     let lrt = (2.0 * (fit_full.loglik - ll_null)).max(0.0);
     let pvalue = if !lrt.is_finite() {
@@ -359,8 +438,8 @@ pub fn fit_glm_cohort(
                 .par_iter()
                 .map(|ev| test_single_event(ev, design, th_fixed, f64::INFINITY, opts.ridge))
                 .collect();
-            let pvals: Vec<f64> = results.iter().map(|r| r.pvalue).collect();
-            let fdr = bh_fdr(&pvals);
+            let is_poly: Vec<bool> = events.iter().map(is_polymorphic_event).collect();
+            let fdr = compute_filtered_bh(events, &results, &is_poly, opts.stratify_eb);
             return (
                 results,
                 fdr,
@@ -390,8 +469,8 @@ pub fn fit_glm_cohort(
             .par_iter()
             .map(|ev| test_single_event(ev, design, th_def, f64::INFINITY, opts.ridge))
             .collect();
-        let pvals: Vec<f64> = results.iter().map(|r| r.pvalue).collect();
-        let fdr = bh_fdr(&pvals);
+        let is_poly: Vec<bool> = events.iter().map(is_polymorphic_event).collect();
+        let fdr = compute_filtered_bh(events, &results, &is_poly, opts.stratify_eb);
         return (
             results,
             fdr,
@@ -573,8 +652,7 @@ pub fn fit_glm_cohort(
         })
         .collect();
 
-    let pvals: Vec<f64> = results.iter().map(|r| r.pvalue).collect();
-    let fdr = bh_fdr(&pvals);
+    let fdr = compute_filtered_bh(events, &results, &is_poly, opts.stratify_eb);
 
     (
         results,

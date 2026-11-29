@@ -61,5 +61,6 @@ Isoform  TpM  Read_Counts
 ### `langur delta`
 - `-r / --min-reads <5>`, `-s / --min-samples <1>`: Minimum raw `Total_Reads` and valid sample counts (recommend `-s 2` or higher for replicated studies).
 - `--directory <dir>`: Base directory for relative paths or `-a`/`-b` glob patterns.
-- `--include-circ`: Include `BS` events.
+- `--include-circ`: Include circular back-splicing (`BS`) events.
+- `--include-utr`: Include exploratory tandem UTR (`TS`/`TE`) events in a separate stratified EB/BH stratum (excluded by default; canonical spliced results remain bit-for-bit identical).
 - `--no-shrink`, `--no-stratify-eb`, `--fixed-dispersion <phi>`, `--ignore-inf-var`: Statistical ablations (keep defaults for production runs).

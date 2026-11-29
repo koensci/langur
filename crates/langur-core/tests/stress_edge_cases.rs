@@ -31,6 +31,15 @@ use tempfile::TempDir;
 // Shared deterministic helpers
 // ---------------------------------------------------------------------------
 
+fn proptest_cfg(default_cases: u32) -> ProptestConfig {
+    let cases = std::env::var("PROPTEST_CASES")
+        .ok()
+        .and_then(|v| v.parse::<u32>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(default_cases);
+    ProptestConfig::with_cases(cases)
+}
+
 fn pseudo_dna(seed: u64, len: usize) -> Vec<u8> {
     let bases = *b"ACGT";
     let mut x = seed ^ 0x9E37_79B9_7F4A_7C15;
@@ -381,7 +390,7 @@ fn test_index_hostile_gtf_and_fasta_edge_cases() {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(32))]
+    #![proptest_config(proptest_cfg(32))]
     #[test]
     fn prop_index_hostile_gtf_fasta_never_panics(
         chrom_len in 1usize..400,
@@ -562,7 +571,7 @@ fn test_lidx_targeted_corruption_always_returns_invalid_index() {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(64))]
+    #![proptest_config(proptest_cfg(64))]
     #[test]
     fn prop_lidx_random_byte_corruptions_never_panic(
         op in 0u8..4,
@@ -1302,7 +1311,7 @@ fn test_delta_mismatched_events_and_truncated_psi_files() {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(32))]
+    #![proptest_config(proptest_cfg(32))]
     #[test]
     fn prop_delta_glm_never_produces_nan_or_sign_mismatch(
         psis in prop::collection::vec(0.0f64..=1.0f64, 6),
@@ -2276,10 +2285,13 @@ fn test_extreme_gene_topologies_ttn_and_abutting_exons() {
     )
     .expect("TTN-scale quant must complete cleanly without stack overflow or blowup");
     assert!(q.mapped_reads > 100);
+    // Guard against exponential path-enumeration blowup while allowing unoptimized debug CI runners.
+    let max_secs = if cfg!(debug_assertions) { 120.0 } else { 15.0 };
     assert!(
-        t0.elapsed().as_secs_f64() < 15.0,
-        "TTN-scale index+quant took unexpectedly long: {:.2}s",
-        t0.elapsed().as_secs_f64()
+        t0.elapsed().as_secs_f64() < max_secs,
+        "TTN-scale index+quant took unexpectedly long: {:.2}s (limit {:.1}s)",
+        t0.elapsed().as_secs_f64(),
+        max_secs
     );
     check_all_quant_outputs_finite(&ttn_out);
 
@@ -2458,5 +2470,381 @@ fn test_quant_batch_manifest_edge_cases() {
     assert!(
         msg_corrupt.contains("S_CORRUPT"),
         "corrupted FASTQ mid-batch error must name offending sample S_CORRUPT, got: {msg_corrupt}"
+    );
+}
+
+// ===========================================================================
+// 11. INDEPENDENT FILTERING + CLASS-STRATIFIED BH & EXPANDED PROPERTY TESTS
+// ===========================================================================
+
+#[test]
+fn test_delta_independent_filtering_and_stratified_bh() {
+    let design = two_group_spec(3, 3);
+    let all6 = vec![0, 1, 2, 3, 4, 5];
+
+    // Base cohort: 30 polymorphic Spliced events (including 3 strong hits)
+    let mut base_events = Vec::new();
+    for i in 0..30usize {
+        let psi = if i < 3 {
+            vec![0.10, 0.12, 0.14, 0.86, 0.88, 0.90]
+        } else {
+            let p = 0.25 + 0.018 * (i as f64);
+            vec![p, (p + 0.02).min(0.95), (p - 0.02).max(0.05), p, (p - 0.01).max(0.05), (p + 0.01).min(0.95)]
+        };
+        base_events.push(mk_event(&format!("SP{i}"), i + 1, "CE", all6.clone(), psi, vec![100.0; 6], 3, 3));
+    }
+
+    let (_res_base, fdr_base, _) = fit_glm_cohort(&base_events, &design, &GlmOptions::default());
+
+    // Expanded cohort: add 500 constitutive Spliced events + 500 polymorphic TS/TE events
+    let mut expanded = base_events.clone();
+    for i in 0..500usize {
+        let val = if i % 2 == 0 { 0.0 } else { 1.0 };
+        expanded.push(mk_event(&format!("CONST{i}"), i + 100, "CE", all6.clone(), vec![val; 6], vec![100.0; 6], 3, 3));
+    }
+    for i in 0..500usize {
+        let p = 0.20 + 0.001 * (i as f64);
+        expanded.push(mk_event(
+            &format!("UTR{i}"),
+            i + 700,
+            if i % 2 == 0 { "TS" } else { "TE" },
+            all6.clone(),
+            vec![p, p + 0.05, p - 0.05, p + 0.03, p - 0.03, p],
+            vec![80.0; 6],
+            3,
+            3,
+        ));
+    }
+
+    let (res_exp, fdr_exp, _) = fit_glm_cohort(&expanded, &design, &GlmOptions::default());
+    assert_valid_delta_results("indep_filter_stratified", &res_exp, &fdr_exp, true);
+
+    // 1. Canonical spliced FDRs must be bit-for-bit identical despite +500 constitutive and +500 TS/TE rows!
+    for i in 0..30usize {
+        assert!(
+            (fdr_base[i] - fdr_exp[i]).abs() < 1e-12,
+            "spliced event {i} FDR shifted under constitutive+UTR bloat: base={} vs exp={}",
+            fdr_base[i],
+            fdr_exp[i]
+        );
+    }
+    // 2. All 500 constitutive nodes must receive FDR == 1.0
+    for (i, &val) in fdr_exp.iter().enumerate().take(530usize).skip(30) {
+        assert!(
+            (val - 1.0).abs() < 1e-12,
+            "constitutive node {i} must have FDR=1.0, got {val}"
+        );
+    }
+    // 3. Strong spliced hits remain significant
+    for (i, &val) in fdr_exp.iter().enumerate().take(3usize) {
+        assert!(val < 0.01, "strong spliced hit {i} expected FDR < 0.01, got {val}");
+    }
+}
+
+proptest! {
+    #![proptest_config(proptest_cfg(32))]
+    #[test]
+    fn prop_delta_multievent_multicovariate_eb_never_fails(
+        seed in any::<u64>(),
+        n_samples in 8usize..=12,
+        n_spliced in 22usize..=30,
+        n_utr in 0usize..=24,
+        collinear_cov in any::<bool>(),
+        stratify_eb in any::<bool>(),
+    ) {
+        let mut rng = PowerSweepRng(seed ^ 0xA5A5_1234_5678_9ABC);
+        // Build multi-covariate design: Intercept + batch (0/1) + continuous/collinear cov + condition (test col)
+        let n_cols = 4usize;
+        let mut x = Matrix::zeros(n_samples, n_cols);
+        let mut mask_a = vec![false; n_samples];
+        let mut mask_b = vec![false; n_samples];
+        for s in 0..n_samples {
+            let cond = if s < n_samples / 2 { 0.0 } else { 1.0 };
+            let batch = if (s % 2) == 0 { 0.0 } else { 1.0 };
+            let cov = if collinear_cov {
+                // Deliberately collinear with intercept + batch (tests per-event pivoted QR)
+                2.0 * batch + 1.0
+            } else {
+                (rng.uniform() - 0.5) * 100.0
+            };
+            x.set(s, 0, 1.0);
+            x.set(s, 1, batch);
+            x.set(s, 2, cov);
+            x.set(s, 3, cond);
+            if s < n_samples / 2 {
+                mask_a[s] = true;
+            } else {
+                mask_b[s] = true;
+            }
+        }
+        let design = DesignSpec {
+            files: (0..n_samples).map(|i| PathBuf::from(format!("s{i}.psi.gz"))).collect(),
+            sample_names: (0..n_samples).map(|i| format!("s{i}")).collect(),
+            x,
+            col_names: vec!["(Intercept)".into(), "batch".into(), "cov".into(), "cond_B_vs_A".into()],
+            test_cols: vec![3],
+            is_two_group: false,
+            group_a_mask: mask_a,
+            group_b_mask: mask_b,
+            group_a_label: "A".into(),
+            group_b_label: "B".into(),
+            test_label: "cond_B_vs_A".into(),
+            is_continuous_test: false,
+        };
+
+        let mut events = Vec::with_capacity(n_spliced + n_utr + 4);
+        let total_ev = n_spliced + n_utr + 4;
+        for ei in 0..total_ev {
+            let etype = if ei < n_spliced {
+                "CE"
+            } else if ei < n_spliced + n_utr {
+                if ei % 2 == 0 { "TS" } else { "TE" }
+            } else {
+                "RI"
+            };
+            let mut valid_idx = Vec::new();
+            let mut vpsi = Vec::new();
+            let mut veff = Vec::new();
+            let mut na = 0usize;
+            let mut nb = 0usize;
+            let mode = ei % 5;
+            for s in 0..n_samples {
+                // Inject random ~15% sample missingness while keeping >= 2 valid per group
+                if rng.uniform() < 0.15 && valid_idx.len() > 4 {
+                    continue;
+                }
+                let p = match mode {
+                    0 => 0.0, // constitutive 0
+                    1 => 1.0, // constitutive 1
+                    2 => if s < n_samples / 2 { 0.0 } else { 1.0 }, // complete separation
+                    3 => (0.1 + 0.8 * rng.uniform()).clamp(0.0, 1.0), // high dispersion
+                    _ => {
+                        let base = if s < n_samples / 2 { 0.35 } else { 0.55 };
+                        (base + 0.12 * rng.normal()).clamp(0.0, 1.0)
+                    }
+                };
+                let depth = 10.0f64.powf(0.5 + 3.5 * rng.uniform());
+                valid_idx.push(s);
+                vpsi.push(p);
+                veff.push(depth);
+                if s < n_samples / 2 { na += 1; } else { nb += 1; }
+            }
+            if na == 0 || nb == 0 {
+                continue;
+            }
+            events.push(mk_event(&format!("ME{ei}"), ei + 1, etype, valid_idx, vpsi, veff, na, nb));
+        }
+
+        let opts = GlmOptions {
+            stratify_eb,
+            ..Default::default()
+        };
+        let (results, fdr, _prior) = fit_glm_cohort(&events, &design, &opts);
+        assert_valid_delta_results("prop_multievent_eb", &results, &fdr, false);
+    }
+}
+
+proptest! {
+    #![proptest_config(proptest_cfg(32))]
+    #[test]
+    fn prop_quant_randomized_hostile_reads_never_panic_or_nan(
+        seed in any::<u64>(),
+        n_reads in 0usize..=40,
+        paired in any::<bool>(),
+        bias_correct in any::<bool>(),
+        use_em in any::<bool>(),
+        strand_idx in 0u8..3,
+    ) {
+        let tmp = TempDir::new().unwrap();
+        let (idx_path, _chrom, tx_inc, tx_exc) = build_reference_index(tmp.path());
+        let idx = MmapIndex::open(&idx_path).unwrap();
+        let mut rng = PowerSweepRng(seed ^ 0x55AA_33CC_7711_99EE);
+        let alphabet = b"ACGTNacgtnRYSWKMBDHV";
+
+        let mut fq1 = Vec::new();
+        let mut fq2 = Vec::new();
+        for ri in 0..n_reads {
+            let kind = ri % 4;
+            let mut seq1 = match kind {
+                0 => {
+                    // Valid transcript slice with random 0-2 SNPs/indels
+                    let src = if ri % 2 == 0 { &tx_inc } else { &tx_exc };
+                    let rlen = (15 + ((rng.next_u64() as usize) % 120)).min(src.len());
+                    let start = (rng.next_u64() as usize) % (src.len() - rlen + 1);
+                    let mut s = src[start..start + rlen].to_vec();
+                    if !s.is_empty() && rng.uniform() < 0.5 {
+                        let pos = (rng.next_u64() as usize) % s.len();
+                        s[pos] = alphabet[(rng.next_u64() as usize) % alphabet.len()];
+                    }
+                    s
+                }
+                1 => {
+                    // Ultra-short or ultra-long random hostile read (1..250 bp)
+                    let rlen = 1 + ((rng.next_u64() as usize) % 250);
+                    (0..rlen)
+                        .map(|_| alphabet[(rng.next_u64() as usize) % alphabet.len()])
+                        .collect()
+                }
+                2 => {
+                    // Homopolymer / all-N read
+                    let rlen = 5 + ((rng.next_u64() as usize) % 80);
+                    let ch = if ri % 8 == 0 { b'N' } else { b'A' };
+                    vec![ch; rlen]
+                }
+                _ => {
+                    // Junction-spanning slice from tx_inc with 1-bp deletion
+                    let start = 160usize.min(tx_inc.len().saturating_sub(60));
+                    let end = (start + 90).min(tx_inc.len());
+                    let mut s = tx_inc[start..end].to_vec();
+                    if s.len() > 25 {
+                        s.remove(20);
+                    }
+                    s
+                }
+            };
+            if seq1.is_empty() {
+                seq1.push(b'A');
+            }
+            fq1.extend_from_slice(&make_fastq_record(&format!("r_{ri}"), &seq1, "", false));
+            if paired {
+                let mut seq2 = revcomp(&seq1);
+                if seq2.len() > 10 && rng.uniform() < 0.3 {
+                    seq2.truncate(seq2.len() / 2);
+                }
+                fq2.extend_from_slice(&make_fastq_record(&format!("r_{ri}"), &seq2, "", false));
+            }
+        }
+
+        let r1_path = tmp.path().join("prop_R1.fq");
+        fs::write(&r1_path, &fq1).unwrap();
+        let r2_path = if paired {
+            let p = tmp.path().join("prop_R2.fq");
+            fs::write(&p, &fq2).unwrap();
+            Some(p)
+        } else {
+            None
+        };
+        let out = tmp.path().join("prop_out");
+        let strand_mode = match strand_idx {
+            0 => StrandMode::Unstranded,
+            1 => StrandMode::ForwardFR,
+            _ => StrandMode::ReverseRF,
+        };
+        let mut cfg = QuantConfig {
+            r1: r1_path,
+            r2: r2_path,
+            out_prefix: out.clone(),
+            bias_correct,
+            ..Default::default()
+        };
+        cfg.align.strand_mode = strand_mode;
+        cfg.vbem.use_em = use_em;
+        quantify_sample(&idx, &cfg).expect("randomized hostile quant must not fail");
+        check_all_quant_outputs_finite(&out);
+    }
+}
+
+#[test]
+fn test_delta_multicovariate_near_boundary_newton_and_smyth_eb() {
+    // Regression test for two subtle large-N multivariable Beta-Binomial GLM bugs:
+    // (1) Warm-starting the nested null model from a quasi-separated full model beta[..p0]
+    //     can trap fit_null in the clamped mu dead zone, inflating LRT 10-15x.
+    // (2) Omitting the non-canonical observed-Hessian term `-(1 - 2*mu)*score` slows
+    //     convergence on low-dispersion near-boundary events (e.g. phi ~ 5e-4, Psi ~ 0.992),
+    //     causing premature termination and phantom LRT > 50 when true LRT < 1.
+    let ns = 84usize;
+    let p_cols = 10usize; // intercept + 5 centers + 3 pops + 1 tested null_grp
+    let mut x = Matrix::zeros(ns, p_cols);
+    let mut mask_a = vec![false; ns];
+    let mut mask_b = vec![false; ns];
+    for s in 0..ns {
+        x.set(s, 0, 1.0);
+        let center = s % 6;
+        if center > 0 {
+            x.set(s, center, 1.0);
+        }
+        let pop = (s / 6) % 4;
+        if pop > 0 {
+            x.set(s, 5 + pop, 1.0);
+        }
+        // Orthogonal to center (s % 6) and pop ((s / 6) % 4)
+        if ((s % 2) ^ ((s / 6) % 2)) == 0 {
+            x.set(s, 9, 1.0);
+            mask_a[s] = true;
+        } else {
+            mask_b[s] = true;
+        }
+    }
+    let design = DesignSpec {
+        files: (0..ns).map(|i| PathBuf::from(format!("d{i}.psi.gz"))).collect(),
+        sample_names: (0..ns).map(|i| format!("d{i}")).collect(),
+        x,
+        col_names: vec![
+            "(Intercept)".into(),
+            "c1".into(),
+            "c2".into(),
+            "c3".into(),
+            "c4".into(),
+            "c5".into(),
+            "p1".into(),
+            "p2".into(),
+            "p3".into(),
+            "grp:A".into(),
+        ],
+        test_cols: vec![9],
+        is_two_group: true,
+        group_a_mask: mask_a,
+        group_b_mask: mask_b,
+        group_a_label: "A".into(),
+        group_b_label: "B".into(),
+        test_label: "grp:A_vs_B".into(),
+        is_continuous_test: false,
+    };
+
+    let all_idx: Vec<usize> = (0..ns).collect();
+    let reads = vec![30.0; ns];
+
+    // Event 0: near-boundary balanced null (3 non-1.0 in A, 3 non-1.0 in B) at very small fixed phi=5e-4
+    let mut psi_bal = vec![1.0; ns];
+    for &idx in &[0usize, 14, 28, 1, 15, 29] {
+        psi_bal[idx] = 0.90;
+    }
+    // Event 1: quasi-separated rare-variant null (1 non-1.0 in A, 6 non-1.0 in B) at phi=0.05
+    let mut psi_sep = vec![1.0; ns];
+    psi_sep[0] = 0.87;
+    for &idx in &[1usize, 3, 7, 11, 19, 25] {
+        psi_sep[idx] = 0.88;
+    }
+
+    let events = vec![
+        mk_event("NEAR_BND_BAL", 1, "CE", all_idx.clone(), psi_bal, reads.clone(), 42, 42),
+        mk_event("QUASI_SEP", 2, "CE", all_idx, psi_sep, reads, 42, 42),
+    ];
+
+    let opts_hi_prec = GlmOptions {
+        fixed_phi: Some(5e-4),
+        ..Default::default()
+    };
+    let (res_hi, fdr_hi, _) = fit_glm_cohort(&events, &design, &opts_hi_prec);
+    assert_valid_delta_results("near_bnd_high_prec", &res_hi, &fdr_hi, true);
+    // Balanced near-boundary null must converge cleanly with tiny LRT (< 2.0, never phantom LRT > 50)
+    assert!(
+        res_hi[0].lrt < 2.0 && res_hi[0].pvalue > 0.15,
+        "near-boundary balanced null inflated: lrt={}, p={}",
+        res_hi[0].lrt,
+        res_hi[0].pvalue
+    );
+
+    let opts_mod = GlmOptions {
+        fixed_phi: Some(0.05),
+        ..Default::default()
+    };
+    let (res_mod, fdr_mod, _) = fit_glm_cohort(&events, &design, &opts_mod);
+    assert_valid_delta_results("quasi_sep_mod_phi", &res_mod, &fdr_mod, true);
+    // Quasi-separated rare-variant null must never suffer 10x warm-start LRT explosion (< 20, not > 100)
+    assert!(
+        res_mod[1].lrt < 20.0,
+        "quasi-separated nested GLM LRT exploded: lrt={}",
+        res_mod[1].lrt
     );
 }

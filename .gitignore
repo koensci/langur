@@ -4,6 +4,7 @@
 /bench_geuvadis/
 /bench_ptbp1/
 /bench_microexon/
+/bench_aws_x86/
 **/*.lidx
 **/*.w3idx
 **/*.fq.gz

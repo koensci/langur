@@ -68,6 +68,10 @@ pub struct DeltaArgs {
     /// Include circular back-splicing (BS) events in differential analysis
     #[arg(long = "include-circ")]
     pub include_circ: bool,
+
+    /// Include exploratory tandem UTR (TS/TE) events in a separate stratified EB/BH stratum
+    #[arg(long = "include-utr")]
+    pub include_utr: bool,
 }
 
 pub fn run(args: DeltaArgs) -> Result<()> {
@@ -156,6 +160,7 @@ pub fn run(args: DeltaArgs) -> Result<()> {
             min_reads: args.min_reads,
             min_samples: args.min_samples,
             include_circ: args.include_circ,
+            include_utr: args.include_utr,
             ignore_inf_var: args.ignore_inf_var,
         },
         shrink_dispersion: !args.no_shrink,

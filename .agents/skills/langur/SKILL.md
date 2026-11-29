@@ -9,7 +9,7 @@ description: >-
 
 # Langur Splice-Graph RNA-seq Workflow
 
-Langur (`v1.0.0`) is a multithreaded, deterministic Rust engine for alignment-free Contiguous Splice Graph (CSG) splicing quantification and covariate-aware differential splicing directly from bulk short-read FASTQ files (~1.4 GB RAM, zero BAMs).
+Langur (`v1.0.1`) is a multithreaded, deterministic Rust engine for alignment-free Contiguous Splice Graph (CSG) splicing quantification and covariate-aware differential splicing directly from bulk short-read FASTQ files (~1.4 GB RAM, zero BAMs).
 
 ## Scope & Tool Selection
 
@@ -102,7 +102,7 @@ Each sample writes `<out_prefix>.psi.gz`, `.jnc.gz`, `.gene.tpm.gz`, `.isoform.t
 
 ## 3. Differential Splicing (`langur delta`)
 
-`langur delta` fits a Beta-Binomial GLM with Cox–Reid Empirical Bayes dispersion shrinkage, automatic Spliced vs. Tandem UTR (`TS`/`TE`) prior stratification, and column-15 `Inf_Var` weighting for complex ($K_n \ge 2$) events.
+`langur delta` fits a Beta-Binomial GLM with Cox–Reid Empirical Bayes dispersion shrinkage, condition-blind independent filtering, and column-15 `Inf_Var` weighting for complex ($K_n \ge 2$) events. By default it tests canonical spliced events (`CE`, `AA`, `AD`, `RI`, `AF`, `AL`, plus `--include-circ` for `BS`); pass `--include-utr` to include exploratory tandem UTR (`TS`/`TE`) nodes in a separate stratified EB/BH stratum.
 
 ### Two-Group Comparison (`DeltaPsi = Psi_A - Psi_B`)
 
@@ -144,7 +144,7 @@ langur delta \
 ## 4. Verification & Common Pitfalls
 
 1. **Validate outputs before deleting intermediate FASTQs:** Check non-empty `.psi.gz` with `gzip -t <file>.psi.gz` and inspect mapping rate in `<out_prefix>.map.gz`.
-2. **Canonical splicing vs. tandem UTRs:** `.psi.gz` and `.diff.gz` include both canonical splice events (`CE`, `AA`, `AD`, `RI`, `AF`, `AL`) and tandem transcription start/end sites (`TS`, `TE`). Filter to `Type %in% c("CE","AA","AD","RI","AF","AL")` when analyzing canonical splice junctions only.
+2. **Canonical splicing vs. tandem UTRs:** `.psi.gz` retains full Whippet schema parity (canonical splice events `CE`, `AA`, `AD`, `RI`, `AF`, `AL` plus tandem UTR nodes `TS`, `TE`). `langur delta` tests canonical spliced events only by default (skipping `TS`/`TE` due to 4.4–8.4× higher exon-body overdispersion); pass `--include-utr` to test `TS`/`TE` in a separate stratified EB/BH stratum, and treat `--include-utr` `TS`/`TE` calls as exploratory (or filter `< 20 bp` terminal UTR slivers).
 3. **Never mix `.psi.gz` files across different indexes or tools** (e.g., Langur vs. legacy Whippet.jl) in a single `langur delta` run—node numbering must match and `Inf_Var` is Langur-specific.
 4. **macOS Bash scripting gotcha:** When wrapping `langur quant` in `#!/usr/bin/env bash` with `set -u`, expand optional flag arrays as `${STRAND_FLAGS[@]+"${STRAND_FLAGS[@]}"}` for macOS Bash 3.2 compatibility.
 

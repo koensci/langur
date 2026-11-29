@@ -11,8 +11,11 @@ use std::fs::File;
 use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
 
-/// Default canonical Whippet event types included in `langur delta`.
-pub const DEFAULT_WHITELIST_EVENTS: [&str; 8] = ["TS", "TE", "AF", "AL", "RI", "CE", "AA", "AD"];
+/// Default canonical spliced Whippet event types included in `langur delta`.
+/// Tandem UTR (`TS`/`TE`) nodes are excluded by default because exon-body coverage
+/// autocorrelation and 3'/5' decay produce 4.4-8.4x higher overdispersion; pass
+/// `--include-utr` (`include_utr: true`) to include them in a separate stratified EB/BH stratum.
+pub const DEFAULT_WHITELIST_EVENTS: [&str; 6] = ["AF", "AL", "RI", "CE", "AA", "AD"];
 
 #[derive(Clone, Debug)]
 pub struct CohortReadOptions {
@@ -22,6 +25,8 @@ pub struct CohortReadOptions {
     pub min_samples: usize,
     /// Include circular back-splicing (`BS`) events in differential testing (default `false`).
     pub include_circ: bool,
+    /// Include exploratory tandem UTR (`TS`/`TE`) events in a separate stratified EB/BH stratum (default `false`).
+    pub include_utr: bool,
     /// Disable `Inf_Var` effective-depth scaling even when column 15 `Inf_Var` is present (default `false`).
     pub ignore_inf_var: bool,
 }
@@ -32,6 +37,7 @@ impl Default for CohortReadOptions {
             min_reads: 5,
             min_samples: 1,
             include_circ: false,
+            include_utr: false,
             ignore_inf_var: false,
         }
     }
@@ -361,8 +367,12 @@ pub fn read_psi_cohort(design: &DesignSpec, opts: &CohortReadOptions) -> Result<
         .map(|p| PsiStream::open(p))
         .collect::<Result<Vec<_>>>()?;
 
-    let canonical_whitelist: FxHashSet<&'static str> =
+    let mut canonical_whitelist: FxHashSet<&'static str> =
         DEFAULT_WHITELIST_EVENTS.into_iter().collect();
+    if opts.include_utr {
+        canonical_whitelist.insert("TS");
+        canonical_whitelist.insert("TE");
+    }
 
     let min_r = opts.min_reads as f64;
     let mut events = Vec::new();

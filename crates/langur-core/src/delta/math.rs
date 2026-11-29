@@ -349,7 +349,11 @@ pub fn fit_bb_beta(
             let score_j =
                 m_prec * mu1 * (digamma(k[j] + a) - digamma(a) - digamma(r[j] + b) + digamma(b));
             let t_term = (trigamma(a) - trigamma(k[j] + a)) + (trigamma(b) - trigamma(r[j] + b));
-            let w_j = (m_prec * m_prec * mu1 * mu1 * t_term).max(1e-12);
+            // Exact observed negative Hessian weight `-d^2 ll_j / d(eta_j)^2` safeguarded by
+            // the expected Fisher weight: adds the positive boundary curvature term
+            // `-(1 - 2*mu)*score_j` while never collapsing below the Fisher weight.
+            let w_fisher = (m_prec * m_prec * mu1 * mu1 * t_term).max(1e-12);
+            let w_j = (w_fisher - (1.0 - 2.0 * mu) * score_j).max(w_fisher);
 
             for c in 0..p {
                 let xjc = x.data[row_off + c];
@@ -409,7 +413,7 @@ pub fn fit_bb_beta(
         let mut accepted = false;
         let mut ll_new = ll_cur;
         let mut obj_new = obj_cur;
-        for _ in 0..20 {
+        for _ in 0..25 {
             for c in 0..p {
                 beta_try[c] = beta[c] + alpha * step[c];
             }
@@ -422,8 +426,29 @@ pub fn fit_bb_beta(
             alpha *= 0.5;
         }
 
+        // If Newton direction failed backtracking (e.g. near clamping boundary), try normalized gradient ascent
         if !accepted {
-            converged = true;
+            let g_norm = g.iter().map(|v| v * v).sum::<f64>().sqrt();
+            if g_norm > 1e-12 && g_norm.is_finite() {
+                let mut g_alpha = 1.0 / g_norm.max(1.0);
+                for _ in 0..25 {
+                    for c in 0..p {
+                        beta_try[c] = beta[c] + g_alpha * g[c];
+                    }
+                    ll_new = bb_loglik(k, r, n, x, &beta_try, m_prec);
+                    obj_new = ll_new - pen_val(&beta_try);
+                    if obj_new.is_finite() && obj_new > obj_cur {
+                        accepted = true;
+                        break;
+                    }
+                    g_alpha *= 0.5;
+                }
+            }
+        }
+
+        if !accepted {
+            let g_inf = g.iter().map(|v| v.abs()).fold(0.0f64, f64::max);
+            converged = g_inf < 1e-4;
             break;
         }
 
@@ -439,7 +464,7 @@ pub fn fit_bb_beta(
         ll_cur = ll_new;
         obj_cur = obj_new;
 
-        if max_delta < tol || d_obj < tol * (1.0 + obj_cur.abs()) {
+        if max_delta < tol || (d_obj < (tol * 0.01) * (1.0 + obj_cur.abs()) && alpha >= 0.25) {
             converged = true;
             break;
         }
@@ -591,7 +616,11 @@ pub fn estimate_raw_theta(
     let mut beta_warm: Option<Vec<f64>> = None;
     let mut eval_apl = |th: f64| -> f64 {
         let (val, b) = bb_cox_reid_apl(k, r, n, x, th, beta_warm.as_deref(), ridge);
-        beta_warm = Some(b);
+        if b.iter().all(|v| v.is_finite() && v.abs() < 10.0) {
+            beta_warm = Some(b);
+        } else {
+            beta_warm = None;
+        }
         val
     };
 
@@ -624,7 +653,11 @@ pub fn estimate_eb_theta(
     let inv_2v = 0.5 / prior_var;
     let mut eval_post = |th: f64| -> f64 {
         let (val, b) = bb_cox_reid_apl(k, r, n, x, th, beta_warm.as_deref(), ridge);
-        beta_warm = Some(b);
+        if b.iter().all(|v| v.is_finite() && v.abs() < 10.0) {
+            beta_warm = Some(b);
+        } else {
+            beta_warm = None;
+        }
         let diff = th - prior_mu;
         val - diff * diff * inv_2v
     };
@@ -677,10 +710,15 @@ pub fn fit_eb_dispersion_prior(
     }
 
     let mut bias_corr = 0.0;
+    let mut smyth_var = f64::INFINITY;
     if !interior_df.is_empty() {
         let med_df = median_in_place(&mut interior_df).max(1.0);
         if let Ok(chisq) = ChiSquared::new(med_df) {
             bias_corr = (chisq.inverse_cdf(0.5) / med_df).ln();
+        }
+        let tg = trigamma(0.5 * med_df);
+        if tg.is_finite() && tg > 0.0 {
+            smyth_var = tg;
         }
     }
 
@@ -691,12 +729,17 @@ pub fn fit_eb_dispersion_prior(
         let mut abs_dev: Vec<f64> = interior_th.iter().map(|&x| (x - raw_med).abs()).collect();
         let mad = median_in_place(&mut abs_dev);
         let obs_sd = 1.4826 * mad;
+        // Subtract the Smyth (2004) finite-df sampling variance `trigamma(d_res / 2)` (capped by
+        // median local APL curvature variance when smaller) rather than uncensored local Laplace
+        // variance alone, which over-subtracts at small d_res due to upper-boundary censoring and
+        // collapses `var_prior` to the floor on heterogeneous human cohorts.
         let med_sv = if interior_sv.is_empty() {
-            0.0
+            smyth_var
         } else {
-            median_in_place(&mut interior_sv)
+            median_in_place(&mut interior_sv).min(smyth_var)
         };
-        let var_prior = (obs_sd * obs_sd - med_sv).clamp(0.08, 9.0);
+        let noise_var = if med_sv.is_finite() { med_sv } else { 0.0 };
+        let var_prior = (obs_sd * obs_sd - noise_var).clamp(0.08, 9.0);
         (mu_prior, var_prior, n_used)
     } else if all_valid.len() >= 10 {
         let n_used = all_valid.len();

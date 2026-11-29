@@ -505,11 +505,12 @@ fn test_sparse_circ_bs_events_and_truncated_psi_detection() {
     )
     .unwrap();
 
-    // 1. Default (include_circ = false): sparse BS rows are skipped cleanly without mismatch error
+    // 1. Default (include_circ = false, include_utr = false): sparse BS rows are skipped cleanly
     let opts_no_circ = CohortReadOptions {
         min_reads: 5,
         min_samples: 1,
         include_circ: false,
+        include_utr: false,
         ignore_inf_var: false,
     };
     let ev_no_circ = read_psi_cohort(&design, &opts_no_circ).unwrap();
@@ -704,4 +705,100 @@ fn test_constitutive_majority_does_not_collapse_eb_prior_and_stratifies_utr() {
         tp_ds >= 13,
         "expected >= 13/15 true DS CE events at FDR <= 0.05 despite 80% constitutive background, got {tp_ds}"
     );
+}
+
+#[test]
+fn test_delta_default_skips_utr_and_include_utr_preserves_spliced_bit_parity() {
+    use std::io::Write;
+    let dir = tempfile::tempdir().unwrap();
+    let hdr = "Gene\tNode\tCoord\tStrand\tType\tPsi\tCI_Width\tCI_Lo,Hi\tTotal_Reads\tComplexity\tEntropy\tInc_Paths\tExc_Paths\tEdges\tInf_Var\n";
+
+    let mut rng = SimpleRng(20261129);
+    let n_a = 3usize;
+    let n_b = 3usize;
+    let n_tot = n_a + n_b;
+    let n_ce = 30usize;
+    let n_utr = 30usize;
+
+    let mut sample_lines: Vec<String> = (0..n_tot).map(|_| String::from(hdr)).collect();
+
+    // 30 polymorphic CE events (first 5 true DS, rest null)
+    for i in 0..n_ce {
+        let is_ds = i < 5;
+        for (s, line) in sample_lines.iter_mut().enumerate() {
+            let mu = if is_ds {
+                if s < n_a { 0.85 } else { 0.20 }
+            } else {
+                0.50
+            };
+            let m_prec = (1.0 - 0.02) / 0.02;
+            let psi = rng.beta_binomial_psi(120, mu, m_prec);
+            line.push_str(&format!(
+                "GCE_{i}\t1\tchr1:{}-{}\t+\tCE\t{psi:.6}\t0.05\t0.4,0.6\t120.0\tK1\t0.5\t1-2:0.5\t1-3:0.5\t1-2:60.0\t0.002\n",
+                i * 100 + 1,
+                i * 100 + 80
+            ));
+        }
+    }
+
+    // 30 polymorphic TS/TE events (high overdispersion, alternating TS/TE)
+    for i in 0..n_utr {
+        let etype = if i % 2 == 0 { "TE" } else { "TS" };
+        for line in &mut sample_lines {
+            let m_prec = (1.0 - 0.18) / 0.18;
+            let psi = rng.beta_binomial_psi(120, 0.50, m_prec);
+            line.push_str(&format!(
+                "GUTR_{i}\t2\tchr2:{}-{}\t+\t{etype}\t{psi:.6}\t0.05\t0.4,0.6\t120.0\tK2\t0.9\t1-2:0.5\t1-3:0.5\t1-2:60.0\t0.002\n",
+                i * 100 + 1,
+                i * 100 + 80
+            ));
+        }
+    }
+
+    let mut paths_a = Vec::new();
+    let mut paths_b = Vec::new();
+    for (s, body) in sample_lines.iter().enumerate() {
+        let p = dir.path().join(format!("s{s}.psi.gz"));
+        let f = std::fs::File::create(&p).unwrap();
+        let mut enc = flate2::write::GzEncoder::new(f, flate2::Compression::fast());
+        enc.write_all(body.as_bytes()).unwrap();
+        enc.finish().unwrap();
+        if s < n_a {
+            paths_a.push(p);
+        } else {
+            paths_b.push(p);
+        }
+    }
+
+    let design = build_two_group_design(paths_a, paths_b, "A", "B").unwrap();
+
+    // 1. Default (include_utr = false): TS/TE skipped cleanly, only CE loaded
+    let opts_def = GlmOptions::default();
+    assert!(!opts_def.cohort.include_utr);
+    let out_def = dir.path().join("def.diff.gz");
+    let (ev_def, res_def, fdr_def, prior_def) =
+        process_psi_files_glm(&out_def, &design, &opts_def).unwrap();
+    assert_eq!(ev_def.len(), n_ce);
+    assert!(ev_def.iter().all(|e| e.etype == "CE"));
+    assert!(prior_def.utr_prior.is_none());
+
+    // 2. Opt-in (--include-utr): TS/TE loaded in separate EB/BH stratum
+    let mut opts_utr = GlmOptions::default();
+    opts_utr.cohort.include_utr = true;
+    let out_utr = dir.path().join("utr.diff.gz");
+    let (ev_utr, res_utr, fdr_utr, prior_utr) =
+        process_psi_files_glm(&out_utr, &design, &opts_utr).unwrap();
+    assert_eq!(ev_utr.len(), n_ce + n_utr);
+    assert!(prior_utr.utr_prior.is_some());
+
+    // 3. Bit-for-bit spliced invariance between default and --include-utr
+    for i in 0..n_ce {
+        assert_eq!(ev_def[i].gene, ev_utr[i].gene);
+        assert_eq!(res_def[i].tested, res_utr[i].tested);
+        assert_eq!(res_def[i].pvalue.to_bits(), res_utr[i].pvalue.to_bits());
+        assert_eq!(fdr_def[i].to_bits(), fdr_utr[i].to_bits());
+        assert_eq!(res_def[i].delta_psi.to_bits(), res_utr[i].delta_psi.to_bits());
+        assert_eq!(res_def[i].dispersion.to_bits(), res_utr[i].dispersion.to_bits());
+        assert_eq!(res_def[i].lrt.to_bits(), res_utr[i].lrt.to_bits());
+    }
 }
