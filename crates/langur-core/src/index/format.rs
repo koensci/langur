@@ -431,6 +431,7 @@ pub enum MinimizerLookup<'a> {
     Postings {
         csg: &'a [PackedSeedHit],
         decoys: &'a [PackedSeedHit],
+        decoy_offset: usize,
         csg_truncated: bool,
         decoy_truncated: bool,
     },
@@ -1096,6 +1097,7 @@ impl MmapIndex {
             Some(MinimizerLookup::Postings {
                 csg: &postings[off..off + csg_cnt],
                 decoys: &postings[off + csg_cnt..off + csg_cnt + decoy_cnt],
+                decoy_offset: off + csg_cnt,
                 csg_truncated: csg_trunc,
                 decoy_truncated: decoy_trunc,
             })

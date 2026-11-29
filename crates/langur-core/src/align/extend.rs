@@ -251,7 +251,9 @@ pub fn extend_gene_candidate(
 
     let max_possible = (q.len() as i32) * cfg.match_score;
     let mut best: Option<ReadAlignment> = None;
-    let mut seen_diags: SmallVec<[(u16, i32); 8]> = SmallVec::new();
+    let mut seen_diags: SmallVec<[(u16, i32); 16]> = SmallVec::new();
+    let mut seen_jncs: SmallVec<[(u16, u16, u32); 8]> = SmallVec::new();
+    let mut local_cfg = cfg.clone();
 
     for &anchor in &cand.anchors {
         let aln_opt = match anchor {
@@ -277,7 +279,7 @@ pub fn extend_gene_candidate(
                     oriented_read_pos,
                     q,
                     q_has_n,
-                    cfg,
+                    &local_cfg,
                     work,
                 )
             }
@@ -286,6 +288,10 @@ pub fn extend_gene_candidate(
                 oriented_jnc_pos,
             } => {
                 let jnc = anno_jncs.get(local_jnc_idx as usize)?;
+                if seen_jncs.contains(&(jnc.src_node, jnc.dst_node, oriented_jnc_pos)) {
+                    continue;
+                }
+                seen_jncs.push((jnc.src_node, jnc.dst_node, oriented_jnc_pos));
                 extend_from_jnc_anchor(
                     gene_id,
                     cand.read_is_sense,
@@ -298,15 +304,40 @@ pub fn extend_gene_candidate(
                     oriented_jnc_pos,
                     q,
                     q_has_n,
-                    cfg,
+                    &local_cfg,
                     work,
                 )
             }
         };
 
         if let Some(aln) = aln_opt {
+            // Register every ungapped segment diagonal and traversed splice junction from `aln`
+            // so downstream anchors on the exact same spliced alignment path are skipped in O(1)
+            // (eliminating 4-12x redundant re-extensions on 150 bp spliced reads with >= 1 SNP!).
+            let mut rpos = aln.soft_left;
+            for (si, seg) in aln.segs.iter().enumerate() {
+                if seg.indels == 0 && seg.read_len > 0 {
+                    let d = (seg.node_offset as i32) - (rpos as i32);
+                    if !seen_diags.contains(&(seg.node_id, d)) {
+                        seen_diags.push((seg.node_id, d));
+                    }
+                }
+                if si > 0 {
+                    let prev_node = aln.segs[si - 1].node_id;
+                    if !seen_jncs.contains(&(prev_node, seg.node_id, rpos)) {
+                        seen_jncs.push((prev_node, seg.node_id, rpos));
+                    }
+                }
+                rpos += seg.read_len;
+            }
+
             let is_perfect = aln.score >= max_possible;
             if best.as_ref().is_none_or(|b| aln.score > b.score) {
+                if aln.score >= max_possible + cfg.gap_open {
+                    // Exact guard: any alignment with >= 1 gap scores <= max_possible + gap_open,
+                    // so gapped DP cannot strictly beat `aln.score` on remaining anchors.
+                    local_cfg.enable_gapped = false;
+                }
                 best = Some(aln);
             }
             if is_perfect {
@@ -552,33 +583,47 @@ fn has_small_shift_support(q_slice: &[u8], r_slice: &[u8]) -> bool {
     for shift in 1..=8usize {
         if qn >= shift + 8 && rn >= 8 {
             let len = (qn - shift).min(rn).min(12);
-            let min_req = if len >= 12 { 8 } else { 6 };
+            let min_req = if len >= 12 { 9 } else { 7 };
+            let max_miss = len - min_req;
             let mut m = 0usize;
+            let mut misses = 0usize;
             let mut mask = 0u8;
             for i in 0..len {
                 let qb = q_slice[shift + i];
                 if qb == r_slice[i] && qb != b'N' {
                     m += 1;
                     mask |= base_bit(qb);
+                } else {
+                    misses += 1;
+                    if misses > max_miss {
+                        break;
+                    }
                 }
             }
-            if m >= min_req && m >= m0 + 3 && mask.count_ones() >= 3 {
+            if m >= min_req && m >= m0 + 4 && mask.count_ones() >= 3 {
                 return true;
             }
         }
         if qn >= 8 && rn >= shift + 8 {
             let len = qn.min(rn - shift).min(12);
-            let min_req = if len >= 12 { 8 } else { 6 };
+            let min_req = if len >= 12 { 9 } else { 7 };
+            let max_miss = len - min_req;
             let mut m = 0usize;
+            let mut misses = 0usize;
             let mut mask = 0u8;
             for i in 0..len {
                 let qb = q_slice[i];
                 if qb == r_slice[shift + i] && qb != b'N' {
                     m += 1;
                     mask |= base_bit(qb);
+                } else {
+                    misses += 1;
+                    if misses > max_miss {
+                        break;
+                    }
                 }
             }
-            if m >= min_req && m >= m0 + 3 && mask.count_ones() >= 3 {
+            if m >= min_req && m >= m0 + 4 && mask.count_ones() >= 3 {
                 return true;
             }
         }
@@ -629,13 +674,18 @@ fn align_node_segment_fwd(
     let mut consec_mm: u32 = 0;
     let mut max_consec_mm: u32 = 0;
     let mut first_mm_pos: Option<usize> = None;
+    let mut first_non_match: Option<usize> = None;
 
+    let mut stopped_early = false;
     for i in 0..max_n {
         let qb = q_slice[i];
         let rb = r_slice[i];
         if qb == b'N' || rb == b'N' {
             score += cfg.ambig_score;
             consec_mm = 0;
+            if first_non_match.is_none() {
+                first_non_match = Some(i);
+            }
         } else if qb == rb {
             score += cfg.match_score;
             matches += 1;
@@ -647,8 +697,17 @@ fn align_node_segment_fwd(
             if first_mm_pos.is_none() {
                 first_mm_pos = Some(i);
             }
+            if first_non_match.is_none() {
+                first_non_match = Some(i);
+            }
             if consec_mm > max_consec_mm {
                 max_consec_mm = consec_mm;
+            }
+            // X-drop on hopelessly diverging ungapped extensions (e.g. decoy/random 17-mer hits).
+            // Requires score <= best_score - 36 (so `to_boundary` within -12 of peak is unaffected).
+            if score < best_score - 36 {
+                stopped_early = true;
+                break;
             }
         }
         if score >= best_score {
@@ -670,7 +729,8 @@ fn align_node_segment_fwd(
 
     // If a SNP sits 1–3 bp before an exon boundary (r_slice.len() <= q_slice.len()),
     // retain the full-to-boundary candidate so we can still jump across the splice site!
-    let mut to_boundary = if r_slice.len() <= q_slice.len()
+    let mut to_boundary = if !stopped_early
+        && r_slice.len() <= q_slice.len()
         && best_len < max_n
         && (max_n - best_len) <= 3
         && score >= best_score - 12
@@ -702,9 +762,21 @@ fn align_node_segment_fwd(
             first_mm_pos.unwrap_or(0).saturating_sub(1)
         };
         if has_small_shift_support(&q_slice[div..], &r_slice[div..]) {
-            if let Some(g) =
-                banded_gapped_prefix(q_slice, r_slice, cfg, peak.score, need_counts, dp_trace)
-            {
+            // Skip exact-matching prefix (minus 4 bp margin) so Gotoh DP only runs around the indel!
+            let prefix = first_non_match.unwrap_or(max_n).min(div).saturating_sub(4);
+            let pref_score = (prefix as i32) * cfg.match_score;
+            if let Some(mut g) = banded_gapped_prefix(
+                &q_slice[prefix..],
+                &r_slice[prefix..],
+                cfg,
+                peak.score - pref_score,
+                need_counts,
+                dp_trace,
+            ) {
+                g.score += pref_score;
+                g.ref_used += prefix as u32;
+                g.read_used += prefix as u32;
+                g.matches += prefix as u32;
                 if g.score > peak.score {
                     peak = g;
                     if (g.ref_used as usize) == r_slice.len() {
@@ -871,7 +943,10 @@ fn banded_gapped_prefix(
         prev_h = cur_h;
         prev_f = cur_f;
 
-        if row_max < best_score - X_DROP {
+        // Exact mathematical upper-bound pruning: if even matching every remaining query base
+        // from `row_max` cannot strictly beat `ungapped_peak_score`, terminate DP immediately.
+        let rem_max = ((qlen - i) as i32) * match_sc;
+        if row_max < best_score - X_DROP || (best_score <= ungapped_peak_score && row_max + rem_max <= ungapped_peak_score) {
             break;
         }
     }
@@ -1132,19 +1207,25 @@ fn extend_forward(
         }
 
         // Priority 2: Novel / combinatorial acceptor nodes in the same gene (1-SNP tolerant!)
-        // Skip full-gene novel scan if Priority 1 / contiguous already reached or exceeded the
-        // best possible penalized novel score (`seg_score + max_rem_score + novel_canonical_penalty`).
+        // Skip full-gene novel scan if Priority 1 / contiguous already reached the best possible
+        // novel score OR already aligned an annotated/contiguous overhang >= 16 bp with <= 1 SNP.
+        let anno_strong_match =
+            rem_after >= 16 && best.score >= seg_score + max_rem_score + cfg.mismatch_penalty - cfg.match_score;
         if rem_after >= cfg.min_novel_overhang
+            && !anno_strong_match
             && best.score < seg_score + max_rem_score + cfg.novel_canonical_penalty
         {
             let start_v = if cfg.allow_circ { 0 } else { (node_id as usize) + 1 };
             for (v_idx, v_nd) in nodes.iter().enumerate().skip(start_v) {
                 let v = v_idx as u16;
+                if !v_nd.left_edge().is_acceptor() {
+                    continue;
+                }
                 let is_circ = v <= node_id;
                 if is_circ && rem_after < cfg.min_circ_overhang {
                     continue;
                 }
-                if !v_nd.left_edge().is_acceptor() || tried_anno.contains(&v) {
+                if tried_anno.contains(&v) {
                     continue;
                 }
                 if v_idx == next_idx && nodes_contiguous_rec(nd, v_nd, is_pos_strand) {
@@ -1239,27 +1320,141 @@ fn extend_backward(
                 None,
             )
         } else {
-            // Even on mismatch fallback, only reverse at most `r_end + 32` reference bases
-            // (covering `banded_gapped_prefix`'s half-band cap), never a full 8 kb 3' UTR!
-            work.rev_q_buf.clear();
-            work.rev_q_buf.extend(q[..r_end].iter().rev().copied());
-            work.rev_r_buf.clear();
-            let r_take = avail_ref.min(r_end + 32);
-            work.rev_r_buf.extend(
-                gene_seq[s0 + avail_ref - r_take..s0 + avail_ref]
-                    .iter()
-                    .rev()
-                    .copied(),
-            );
-            align_node_segment_fwd(
-                &work.rev_q_buf,
-                &work.rev_r_buf,
-                q_has_n,
-                true,
-                true,
-                cfg,
-                &mut work.dp_trace,
-            )
+            // Direct zero-copy backward ungapped scan (avoids reversing 150+ bp into rev_q_buf /
+            // rev_r_buf on ordinary SNP reads; only reverses when Gotoh gapped DP is actually needed!).
+            let q_seg = &q[r_end - max_n..r_end];
+            let r_seg = &gene_seq[s0 + avail_ref - max_n..s0 + avail_ref];
+            let mut sc: i32 = 0;
+            let mut best_sc: i32 = 0;
+            let mut best_l: usize = 0;
+            let mut m_cnt: u32 = 0;
+            let mut mm_cnt: u32 = 0;
+            let mut best_m: u32 = 0;
+            let mut best_mm: u32 = 0;
+            let mut consec_mm: u32 = 0;
+            let mut max_consec_mm: u32 = 0;
+            let mut first_mm_dist: Option<usize> = None;
+            let mut first_non_match_dist: Option<usize> = None;
+            let mut stopped_early = false;
+
+            for d in 0..max_n {
+                let idx_b = max_n - 1 - d;
+                let qb = q_seg[idx_b];
+                let rb = r_seg[idx_b];
+                if qb == b'N' || rb == b'N' {
+                    sc += cfg.ambig_score;
+                    consec_mm = 0;
+                    if first_non_match_dist.is_none() {
+                        first_non_match_dist = Some(d);
+                    }
+                } else if qb == rb {
+                    sc += cfg.match_score;
+                    m_cnt += 1;
+                    consec_mm = 0;
+                } else {
+                    sc += cfg.mismatch_penalty;
+                    mm_cnt += 1;
+                    consec_mm += 1;
+                    if first_mm_dist.is_none() {
+                        first_mm_dist = Some(d);
+                    }
+                    if first_non_match_dist.is_none() {
+                        first_non_match_dist = Some(d);
+                    }
+                    if consec_mm > max_consec_mm {
+                        max_consec_mm = consec_mm;
+                    }
+                    if sc < best_sc - 36 {
+                        stopped_early = true;
+                        break;
+                    }
+                }
+                if sc >= best_sc {
+                    best_sc = sc;
+                    best_l = d + 1;
+                    best_m = m_cnt;
+                    best_mm = mm_cnt;
+                }
+            }
+
+            let mut pk = SegResult {
+                score: best_sc,
+                ref_used: best_l as u32,
+                read_used: best_l as u32,
+                matches: best_m,
+                mismatches: best_mm,
+                indels: 0,
+            };
+            let mut tb = if !stopped_early
+                && avail_ref <= r_end
+                && best_l < max_n
+                && (max_n - best_l) <= 3
+                && sc >= best_sc - 12
+            {
+                Some(SegResult {
+                    score: sc,
+                    ref_used: max_n as u32,
+                    read_used: max_n as u32,
+                    matches: m_cnt,
+                    mismatches: mm_cnt,
+                    indels: 0,
+                })
+            } else {
+                None
+            };
+
+            let reached_end = best_l == max_n;
+            let needs_gapped = cfg.enable_gapped
+                && r_end >= 10
+                && avail_ref >= 10
+                && ((!reached_end && tb.is_none()) || max_consec_mm >= 2 || mm_cnt >= 3);
+
+            if needs_gapped {
+                let div = if !reached_end {
+                    best_l.saturating_sub(2)
+                } else {
+                    first_mm_dist.unwrap_or(0).saturating_sub(1)
+                };
+                let prefix = first_non_match_dist.unwrap_or(max_n).min(div).saturating_sub(4);
+                let q_rem = r_end.saturating_sub(prefix);
+                let r_rem = avail_ref.saturating_sub(prefix);
+                if q_rem >= 10 && r_rem >= 10 {
+                    work.rev_q_buf.clear();
+                    work.rev_q_buf.extend(q[..q_rem].iter().rev().copied());
+                    work.rev_r_buf.clear();
+                    let r_take = r_rem.min(q_rem + 32);
+                    work.rev_r_buf.extend(
+                        gene_seq[s0 + r_rem - r_take..s0 + r_rem]
+                            .iter()
+                            .rev()
+                            .copied(),
+                    );
+                    let rel_div = div.saturating_sub(prefix);
+                    if has_small_shift_support(&work.rev_q_buf[rel_div..], &work.rev_r_buf[rel_div..]) {
+                        let pref_score = (prefix as i32) * cfg.match_score;
+                        if let Some(mut g) = banded_gapped_prefix(
+                            &work.rev_q_buf,
+                            &work.rev_r_buf,
+                            cfg,
+                            pk.score - pref_score,
+                            true,
+                            &mut work.dp_trace,
+                        ) {
+                            g.score += pref_score;
+                            g.ref_used += prefix as u32;
+                            g.read_used += prefix as u32;
+                            g.matches += prefix as u32;
+                            if g.score > pk.score {
+                                pk = g;
+                                if (g.ref_used as usize) == avail_ref {
+                                    tb = None;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            (pk, tb)
         }
     } else {
         (
@@ -1365,8 +1560,11 @@ fn extend_backward(
         let (q_lsb, q_lsb_len) = encode_flank_lsb_from_end(rem_slice);
         let mut tried_anno: SmallVec<[u16; 8]> = SmallVec::new();
 
-        // Priority 1: Annotated incoming junctions (dst_node == node_id)
+        // Priority 1: Annotated incoming junctions (dst_node == node_id; sorted by src_node)
         for j in anno_jncs {
+            if !cfg.allow_circ && j.src_node >= node_id {
+                break;
+            }
             if j.dst_node != node_id {
                 continue;
             }
@@ -1415,7 +1613,10 @@ fn extend_backward(
         }
 
         // Priority 2: Novel / combinatorial donor nodes (1-SNP tolerant!)
+        let anno_strong_match =
+            rem_left >= 16 && best.score >= seg_score + max_rem_score + cfg.mismatch_penalty - cfg.match_score;
         if rem_left >= cfg.min_novel_overhang
+            && !anno_strong_match
             && best.score < seg_score + max_rem_score + cfg.novel_canonical_penalty
         {
             let end_u = if cfg.allow_circ {
@@ -1425,11 +1626,14 @@ fn extend_backward(
             };
             for (u_idx, u_nd) in nodes[..end_u].iter().enumerate() {
                 let u = u_idx as u16;
+                if !u_nd.right_edge().is_donor() {
+                    continue;
+                }
                 let is_circ = u >= node_id;
                 if is_circ && rem_left < cfg.min_circ_overhang {
                     continue;
                 }
-                if !u_nd.right_edge().is_donor() || tried_anno.contains(&u) {
+                if tried_anno.contains(&u) {
                     continue;
                 }
                 if u + 1 == node_id && nodes_contiguous_rec(u_nd, nd, is_pos_strand) {

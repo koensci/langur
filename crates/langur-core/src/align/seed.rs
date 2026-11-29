@@ -53,6 +53,9 @@ pub struct SeedScratch {
     pub decoy_candidates: Vec<DecoyCandidate>,
     /// True iff at least one minimizer from the read had a non-empty decoy posting list.
     pub has_any_decoy_posting: bool,
+    /// Cached `(minimizer, decoy_posting_start, decoy_posting_len)` from `collect_seeds` so
+    /// `collect_decoy_seeds` avoids a second round of random hash-table lookups into the `.lidx`.
+    pub decoy_ranges: Vec<(Minimizer, usize, usize)>,
 }
 
 impl SeedScratch {
@@ -63,6 +66,7 @@ impl SeedScratch {
         }
         self.gene_candidates.clear();
         self.has_any_decoy_posting = false;
+        self.decoy_ranges.clear();
     }
 }
 
@@ -86,21 +90,48 @@ pub fn collect_seeds(
     if read_seq.len() < k {
         return;
     }
-    let read_len = read_seq.len() as u32;
-
     extract_minimizers(read_seq, k, w, idx.hash_bits(), &mut scratch.mins);
+    collect_seeds_from_mins(
+        idx,
+        read_seq.len() as u32,
+        allow_sense,
+        allow_antisense,
+        max_gene_candidates,
+        scratch,
+    );
+}
+
+/// Same as `collect_seeds`, reusing `scratch.mins` already populated by the caller.
+pub fn collect_seeds_from_mins(
+    idx: &MmapIndex,
+    read_len: u32,
+    allow_sense: bool,
+    allow_antisense: bool,
+    max_gene_candidates: usize,
+    scratch: &mut SeedScratch,
+) {
+    if !scratch.gene_map.is_empty() {
+        scratch.gene_map.clear();
+    }
+    scratch.gene_candidates.clear();
+    scratch.has_any_decoy_posting = false;
+    scratch.decoy_ranges.clear();
     if scratch.mins.is_empty() {
         return;
     }
+    let k = idx.header().minimizer_k as usize;
 
-    // Two-tier repetitive minimizer screening:
-    // On 60k-gene human annotations (GENCODE v38), poly-A/Alu/LINE 17-mers hit up to 256 CSG
-    // genes per minimizer (~19% of minimizers on real RNA-seq). Look up all ~11 minimizers once
-    // into a stack SmallVec; if >= 2 low/moderate-copy minimizers (<= 64 CSG postings) exist,
-    // skip > 64-copy repetitive postings (eliminating ~95% of Alu/poly-A posting bloat while
-    // preserving full fallback sensitivity for genuine high-copy paralog families).
+    // Three-tier repetitive minimizer screening:
+    // - If >= 3 very-low-copy minimizers (<= 8 CSG postings) exist, skip > 16-copy domain/repeat
+    //   postings (avoiding FxHashMap spills and 32-gene sorts on unique 150 bp reads while
+    //   keeping full sensitivity for paralog families, which have n_very_low < 3).
+    // - Otherwise, if >= 2 moderate-copy minimizers (<= 64 CSG postings) exist, skip > 64-copy
+    //   Alu/poly-A postings.
+    const VERY_LOW_OCC_CUTOFF: usize = 8;
+    const STRICT_CSG_CUTOFF: usize = 16;
     const LOW_OCC_CSG_CUTOFF: usize = 64;
-    let mut lookups: SmallVec<[(Minimizer, MinimizerLookup<'_>); 24]> = SmallVec::new();
+    let mut lookups: SmallVec<[(Minimizer, MinimizerLookup<'_>); 64]> = SmallVec::new();
+    let mut n_very_low_csg = 0usize;
     let mut n_low_occ_csg = 0usize;
     for i in 0..scratch.mins.len() {
         let m = scratch.mins[i];
@@ -109,20 +140,38 @@ pub fn collect_seeds(
         };
         match lookup {
             MinimizerLookup::Inline(_) => {
+                n_very_low_csg += 1;
                 n_low_occ_csg += 1;
             }
-            MinimizerLookup::Postings { csg, decoys, .. } => {
+            MinimizerLookup::Postings {
+                csg,
+                decoys,
+                decoy_offset,
+                ..
+            } => {
                 if !decoys.is_empty() {
                     scratch.has_any_decoy_posting = true;
+                    scratch.decoy_ranges.push((m, decoy_offset, decoys.len()));
                 }
-                if !csg.is_empty() && csg.len() <= LOW_OCC_CSG_CUTOFF {
-                    n_low_occ_csg += 1;
+                if !csg.is_empty() {
+                    if csg.len() <= VERY_LOW_OCC_CUTOFF {
+                        n_very_low_csg += 1;
+                    }
+                    if csg.len() <= LOW_OCC_CSG_CUTOFF {
+                        n_low_occ_csg += 1;
+                    }
                 }
             }
         }
         lookups.push((m, lookup));
     }
-    let skip_high_occ = n_low_occ_csg >= 2;
+    let max_csg_occ = if n_very_low_csg >= 3 {
+        STRICT_CSG_CUTOFF
+    } else if n_low_occ_csg >= 2 {
+        LOW_OCC_CSG_CUTOFF
+    } else {
+        usize::MAX
+    };
 
     for (m, lookup) in lookups {
         match lookup {
@@ -139,7 +188,7 @@ pub fn collect_seeds(
                 );
             }
             MinimizerLookup::Postings { csg, .. } => {
-                if skip_high_occ && csg.len() > LOW_OCC_CSG_CUTOFF {
+                if csg.len() > max_csg_occ {
                     continue;
                 }
                 for &hit in csg {
@@ -185,20 +234,20 @@ pub fn collect_decoy_seeds(
         return;
     }
     let k = idx.header().minimizer_k as u32;
+    let postings = idx.min_postings();
 
-    for i in 0..scratch.mins.len() {
-        let m = scratch.mins[i];
-        if let Some(MinimizerLookup::Postings { decoys, .. }) = idx.lookup_minimizer(m.hash) {
-            for &dhit in decoys {
-                record_decoy_hit(
-                    dhit,
-                    m,
-                    k,
-                    read_len,
-                    &mut scratch.decoy_map,
-                    &mut scratch.decoy_candidates,
-                );
-            }
+    for i in 0..scratch.decoy_ranges.len() {
+        let (m, d_off, d_len) = scratch.decoy_ranges[i];
+        let decoys = &postings[d_off..d_off + d_len];
+        for &dhit in decoys {
+            record_decoy_hit(
+                dhit,
+                m,
+                k,
+                read_len,
+                &mut scratch.decoy_map,
+                &mut scratch.decoy_candidates,
+            );
         }
     }
 
