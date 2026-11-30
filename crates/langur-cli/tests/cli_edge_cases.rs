@@ -533,3 +533,133 @@ fn test_delta_dge_coupled_and_dge_only_cli() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_cli_zero_star_discover_to_index_sj_to_quant_pipeline() {
+    use flate2::read::MultiGzDecoder;
+    use std::io::Read;
+
+    let dir = std::env::temp_dir().join(format!(
+        "langur_cli_discover_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    // Deterministic 2000 bp chromosome with unannotated cryptic exon [651..=750]
+    let mut seq = Vec::with_capacity(2000);
+    let mut s: u64 = 0x1357_9BDF_2468_ACE0;
+    const BASES: [u8; 4] = *b"ACGT";
+    for _ in 0..2000 {
+        s = s.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+        seq.push(BASES[((s >> 33) & 3) as usize]);
+    }
+    // Canonical GT...AG introns [301..=650] and [751..=1200]
+    seq[300..302].copy_from_slice(b"GT");
+    seq[648..650].copy_from_slice(b"AG");
+    seq[750..752].copy_from_slice(b"GT");
+    seq[1198..1200].copy_from_slice(b"AG");
+    let seq_str = String::from_utf8(seq).unwrap();
+
+    let fa = dir.join("g.fa");
+    fs::write(&fa, format!(">chr1\n{seq_str}\n")).unwrap();
+    let gtf = dir.join("g.gtf");
+    fs::write(
+        &gtf,
+        "chr1\tt\texon\t101\t300\t.\t+\t.\tgene_id \"G_CRYPT\"; transcript_id \"T1\";\n\
+         chr1\tt\texon\t1201\t1400\t.\t+\t.\tgene_id \"G_CRYPT\"; transcript_id \"T1\";\n",
+    )
+    .unwrap();
+
+    // 1. Base annotation-only index
+    let base_idx = dir.join("base.lidx");
+    let st1 = Command::new(langur_bin())
+        .args(["index", "--fasta"])
+        .arg(&fa)
+        .args(["--gtf"])
+        .arg(&gtf)
+        .args(["-k", "13", "-w", "5", "--no-decoys", "-x"])
+        .arg(&base_idx)
+        .output()
+        .expect("run langur index base");
+    assert!(st1.status.success(), "base index failed: {}", String::from_utf8_lossy(&st1.stderr));
+
+    // 2. Simulate 2 replicate FASTQs (tested via --batch manifest!) with 50% cryptic exon inclusion
+    let q100 = "I".repeat(100);
+    let mut fq1_txt = String::new();
+    let mut fq2_txt = String::new();
+    for i in 0..16 {
+        let ov = 28 + i * 2;
+        let rv = 100 - ov;
+        let inc_l = format!("{}{}", &seq_str[300 - ov..300], &seq_str[650..650 + rv]);
+        let inc_r = format!("{}{}", &seq_str[750 - ov..750], &seq_str[1200..1200 + rv]);
+        let exc = format!("{}{}", &seq_str[300 - ov..300], &seq_str[1200..1200 + rv]);
+        let dst = if i % 2 == 0 { &mut fq1_txt } else { &mut fq2_txt };
+        dst.push_str(&format!("@il{i}\n{inc_l}\n+\n{q100}\n"));
+        dst.push_str(&format!("@ir{i}\n{inc_r}\n+\n{q100}\n"));
+        dst.push_str(&format!("@ex{i}\n{exc}\n+\n{q100}\n"));
+    }
+    let fq1 = dir.join("rep1.fq");
+    let fq2 = dir.join("rep2.fq");
+    fs::write(&fq1, &fq1_txt).unwrap();
+    fs::write(&fq2, &fq2_txt).unwrap();
+    let manifest = dir.join("samples.csv");
+    fs::write(&manifest, "sample,r1\nrep1,rep1.fq\nrep2,rep2.fq\n").unwrap();
+
+    // 3. Run `langur discover --batch` (zero STAR, zero BAM!)
+    let sj_out = dir.join("discovered.sj.tsv");
+    let st2 = Command::new(langur_bin())
+        .args(["discover", "-x"])
+        .arg(&base_idx)
+        .args(["--fasta"])
+        .arg(&fa)
+        .args(["--batch"])
+        .arg(&manifest)
+        .args(["--min-reads", "4", "-o"])
+        .arg(&sj_out)
+        .output()
+        .expect("run langur discover");
+    assert!(st2.status.success(), "discover failed: {}", String::from_utf8_lossy(&st2.stderr));
+    let sj_txt = fs::read_to_string(&sj_out).unwrap();
+    assert!(sj_txt.contains("chr1\t301\t650\t+\t"), "missing intron1 in sj.tsv:\n{sj_txt}");
+    assert!(sj_txt.contains("chr1\t751\t1200\t+\t"), "missing intron2 in sj.tsv:\n{sj_txt}");
+
+    // 4. Feed discovered.sj.tsv straight into `langur index --sj` and quantify!
+    let aug_idx = dir.join("aug.lidx");
+    let st3 = Command::new(langur_bin())
+        .args(["index", "--fasta"])
+        .arg(&fa)
+        .args(["--gtf"])
+        .arg(&gtf)
+        .args(["--sj"])
+        .arg(&sj_out)
+        .args(["-k", "13", "-w", "5", "--no-decoys", "-x"])
+        .arg(&aug_idx)
+        .output()
+        .expect("run langur index --sj");
+    assert!(st3.status.success(), "index --sj failed: {}", String::from_utf8_lossy(&st3.stderr));
+
+    let q_out = dir.join("quant_rep1");
+    let st4 = Command::new(langur_bin())
+        .args(["quant", "-x"])
+        .arg(&aug_idx)
+        .arg(&fq1)
+        .args(["-o"])
+        .arg(&q_out)
+        .output()
+        .expect("run langur quant");
+    assert!(st4.status.success(), "quant failed: {}", String::from_utf8_lossy(&st4.stderr));
+
+    let mut psi_txt = String::new();
+    MultiGzDecoder::new(fs::File::open(dir.join("quant_rep1.psi.gz")).unwrap())
+        .read_to_string(&mut psi_txt)
+        .unwrap();
+    let row = psi_txt
+        .lines()
+        .find(|l| l.contains("chr1:651-750") && l.contains("\tCE\t"))
+        .unwrap_or_else(|| panic!("cryptic exon missing in psi.gz:\n{psi_txt}"));
+    let psi: f64 = row.split('\t').nth(5).unwrap().parse().unwrap();
+    assert!((psi - 0.50).abs() < 0.15, "unexpected cryptic exon Psi={psi}: {row}");
+
+    let _ = fs::remove_dir_all(&dir);
+}
