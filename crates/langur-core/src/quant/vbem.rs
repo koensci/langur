@@ -8,7 +8,7 @@ use crate::quant::shard::{compatible_txs_for_candidate, MultiGroupKey, SampleCou
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
-use statrs::function::gamma::digamma;
+use statrs::function::gamma::{digamma, ln_gamma};
 
 #[derive(Clone, Debug)]
 pub struct VbemConfig {
@@ -377,15 +377,23 @@ fn solve_single_component(comp: &ComponentInput, cfg: &VbemConfig) -> (Vec<f64>,
                 valid_cand = false;
                 break;
             }
+            // Under MLE EM (`--use-em`), 0.0 is an absorbing boundary: reject SQUAREM overshoot
+            // that would prematurely zero out an active transcript.
+            if cfg.use_em && val <= 0.0 && x2[i] > 1e-12 {
+                valid_cand = false;
+                break;
+            }
             x_cand[i] = val.max(0.0);
         }
 
         if valid_cand {
             em_step(&x_cand, &mut x_next, &mut weights);
-            // Safeguard: accept SQUAREM step iff it didn't diverge wildly from x2 mass
-            let sum_cand: f64 = x_next.iter().sum();
-            let sum_x2: f64 = x2.iter().sum();
-            if sum_cand.is_finite() && (sum_cand - sum_x2).abs() <= 1e-3 * sum_x2.max(1.0) {
+            // Monotone objective safeguard (exact incomplete-data log-likelihood for EM,
+            // exact variational ELBO objective for VBEM): accept SQUAREM step iff it improves
+            // or matches the guaranteed-monotone x2 iterate.
+            let obj_next = eval_comp_objective(&x_next, comp, cfg);
+            let obj_x2 = eval_comp_objective(&x2, comp, cfg);
+            if obj_next.is_finite() && obj_x2.is_finite() && obj_next >= obj_x2 - 1e-7 {
                 let diff = max_rel_diff(&x, &x_next);
                 x.copy_from_slice(&x_next);
                 if diff < cfg.rel_tol {
@@ -403,6 +411,69 @@ fn solve_single_component(comp: &ComponentInput, cfg: &VbemConfig) -> (Vec<f64>,
     }
 
     (x, iters)
+}
+
+#[inline]
+fn eval_comp_objective(src: &[f64], comp: &ComponentInput, cfg: &VbemConfig) -> f64 {
+    let m = comp.tx_ids.len();
+    let mut obj = 0.0f64;
+    if cfg.use_em {
+        for i in 0..m {
+            let u = comp.uniq_counts[i];
+            if u > 0.0 {
+                let w = src[i].max(0.0) / comp.eff_lens[i];
+                if w <= 0.0 {
+                    return f64::NEG_INFINITY;
+                }
+                obj += u * w.ln();
+            }
+        }
+        for (members, cnt) in &comp.ecs {
+            if *cnt > 0.0 {
+                let mut s = 0.0f64;
+                for &t in members {
+                    s += src[t as usize].max(0.0) / comp.eff_lens[t as usize];
+                }
+                if s <= 0.0 {
+                    return f64::NEG_INFINITY;
+                }
+                obj += *cnt * s.ln();
+            }
+        }
+    } else {
+        // Exact monotone VBEM Lyapunov objective F(x) whose stationary point is the exact
+        // fixed point of `em_step` (dF/dx_i = (x_next_i - x_i) * trigamma(alpha_0 + x_i)).
+        let mut w_cache = vec![0.0f64; m];
+        for i in 0..m {
+            let xi = src[i].max(0.0);
+            let alpha = cfg.vb_prior + xi;
+            if alpha > 1e-12 {
+                let psi = digamma(alpha);
+                obj += ln_gamma(alpha) - xi * psi;
+                let wi = psi.exp() / comp.eff_lens[i];
+                w_cache[i] = wi;
+                let u = comp.uniq_counts[i];
+                if u > 0.0 {
+                    obj += u * (psi - comp.eff_lens[i].ln());
+                }
+            } else if comp.uniq_counts[i] > 0.0 {
+                return f64::NEG_INFINITY;
+            }
+        }
+        for (members, cnt) in &comp.ecs {
+            if *cnt > 0.0 {
+                let mut s = 0.0f64;
+                for &t in members {
+                    s += w_cache[t as usize];
+                }
+                if s <= 0.0 {
+                    return f64::NEG_INFINITY;
+                }
+                obj += *cnt * s.ln();
+            }
+        }
+    }
+    obj
 }
 
 #[inline]

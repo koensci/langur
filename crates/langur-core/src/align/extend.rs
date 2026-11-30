@@ -225,8 +225,18 @@ pub fn push_scored_alignment(
         let cutoff = *best_score - score_tol;
         alns.retain(|x| x.score >= cutoff);
         alns.push(aln);
-    } else if aln.score >= *best_score - score_tol && alns.len() < max_multi {
-        alns.push(aln);
+    } else if aln.score >= *best_score - score_tol {
+        if alns.len() < max_multi {
+            alns.push(aln);
+        } else if let Some((min_idx, min_aln)) = alns
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, x)| x.score)
+        {
+            if aln.score > min_aln.score {
+                alns[min_idx] = aln;
+            }
+        }
     }
 }
 
@@ -757,9 +767,9 @@ fn align_node_segment_fwd(
 
     if needs_gapped {
         let div = if !reached_end {
-            best_len.saturating_sub(2)
+            best_len
         } else {
-            first_mm_pos.unwrap_or(0).saturating_sub(1)
+            first_mm_pos.unwrap_or(0)
         };
         if has_small_shift_support(&q_slice[div..], &r_slice[div..]) {
             // Skip exact-matching prefix (minus 4 bp margin) so Gotoh DP only runs around the indel!
@@ -1191,6 +1201,10 @@ fn extend_forward(
                 work,
                 depth + 1,
             );
+            // Enforce minimum aligned (non-soft-clipped) splice overhang on the acceptor side
+            if rem_after.saturating_sub(sub.soft_clip) < cfg.min_anno_overhang {
+                continue;
+            }
             if seg_score + sub.score > best.score {
                 let mut merged = base_segs.clone();
                 merged.extend(sub.segs);
@@ -1207,12 +1221,9 @@ fn extend_forward(
         }
 
         // Priority 2: Novel / combinatorial acceptor nodes in the same gene (1-SNP tolerant!)
-        // Skip full-gene novel scan if Priority 1 / contiguous already reached the best possible
-        // novel score OR already aligned an annotated/contiguous overhang >= 16 bp with <= 1 SNP.
-        let anno_strong_match =
-            rem_after >= 16 && best.score >= seg_score + max_rem_score + cfg.mismatch_penalty - cfg.match_score;
+        // Skip full-gene novel scan ONLY when Priority 1 / contiguous already reached or exceeded
+        // the maximum algebraically possible novel canonical score (preserving 0-MM novel MXEs!).
         if rem_after >= cfg.min_novel_overhang
-            && !anno_strong_match
             && best.score < seg_score + max_rem_score + cfg.novel_canonical_penalty
         {
             let start_v = if cfg.allow_circ { 0 } else { (node_id as usize) + 1 };
@@ -1222,7 +1233,12 @@ fn extend_forward(
                     continue;
                 }
                 let is_circ = v <= node_id;
-                if is_circ && rem_after < cfg.min_circ_overhang {
+                let req_ov = if is_circ {
+                    cfg.min_circ_overhang
+                } else {
+                    cfg.min_novel_overhang
+                };
+                if rem_after < req_ov {
                     continue;
                 }
                 if tried_anno.contains(&v) {
@@ -1254,6 +1270,9 @@ fn extend_forward(
                     work,
                     depth + 1,
                 );
+                if rem_after.saturating_sub(sub.soft_clip) < req_ov {
+                    continue;
+                }
                 let total_sc = seg_score + sub.score + jnc_pen;
                 if total_sc > best.score {
                     let mut merged = base_segs.clone();
@@ -1411,9 +1430,9 @@ fn extend_backward(
 
             if needs_gapped {
                 let div = if !reached_end {
-                    best_l.saturating_sub(2)
+                    best_l
                 } else {
-                    first_mm_dist.unwrap_or(0).saturating_sub(1)
+                    first_mm_dist.unwrap_or(0)
                 };
                 let prefix = first_non_match_dist.unwrap_or(max_n).min(div).saturating_sub(4);
                 let q_rem = r_end.saturating_sub(prefix);
@@ -1597,6 +1616,10 @@ fn extend_backward(
                 work,
                 depth + 1,
             );
+            // Enforce minimum aligned (non-soft-clipped) splice overhang on the donor side
+            if rem_left.saturating_sub(sub.soft_clip) < cfg.min_anno_overhang {
+                continue;
+            }
             if seg_score + sub.score > best.score {
                 let mut merged = base_segs.clone();
                 merged.extend(sub.segs);
@@ -1613,10 +1636,7 @@ fn extend_backward(
         }
 
         // Priority 2: Novel / combinatorial donor nodes (1-SNP tolerant!)
-        let anno_strong_match =
-            rem_left >= 16 && best.score >= seg_score + max_rem_score + cfg.mismatch_penalty - cfg.match_score;
         if rem_left >= cfg.min_novel_overhang
-            && !anno_strong_match
             && best.score < seg_score + max_rem_score + cfg.novel_canonical_penalty
         {
             let end_u = if cfg.allow_circ {
@@ -1630,7 +1650,12 @@ fn extend_backward(
                     continue;
                 }
                 let is_circ = u >= node_id;
-                if is_circ && rem_left < cfg.min_circ_overhang {
+                let req_ov = if is_circ {
+                    cfg.min_circ_overhang
+                } else {
+                    cfg.min_novel_overhang
+                };
+                if rem_left < req_ov {
                     continue;
                 }
                 if tried_anno.contains(&u) {
@@ -1662,6 +1687,9 @@ fn extend_backward(
                     work,
                     depth + 1,
                 );
+                if rem_left.saturating_sub(sub.soft_clip) < req_ov {
+                    continue;
+                }
                 let total_sc = seg_score + sub.score + jnc_pen;
                 if total_sc > best.score {
                     let mut merged = base_segs.clone();

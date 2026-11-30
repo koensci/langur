@@ -196,14 +196,21 @@ pub fn supplement_refset_from_bam(
         gene.txst.retain(|x| !updated_acc.contains(x));
         gene.txen.retain(|x| !updated_don.contains(x));
 
-        gene.novel_don = new_don
-            .into_iter()
-            .filter(|x| !anno_don_set.contains(x))
-            .collect();
-        gene.novel_acc = new_acc
-            .into_iter()
-            .filter(|x| !anno_acc_set.contains(x))
-            .collect();
+        for x in new_don {
+            if !anno_don_set.contains(&x) {
+                gene.novel_don.push(x);
+            }
+        }
+        gene.novel_don.sort_unstable();
+        gene.novel_don.dedup();
+
+        for x in new_acc {
+            if !anno_acc_set.contains(&x) {
+                gene.novel_acc.push(x);
+            }
+        }
+        gene.novel_acc.sort_unstable();
+        gene.novel_acc.dedup();
 
         total_novel_ss += (gene.don.len() - prev_don_len) + (gene.acc.len() - prev_acc_len);
     }

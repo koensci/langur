@@ -19,7 +19,7 @@ pub const DEFAULT_GIBBS_BURN_IN: usize = 32;
 /// Default thinning interval between collected draws.
 pub const DEFAULT_GIBBS_THIN: usize = 2;
 
-/// Summary returned by the local-event collapsed Gibbs sampler.
+/// Summary returned by the local-event two-block data-augmented Gibbs sampler.
 #[derive(Copy, Clone, Debug)]
 pub struct GibbsPosteriorSummary {
     /// Empirical posterior mean of `Psi = sum_{p in inc} pi_p`.
@@ -282,7 +282,7 @@ fn quantile_sorted(sorted: &[f64], q: f64) -> f64 {
     sorted[lo] * (1.0 - frac) + sorted[hi] * frac
 }
 
-/// Run the targeted collapsed Gibbs sampler for a complex (`K_n >= 2`) local splice-graph event.
+/// Run the targeted two-block data-augmented Gibbs sampler for a complex (`K_n >= 2`) local splice-graph event.
 ///
 /// Returns `None` if `num_samples < 2` or if `inc`/`exc` is empty (caller should fall back to closed-form).
 #[allow(clippy::too_many_arguments)]

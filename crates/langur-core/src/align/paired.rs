@@ -240,7 +240,8 @@ fn try_fast_inline_pair(
     };
     let aln1 = extend_gene_candidate(idx, &c1, q1, r1_has_n, cfg, &mut scratch.work)?;
     let max_r1 = (r1_len as i32) * cfg.match_score;
-    if aln1.score < max_r1 - mm_drop {
+    let min_r1 = min_valid_score(r1_len, cfg);
+    if aln1.score < min_r1 || aln1.score < max_r1 - mm_drop {
         return None;
     }
 
@@ -252,11 +253,17 @@ fn try_fast_inline_pair(
         &scratch.r2_rc_norm
     };
     let aln2 = extend_gene_candidate(idx, &c2, q2, r2_has_n, cfg, &mut scratch.work)?;
+    let min_r2 = min_valid_score(r2_len, cfg);
+    if aln2.score < min_r2 {
+        return None;
+    }
     let pair_score = aln1.score + aln2.score;
 
     // Certify exact pigeonhole optimality (zero missed paralogs AND zero missed decoys):
+    // Require interior (non-boundary) unique-CSG minimizers so boundary truncation or single-SNP
+    // paralogs cannot bypass full candidate evaluation.
     let certified = if pair_score >= max_possible_pair {
-        total_nonov >= need_exact
+        total_nonov >= need_exact && r1_interior_nonov >= 1 && r2_interior_nonov >= 1
     } else if pair_score >= max_possible_pair - mm_drop {
         total_nonov >= need_1mm && r1_interior_nonov >= 2 && r2_interior_nonov >= 2
     } else {
@@ -266,7 +273,15 @@ fn try_fast_inline_pair(
         return None;
     }
 
-    let (mate_5p, mate_3p, r1_is_5p) = if r1_sense {
+    let (mate_5p, mate_3p, r1_is_5p) = if cfg.pair_is_rc {
+        if r1_sense {
+            (aln1, aln2, true)
+        } else {
+            (aln2, aln1, false)
+        }
+    } else if (aln1.first_node(), aln1.start_offset_in_first_node())
+        <= (aln2.first_node(), aln2.start_offset_in_first_node())
+    {
         (aln1, aln2, true)
     } else {
         (aln2, aln1, false)
@@ -495,7 +510,15 @@ pub fn align_paired_reads(
             continue;
         }
 
-        let (mate_5p, mate_3p, r1_is_5p) = if c1.read_is_sense {
+        let (mate_5p, mate_3p, r1_is_5p) = if cfg.pair_is_rc {
+            if c1.read_is_sense {
+                (aln1, aln2, true)
+            } else {
+                (aln2, aln1, false)
+            }
+        } else if (aln1.first_node(), aln1.start_offset_in_first_node())
+            <= (aln2.first_node(), aln2.start_offset_in_first_node())
+        {
             (aln1, aln2, true)
         } else {
             (aln2, aln1, false)
@@ -568,9 +591,23 @@ pub fn align_paired_reads(
                         if d2.decoy_id != d1.decoy_id || d2.read_is_fwd_on_decoy != want_d2_fwd {
                             continue;
                         }
-                        let dist = d1.decoy_offset.abs_diff(d2.decoy_offset);
-                        if dist > cfg.max_frag_len {
-                            continue;
+                        if cfg.pair_is_rc {
+                            // Require inward FR/RF decoy orientation (forward mate upstream of reverse mate)
+                            let (fwd_off, rev_off) = if d1.read_is_fwd_on_decoy {
+                                (d1.decoy_offset, d2.decoy_offset)
+                            } else {
+                                (d2.decoy_offset, d1.decoy_offset)
+                            };
+                            if rev_off.saturating_add(r1_len.max(r2_len) as u32) < fwd_off
+                                || rev_off.saturating_sub(fwd_off) > cfg.max_frag_len
+                            {
+                                continue;
+                            }
+                        } else {
+                            let dist = d1.decoy_offset.abs_diff(d2.decoy_offset);
+                            if dist > cfg.max_frag_len {
+                                continue;
+                            }
                         }
                         let q1: &[u8] = if d1.read_is_fwd_on_decoy {
                             &scratch.fwd_norm
@@ -678,8 +715,18 @@ fn push_scored_pair(
         let cutoff = *best_score - score_tol;
         pairs.retain(|x| x.score >= cutoff);
         pairs.push(pa);
-    } else if pa.score >= *best_score - score_tol && pairs.len() < max_multi {
-        pairs.push(pa);
+    } else if pa.score >= *best_score - score_tol {
+        if pairs.len() < max_multi {
+            pairs.push(pa);
+        } else if let Some((min_idx, min_pa)) = pairs
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, x)| x.score)
+        {
+            if pa.score > min_pa.score {
+                pairs[min_idx] = pa;
+            }
+        }
     }
 }
 
@@ -771,6 +818,7 @@ pub fn compute_pair_fragment_length(
     let mut sum: u64 = 0;
     let mut cnt: u64 = 0;
     let start_off_5p = mate_5p.start_offset_in_first_node();
+    let start_off_3p = mate_3p.start_offset_in_first_node();
     let end_off_3p = mate_3p.end_offset_in_last_node();
 
     for rel in 0..num_tx {
@@ -779,17 +827,18 @@ pub fn compute_pair_fragment_length(
         let Some((idx_5p, _)) = mate_tx_node_range(mate_5p, tnodes) else {
             continue;
         };
-        let Some((_, idx_3p)) = mate_tx_node_range(mate_3p, tnodes) else {
+        let Some((idx_3p_s, idx_3p_e)) = mate_tx_node_range(mate_3p, tnodes) else {
             continue;
         };
-        compat_txs.push(tid as u32);
-        if idx_3p >= idx_5p {
+        if idx_3p_e >= idx_5p && idx_3p_s >= idx_5p {
             let prefix = idx.transcript_prefix_lens(tid);
             let pos_5p = prefix[idx_5p] + start_off_5p;
-            let pos_3p = prefix[idx_3p] + end_off_3p;
-            if pos_3p > pos_5p {
-                let flen = pos_3p - pos_5p;
+            let pos_3p_start = prefix[idx_3p_s] + start_off_3p;
+            let pos_3p_end = prefix[idx_3p_e] + end_off_3p;
+            if pos_3p_end > pos_5p && pos_5p <= pos_3p_start {
+                let flen = pos_3p_end - pos_5p;
                 if flen <= max_frag_len {
+                    compat_txs.push(tid as u32);
                     sum += flen as u64;
                     cnt += 1;
                 }
@@ -800,20 +849,55 @@ pub fn compute_pair_fragment_length(
         return Some((avg as u32, compat_txs));
     }
 
+    let len_5p: u32 = mate_5p.segs.iter().map(|s| s.ref_len).sum();
+    let len_3p: u32 = mate_3p.segs.iter().map(|s| s.ref_len).sum();
+
+    // Paired-end circular back-splice (`--circ`): either mate crosses a back-splice (`dst <= src`),
+    // so linear CSG node order wraps around the circularized exon(s).
+    if mate_5p.has_circ || mate_3p.has_circ {
+        let flen = len_5p.saturating_add(len_3p).clamp(1, max_frag_len);
+        return Some((flen, compat_txs));
+    }
+
     let nodes = idx.gene_nodes(gene_id);
-    let n5 = mate_5p.first_node() as usize;
-    let n3 = mate_3p.last_node() as usize;
-    if n3 < n5 {
+    let n5_first = mate_5p.first_node() as usize;
+    let n5_last = mate_5p.last_node() as usize;
+    let n3_first = mate_3p.first_node() as usize;
+    let n3_last = mate_3p.last_node() as usize;
+    if n3_last < n5_first
+        || n3_first < n5_first
+        || (n3_first == n5_first && start_off_3p < start_off_5p)
+    {
         return None;
     }
-    let off_5p = nodes[n5].gene_seq_offset + start_off_5p;
-    let off_3p = nodes[n3].gene_seq_offset + end_off_3p;
-    if off_3p <= off_5p {
-        return None;
-    }
-    let span = off_3p - off_5p;
-    if span <= max_frag_len {
-        Some((span, compat_txs))
+
+    // Compute exact transcriptomic span across aligned/bridged segments without inflating
+    // by skipped exons inside novel splice junctions!
+    let span_i64: i64 = if n3_first >= n5_last {
+        let end_5p_abs = nodes[n5_last].gene_seq_offset + mate_5p.end_offset_in_last_node();
+        let start_3p_abs = nodes[n3_first].gene_seq_offset + start_off_3p;
+        (len_5p as i64) + (len_3p as i64) + (start_3p_abs as i64 - end_5p_abs as i64)
+    } else {
+        // Overlapping mates across a novel junction: sum mate_5p bases strictly before mate_3p start + len_3p
+        let mut lead = 0u32;
+        for seg in &mate_5p.segs {
+            let sid = seg.node_id as usize;
+            if sid < n3_first {
+                lead += seg.ref_len;
+            } else if sid == n3_first {
+                if start_off_3p > seg.node_offset {
+                    lead += (start_off_3p - seg.node_offset).min(seg.ref_len);
+                }
+                break;
+            } else {
+                break;
+            }
+        }
+        (lead as i64) + (len_3p as i64)
+    };
+
+    if span_i64 > 0 && (span_i64 as u64) <= (max_frag_len as u64) {
+        Some((span_i64 as u32, compat_txs))
     } else {
         None
     }

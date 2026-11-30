@@ -130,18 +130,31 @@ pub fn collect_seeds_from_mins(
     const VERY_LOW_OCC_CUTOFF: usize = 8;
     const STRICT_CSG_CUTOFF: usize = 16;
     const LOW_OCC_CSG_CUTOFF: usize = 64;
-    let mut lookups: SmallVec<[(Minimizer, MinimizerLookup<'_>); 64]> = SmallVec::new();
+    let mut lookups: SmallVec<[(Minimizer, MinimizerLookup<'_>, usize); 64]> = SmallVec::new();
     let mut n_very_low_csg = 0usize;
     let mut n_low_occ_csg = 0usize;
+    let hit_strand_ok = |hit: PackedSeedHit, m_is_rc: bool| -> bool {
+        let read_is_sense = m_is_rc == hit.is_rc();
+        if read_is_sense {
+            allow_sense
+        } else {
+            allow_antisense
+        }
+    };
     for i in 0..scratch.mins.len() {
         let m = scratch.mins[i];
         let Some(lookup) = idx.lookup_minimizer(m.hash) else {
             continue;
         };
-        match lookup {
-            MinimizerLookup::Inline(_) => {
-                n_very_low_csg += 1;
-                n_low_occ_csg += 1;
+        let compat_csg = match lookup {
+            MinimizerLookup::Inline(hit) => {
+                if hit_strand_ok(hit, m.is_rc) {
+                    n_very_low_csg += 1;
+                    n_low_occ_csg += 1;
+                    1
+                } else {
+                    0
+                }
             }
             MinimizerLookup::Postings {
                 csg,
@@ -153,17 +166,25 @@ pub fn collect_seeds_from_mins(
                     scratch.has_any_decoy_posting = true;
                     scratch.decoy_ranges.push((m, decoy_offset, decoys.len()));
                 }
-                if !csg.is_empty() {
-                    if csg.len() <= VERY_LOW_OCC_CUTOFF {
+                let n_ok = if allow_sense && allow_antisense {
+                    csg.len()
+                } else {
+                    csg.iter().filter(|&&h| hit_strand_ok(h, m.is_rc)).count()
+                };
+                if n_ok > 0 {
+                    if n_ok <= VERY_LOW_OCC_CUTOFF {
                         n_very_low_csg += 1;
                     }
-                    if csg.len() <= LOW_OCC_CSG_CUTOFF {
+                    if n_ok <= LOW_OCC_CSG_CUTOFF {
                         n_low_occ_csg += 1;
                     }
                 }
+                n_ok
             }
+        };
+        if compat_csg > 0 {
+            lookups.push((m, lookup, compat_csg));
         }
-        lookups.push((m, lookup));
     }
     let max_csg_occ = if n_very_low_csg >= 3 {
         STRICT_CSG_CUTOFF
@@ -173,7 +194,7 @@ pub fn collect_seeds_from_mins(
         usize::MAX
     };
 
-    for (m, lookup) in lookups {
+    for (m, lookup, compat_csg) in lookups {
         match lookup {
             MinimizerLookup::Inline(hit) => {
                 record_csg_hit(
@@ -188,7 +209,7 @@ pub fn collect_seeds_from_mins(
                 );
             }
             MinimizerLookup::Postings { csg, .. } => {
-                if csg.len() > max_csg_occ {
+                if compat_csg > max_csg_occ {
                     continue;
                 }
                 for &hit in csg {

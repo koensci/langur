@@ -248,7 +248,7 @@ pub fn quantify_sample(idx: &MmapIndex, cfg: &QuantConfig) -> Result<QuantSummar
             },
         );
 
-        for (wave_idx, wave_res) in rx_wave.into_iter().enumerate() {
+        for wave_res in rx_wave {
             let wave = wave_res?;
             let pw_ref: Option<&[f64]> = locked_primer.as_deref();
             let wave_results: Vec<(QuantShard, Vec<String>)> = wave
@@ -263,7 +263,7 @@ pub fn quantify_sample(idx: &MmapIndex, cfg: &QuantConfig) -> Result<QuantSummar
                 let _ = tx_free2.try_send(c2);
             }
             let mut reduced = reduce_wave_shards(wave_results);
-            if wave_idx == 0 && cfg.bias_correct {
+            if cfg.bias_correct && locked_primer.is_none() && reduced.0.bias.has_primer_obs() {
                 let w0_model = reduced.0.bias.finalize_primer();
                 reduced.0.collapse_wave0_hexamers(&w0_model.primer_weight);
                 locked_primer = Some(w0_model.primer_weight);
@@ -344,7 +344,7 @@ pub fn quantify_sample(idx: &MmapIndex, cfg: &QuantConfig) -> Result<QuantSummar
             },
         );
 
-        for (wave_idx, wave_res) in rx_wave.into_iter().enumerate() {
+        for wave_res in rx_wave {
             let wave = wave_res?;
             let pw_ref: Option<&[f64]> = locked_primer.as_deref();
             let wave_results: Vec<(QuantShard, Vec<String>)> = wave
@@ -358,7 +358,7 @@ pub fn quantify_sample(idx: &MmapIndex, cfg: &QuantConfig) -> Result<QuantSummar
                 let _ = tx_free.try_send(chunk);
             }
             let mut reduced = reduce_wave_shards(wave_results);
-            if wave_idx == 0 && cfg.bias_correct {
+            if cfg.bias_correct && locked_primer.is_none() && reduced.0.bias.has_primer_obs() {
                 let w0_model = reduced.0.bias.finalize_primer();
                 reduced.0.collapse_wave0_hexamers(&w0_model.primer_weight);
                 locked_primer = Some(w0_model.primer_weight);
@@ -442,12 +442,18 @@ pub fn quantify_sample(idx: &MmapIndex, cfg: &QuantConfig) -> Result<QuantSummar
             .map(|(t, &l)| (l * bias_model.transcript_gc_capture_rate(idx, t)).max(1.0))
             .collect();
 
+        // Under `--use-em`, 0.0 is an absorbing state so start Pass 2 fresh (no absorbing zeros from Pass 1).
+        let warm_start = if cfg.vbem.use_em {
+            None
+        } else {
+            Some(vbem_pass1.tx_counts.as_slice())
+        };
         let res2 = solve_cc_vbem(
             idx,
             &ecs_pass1,
             gc_eff_lens,
             &cfg.vbem,
-            Some(&vbem_pass1.tx_counts),
+            warm_start,
         );
         let it2 = res2.total_iters;
         (res2, it2)

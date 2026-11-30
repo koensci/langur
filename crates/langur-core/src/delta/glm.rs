@@ -9,8 +9,8 @@ use crate::delta::gene_summary::{compute_gene_summaries, write_gene_summary_gz};
 use crate::delta::math::{
     bb_loglik, bb_saturated_loglik, bh_fdr, cholesky_decompose, cholesky_solve,
     estimate_raw_theta, fit_bb_beta, fit_binomial_beta, fit_depth_dispersion_trend,
-    fit_eb_dispersion_prior, fit_ql_dispersion_prior, logistic, DispersionTrendPrior, Matrix,
-    QlDispersionPrior, THETA_MAX, THETA_MIN,
+    fit_eb_dispersion_prior, fit_ql_dispersion_prior, logistic, matrix_rank_pivoted_qr,
+    DispersionTrendPrior, Matrix, QlDispersionPrior, THETA_MAX, THETA_MIN,
 };
 use crate::error::{Result, LangurError};
 use flate2::write::GzEncoder;
@@ -277,10 +277,12 @@ fn test_single_event_with_matrices(
 
     let lrt = (2.0 * (fit_full.loglik - ll_null)).max(0.0);
     let d_res_raw = m.saturating_sub(p_full);
-    // Lun & Smyth (2017) zero-boundary effective residual df: boundary observations
-    // (`k_j == 0` with tiny fitted `n_j * mu_j < 0.5`, or symmetrically `r_j == 0` with
-    // `n_j * (1 - mu_j) < 0.5`) contribute zero residual deviance and cannot shrink `s_g^2`.
-    let mut n_zero_bnd = 0usize;
+    // Exact Lun & Smyth (2017) zero-boundary effective residual df:
+    // `d_eff = n_active - rank(X_active)`, where boundary observations (`k_j == 0` with
+    // `n_j * mu_j < 0.5`, or symmetrically `r_j == 0` with `n_j * (1 - mu_j) < 0.5`)
+    // contribute zero deviance and an all-boundary replicate group (e.g. cryptic exons)
+    // absorbs its own group parameter rather than over-subtracting 1 df from active groups.
+    let mut active_rows: Vec<usize> = Vec::with_capacity(m);
     for j in 0..m {
         let row_off = j * p_full;
         let mut eta = 0.0;
@@ -288,11 +290,27 @@ fn test_single_event_with_matrices(
             eta += x_full.data[row_off + c] * fit_full.beta[c];
         }
         let mu = logistic(eta);
-        if (k[j] < 0.5 && n[j] * mu < 0.5) || (r[j] < 0.5 && n[j] * (1.0 - mu) < 0.5) {
-            n_zero_bnd += 1;
+        let is_zero_bnd =
+            (k[j] < 0.5 && n[j] * mu < 0.5) || (r[j] < 0.5 && n[j] * (1.0 - mu) < 0.5);
+        if !is_zero_bnd {
+            active_rows.push(j);
         }
     }
-    let d_eff = d_res_raw.saturating_sub(n_zero_bnd);
+    let d_eff = if active_rows.len() == m {
+        d_res_raw
+    } else if active_rows.is_empty() {
+        0
+    } else {
+        let mut x_act = Matrix::zeros(active_rows.len(), p_full);
+        for (ai, &j) in active_rows.iter().enumerate() {
+            let src_off = j * p_full;
+            let dst_off = ai * p_full;
+            x_act.data[dst_off..dst_off + p_full]
+                .copy_from_slice(&x_full.data[src_off..src_off + p_full]);
+        }
+        let rank_active = matrix_rank_pivoted_qr(&x_act);
+        active_rows.len().saturating_sub(rank_active)
+    };
     let ql_s2 = if d_eff > 0 {
         let ll_sat = bb_saturated_loglik(&k, &r, n, m_prec);
         let dev = (2.0 * (ll_sat - fit_full.loglik)).max(0.0);
@@ -1123,4 +1141,76 @@ pub fn process_psi_files_glm(
         );
     }
     Ok((events, results, fdr, prior))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_lun_smyth_exact_d_eff_on_all_zero_cryptic_replicate_groups() {
+        use crate::delta::design::build_two_group_design;
+        use std::path::PathBuf;
+
+        let mk_design = |na: usize, nb: usize| {
+            let fa: Vec<PathBuf> = (0..na).map(|i| PathBuf::from(format!("a{i}.psi"))).collect();
+            let fb: Vec<PathBuf> = (0..nb).map(|i| PathBuf::from(format!("b{i}.psi"))).collect();
+            build_two_group_design(fa, fb, "A", "B").unwrap()
+        };
+        let mk_ev = |psi: &[f64], n: &[f64], na: usize, nb: usize| GlmEventData {
+            gene: "STMN2".into(),
+            node: "2".into(),
+            coord: "chr8:1-100".into(),
+            strand: "+".into(),
+            etype: "CE".into(),
+            complexity: 0,
+            entropy: 0.5,
+            valid_idx: (0..psi.len()).collect(),
+            psi: psi.to_vec(),
+            eff_reads: n.to_vec(),
+            samp_a: na,
+            samp_b: nb,
+            mean_reads_a: 50.0,
+            mean_reads_b: 50.0,
+        };
+
+        // 2-group design: 3v3 (m=6, p=2) where group B is 0/0/0 (cryptic exon) and group A is 0.2/0.3/0.4.
+        // Exact Lun-Smyth d_eff = n_active - rank(X_active) = 3 - 1 = 2 (NOT d_res - 3 = 1!).
+        let d3 = mk_design(3, 3);
+        let ev3 = mk_ev(&[0.20, 0.30, 0.40, 0.0, 0.0, 0.0], &[50.0; 6], 3, 3);
+        let (x_full3, x_null3, p0_3, _, scale3) =
+            build_event_matrices_scaled(&d3.x, &ev3.valid_idx, &d3.test_cols).unwrap();
+        let (_, ql_s2_3v3, d_eff_3v3) = test_single_event_with_matrices(
+            &ev3,
+            &d3,
+            &x_full3,
+            &x_null3,
+            p0_3,
+            scale3.last().copied().unwrap_or(1.0),
+            50.0_f64.ln(),
+            f64::INFINITY,
+            1e-4,
+        );
+        assert_eq!(d_eff_3v3, 2, "3v3 cryptic exon must have d_eff = 2, got {d_eff_3v3}");
+        assert!(ql_s2_3v3.is_finite() && ql_s2_3v3 > 0.0);
+
+        // 2v2 cryptic exon (m=4, p=2): exact d_eff = 2 - 1 = 1 with finite ql_s2 (NOT 0 / NaN!)
+        let d2 = mk_design(2, 2);
+        let ev2 = mk_ev(&[0.20, 0.40, 0.0, 0.0], &[50.0; 4], 2, 2);
+        let (x_full2, x_null2, p0_2, _, scale2) =
+            build_event_matrices_scaled(&d2.x, &ev2.valid_idx, &d2.test_cols).unwrap();
+        let (_, ql_s2_2v2, d_eff_2v2) = test_single_event_with_matrices(
+            &ev2,
+            &d2,
+            &x_full2,
+            &x_null2,
+            p0_2,
+            scale2.last().copied().unwrap_or(1.0),
+            50.0_f64.ln(),
+            f64::INFINITY,
+            1e-4,
+        );
+        assert_eq!(d_eff_2v2, 1, "2v2 cryptic exon must have d_eff = 1, got {d_eff_2v2}");
+        assert!(ql_s2_2v2.is_finite() && ql_s2_2v2 > 0.0);
+    }
 }

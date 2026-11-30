@@ -23,12 +23,10 @@ pub fn expected_gc(seq: &[u8], window_len: usize) -> [f32; GC_BINS] {
     }
 
     let n_windows = seq.len() - window_len + 1;
-    let inv_win = 1.0f64 / (window_len as f64);
 
     for i in 0..n_windows {
-        let frac = (gc_count as f64) * inv_win;
-        // Bin index: floor(frac / 0.05), clamped to [0, GC_BINS - 1]
-        let bin = ((frac / 0.05).floor() as usize).min(GC_BINS - 1);
+        // Exact integer binning: avoids IEEE-754 boundary drift (e.g. 35/50 = 0.70 / 0.05 = 13.9999...)
+        let bin = ((gc_count as usize) * GC_BINS / window_len).min(GC_BINS - 1);
         bins[bin] += 1.0;
 
         if i + window_len < seq.len() {
@@ -58,5 +56,12 @@ mod tests {
         let egc = expected_gc(&seq, GC_WINDOW_LEN);
         assert!((egc[10] - 1.0).abs() < 1e-6);
         assert!((egc.iter().sum::<f32>() - 1.0).abs() < 1e-6);
+
+        // Exact 70% GC (35/50) must land cleanly in bin 14 (0.70 / 0.05 = 14) in BOTH index & quant
+        let mut seq70 = vec![b'G'; 35];
+        seq70.extend(std::iter::repeat_n(b'A', 15));
+        let egc70 = expected_gc(&seq70, GC_WINDOW_LEN);
+        assert!((egc70[14] - 1.0).abs() < 1e-6, "expected bin 14 for 70% GC, got {egc70:?}");
+        assert_eq!(crate::quant::bias::compute_read_gc_bin(&seq70), Some(14));
     }
 }

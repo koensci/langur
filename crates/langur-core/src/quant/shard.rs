@@ -82,10 +82,9 @@ impl FeatureCount {
 #[derive(Clone, Debug, Default)]
 pub struct JunctionStats {
     pub count: FeatureCount,
-    /// 64-bit bitmask of distinct left-overhang offsets (`0..=63`) observed on this junction.
-    pub overhang_mask: u64,
-    /// Exact per-overhang read counts (`(overhang_clamped_u8, count)`), kept inline for `<= 4` positions.
-    pub pos_counts: SmallVec<[(u8, u32); 4]>,
+    /// Exact per-overhang read counts (`(left_overhang_u16, count)`), kept inline for `<= 4` positions.
+    /// Unclamped up to `u16::MAX` so 100–300 bp reads with `left_overhang >= 63` remain distinct.
+    pub pos_counts: SmallVec<[(u16, u32); 4]>,
     /// Count of raw reads (before VBEM/bias scaling) supporting this junction.
     pub raw_reads: u32,
 }
@@ -93,8 +92,7 @@ pub struct JunctionStats {
 impl JunctionStats {
     #[inline]
     pub fn record_overhang(&mut self, left_overhang: u32) {
-        let pos = left_overhang.min(63) as u8;
-        self.overhang_mask |= 1u64 << pos;
+        let pos = left_overhang.min(u16::MAX as u32) as u16;
         self.raw_reads = self.raw_reads.saturating_add(1);
         if let Some(entry) = self.pos_counts.iter_mut().find(|e| e.0 == pos) {
             entry.1 = entry.1.saturating_add(1);
@@ -105,7 +103,6 @@ impl JunctionStats {
 
     pub fn merge_from(&mut self, other: &Self) {
         self.count.merge_from(&other.count);
-        self.overhang_mask |= other.overhang_mask;
         self.raw_reads = self.raw_reads.saturating_add(other.raw_reads);
         for &(pos, cnt) in &other.pos_counts {
             if let Some(entry) = self.pos_counts.iter_mut().find(|e| e.0 == pos) {
@@ -118,7 +115,6 @@ impl JunctionStats {
 
     pub fn merge_owned(&mut self, other: Self) {
         self.count.merge_owned(other.count);
-        self.overhang_mask |= other.overhang_mask;
         self.raw_reads = self.raw_reads.saturating_add(other.raw_reads);
         for &(pos, cnt) in &other.pos_counts {
             if let Some(entry) = self.pos_counts.iter_mut().find(|e| e.0 == pos) {
@@ -131,7 +127,7 @@ impl JunctionStats {
 
     #[inline]
     pub fn distinct_positions(&self) -> u32 {
-        self.overhang_mask.count_ones()
+        self.pos_counts.len() as u32
     }
 
     #[inline]
@@ -675,4 +671,28 @@ pub fn is_node_path_compatible(path: &[u16], tx_nodes: &[u16]) -> bool {
         prev = next;
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_junction_stats_overhangs_above_63_stay_distinct() {
+        let mut js = JunctionStats::default();
+        // 20 reads with 150 bp geometry and left overhangs 65..85 (previously all clamped to 63!)
+        for ov in 65u32..85u32 {
+            js.record_overhang(ov);
+        }
+        assert_eq!(js.distinct_positions(), 20);
+        assert_eq!(js.max_stack(), 1);
+
+        // Merge across shards preserves exact unclamped positions
+        let mut js2 = JunctionStats::default();
+        js2.record_overhang(70);
+        js2.record_overhang(120);
+        js.merge_from(&js2);
+        assert_eq!(js.distinct_positions(), 21);
+        assert_eq!(js.max_stack(), 2);
+    }
 }

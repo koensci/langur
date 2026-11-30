@@ -286,6 +286,12 @@ impl BiasAccum {
         }
     }
 
+    /// Returns `true` iff both foreground and background primer hexamer counts are non-empty.
+    #[inline]
+    pub fn has_primer_obs(&self) -> bool {
+        self.primer_fore.iter().any(|&c| c > 0) && self.primer_back.iter().any(|&c| c > 0)
+    }
+
     /// Finalize Pass 1 model (5'-hexamer weights ready; GC weights initialized to 1.0 until Pass 1 VBEM finishes).
     pub fn finalize_primer(&self) -> BiasModel {
         let fore_sum: u64 = self.primer_fore.iter().sum();
@@ -293,12 +299,13 @@ impl BiasAccum {
         let mut primer_weight = vec![1.0f64; HEXAMER_SPACE];
 
         if fore_sum > 0 && back_sum > 0 {
-            // Mass-proportional symmetric pseudocount: guarantees pb / pf == 1.0 identically
-            // whenever fore[h]/fore_sum == back[h]/back_sum, regardless of 2:10 fore/back
-            // window count ratio or sample depth!
+            // Mass-proportional symmetric pseudocount with an absolute floor so low-depth waves
+            // cannot saturate hexamer weights while still guaranteeing pb / pf == 1.0 identically
+            // whenever fore[h]/fore_sum == back[h]/back_sum.
             let prior_frac_per_bin = 0.25 / (HEXAMER_SPACE as f64);
-            let pseudo_f = (fore_sum as f64) * prior_frac_per_bin;
-            let pseudo_b = (back_sum as f64) * prior_frac_per_bin;
+            let scale_bf = (back_sum as f64) / (fore_sum as f64);
+            let pseudo_f = ((fore_sum as f64) * prior_frac_per_bin).max(0.5);
+            let pseudo_b = pseudo_f * scale_bf;
             let f_tot = (fore_sum as f64) + pseudo_f * (HEXAMER_SPACE as f64);
             let b_tot = (back_sum as f64) + pseudo_b * (HEXAMER_SPACE as f64);
             for i in 0..HEXAMER_SPACE {
@@ -435,6 +442,6 @@ pub fn compute_read_gc_bin(seq: &[u8]) -> Option<usize> {
             gc += 1;
         }
     }
-    let frac = (gc as f64) / (win_len as f64);
-    Some(((frac / 0.05).floor() as usize).min(GC_BINS - 1))
+    let bin = (gc * GC_BINS / win_len).min(GC_BINS - 1);
+    Some(bin)
 }

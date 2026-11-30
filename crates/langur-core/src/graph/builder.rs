@@ -127,7 +127,10 @@ pub fn build_splice_graph(gene: &RefGene, chrom_seq: &[u8]) -> Result<BuiltSplic
     let novel_acc_set: FxHashSet<u32> = gene.novel_acc.iter().copied().collect();
     let novel_don_set: FxHashSet<u32> = gene.novel_don.iter().copied().collect();
 
-    // 4-way merge indices: 0=txen, 1=acc, 2=don, 3=txst (exact Whippet2 tie-breaking order!)
+    // 4-way merge indices: 0=txen, 1=acc, 2=don, 3=txst.
+    // On exact coordinate ties (1-bp exons: txst==don, acc==don, acc==txen, txst==txen),
+    // exon starts (`txst` > `acc`) MUST precede exon ends (`don` > `txen`) so 1-bp terminal
+    // exons and 1-bp single-exon genes receive valid left/right EdgeTypes!
     let mut idx = [0usize; 4];
     let get_min = |idx: &[usize; 4]| -> (usize, u32) {
         let vals = [
@@ -136,9 +139,11 @@ pub fn build_splice_graph(gene: &RefGene, chrom_seq: &[u8]) -> Result<BuiltSplic
             gene.don.get(idx[2]).copied().unwrap_or(u32::MAX),
             gene.txst.get(idx[3]).copied().unwrap_or(u32::MAX),
         ];
-        let mut best_i = 0;
-        let mut best_v = vals[0];
-        for (i, &v) in vals.iter().enumerate().skip(1) {
+        const TIE_ORDER: [usize; 4] = [3, 1, 2, 0]; // txst, acc, don, txen
+        let mut best_i = TIE_ORDER[0];
+        let mut best_v = vals[best_i];
+        for &i in &TIE_ORDER[1..] {
+            let v = vals[i];
             if v < best_v {
                 best_v = v;
                 best_i = i;
@@ -623,5 +628,42 @@ fn inspect_donor_dinuc(
         (b'G', b'C') => DonorDinuc::Gc,
         (b'A', b'T') => DonorDinuc::At,
         _ => DonorDinuc::Other,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::annotation::{load_gtf_file, GtfOptions};
+
+    #[test]
+    fn test_1bp_single_exon_and_1bp_terminal_exon_edge_types() {
+        let dir = tempfile::tempdir().unwrap();
+        let gtf = dir.path().join("onebp.gtf");
+        std::fs::write(
+            &gtf,
+            "chr1\tt\texon\t100\t100\t.\t+\t.\tgene_id \"G1BP\"; transcript_id \"T1\";\n\
+             chr1\tt\texon\t101\t300\t.\t+\t.\tgene_id \"GTERM\"; transcript_id \"T2\";\n\
+             chr1\tt\texon\t500\t500\t.\t+\t.\tgene_id \"GTERM\"; transcript_id \"T2\";\n",
+        )
+        .unwrap();
+        let rs = load_gtf_file(&gtf, &GtfOptions::default()).unwrap();
+        let chrom_seq = vec![b'A'; 1000];
+
+        let g1 = rs.get("G1BP").unwrap();
+        let sg1 = build_splice_graph(g1, &chrom_seq).unwrap();
+        assert_eq!(sg1.nodes.len(), 1);
+        assert_eq!(sg1.nodes[0].left_edge, EdgeType::SL);
+        assert_eq!(sg1.nodes[0].right_edge, EdgeType::RS);
+        assert_eq!(sg1.nodes[0].len, 1);
+
+        let gt = rs.get("GTERM").unwrap();
+        let sgt = build_splice_graph(gt, &chrom_seq).unwrap();
+        assert_eq!(sgt.nodes.len(), 2);
+        assert_eq!(sgt.nodes[0].left_edge, EdgeType::SL);
+        assert_eq!(sgt.nodes[0].right_edge, EdgeType::LR);
+        assert_eq!(sgt.nodes[1].left_edge, EdgeType::LR);
+        assert_eq!(sgt.nodes[1].right_edge, EdgeType::RS);
+        assert_eq!(sgt.nodes[1].len, 1);
     }
 }

@@ -144,12 +144,8 @@ impl FragLenDist {
         }
         let cap = l.min(FLD_MAX_LEN);
         let eff = ((l + 1) as f64) * self.cdf[cap] - self.first_moment[cap];
-        if eff >= 1.0 {
-            eff
-        } else {
-            // Smooth fallback when transcript is shorter than almost all fragments
-            (tx_len as f64).max(1.0) * 0.25 + 0.75
-        }
+        // Monotone continuous floor at 1.0 (matches single_end_effective_length; avoids any jump)
+        eff.max(1.0)
     }
 }
 
@@ -174,5 +170,15 @@ mod tests {
         let eff = fld.effective_length(1000);
         // 1000 - 200 + 1 = 801
         assert!((eff - 801.0).abs() < 1.0, "got eff={eff}");
+        // Effective length must be strictly monotone non-decreasing across short transcripts (no 34x jump!)
+        let mut prev = fld.effective_length(0);
+        for l in 1..=350u32 {
+            let cur = fld.effective_length(l);
+            assert!(
+                cur + 1e-12 >= prev,
+                "non-monotone effective_length at L={l}: prev={prev}, cur={cur}"
+            );
+            prev = cur;
+        }
     }
 }

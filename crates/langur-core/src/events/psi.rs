@@ -34,7 +34,7 @@ pub struct EventConfig {
     pub mean_read_len: f64,
     /// Optional sparse VBEM prior for complex (`K_n >= 2`) multi-path events (default `None` = neutral EM).
     pub complex_vb_prior: Option<f64>,
-    /// Number of targeted collapsed Gibbs posterior draws for complex (`K_n >= 2`) events with
+    /// Number of targeted two-block data-augmented Gibbs posterior draws for complex (`K_n >= 2`) events with
     /// ambiguous shared edges (default `100`; `0` disables Gibbs and uses closed-form variance).
     pub gibbs_samples: usize,
     /// Deterministic RNG seed for per-event complex Gibbs sampling (default `42`).
@@ -185,7 +185,11 @@ pub fn edge_effective_length(
     cfg: &EventConfig,
 ) -> f64 {
     let rlen = cfg.mean_read_len;
-    let min_ov = if is_annotated {
+    let is_contiguous =
+        v == u + 1 && nodes_contiguous_psi(&nodes[u as usize], &nodes[v as usize], is_pos_strand);
+    let min_ov = if is_contiguous {
+        1.0
+    } else if is_annotated {
         cfg.min_anno_overhang as f64
     } else {
         cfg.min_overhang as f64
@@ -263,9 +267,16 @@ fn quantify_gene_events(
             continue;
         }
         if u < v {
-            let is_anno = anno_jncs
-                .binary_search_by_key(&(u, v), |j| (j.src_node, j.dst_node))
-                .is_ok();
+            let is_contiguous = v == u + 1
+                && nodes_contiguous_psi(
+                    &nodes[u as usize],
+                    &nodes[v as usize],
+                    gene.is_pos_strand(),
+                );
+            let is_anno = is_contiguous
+                || anno_jncs
+                    .binary_search_by_key(&(u, v), |j| (j.src_node, j.dst_node))
+                    .is_ok();
             let touches_ri =
                 nodes[u as usize].motif() == EdgeMotif::RI || nodes[v as usize].motif() == EdgeMotif::RI;
             let adj_cnt = apply_pcr_stack_cap(raw_cnt, dpos, is_anno, touches_ri, cfg);
@@ -338,12 +349,16 @@ fn quantify_gene_events(
     // Emit back-splicing (BS) events when `--circ` is enabled
     if cfg.allow_circ && !circ_edges.is_empty() {
         for (u, v, bs_cnt) in circ_edges {
-            // Linear reads flanking the circularized exon boundaries (v -> downstream or upstream -> u)
-            let lin_cnt: f64 = linear_edges
+            // Linear reads flanking the two circularized exon boundaries (`upstream -> v` and
+            // `u -> downstream`): each linear transcript contributes 2 flanking splice junctions
+            // per 1 circular back-splice junction, so scale the summed linear junction count by 0.5
+            // so 50:50 circular:linear expression yields exact Psi = 0.50.
+            let lin_raw: f64 = linear_edges
                 .iter()
                 .filter(|e| (e.src == u && e.dst > u) || (e.dst == v && e.src < v))
                 .map(|e| e.count)
                 .sum();
+            let lin_cnt = 0.5 * lin_raw;
             let total = bs_cnt + lin_cnt;
             let (coord_s, coord_e) = if gene.is_pos_strand() {
                 (
@@ -856,7 +871,10 @@ fn quantify_tandem_utr(
     //   return `next_i = cur` so the outer loop quantifies it under its own motif.
     // - For `TE`: `nodes[start_n]` was skipped in the outer loop iff its motif was `NA` (`next_is_te`);
     //   if it had an active motif, it was already emitted at `i = start_idx - 1`, so omit duplicating it!
-    let emit_anchor_ts = motif == EdgeMotif::TS && cur < n_nodes && nodes[cur].motif() == EdgeMotif::NA;
+    let emit_anchor_ts = motif == EdgeMotif::TS
+        && cur < n_nodes
+        && nodes[cur].motif() == EdgeMotif::NA
+        && !(cur + 1 < n_nodes && nodes[cur + 1].motif() == EdgeMotif::TE);
     let emit_anchor_te = motif == EdgeMotif::TE && start_idx > 0 && nodes[start_n].motif() == EdgeMotif::NA;
     let next_i = if emit_anchor_ts { cur + 1 } else { cur };
 
@@ -1231,5 +1249,107 @@ mod tests {
             "expected inclusion path starting at 14 sharing (14,15), got {:?}",
             ev2.inc_paths
         );
+    }
+
+    #[test]
+    fn test_contiguous_aa_ad_effective_length_unbiased_and_exempt_from_pcr_cap() {
+        use crate::graph::EdgeType;
+
+        let mk_node = |coord: u32, len: u32, l: EdgeType, r: EdgeType| NodeRecord {
+            gene_seq_offset: 0,
+            genomic_coord: coord,
+            len,
+            acceptor_flank_2bit: 0,
+            donor_flank_2bit: 0,
+            edges_packed: l.as_u8() | (r.as_u8() << 4),
+            splice_meta: 0,
+            acceptor_flank_len: 0,
+            donor_flank_len: 0,
+        };
+        // Contiguous AD split: node 0 [101..300] (SL, LL) + contiguous node 1 [301..400] (LL, LR)
+        // + downstream exon node 2 [701..900] (LR, RS).
+        let nodes = vec![
+            mk_node(101, 200, EdgeType::SL, EdgeType::LL),
+            mk_node(301, 100, EdgeType::LL, EdgeType::LR),
+            mk_node(701, 200, EdgeType::LR, EdgeType::RS),
+        ];
+        let cfg = EventConfig {
+            mean_read_len: 100.0,
+            min_anno_overhang: 4,
+            min_overhang: 8,
+            ..Default::default()
+        };
+        // Contiguous edge (0, 1) requires 1 bp overhang -> 99/93 ≈ 1.0645 relative eff_len!
+        let eff_contig = edge_effective_length(&nodes, true, 0, 1, true, &cfg);
+        assert!(
+            (eff_contig - (99.0 / 93.0)).abs() < 1e-6,
+            "expected contiguous AD eff_len = 99/93, got {eff_contig}"
+        );
+        // Annotated spliced junction (0, 2) requires 4 bp overhang -> 93/93 = 1.0
+        let eff_anno = edge_effective_length(&nodes, true, 0, 2, true, &cfg);
+        assert!((eff_anno - 1.0).abs() < 1e-6, "got {eff_anno}");
+        // Canonical contiguous AD edge is exempt from PCR-stack cap (is_anno=true, touches_ri=false)
+        assert_eq!(apply_pcr_stack_cap(50.0, 1, true, false, &cfg), 50.0);
+        // Contiguous RI edge (touches_ri=true) is STILL capped at stack_cap_reads=2.0
+        assert_eq!(apply_pcr_stack_cap(50.0, 1, true, true, &cfg), 2.0);
+    }
+
+    #[test]
+    fn test_intronless_ts_na_te_emits_no_duplicate_nodes() {
+        use crate::graph::EdgeType;
+        use crate::index::{GeneRecord, StrRef};
+
+        let mk_node = |coord: u32, len: u32, l: EdgeType, r: EdgeType| NodeRecord {
+            gene_seq_offset: 0,
+            genomic_coord: coord,
+            len,
+            acceptor_flank_2bit: 0,
+            donor_flank_2bit: 0,
+            edges_packed: l.as_u8() | (r.as_u8() << 4),
+            splice_meta: 0,
+            acceptor_flank_len: 0,
+            donor_flank_len: 0,
+        };
+        // Intronless gene with alt-TSS + alt-TES: [TS (SL,SL), NA (SL,RS), TE (RS,RS)]
+        let nodes = vec![
+            mk_node(101, 100, EdgeType::SL, EdgeType::SL),
+            mk_node(201, 300, EdgeType::SL, EdgeType::RS),
+            mk_node(501, 100, EdgeType::RS, EdgeType::RS),
+        ];
+        assert_eq!(nodes[0].motif(), EdgeMotif::TS);
+        assert_eq!(nodes[1].motif(), EdgeMotif::NA);
+        assert_eq!(nodes[2].motif(), EdgeMotif::TE);
+
+        let gene = GeneRecord {
+            gene_id: StrRef { offset: 0, len: 0 },
+            gene_name: StrRef { offset: 0, len: 0 },
+            seq_offset: 0,
+            chrom_id: 0,
+            genomic_start: 101,
+            genomic_end: 600,
+            seq_len: 500,
+            node_offset: 0,
+            num_nodes: 3,
+            tx_offset: 0,
+            num_tx: 0,
+            anno_jnc_offset: 0,
+            num_anno_jnc: 0,
+            mean_tx_len: 300.0,
+            flags: GeneRecord::FLAG_POS_STRAND,
+        };
+        let cfg = EventConfig::default();
+        let node_cnts = [50.0, 100.0, 50.0];
+        let edges = Vec::new();
+        let (ts_evts, next_after_ts) =
+            quantify_tandem_utr(0, &gene, &nodes, &node_cnts, &edges, 0, EdgeMotif::TS, &cfg);
+        assert_eq!(ts_evts.len(), 1, "TS before [NA, TE] must emit only node 1");
+        assert_eq!(ts_evts[0].node_1based, 1);
+        assert_eq!(next_after_ts, 1);
+        let (te_evts, next_after_te) =
+            quantify_tandem_utr(0, &gene, &nodes, &node_cnts, &edges, 2, EdgeMotif::TE, &cfg);
+        assert_eq!(te_evts.len(), 2, "TE must emit anchor node 2 and node 3");
+        assert_eq!(te_evts[0].node_1based, 2);
+        assert_eq!(te_evts[1].node_1based, 3);
+        assert_eq!(next_after_te, 3);
     }
 }
