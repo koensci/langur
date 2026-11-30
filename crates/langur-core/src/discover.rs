@@ -365,8 +365,13 @@ fn process_chunk_for_clips(
         let Some(best) = alns.iter().max_by_key(|a| a.score) else {
             continue;
         };
-        // Require all near-tied alignments to belong to the same gene to avoid paralog noise
-        if alns.len() > 1 && alns.iter().any(|a| a.gene_id != best.gene_id) {
+        // Reject cross-gene paralog ties AND exact sense/antisense orientation ties on the same gene
+        if alns.len() > 1
+            && alns.iter().any(|a| {
+                a.gene_id != best.gene_id
+                    || (a.score == best.score && a.read_is_sense != best.read_is_sense)
+            })
+        {
             continue;
         }
         if best.soft_left < cfg.min_clip && best.soft_right < cfg.min_clip {
@@ -792,14 +797,15 @@ fn discover_gene_junctions(
                     let ta = pos as usize;
                     if ta >= search_lo && ta <= search_hi && is_canonical_acceptor(&gene_tx_seq, ta) {
                         cand_positions.push(ta);
-                        if cand_positions.len() >= 256 {
+                        if cand_positions.len() >= 128 {
                             break;
                         }
                     }
                 }
             }
-            if max_mm > 0 && qlen > SEED_K && cand_positions.len() < 256 {
+            if max_mm > 0 && qlen > SEED_K {
                 let off2 = qlen - SEED_K;
+                let s2_cap = cand_positions.len() + 128;
                 if let Some(s2) = encode_seed10(&q_slice[off2..qlen]) {
                     for &(_, pos) in kmer_idx.lookup(s2) {
                         let p = pos as usize;
@@ -810,7 +816,7 @@ fn discover_gene_junctions(
                                 && is_canonical_acceptor(&gene_tx_seq, ta)
                             {
                                 cand_positions.push(ta);
-                                if cand_positions.len() >= 256 {
+                                if cand_positions.len() >= s2_cap {
                                     break;
                                 }
                             }
@@ -892,13 +898,14 @@ fn discover_gene_junctions(
                     let td = (pos as usize) + SEED_K - 1;
                     if td >= search_lo && td <= search_hi && donor_motif_rank(&gene_tx_seq, td).is_some() {
                         cand_positions.push(td);
-                        if cand_positions.len() >= 256 {
+                        if cand_positions.len() >= 128 {
                             break;
                         }
                     }
                 }
             }
-            if max_mm > 0 && qlen > SEED_K && cand_positions.len() < 256 {
+            if max_mm > 0 && qlen > SEED_K {
+                let s2_cap = cand_positions.len() + 128;
                 if let Some(s2) = encode_seed10(&q_slice[..SEED_K]) {
                     for &(_, pos) in kmer_idx.lookup(s2) {
                         let td = (pos as usize) + qlen - 1;
@@ -907,7 +914,7 @@ fn discover_gene_junctions(
                             && donor_motif_rank(&gene_tx_seq, td).is_some()
                         {
                             cand_positions.push(td);
-                            if cand_positions.len() >= 256 {
+                            if cand_positions.len() >= s2_cap {
                                 break;
                             }
                         }
@@ -1168,7 +1175,11 @@ pub fn parse_discover_manifest(path: &Path) -> Result<Vec<DiscoverSample>> {
 
     for (line_idx, line_res) in br.lines().enumerate() {
         let line = line_res?;
-        let trimmed = line.trim();
+        let trimmed = if line_idx == 0 {
+            line.trim_start_matches('\u{FEFF}').trim()
+        } else {
+            line.trim()
+        };
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
@@ -1202,7 +1213,7 @@ pub fn parse_discover_manifest(path: &Path) -> Result<Vec<DiscoverSample>> {
                 3 => {
                     let p2 = resolve(cols[2]);
                     let c2_low = cols[2].to_ascii_lowercase();
-                    let looks_like_fq = p2.exists()
+                    let looks_like_fq = (p2.exists() && !p2.is_dir())
                         || c2_low.ends_with(".fq")
                         || c2_low.ends_with(".fastq")
                         || c2_low.ends_with(".fq.gz")

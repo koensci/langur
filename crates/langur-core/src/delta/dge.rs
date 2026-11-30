@@ -173,40 +173,52 @@ fn fit_nb_asymptotic_trend(base_means: &[f64], thetas: &[f64]) -> NbDispersionTr
     let mut top_phis: Vec<f64> = bin_phi[top_start..].to_vec();
     let top_med = median_in_place(&mut top_phis).max(1e-4);
 
-    // 3-step relative-error IRLS fit for `phi = alpha_0 + alpha_1 * (1 / mu)` with `alpha_0 > 0, alpha_1 >= 0`
+    // 3-step centered relative-error IRLS fit for `phi = alpha_0 + alpha_1 * (1 / mu)`
+    // with `alpha_0 > 0, alpha_1 >= 0`, using centered variance to prevent IEEE-754 cancellation.
     let mut phi_asymp = top_med;
     let mut a1 = 0.0f64;
     for _ in 0..3 {
-        let (mut sw, mut sx, mut sxx, mut sy, mut sxy) = (0.0, 0.0, 0.0, 0.0, 0.0);
+        let mut ws = Vec::with_capacity(bin_x.len());
+        let (mut sw, mut sx, mut sy, mut sxx, mut sxy) = (0.0, 0.0, 0.0, 0.0, 0.0);
         for (&x, &y) in bin_x.iter().zip(bin_phi.iter()) {
             let pred = (phi_asymp + a1 * x).max(1e-4);
             let w = 1.0 / (pred * pred);
+            ws.push(w);
             sw += w;
             sx += w * x;
-            sxx += w * x * x;
             sy += w * y;
+            sxx += w * x * x;
             sxy += w * x * y;
         }
-        let det = sw * sxx - sx * sx;
-        if det > 1e-18 {
-            let cand_a0 = (sxx * sy - sx * sxy) / det;
-            let cand_a1 = (sw * sxy - sx * sy) / det;
+        if sw <= 0.0 {
+            break;
+        }
+        let x_bar = sx / sw;
+        let y_bar = sy / sw;
+        let (mut sxx_c, mut sxy_c) = (0.0, 0.0);
+        for ((&x, &y), &w) in bin_x.iter().zip(bin_phi.iter()).zip(ws.iter()) {
+            let dx = x - x_bar;
+            sxx_c += w * dx * dx;
+            sxy_c += w * dx * (y - y_bar);
+        }
+        if sxx_c > 1e-10 * sxx.max(1e-30) {
+            let cand_a1 = sxy_c / sxx_c;
+            let cand_a0 = y_bar - cand_a1 * x_bar;
             if cand_a1 < 0.0 {
                 a1 = 0.0;
-                phi_asymp = (sy / sw).max(1e-4);
+                phi_asymp = y_bar.max(1e-4);
             } else {
-                phi_asymp = cand_a0.max(0.5 * top_med).max(1e-4);
-                // Re-solve optimal non-negative slope given floored `phi_asymp`
-                let mut num = 0.0;
-                let mut den = 0.0;
-                for (&x, &y) in bin_x.iter().zip(bin_phi.iter()) {
-                    let pred = (phi_asymp + a1 * x).max(1e-4);
-                    let w = 1.0 / (pred * pred);
-                    num += w * x * (y - phi_asymp);
-                    den += w * x * x;
-                }
-                a1 = if den > 1e-18 { (num / den).max(0.0) } else { 0.0 };
+                let floored = cand_a0.max(0.5 * top_med).max(1e-4);
+                phi_asymp = floored;
+                a1 = if floored > cand_a0 {
+                    ((sxy - phi_asymp * sx) / sxx.max(1e-30)).max(0.0)
+                } else {
+                    cand_a1
+                };
             }
+        } else {
+            a1 = 0.0;
+            phi_asymp = y_bar.max(1e-4);
         }
     }
 
@@ -887,7 +899,7 @@ pub fn fit_dge_cohort(
             }
         }
         base_means[g] = norm_sum / (n_samp as f64);
-        is_expressed[g] = raw_sum >= opts.min_total_count && n_pass >= min_s;
+        is_expressed[g] = raw_sum > 0.0 && raw_sum >= opts.min_total_count && n_pass >= min_s;
 
         if design.is_two_group {
             let (mut sa, mut ca, mut sb, mut cb) = (0.0, 0usize, 0.0, 0usize);
@@ -1022,9 +1034,10 @@ pub fn fit_dge_cohort(
             let lrt = (2.0 * (fit_full.loglik - ll_null)).max(0.0);
 
             // Exact Lun-Smyth zero-boundary effective residual df for NB: only exclude true
-            // boundary zeros (`y == 0` with fitted `mu < 1e-2`), never genuine non-boundary counts!
+            // boundary zeros (`y == 0` with `mu * n_samp < 0.05`, scaling cleanly to large cohorts).
             let mut active_rows = Vec::with_capacity(n_samp);
             let mut has_boundary_zero = false;
+            let mu_bound = 0.05 / (n_samp.max(1) as f64);
             for j in 0..n_samp {
                 let row_off = j * p_full;
                 let mut eta = lo[j];
@@ -1032,7 +1045,7 @@ pub fn fit_dge_cohort(
                     eta += x_full.data[row_off + c] * fit_full.beta[c];
                 }
                 let mu = eta.clamp(-25.0, 25.0).exp();
-                if y[j] <= 1e-6 && mu < 1e-2 {
+                if y[j] <= 1e-6 && mu < mu_bound {
                     has_boundary_zero = true;
                 } else {
                     active_rows.push(j);
@@ -1071,10 +1084,11 @@ pub fn fit_dge_cohort(
                     1.0
                 };
                 let raw_lfc = (fit_full.beta[t_pos] / sc) * INV_LN2;
-                // Under complete separation (all-zero group -> boundary zeros or |LFC| > 8),
+                let std_lfc_abs = (fit_full.beta[t_pos] * INV_LN2).abs();
+                // Under complete separation (boundary zeros or standardized |LFC| > 8),
                 // stabilize reported Log2FC & SE with edgeR::predFC-style offset-scaled prior count
                 // (0.125) while keeping the exact unpenalized LRT for Pvalue/FDR!
-                let (eff_fit, use_predfc) = if has_boundary_zero || raw_lfc.abs() > 8.0 {
+                let (eff_fit, use_predfc) = if has_boundary_zero || std_lfc_abs > 8.0 {
                     let y_prior: Vec<f64> = y
                         .iter()
                         .zip(lo.iter())
@@ -1526,6 +1540,15 @@ mod tests {
         );
         // At mu = 15, trend must lift smoothly above phi_asymp
         assert!(tr.eval_phi(15.0) > phi_hi + 0.03);
+
+        // 1b. Flat/narrow expression must NOT suffer IEEE-754 cancellation blowup in a1!
+        let flat_mus = vec![500.0; 400];
+        let flat_ths = vec![-(0.05_f64.ln()); 400];
+        let tr_flat = fit_nb_asymptotic_trend(&flat_mus, &flat_ths);
+        assert!(
+            tr_flat.a1 < 1e-6 && (tr_flat.phi_asymp - 0.05).abs() < 1e-3,
+            "flat trend blew up: {tr_flat:?}"
+        );
 
         // 2. DESeq2 poscounts fallback: 10 samples where EVERY gene has 1 dropout sample (0 all-positive genes!)
         let dir = tempfile::tempdir().unwrap();

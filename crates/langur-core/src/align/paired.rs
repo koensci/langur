@@ -604,20 +604,125 @@ pub fn align_paired_reads(
             || (used_rescue
                 && (scratch.seed.has_any_decoy_posting || scratch.seed_r2.has_any_decoy_posting)))
     {
-        if used_rescue
-            && !(scratch.seed.has_any_decoy_posting && scratch.seed_r2.has_any_decoy_posting)
-        {
-            // Rescued pair where only one mate seeded minimizers: score the seeded mate against its
-            // decoy hits and locally probe the rescued partner within `max_frag_len` on the decoy.
-            let decoy_gapped = max_possible_pair + cfg.gap_open > best_pair_score;
-            let anchor_is_r1 = scratch.seed.has_any_decoy_posting;
-            if anchor_is_r1 {
+        let mut r1_decoys_collected = false;
+        let mut r2_decoys_collected = false;
+
+        if scratch.seed.has_any_decoy_posting && scratch.seed_r2.has_any_decoy_posting {
+            collect_decoy_seeds(
+                idx,
+                r1_len as u32,
+                cfg.max_decoy_candidates,
+                &mut scratch.seed,
+            );
+            r1_decoys_collected = true;
+            if !scratch.seed.decoy_candidates.is_empty() {
                 collect_decoy_seeds(
                     idx,
-                    r1_len as u32,
+                    r2_len as u32,
                     cfg.max_decoy_candidates,
-                    &mut scratch.seed,
+                    &mut scratch.seed_r2,
                 );
+                r2_decoys_collected = true;
+                if !scratch.seed_r2.decoy_candidates.is_empty() {
+                    let mut best_decoy_pair = i32::MIN;
+                    for d1 in &scratch.seed.decoy_candidates {
+                        let want_d2_fwd = if cfg.pair_is_rc {
+                            !d1.read_is_fwd_on_decoy
+                        } else {
+                            d1.read_is_fwd_on_decoy
+                        };
+                        for d2 in &scratch.seed_r2.decoy_candidates {
+                            if d2.decoy_id != d1.decoy_id
+                                || d2.read_is_fwd_on_decoy != want_d2_fwd
+                            {
+                                continue;
+                            }
+                            if cfg.pair_is_rc {
+                                // Require inward FR/RF decoy orientation (forward mate upstream of reverse mate)
+                                let (fwd_off, rev_off) = if d1.read_is_fwd_on_decoy {
+                                    (d1.decoy_offset, d2.decoy_offset)
+                                } else {
+                                    (d2.decoy_offset, d1.decoy_offset)
+                                };
+                                if rev_off.saturating_add(r1_len.max(r2_len) as u32) < fwd_off
+                                    || rev_off.saturating_sub(fwd_off) > cfg.max_frag_len
+                                {
+                                    continue;
+                                }
+                            } else {
+                                let dist = d1.decoy_offset.abs_diff(d2.decoy_offset);
+                                if dist > cfg.max_frag_len {
+                                    continue;
+                                }
+                            }
+                            let q1: &[u8] = if d1.read_is_fwd_on_decoy {
+                                &scratch.fwd_norm
+                            } else {
+                                if !r1_rc_ready {
+                                    scratch.rc_norm.clear();
+                                    append_revcomp_normalized(r1_raw, &mut scratch.rc_norm);
+                                    r1_rc_ready = true;
+                                }
+                                &scratch.rc_norm
+                            };
+                            let q2: &[u8] = if d2.read_is_fwd_on_decoy {
+                                &scratch.r2_fwd_norm
+                            } else {
+                                if !r2_rc_ready {
+                                    scratch.r2_rc_norm.clear();
+                                    append_revcomp_normalized(r2_raw, &mut scratch.r2_rc_norm);
+                                    r2_rc_ready = true;
+                                }
+                                &scratch.r2_rc_norm
+                            };
+                            let decoy_gapped = max_possible_pair + cfg.gap_open > best_pair_score;
+                            let sc1 = score_single_decoy(
+                                idx,
+                                *d1,
+                                q1,
+                                r1_has_n,
+                                decoy_gapped,
+                                cfg,
+                                &mut scratch.work,
+                            );
+                            if sc1.saturating_add(max_r2) <= best_pair_score {
+                                continue;
+                            }
+                            let sc2 = score_single_decoy(
+                                idx,
+                                *d2,
+                                q2,
+                                r2_has_n,
+                                decoy_gapped,
+                                cfg,
+                                &mut scratch.work,
+                            );
+                            let total = sc1.saturating_add(sc2);
+                            if total > best_decoy_pair {
+                                best_decoy_pair = total;
+                                if best_decoy_pair > best_pair_score {
+                                    return PairedAlignOutcome::DecoyFiltered;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // For rescued pairs, ALSO screen any single-mate decoy hit with a local window scan of its
+        // rescued partner (even if the other mate coincidentally hit an unrelated decoy contig!).
+        if used_rescue {
+            let decoy_gapped = max_possible_pair + cfg.gap_open > best_pair_score;
+            if scratch.seed.has_any_decoy_posting {
+                if !r1_decoys_collected {
+                    collect_decoy_seeds(
+                        idx,
+                        r1_len as u32,
+                        cfg.max_decoy_candidates,
+                        &mut scratch.seed,
+                    );
+                }
                 let dcs = scratch.seed.decoy_candidates.clone();
                 for dc in dcs {
                     let q1: &[u8] = if dc.read_is_fwd_on_decoy {
@@ -660,6 +765,7 @@ pub fn align_paired_reads(
                     let sc2 = score_partner_on_decoy_window(
                         idx,
                         dc,
+                        r1_len,
                         q2,
                         cfg,
                         &mut scratch.work,
@@ -668,13 +774,16 @@ pub fn align_paired_reads(
                         return PairedAlignOutcome::DecoyFiltered;
                     }
                 }
-            } else {
-                collect_decoy_seeds(
-                    idx,
-                    r2_len as u32,
-                    cfg.max_decoy_candidates,
-                    &mut scratch.seed_r2,
-                );
+            }
+            if scratch.seed_r2.has_any_decoy_posting {
+                if !r2_decoys_collected {
+                    collect_decoy_seeds(
+                        idx,
+                        r2_len as u32,
+                        cfg.max_decoy_candidates,
+                        &mut scratch.seed_r2,
+                    );
+                }
                 let max_r1 = (r1_len as i32) * cfg.match_score;
                 let dcs = scratch.seed_r2.decoy_candidates.clone();
                 for dc in dcs {
@@ -718,6 +827,7 @@ pub fn align_paired_reads(
                     let sc1 = score_partner_on_decoy_window(
                         idx,
                         dc,
+                        r2_len,
                         q1,
                         cfg,
                         &mut scratch.work,
@@ -727,108 +837,6 @@ pub fn align_paired_reads(
                     }
                 }
             }
-        } else {
-        collect_decoy_seeds(
-            idx,
-            r1_len as u32,
-            cfg.max_decoy_candidates,
-            &mut scratch.seed,
-        );
-        if !scratch.seed.decoy_candidates.is_empty() {
-            collect_decoy_seeds(
-                idx,
-                r2_len as u32,
-                cfg.max_decoy_candidates,
-                &mut scratch.seed_r2,
-            );
-            if !scratch.seed_r2.decoy_candidates.is_empty() {
-                let mut best_decoy_pair = i32::MIN;
-                for d1 in &scratch.seed.decoy_candidates {
-                    let want_d2_fwd = if cfg.pair_is_rc {
-                        !d1.read_is_fwd_on_decoy
-                    } else {
-                        d1.read_is_fwd_on_decoy
-                    };
-                    for d2 in &scratch.seed_r2.decoy_candidates {
-                        if d2.decoy_id != d1.decoy_id || d2.read_is_fwd_on_decoy != want_d2_fwd {
-                            continue;
-                        }
-                        if cfg.pair_is_rc {
-                            // Require inward FR/RF decoy orientation (forward mate upstream of reverse mate)
-                            let (fwd_off, rev_off) = if d1.read_is_fwd_on_decoy {
-                                (d1.decoy_offset, d2.decoy_offset)
-                            } else {
-                                (d2.decoy_offset, d1.decoy_offset)
-                            };
-                            if rev_off.saturating_add(r1_len.max(r2_len) as u32) < fwd_off
-                                || rev_off.saturating_sub(fwd_off) > cfg.max_frag_len
-                            {
-                                continue;
-                            }
-                        } else {
-                            let dist = d1.decoy_offset.abs_diff(d2.decoy_offset);
-                            if dist > cfg.max_frag_len {
-                                continue;
-                            }
-                        }
-                        let q1: &[u8] = if d1.read_is_fwd_on_decoy {
-                            &scratch.fwd_norm
-                        } else {
-                            if !r1_rc_ready {
-                                scratch.rc_norm.clear();
-                                append_revcomp_normalized(r1_raw, &mut scratch.rc_norm);
-                                r1_rc_ready = true;
-                            }
-                            &scratch.rc_norm
-                        };
-                        let q2: &[u8] = if d2.read_is_fwd_on_decoy {
-                            &scratch.r2_fwd_norm
-                        } else {
-                            if !r2_rc_ready {
-                                scratch.r2_rc_norm.clear();
-                                append_revcomp_normalized(r2_raw, &mut scratch.r2_rc_norm);
-                                r2_rc_ready = true;
-                            }
-                            &scratch.r2_rc_norm
-                        };
-                        // Exact mathematical guard: a decoy alignment containing any gap has score
-                        // <= max_possible_pair + gap_open; if that cannot strictly exceed best_pair_score,
-                        // gapped DP on decoys is mathematically superfluous (zero output change).
-                        let decoy_gapped = max_possible_pair + cfg.gap_open > best_pair_score;
-                        let sc1 = score_single_decoy(
-                            idx,
-                            *d1,
-                            q1,
-                            r1_has_n,
-                            decoy_gapped,
-                            cfg,
-                            &mut scratch.work,
-                        );
-                        // Exact mathematical upper-bound pruning: if even a perfect R2 decoy hit
-                        // cannot strictly beat `best_pair_score`, skip scoring d2 (zero output change).
-                        if sc1.saturating_add(max_r2) <= best_pair_score {
-                            continue;
-                        }
-                        let sc2 = score_single_decoy(
-                            idx,
-                            *d2,
-                            q2,
-                            r2_has_n,
-                            decoy_gapped,
-                            cfg,
-                            &mut scratch.work,
-                        );
-                        let total = sc1.saturating_add(sc2);
-                        if total > best_decoy_pair {
-                            best_decoy_pair = total;
-                            if best_decoy_pair > best_pair_score {
-                                return PairedAlignOutcome::DecoyFiltered;
-                            }
-                        }
-                    }
-                }
-            }
-        }
         }
     }
 
@@ -1210,10 +1218,12 @@ fn extract_rescue_probes(q: &[u8]) -> SmallVec<[(u32, u32); 8]> {
     probes
 }
 
-/// Locally score an unseeded/rescued partner mate within `max_frag_len` on the anchored mate's decoy contig.
+/// Locally score an unseeded/rescued partner mate within exact inward `max_frag_len` bounds
+/// anchored on the aligned span `[anc_start..anc_end]` of the decoy hit.
 fn score_partner_on_decoy_window(
     idx: &MmapIndex,
     anchor_dc: crate::align::seed::DecoyCandidate,
+    anchor_len: usize,
     partner_q: &[u8],
     cfg: &AlignConfig,
     work: &mut crate::align::extend::AlignWorkBuf,
@@ -1228,16 +1238,23 @@ fn score_partner_on_decoy_window(
     }
     let drec = &idx.decoys()[anchor_dc.decoy_id as usize];
     let dlen = drec.seq_len as usize;
-    let doff = anchor_dc.decoy_offset as usize;
+    let anc_start = (anchor_dc.decoy_offset as usize)
+        .saturating_sub(anchor_dc.oriented_read_pos as usize);
+    let anc_end = anc_start.saturating_add(anchor_len).min(dlen);
     let max_f = cfg.max_frag_len as usize;
     let (win_s, win_e) = if cfg.pair_is_rc {
         if anchor_dc.read_is_fwd_on_decoy {
-            (doff.saturating_sub(qlen), doff.saturating_add(max_f + qlen).min(dlen))
+            // Forward anchor is 5' mate: reverse partner lies in [anc_start .. anc_start + max_frag_len]
+            (anc_start, anc_start.saturating_add(max_f.max(anchor_len)).min(dlen))
         } else {
-            (doff.saturating_sub(max_f + qlen), doff.saturating_add(qlen + 64).min(dlen))
+            // Reverse anchor is 3' mate: forward partner lies in [anc_end - max_frag_len .. anc_end]
+            (anc_end.saturating_sub(max_f.max(anchor_len)), anc_end)
         }
     } else {
-        (doff.saturating_sub(max_f), doff.saturating_add(max_f + qlen).min(dlen))
+        (
+            anc_start.saturating_sub(max_f),
+            anc_end.saturating_add(max_f).min(dlen),
+        )
     };
     if win_e.saturating_sub(win_s) < qlen {
         return i32::MIN / 4;

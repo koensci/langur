@@ -81,8 +81,13 @@ pub fn run(mut args: DiscoverArgs) -> Result<()> {
         if let Some(m) = StrandMode::parse_keyword(&raw_val) {
             m
         } else {
+            let argv: Vec<std::ffi::OsString> = std::env::args_os().collect();
+            let used_equals = argv.iter().any(|a| {
+                a.to_str()
+                    .is_some_and(|s| s.starts_with("--stranded="))
+            });
             let cand = PathBuf::from(&raw_val);
-            let looks_like_fastq_path = cand.exists()
+            let looks_like_fastq_path = (cand.exists() && !cand.is_dir())
                 || raw_val.contains('/')
                 || raw_val.contains('\\')
                 || raw_val.ends_with(".fq")
@@ -90,12 +95,11 @@ pub fn run(mut args: DiscoverArgs) -> Result<()> {
                 || raw_val.ends_with(".gz")
                 || raw_val.ends_with(".fa")
                 || raw_val.ends_with(".fasta");
-            if looks_like_fastq_path && args.r2.is_none() && args.batch.is_none() {
+            if !used_equals && looks_like_fastq_path && args.r2.is_none() && args.batch.is_none() {
                 if let Some(existing_r1) = args.r1.take() {
-                    let argv: Vec<std::ffi::OsString> = std::env::args_os().collect();
-                    let pos_raw = argv.iter().position(|a| a == cand.as_os_str());
-                    let pos_ex = argv.iter().position(|a| a == existing_r1.as_os_str());
-                    if matches!((pos_ex, pos_raw), (Some(pe), Some(pr)) if pe < pr) {
+                    let pos_flag = argv.iter().position(|a| a == "--stranded");
+                    let pos_ex = argv.iter().rposition(|a| a == existing_r1.as_os_str());
+                    if matches!((pos_ex, pos_flag), (Some(pe), Some(pf)) if pe < pf) {
                         args.r1 = Some(existing_r1);
                         args.r2 = Some(cand);
                     } else {
