@@ -801,6 +801,74 @@ pub fn compute_eb_posteriors(
     (posteriors, sp_prior, utr_prior_opt)
 }
 
+/// Fit a zero-centered Student-`t_2` scale-mixture `ET` prior on unbounded 1-df effects
+/// (e.g. `Log2FC` from NB-QLF differential gene expression) and compute exact EB posteriors
+/// (`Post_Effect`, `Post_SD`, `LFSR`, `Svalue`, `Prob_Thresh`) in parallel.
+pub fn compute_eb_posteriors_unbounded(
+    effects: &[f64],
+    pvalues: &[f64],
+    ses: &[f64],
+    tested: &[bool],
+    dfs: &[usize],
+    thresh: f64,
+) -> (Vec<EbPosteriorResult>, EbEffectPrior) {
+    let std_norm = Normal::new(0.0, 1.0).expect("valid standard normal");
+    let n = effects.len();
+    let z_and_se: Vec<(f64, f64)> = (0..n)
+        .into_par_iter()
+        .map(|i| {
+            if !tested[i] || dfs[i] != 1 || !effects[i].is_finite() || !pvalues[i].is_finite() {
+                return (f64::NAN, f64::NAN);
+            }
+            let eff = effects[i];
+            let abs_e = eff.abs();
+            let sign = if eff >= 0.0 { 1.0 } else { -1.0 };
+            let pv = pvalues[i];
+            let z_abs = if pv > 0.0 && pv < 1.0 - 1e-12 {
+                let p_half = (0.5 * pv).clamp(1e-300, 0.5 - 1e-15);
+                (-std_norm.inverse_cdf(p_half)).clamp(0.0, 37.0)
+            } else if pv == 0.0 {
+                37.0
+            } else {
+                0.0
+            };
+            let z = sign * z_abs;
+            let s_eff = if abs_e > 1e-12 && z_abs > 1e-7 {
+                (abs_e / z_abs).max(1e-15)
+            } else if ses[i].is_finite() && ses[i] > 0.0 {
+                ses[i].max(1e-12)
+            } else {
+                0.5
+            };
+            (z, s_eff)
+        })
+        .collect();
+
+    let mut valid_z = Vec::new();
+    let mut valid_idx = Vec::new();
+    for (i, &(z, s)) in z_and_se.iter().enumerate() {
+        if z.is_finite() && s.is_finite() && s > 0.0 {
+            valid_z.push(z);
+            valid_idx.push(i);
+        }
+    }
+
+    let prior = fit_et_t2_mixture(&valid_z, 10.0);
+    let mut posteriors: Vec<EbPosteriorResult> = (0..n)
+        .into_par_iter()
+        .map(|i| {
+            if !tested[i] || dfs[i] != 1 {
+                return EbPosteriorResult::nan();
+            }
+            let (z, s) = z_and_se[i];
+            eval_event_posterior(z, s, false, thresh, &prior, &std_norm)
+        })
+        .collect();
+
+    assign_svalues(&mut posteriors, &valid_idx);
+    (posteriors, prior)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

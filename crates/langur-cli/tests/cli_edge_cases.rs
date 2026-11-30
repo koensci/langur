@@ -385,6 +385,8 @@ fn test_cli_flag_validation_and_conflict_rejection() {
         vec!["quant", "-x", "dummy.lidx", "--batch", "m.csv", "--sam"],
         vec!["index", "--fasta", "g.fa", "--gtf", "g.gtf", "--no-decoys", "--decoys", "d.fa"],
         vec!["delta", "-a", "a", "-b", "b", "--no-shrink", "--fixed-dispersion", "0.05"],
+        vec!["delta", "-a", "a", "-b", "b", "--dge", "--dge-only"],
+        vec!["delta", "-a", "a", "-b", "b", "--dge-only", "--gene-summary"],
     ] {
         let out = Command::new(langur_bin())
             .args(&args)
@@ -395,4 +397,139 @@ fn test_cli_flag_validation_and_conflict_rejection() {
             "expected failure for args {args:?}, succeeded unexpectedly"
         );
     }
+}
+
+#[test]
+fn test_delta_dge_coupled_and_dge_only_cli() {
+    use flate2::read::MultiGzDecoder;
+    use flate2::write::GzEncoder;
+    use flate2::Compression;
+    use std::io::{Read, Write};
+
+    let dir = std::env::temp_dir().join(format!(
+        "langur_cli_dge_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    // Generate 3 vs 3 paired .psi.gz + .gene.tpm.gz files with 40 genes:
+    // G000..G003 strongly downregulated in A vs B + spliced CE shift on G000
+    for s in 0..6usize {
+        let is_a = s < 3;
+        let tag = if is_a { format!("kd_{s}") } else { format!("ctrl_{s}") };
+        let psi_path = dir.join(format!("{tag}.psi.gz"));
+        let tpm_path = dir.join(format!("{tag}.gene.tpm.gz"));
+
+        let mut psi_enc = GzEncoder::new(fs::File::create(&psi_path).unwrap(), Compression::fast());
+        psi_enc
+            .write_all(b"Gene\tNode\tCoord\tStrand\tType\tPsi\tCI_Width\tCI_Lo,Hi\tTotal_Reads\tComplexity\tEntropy\tInc_Paths\tExc_Paths\tEdges\tInf_Var\n")
+            .unwrap();
+        let mut tpm_enc = GzEncoder::new(fs::File::create(&tpm_path).unwrap(), Compression::fast());
+        tpm_enc.write_all(b"Gene\tTpM\tRead_Counts\n").unwrap();
+
+        for g in 0..40usize {
+            let gname = format!("G{g:03}");
+            let psi = if g == 0 {
+                if is_a { 0.85 } else { 0.10 }
+            } else {
+                0.50 + ((s as f64) - 2.5) * 0.01
+            };
+            writeln!(
+                psi_enc,
+                "{gname}\t2\tchr1:{}-{}\t+\tCE\t{psi:.4}\t0.05\t0.00,1.00\t100\t0\t0.5\t1\t1\t1-2:50,2-3:50\t0.0001",
+                100 + g * 1000,
+                200 + g * 1000
+            )
+            .unwrap();
+
+            let mult = if g < 4 {
+                if is_a { 0.25 } else { 1.0 }
+            } else {
+                1.0 + ((s as f64) - 2.5) * 0.02
+            };
+            let tpm = 50.0 * mult;
+            let cnt = 400.0 * mult;
+            writeln!(tpm_enc, "{gname}\t{tpm:.4}\t{cnt:.2}").unwrap();
+        }
+        psi_enc.finish().unwrap();
+        tpm_enc.finish().unwrap();
+    }
+
+    // 1. Coupled splicing + DGE + EB posterior + gene-summary
+    let out_coupled = dir.join("coupled");
+    let st = Command::new(langur_bin())
+        .args([
+            "delta",
+            "-a",
+            "kd_",
+            "-b",
+            "ctrl_",
+            "-d",
+        ])
+        .arg(&dir)
+        .args(["--dge", "--eb-posterior", "--gene-summary", "-o"])
+        .arg(&out_coupled)
+        .output()
+        .expect("run langur delta --dge");
+    assert!(
+        st.status.success(),
+        "delta --dge failed: {}",
+        String::from_utf8_lossy(&st.stderr)
+    );
+
+    let mut dge_txt = String::new();
+    MultiGzDecoder::new(fs::File::open(dir.join("coupled.dge.diff.gz")).unwrap())
+        .read_to_string(&mut dge_txt)
+        .unwrap();
+    let dge_hdr = dge_txt.lines().next().unwrap();
+    assert!(dge_hdr.contains("Post_Log2FC\tPost_SD\tLFSR\tSvalue\tProb_LFC"));
+    let g0_dge = dge_txt.lines().find(|l| l.starts_with("G000\t")).unwrap();
+    let g0_cols: Vec<&str> = g0_dge.split('\t').collect();
+    let lfc: f64 = g0_cols[4].parse().unwrap();
+    let fdr: f64 = g0_cols[11].parse().unwrap();
+    assert!(lfc < -1.5 && fdr < 0.01, "G000 DGE row unexpected: {g0_dge}");
+
+    let mut gene_txt = String::new();
+    MultiGzDecoder::new(fs::File::open(dir.join("coupled.gene.diff.gz")).unwrap())
+        .read_to_string(&mut gene_txt)
+        .unwrap();
+    let gene_hdr = gene_txt.lines().next().unwrap();
+    assert!(
+        gene_hdr.ends_with("Gene_BaseMean\tGene_Log2FC\tGene_DGE_Pvalue\tGene_DGE_FDR"),
+        "missing coupled DGE columns in .gene.diff.gz header: {gene_hdr}"
+    );
+    let g0_gene = gene_txt.lines().find(|l| l.starts_with("G000\t")).unwrap();
+    let gg_cols: Vec<&str> = g0_gene.split('\t').collect();
+    let coupled_lfc: f64 = gg_cols[gg_cols.len() - 3].parse().unwrap();
+    assert!((coupled_lfc - lfc).abs() < 1e-4, "coupled LFC mismatch: {g0_gene}");
+
+    // 2. --dge-only mode in a directory with ONLY .gene.tpm.gz files
+    let dir_only = dir.join("tpm_only");
+    fs::create_dir_all(&dir_only).unwrap();
+    for s in 0..6usize {
+        let tag = if s < 3 { format!("kd_{s}") } else { format!("ctrl_{s}") };
+        fs::copy(
+            dir.join(format!("{tag}.gene.tpm.gz")),
+            dir_only.join(format!("{tag}.gene.tpm.gz")),
+        )
+        .unwrap();
+    }
+    let out_only = dir.join("only");
+    let st2 = Command::new(langur_bin())
+        .args(["delta", "-a", "kd_", "-b", "ctrl_", "-d"])
+        .arg(&dir_only)
+        .args(["--dge-only", "-o"])
+        .arg(&out_only)
+        .output()
+        .expect("run langur delta --dge-only");
+    assert!(
+        st2.status.success(),
+        "delta --dge-only failed: {}",
+        String::from_utf8_lossy(&st2.stderr)
+    );
+    assert!(dir.join("only.dge.diff.gz").is_file());
+    assert!(!dir.join("only.diff.gz").exists());
+
+    let _ = fs::remove_dir_all(&dir);
 }

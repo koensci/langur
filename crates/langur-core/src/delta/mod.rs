@@ -6,6 +6,7 @@
 
 pub mod cohort;
 pub mod design;
+pub mod dge;
 pub mod eb_posterior;
 pub mod gene_summary;
 pub mod glm;
@@ -14,15 +15,22 @@ pub mod math;
 pub use cohort::{read_psi_cohort, CohortReadOptions, GlmEventData};
 pub use design::{
     build_design_from_table, build_two_group_design, parse_formula_terms, resolve_glob_or_list,
-    DesignSpec,
+    resolve_glob_or_list_with_suffix, DesignSpec,
 };
-pub use eb_posterior::{compute_eb_posteriors, EbEffectPrior, EbPosteriorResult};
+pub use dge::{
+    fit_dge_cohort, process_dge_files_glm, read_gene_tpm_cohort, resolve_gene_tpm_paths,
+    write_dge_diff_gz, DgeCohortData, DgeOptions, DgePriorSummary, DgeResult,
+};
+pub use eb_posterior::{
+    compute_eb_posteriors, compute_eb_posteriors_unbounded, EbEffectPrior, EbPosteriorResult,
+};
 pub use gene_summary::{
-    compute_gene_summaries, simes_pvalue, write_gene_summary_gz, GeneDiffSummary,
+    compute_gene_summaries, simes_pvalue, write_gene_summary_gz, write_gene_summary_gz_with_dge,
+    GeneDiffSummary,
 };
 pub use glm::{
     fit_glm_cohort, output_diff_glm, output_diff_glm_with_posteriors, process_psi_files_glm,
-    EbPriorSummary, GlmOptions, GlmResult,
+    process_psi_files_glm_with_dge, EbPriorSummary, GlmOptions, GlmResult,
 };
 pub use math::{
     bb_cox_reid_apl, bb_loglik, bh_fdr, fit_bb_beta, logistic, logit, trigamma, Matrix,
