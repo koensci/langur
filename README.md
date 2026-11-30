@@ -8,10 +8,10 @@
 
 `langur` (`index`, `inspect`, `quant`, `delta`) profiles both binary ($K_1$) and complex ($K_n \ge 2$) alternative splicing—alongside gene and isoform expression—directly from raw FASTQ files in ~1.4 GB of memory, with zero BAM files and 100% bit-for-bit determinism.
 
-- **Instant memory-mapped index (`.lidx`, `< 1 ms` load):** Combines canonical minimizers, annotated junction-bridge seeds, and selective genomic decoys into a compact 1.06 GB GRCh38 index.
+- **Instant memory-mapped index (`.lidx`, `< 1 ms` load):** Combines canonical minimizers, annotated junction-bridge seeds, selective genomic decoys, and optional `--bam` or lightweight `--sj` splice-junction table augmentation (`STAR SJ.out.tab`, `regtools` BED12, `.jnc.gz`, BED6, TSV) into a compact 1.06 GB GRCh38 index.
 - **Gapped, strand-aware spliced alignment:** Pairs fast ungapped matching with banded Gotoh indel recovery, 1-SNP splice-boundary tolerance, strict-inequality pseudogene filtering, and native unstranded / FR / RF (`--stranded-reverse`) library support.
-- **Joint expression and local splicing quantification (`quant`):** Uses connected-component variational Bayes EM with 5'-hexamer and GC bias correction (`--biascorrect`), unbiased 3–27 bp microexon scoring, and collapsed Gibbs inferential variance (`Inf_Var`) at complex splice hubs.
-- **Calibrated differential splicing (`delta`):** Fits covariate-aware Beta-Binomial GLMs (two-group `-a`/`-b` or DESeq2-style `--design`/`--formula`/`--test`) with Cox–Reid Empirical Bayes dispersion shrinkage, condition-blind independent filtering, and opt-in stratified tandem UTR testing (`--include-utr`) to eliminate real-cohort false positives and adjust for batch or donor effects.
+- **Joint expression and local splicing quantification (`quant`):** Uses connected-component variational Bayes EM with 5'-hexamer and GC bias correction (`--biascorrect`), unbiased 3–27 bp microexon scoring, and two-block data-augmented Gibbs inferential variance (`Inf_Var`) at complex splice hubs.
+- **Calibrated differential splicing (`delta`):** Fits covariate-aware Beta-Binomial GLMs (two-group `-a`/`-b` or DESeq2-style `--design`/`--formula`/`--test`) with depth-trended Cox–Reid Empirical Bayes dispersion shrinkage (`BB-QLF`), condition-blind independent filtering, opt-in Student-$t_2$ Empirical Bayes effect-size shrinkage (`--eb-posterior`), gene-level Simes aggregation (`--gene-summary`), and opt-in stratified tandem UTR testing (`--include-utr`).
 
 For full algorithmic details, mathematical derivations, and complete benchmark tables, see **[docs/WHITEPAPER.md](docs/WHITEPAPER.md)**.
 
@@ -24,7 +24,7 @@ Requires Rust Edition 2021 (`cargo >= 1.75`). Optional: `igzip` (Intel ISA-L) ac
 ```bash
 # Recommended: enable host-native CPU optimizations (Apple Silicon arm64 or x86_64 AVX2)
 RUSTFLAGS="-C target-cpu=native" cargo build --release
-cargo test --workspace   # 66 unit, integration & adversarial stress tests
+cargo test --workspace   # 93 unit, integration & adversarial stress tests
 ./target/release/langur --help
 ```
 
@@ -39,7 +39,8 @@ langur -t 16 index \
   --fasta Homo_sapiens.GRCh38.dna.primary_assembly.fa.gz \
   --gtf Homo_sapiens.GRCh38.gtf.gz \
   -x human_grch38
-# Optional novel splice sites from aligned BAMs: add --bam cohort_merged.bam --bam-min-reads 3
+# Optional novel/cryptic splice sites without BAMs: add --sj cohort_SJ.out.tab --sj-min-reads 5
+# (or from aligned BAMs: add --bam cohort_merged.bam --bam-min-reads 3)
 # Writes human_grch38.{lidx,exons.tsv.gz,paths.tsv.gz}
 
 langur inspect -x human_grch38.lidx
@@ -89,10 +90,11 @@ langur -t 16 delta \
   -b S4.psi.gz,S5.psi.gz,S6.psi.gz \
   -d results/ -r 5 -s 2 -o results/treated_vs_ctrl
 
-# Multivariable covariate-adjusted GLM (tests canonical spliced events by default; add --include-utr for exploratory TS/TE)
+# Multivariable covariate-adjusted GLM (add --eb-posterior for shrunk Post_DeltaPsi/Svalue, --gene-summary for .gene.diff.gz, --include-utr for TS/TE)
 langur -t 16 delta \
   --design design.tsv --formula "~ batch + donor + condition" \
   --test condition:treated_vs_ctrl \
+  --eb-posterior --gene-summary \
   -d results/ -r 5 -s 2 -o results/treated_vs_ctrl_adjusted
 ```
 
@@ -157,7 +159,7 @@ Evaluated on RF-stranded ENCODE `PTBP1` shRNA knockdown vs. control in K562 (`EN
 - **3–27 bp microexons:** Unbiased across standard microexons (`90/90` captured, `-0.0024` mean bias under boundary SNPs) and 7–33× cleaner than `Whippet2-turbo` / 3.4–5.0× cleaner than `STAR + rMATS-turbo` on adversarial competing `AD`/`AA` loci.
 - **Hybrid *de novo* BAM augmentation (`index --bam`):** Augmenting GRCh38 with WTC11 PacBio Rep 1 (`--bam-min-reads 3 --bam-both-novel`, `180 s`, `1.45 GB` index) lifted held-out PacBio Reps 2+3 *de novo* intron recovery **3.7×** (`14.9% → 55.9%`) and *de novo* anchor $\Psi$ concordance to **`r = 0.872` (`MAE = 0.074`)** alignment-free at `1.42 GB` RAM.
 - **Single-end & trimmed FASTQs:** Single-end WTC11 (`45.8M` reads) finishes in `76.8 s` at `0.97 GB` RAM (`r = 0.9234` vs. PacBio); variable-length `10–100 bp` trimmed FASTQs run with zero numerical failures.
-- **Cross-platform CI & memory safety:** Verified on Linux (`x86_64`) and macOS (`arm64`) with **`66/66` workspace tests** (including adversarial, CLI, and `5` `proptest` property suites verified at `PROPTEST_CASES=1000` across `5,000` randomized cases), zero Clippy warnings (`-D warnings`), and compiler-enforced `#![forbid(unsafe_code)]` (`langur-cli`) / `#![deny(unsafe_code)]` (`langur-core`, single read-only `Mmap::map`).
+- **Cross-platform CI & memory safety:** Verified on Linux (`x86_64`) and macOS (`arm64`) with **`93/93` workspace tests** (including adversarial, CLI, and `5` `proptest` property suites verified at `PROPTEST_CASES=1000` across `5,000` randomized cases), zero Clippy warnings (`-D warnings`), and compiler-enforced `#![forbid(unsafe_code)]` (`langur-cli`) / `#![deny(unsafe_code)]` (`langur-core`, single read-only `Mmap::map`).
 
 ---
 
@@ -179,6 +181,6 @@ ln -s "$(pwd)/.agents/skills/langur" ~/.gemini/config/skills/langur
 ## Attribution, Citation & License
 
 - **Credit & Lineage:** Independent Rust re-architecture building on the Contiguous Splice Graph representation and event taxonomy pioneered by **Tim Sterne-Weiler** and colleagues in **Whippet** (*Molecular Cell*, 2018), alongside independent implementations of published statistical methods from Salmon, edgeR, DESeq2, and MAJIQ. For a modernized Julia 1.9 Whippet2 implementation (which requires a Julia 1.9 `.jls` index rather than legacy Whippet v1.6 `.jls` files), see **[Whippet2-turbo](https://github.com/koensci/Whippet2.jl)** ([DOI: 10.5281/zenodo.24519354](https://doi.org/10.5281/zenodo.24519354)).
-- **AI-Assisted Development:** Developed with AI-assisted design, coding, and debugging (**Google Gemini 4 Neon via Google Antigravity**), with software behavior validated empirically via automated unit and parity tests and orthogonal long-read, eCLIP, and real-cohort benchmarks.
-- **Archive / Citation:** *Langur* (`v1.1.0`), Zenodo: https://doi.org/10.5281/zenodo.24615835.
+- **AI-Assisted Development:** Developed with AI-assisted design, coding, and debugging (**Google Gemini via Google Antigravity**), with software behavior validated empirically via automated unit and parity tests and orthogonal long-read, eCLIP, and real-cohort benchmarks.
+- **Archive / Citation:** *Langur* (`v1.2.0`), Zenodo: https://doi.org/10.5281/zenodo.24615835.
 - **License:** MIT — see [LICENSE](LICENSE).

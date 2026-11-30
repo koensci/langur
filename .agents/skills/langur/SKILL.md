@@ -9,12 +9,12 @@ description: >-
 
 # Langur Splice-Graph RNA-seq Workflow
 
-Langur (`v1.0.1`) is a multithreaded, deterministic Rust engine for alignment-free Contiguous Splice Graph (CSG) splicing quantification and covariate-aware differential splicing directly from bulk short-read FASTQ files (~1.4 GB RAM, zero BAMs).
+Langur (`v1.2.0`) is a multithreaded, deterministic Rust engine for alignment-free Contiguous Splice Graph (CSG) splicing quantification and covariate-aware differential splicing directly from bulk short-read FASTQ files (~1.4 GB RAM, zero BAMs).
 
 ## Scope & Tool Selection
 
 - **Use Langur for:** Bulk paired-end or single-end Illumina RNA-seq splicing (`CE`, `AA`, `AD`, `RI`, `AF`, `AL`, `TS`, `TE`, optional `BS`), gene/isoform TPMs, and multivariable differential splicing.
-- **Hybrid novel/cryptic splicing:** Pass a coordinate-sorted, indexed (`.bai`) BAM from a representative genome-aligned subset (or a custom long-read GTF) to `langur index --bam` to compile novel splice sites once into `.lidx`, then quantify the full cohort alignment-free. Sample-specific unannotated junctions absent from the discovery subset still require genome alignment.
+- **Hybrid novel/cryptic splicing:** Pass lightweight splice-junction tables (`STAR SJ.out.tab`, `regtools` BED12, `.jnc.gz`, BED6, or TSV) to `langur index --sj` (or a coordinate-sorted, indexed `.bai` BAM to `--bam`) to compile novel splice sites once into `.lidx`, then quantify the full cohort alignment-free. Sample-specific unannotated junctions absent from the discovery subset still require genome alignment.
 - **Do not use for:** Single-cell RNA-seq or full-length long-read (PacBio HiFi / ONT) quantification (use Isosceles, Oarfish, or IsoQuant).
 
 ## 1. Build and Verify a `.lidx` Index
@@ -27,6 +27,15 @@ langur index \
   --fasta genome.fa \
   --gtf annotations.gtf \
   -x index/my_index \
+  -t 16
+
+# Optional: augment with lightweight splice-junction tables (STAR SJ.out.tab, regtools BED12, .jnc.gz, BED6, TSV)
+langur index \
+  --fasta genome.fa \
+  --gtf annotations.gtf \
+  --sj s1.SJ.out.tab,s2.SJ.out.tab \
+  --sj-min-reads 5 \
+  -x index/my_index_sj \
   -t 16
 
 # Optional: augment with novel splice junctions from a sorted+indexed BAM
@@ -139,7 +148,8 @@ langur delta \
 ```
 
 - `--test` accepts a factor name (`condition`), explicit contrast (`condition:treated_vs_ctrl`, where positive `DeltaPsi` = higher in `treated`), interaction (`batch:condition`), or continuous predictor (`age`). Defaults to the last term in `--formula`.
-- Writes `<out>.diff.gz`.
+- Add `--eb-posterior` (with optional `--delta-thresh 0.10`) to append Student-$t_2$ Empirical Bayes effect-size posteriors (`Post_DeltaPsi`, `Post_SD`, `LFSR`, `Svalue`, `Prob_Dpsi`), and `--gene-summary` to write companion `<out>.gene.diff.gz` with per-gene Simes `Gene_Pvalue` / `Gene_FDR`.
+- Writes `<out>.diff.gz` (and `<out>.gene.diff.gz` if `--gene-summary`).
 
 ## 4. Verification & Common Pitfalls
 

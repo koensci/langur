@@ -1,5 +1,47 @@
 # Changelog
 
+## v1.2.0
+
+Adds lightweight splice-junction table index augmentation (`langur index --sj`), opt-in Empirical Bayes effect-size shrinkage (`langur delta --eb-posterior`) and gene-level Simes aggregation (`langur delta --gene-summary`), a zero-copy SIMD `memchr` FASTQ block scanner, and comprehensive scientific, statistical, safety, and CLI hardening audited across the entire Rust codebase (`93/93` tests, `0` Clippy warnings). Maintains full `.lidx` binary index and `.psi.gz` schema compatibility with `v1.1.0`.
+
+### Index Augmentation (`langur index --sj`)
+* **Multi-format splice-junction table supplementation (`crates/langur-core/src/annotation/sj.rs`, `crates/langur-cli/src/cmd_index.rs`):**
+  * Auto-detects and ingests **STAR `SJ.out.tab`**, **`regtools junctions extract` BED12**, **Langur/Whippet `.jnc`/`.jnc.gz`**, **BED6**, and **4–5 column TSV** tables (repeatable or comma-separated `--sj`, `--sj-min-reads`, `--sj-both-novel`, `--sj-format`), aggregating read support across files in $O(J \log J + G \log J)$ without needing raw BAM files.
+  * Composes cleanly with `--bam`, preserves exact strand semantics, sets `FLAG_HAS_BAM_NOVEL` in `.lidx`, and guards coordinate/read-count overflows.
+
+### Differential Splicing (`langur delta`)
+* **Opt-in Empirical Bayes effect-size posteriors (`--eb-posterior`, `--delta-thresh`; `crates/langur-core/src/delta/eb_posterior.rs`):**
+  * Fits a zero-centered Student-$t_2$ scale-mixture (`ET`) prior on `BB-QLF` $F$-calibrated signed $z$-scores via SQUAREM + Böhning VEM with exact KKT certification and deterministic chunked parallel reductions.
+  * Appends `Post_DeltaPsi`, `Post_SD`, `LFSR`, `Svalue`, and `Prob_Dpsi` (`P(|DeltaPsi| >= delta | data)`), preserving strict bit-for-bit canonical `Svalue` invariance under `--include-utr`.
+* **Gene-level Simes aggregation (`--gene-summary`; `crates/langur-core/src/delta/gene_summary.rs`):**
+  * Writes companion `<out>.gene.diff.gz` summarizing per-gene Simes `Gene_Pvalue`, stratified `Gene_FDR`, top event metadata, and (when combined with `--eb-posterior`) `Top_Post_DeltaPsi`, `Top_Post_SD`, `Min_LFSR`, `Min_Svalue`, and `Max_Prob_Dpsi`.
+* **Exact Lun–Smyth zero-boundary residual df (`crates/langur-core/src/delta/glm.rs`):**
+  * Upgraded `d_eff` to exact `n_active - rank(X_active)` via pivoted QR so all-zero replicate groups (e.g., cryptic exons) absorb their own group parameter rather than over-subtracting 1 df. On 100-donor Geuvadis `10× 50v50` nulls, `BH FDR <= 0.05` false positives dropped to **`0.00`/split at `|ΔΨ| >= 0.05`** (`0.80`/split unfiltered vs. `1.50` in `v1.1.0`), while SH-SY5Y TDP-43 KD gained +9 boundary/cryptic calls (`PFKP` FDR `0.0300 → 0.0192`, 0 lost).
+
+### FASTQ I/O Performance & Reliability
+* **Zero-copy SIMD `memchr` 4-line FASTQ scanner (`crates/langur-core/src/io/fastq.rs`, `crates/langur-core/src/io/pipeline.rs`):**
+  * Single 2 MB `BufReader` with in-slice SIMD newline scanning, recycled flat-buffer `FastqChunk` pools, non-seekable FIFO / process substitution `<(...)` support with `EINTR`/short-read handling, trailing blank-line tolerance, and guaranteed producer/merger thread joining on all error paths.
+
+### Scientific, Algorithmic & Safety Fixes
+* **Local splicing & alignment accuracy (`events/psi.rs`, `quant/shard.rs`, `align/{paired,extend,seed}.rs`, `graph/builder.rs`):**
+  * Classified contiguous `(u, u+1)` `AA`/`AD`/`RI` transitions with exact 1-bp overhang effective lengths and exempted canonical `AA`/`AD` contiguous edges from PCR-stack capping (while retaining `RI` capping).
+  * Unclamped `JunctionStats` overhang tracking to `u16` so 100–300 bp reads with `left_overhang >= 63` remain distinct; deduplicated `[TS, NA, TE]` intronless gene rows; normalized circular `BS` flanking linear junctions by `0.5×`; fixed 1-bp single/terminal exon `EdgeType` tie-breaking.
+  * Hardened paired-end fragment length validation (`compat_txs` gating, novel-junction overlapping splice-path consistency, annotated minimum inner gap across intervening skipped/`RI` nodes, `--circ` partner span check and `FragLenAccum` exclusion, `--pair-same-strand` ordering, decoy inward orientation, `k + 2*(w-1)` fast-inline spacing), aligned (non-soft-clipped) splice overhang enforcement, exact indel `div` offsets, strict `max_multi_hits` enforcement, and strand-filtered repetitive seed cutoffs.
+* **Quantitative models, `.lidx` soundness & CLI validation (`quant/{fld,bias,vbem}.rs`, `graph/gc.rs`, `index/{format,build}.rs`, `annotation/{gtf,bam}.rs`, `io/writers.rs`, `langur-cli`):**
+  * Eliminated `FragLenDist::effective_length` discontinuity (`eff.max(1.0)`), unified exact integer GC binning across index and quant, deferred empty-Wave-0 primer locking with an absolute pseudocount floor, added exact monotone EM/VBEM SQUAREM objective checks, clamped `Inf_Var` to `[0.0, 0.25]`, anchored `RefGene::genomic_span()` to `reftx`, completed `.lidx` cross-table bounds validation and explicit `GzEncoder::finish()?.flush()?`, excluded contiguous non-splice edges from `.map.gz` junction totals, and added strict CLI parameter/conflict validation.
+* **Verification:** Expanded workspace test suite to **93/93 passing tests** with zero Clippy warnings (`-D warnings`).
+
+---
+
+## v1.1.0
+
+Introduced depth-trended Beta-Binomial Quasi-Likelihood F-testing (`BB-QLF`) and `2×150 bp` alignment optimizations.
+
+* **Depth-trended `BB-QLF` (`crates/langur-core/src/delta/`):** Added mean-depth trended Empirical Bayes dispersion shrinkage with Lun–Smyth quasi-likelihood $F$-test variance moderation (`d_0`), cutting 100-donor Geuvadis `50v50` null false positives from `6.80 → 1.50` unfiltered (`1.00 → 0.20` at `|ΔΨ| >= 0.05`).
+* **`2×150 bp` alignment speedups (`crates/langur-core/src/align/`):** Added fast inline paired-end minimizer certification, deferred decoy seed collection when CSG alignments are exact, and 3-tier repetitive seed screening.
+
+---
+
 ## v1.0.1
 
 Hardened multivariable Beta-Binomial GLM optimization for large human cohorts, gated tandem UTR (`TS`/`TE`) differential testing behind opt-in `--include-utr`, enforced workspace-wide `unsafe_code` lints with a 66-test adversarial and property-based verification suite, and fixed a debug-mode CI timeout. Maintains full `.lidx` binary index and `.psi.gz` schema compatibility with `v1.0.0`.
