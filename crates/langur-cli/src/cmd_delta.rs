@@ -50,7 +50,7 @@ pub struct DeltaArgs {
     pub min_samples: usize,
 
     /// Disable Empirical Bayes dispersion shrinkage (use per-event Cox-Reid MLE)
-    #[arg(long = "no-shrink")]
+    #[arg(long = "no-shrink", conflicts_with = "fixed_dispersion")]
     pub no_shrink: bool,
 
     /// Disable Spliced vs. Tandem UTR (TS/TE) stratification of the Empirical Bayes dispersion prior
@@ -58,7 +58,7 @@ pub struct DeltaArgs {
     pub no_stratify_eb: bool,
 
     /// Fixed Beta-Binomial overdispersion phi in (0, 1) (disables estimation; uses Chi-squared LRT)
-    #[arg(long = "fixed-dispersion")]
+    #[arg(long = "fixed-dispersion", conflicts_with = "no_shrink")]
     pub fixed_dispersion: Option<f64>,
 
     /// Ignore column 15 Inf_Var inferential variance scaling (use raw Total_Reads as in Whippet2)

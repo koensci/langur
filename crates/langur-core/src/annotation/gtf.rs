@@ -63,9 +63,24 @@ pub struct RefGene {
 }
 
 impl RefGene {
-    /// 1-based inclusive genomic span `(min_txst, max_txen)`.
+    /// 1-based inclusive genomic span `(min_txst, max_txen)` computed from the retained
+    /// primary transcripts so stripping `txst[0]`/`txen.last()` during BAM/SJ supplementation
+    /// never shrinks or expands the gene's genomic envelope.
     #[inline]
     pub fn genomic_span(&self) -> (u32, u32) {
+        if !self.reftx.is_empty() {
+            let mut min_s = u32::MAX;
+            let mut max_e = 0u32;
+            for tx in &self.reftx {
+                if tx.tx_start < min_s {
+                    min_s = tx.tx_start;
+                }
+                if tx.tx_end > max_e {
+                    max_e = tx.tx_end;
+                }
+            }
+            return (min_s, max_e);
+        }
         let min_s = self
             .txst
             .first()

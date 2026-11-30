@@ -68,7 +68,7 @@ pub struct QuantArgs {
     #[arg(long = "complex-vb-prior")]
     pub complex_vb_prior: Option<f64>,
 
-    /// Number of targeted collapsed Gibbs posterior draws for complex (K_n >= 2) events (0 = disable)
+    /// Number of targeted two-block data-augmented Gibbs posterior draws for complex (K_n >= 2) events (0 = disable)
     #[arg(long = "gibbs-samples", default_value_t = 100)]
     pub gibbs_samples: usize,
 
@@ -94,6 +94,53 @@ pub struct QuantArgs {
 }
 
 pub fn run(args: QuantArgs) -> Result<()> {
+    if args.batch.is_some() && (args.r1.is_some() || args.r2.is_some()) {
+        return Err(LangurError::InvalidParam(
+            "cannot combine --batch with positional <R1>/<R2> FASTQ arguments".into(),
+        ));
+    }
+    if args.batch.is_some() && args.sam {
+        return Err(LangurError::InvalidParam(
+            "cannot combine --batch with --sam (stdout SAM streaming requires single-sample mode)"
+                .into(),
+        ));
+    }
+    if args.batch.is_none() && args.r1.is_none() {
+        return Err(LangurError::InvalidParam(
+            "must provide input FASTQ (<R1> [R2]) or --batch <manifest.csv>".into(),
+        ));
+    }
+    if !args.vb_prior.is_finite() || args.vb_prior < 0.0 {
+        return Err(LangurError::InvalidParam(format!(
+            "--vb-prior must be finite and >= 0, got {}",
+            args.vb_prior
+        )));
+    }
+    if let Some(p) = args.complex_vb_prior {
+        if !p.is_finite() || p < 0.0 {
+            return Err(LangurError::InvalidParam(format!(
+                "--complex-vb-prior must be finite and >= 0, got {p}"
+            )));
+        }
+    }
+    if !args.stack_cap.is_finite() || args.stack_cap <= 0.0 {
+        return Err(LangurError::InvalidParam(format!(
+            "--stack-cap must be finite and > 0, got {}",
+            args.stack_cap
+        )));
+    }
+    if !args.score_min.is_finite() || args.score_min <= 0.0 || args.score_min > 1.0 {
+        return Err(LangurError::InvalidParam(format!(
+            "--score-min must be finite and in (0, 1], got {}",
+            args.score_min
+        )));
+    }
+    if args.max_frag_len == 0 {
+        return Err(LangurError::InvalidParam(
+            "--max-frag-len must be >= 1".into(),
+        ));
+    }
+
     let t_load = Instant::now();
     let idx_path = {
         let s = args.index.to_string_lossy();

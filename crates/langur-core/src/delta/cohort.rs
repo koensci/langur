@@ -139,18 +139,19 @@ pub fn scale_effective_reads(
     inf_var: Option<f64>,
     ignore_inf_var: bool,
 ) -> f64 {
-    if ignore_inf_var {
-        return raw_reads;
+    if raw_reads <= 0.0 || ignore_inf_var {
+        return raw_reads.max(0.0);
     }
     let Some(v_j) = inf_var else {
         return raw_reads;
     };
     let v_nom = beta_posterior_var(psi, raw_reads);
     // Any probability distribution on [0, 1] has variance <= 0.25 (Popoviciu's inequality);
-    // ignore malformed/corrupt Inf_Var values (0, negative, NaN, Inf, > 0.25) safely.
-    if v_j.is_finite() && v_j > 1e-15 && v_j <= 0.25 && v_nom.is_finite() && v_nom > 1e-15 {
+    // Bessel-corrected sample variance over b=100 Gibbs draws can reach 0.25 * 100/99 ≈ 0.2525,
+    // so accept finite Inf_Var up to 0.26 while ignoring corrupt/malformed values.
+    if v_j.is_finite() && v_j > 1e-15 && v_j <= 0.26 && v_nom.is_finite() && v_nom > 1e-15 {
         let ratio = (v_nom / v_j).clamp(0.1, 1.0);
-        (raw_reads * ratio).max(1.0)
+        (raw_reads * ratio).max(raw_reads.min(1.0))
     } else {
         raw_reads
     }
@@ -539,4 +540,21 @@ pub fn read_psi_cohort(design: &DesignSpec, opts: &CohortReadOptions) -> Result<
     }
 
     Ok(events)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_scale_effective_reads_guards_zero_reads_and_bessel_inf_var() {
+        // Zero raw reads must NEVER be inflated to 1.0
+        assert_eq!(scale_effective_reads(0.5, 0.0, Some(0.05), false), 0.0);
+        // Bessel-corrected Gibbs variance up to 0.2525 must be accepted (not rejected at 0.25)
+        let scaled = scale_effective_reads(0.5, 100.0, Some(0.2525), false);
+        assert!(
+            (10.0..100.0).contains(&scaled),
+            "expected Bessel Inf_Var=0.2525 to down-weight 100 reads, got {scaled}"
+        );
+    }
 }

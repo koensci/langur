@@ -324,7 +324,8 @@ pub fn write_map_gz(
     })?;
     let mut enc = GzEncoder::new(BufWriter::new(file), Compression::fast());
     enc.write_all(s.as_bytes())?;
-    enc.finish()?;
+    let mut bw = enc.finish()?;
+    bw.flush()?;
     Ok(())
 }
 

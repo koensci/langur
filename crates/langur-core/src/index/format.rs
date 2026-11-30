@@ -827,24 +827,116 @@ impl MmapIndex {
             if (g.chrom_id as usize) >= chroms.len() {
                 return Err(LangurError::InvalidIndex("GeneRecord chrom_id OOB".into()));
             }
-            if (g.node_offset as usize).saturating_add(g.num_nodes as usize) > n_nodes
-                || (g.tx_offset as usize).saturating_add(g.num_tx as usize) > txs.len()
-                || (g.anno_jnc_offset as usize).saturating_add(g.num_anno_jnc as usize) > n_jncs
-                || (g.seq_offset as usize).saturating_add(g.seq_len as usize) > csg_len
-            {
+            let node_end = (g.node_offset as usize)
+                .checked_add(g.num_nodes as usize)
+                .ok_or_else(|| LangurError::InvalidIndex("GeneRecord node range overflow".into()))?;
+            let tx_end = (g.tx_offset as usize)
+                .checked_add(g.num_tx as usize)
+                .ok_or_else(|| LangurError::InvalidIndex("GeneRecord tx range overflow".into()))?;
+            let jnc_end = (g.anno_jnc_offset as usize)
+                .checked_add(g.num_anno_jnc as usize)
+                .ok_or_else(|| LangurError::InvalidIndex("GeneRecord jnc range overflow".into()))?;
+            let seq_end = (g.seq_offset as usize)
+                .checked_add(g.seq_len as usize)
+                .ok_or_else(|| LangurError::InvalidIndex("GeneRecord seq range overflow".into()))?;
+            if node_end > n_nodes || tx_end > txs.len() || jnc_end > n_jncs || seq_end > csg_len {
                 return Err(LangurError::InvalidIndex("GeneRecord sub-slice OOB".into()));
+            }
+            for nd in &_nodes[g.node_offset as usize..node_end] {
+                if nd.acceptor_flank_len > 16 || nd.donor_flank_len > 16 {
+                    return Err(LangurError::InvalidIndex(
+                        "NodeRecord flank_len exceeds 16 bp".into(),
+                    ));
+                }
+                let nd_end = (nd.gene_seq_offset as usize)
+                    .checked_add(nd.len as usize)
+                    .ok_or_else(|| LangurError::InvalidIndex("NodeRecord seq range overflow".into()))?;
+                if nd_end > g.seq_len as usize {
+                    return Err(LangurError::InvalidIndex(
+                        "NodeRecord gene_seq_offset+len exceeds gene seq_len".into(),
+                    ));
+                }
+            }
+            for j in &_jncs[g.anno_jnc_offset as usize..jnc_end] {
+                if (j.src_node as u32) >= g.num_nodes || (j.dst_node as u32) >= g.num_nodes {
+                    return Err(LangurError::InvalidIndex(
+                        "AnnoJunctionRecord node index OOB".into(),
+                    ));
+                }
             }
         }
         for t in txs {
             check_str(t.tx_id)?;
-            if (t.gene_id as usize) >= genes.len()
-                || (t.tx_node_offset as usize).saturating_add(t.num_nodes as usize) > tx_nodes.len()
-            {
-                return Err(LangurError::InvalidIndex("TranscriptRecord sub-slice OOB".into()));
+            if (t.gene_id as usize) >= genes.len() {
+                return Err(LangurError::InvalidIndex("TranscriptRecord gene_id OOB".into()));
+            }
+            let tn_end = (t.tx_node_offset as usize)
+                .checked_add(t.num_nodes as usize)
+                .ok_or_else(|| {
+                    LangurError::InvalidIndex("TranscriptRecord tx_node range overflow".into())
+                })?;
+            if tn_end > tx_nodes.len() {
+                return Err(LangurError::InvalidIndex(
+                    "TranscriptRecord sub-slice OOB".into(),
+                ));
+            }
+            let g_num_nodes = genes[t.gene_id as usize].num_nodes;
+            for &nid in &tx_nodes[t.tx_node_offset as usize..tn_end] {
+                if (nid as u32) >= g_num_nodes {
+                    return Err(LangurError::InvalidIndex(
+                        "TranscriptRecord tx_node index OOB".into(),
+                    ));
+                }
+            }
+        }
+        // Validate min_bucket_offsets monotonicity and bounds against min_key_lo
+        for win in bucket_offs.windows(2) {
+            if win[0] > win[1] {
+                return Err(LangurError::InvalidIndex(
+                    "min_bucket_offsets is not monotonically non-decreasing".into(),
+                ));
             }
         }
         if bucket_offs.last().copied().unwrap_or(0) as usize > key_lo.len() {
-            return Err(LangurError::InvalidIndex("min_bucket_offsets exceeds min_key_lo".into()));
+            return Err(LangurError::InvalidIndex(
+                "min_bucket_offsets exceeds min_key_lo".into(),
+            ));
+        }
+        // Validate every multi-hit minimizer slot posting range
+        let n_postings = _postings.len();
+        for &slot in slots {
+            if (slot >> 63) != 0 {
+                let (off, n_csg, n_dec, _, _) = unpack_multi_slot(slot);
+                let end = off
+                    .checked_add(n_csg)
+                    .and_then(|x| x.checked_add(n_dec))
+                    .ok_or_else(|| {
+                        LangurError::InvalidIndex("min_slots posting range overflow".into())
+                    })?;
+                if end > n_postings {
+                    return Err(LangurError::InvalidIndex(
+                        "min_slots posting range exceeds min_postings".into(),
+                    ));
+                }
+            }
+        }
+        // Validate every DecoyRecord byte slice against decoy_seq_2bit
+        let decoy_bytes_len = idx.decoy_seq_2bit().len();
+        for d in _decoys {
+            if d.chrom_id != u32::MAX && (d.chrom_id as usize) >= chroms.len() {
+                return Err(LangurError::InvalidIndex("DecoyRecord chrom_id OOB".into()));
+            }
+            let need_bytes = (d.seq_len as usize).div_ceil(4);
+            let end = (d.seq_byte_offset as usize)
+                .checked_add(need_bytes)
+                .ok_or_else(|| {
+                    LangurError::InvalidIndex("DecoyRecord byte range overflow".into())
+                })?;
+            if end > decoy_bytes_len {
+                return Err(LangurError::InvalidIndex(
+                    "DecoyRecord seq_byte_offset+len exceeds decoy_seq_2bit".into(),
+                ));
+            }
         }
 
         Ok(idx)

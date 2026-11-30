@@ -354,7 +354,8 @@ pub fn write_gene_summary_gz(
         line.push('\n');
         enc.write_all(line.as_bytes())?;
     }
-    enc.finish()?;
+    let mut bw = enc.finish()?;
+    bw.flush()?;
     Ok(())
 }
 

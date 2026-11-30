@@ -11,8 +11,9 @@ use crate::index::decoy::{
 };
 use crate::index::format::{
     write_index_file, AnnoJunctionRecord, ChromRecord, DecoyRecord, GeneRecord, IndexBuffers,
-    IndexHeader, MmapIndex, NodeRecord, StringPoolBuilder, TranscriptRecord, FLAG_HAS_BAM_NOVEL,
-    FLAG_HAS_DECOYS, FLAG_HAS_JNC_SEEDS, FLAG_HASH_MAY_COLLIDE, LIDX_MAGIC, LIDX_VERSION,
+    IndexHeader, MmapIndex, NodeRecord, PackedSeedHit, StringPoolBuilder, TranscriptRecord,
+    FLAG_HAS_BAM_NOVEL, FLAG_HAS_DECOYS, FLAG_HAS_JNC_SEEDS, FLAG_HASH_MAY_COLLIDE, LIDX_MAGIC,
+    LIDX_VERSION,
 };
 use crate::index::minimizer::{
     build_minimizer_table, choose_bucket_bits, extract_csg_postings, RawPosting,
@@ -212,7 +213,12 @@ pub fn build_index_from_files(
         let rec = rec_res.map_err(|e| LangurError::Fasta(format!("FASTA record error: {e}")))?;
         let chrom_name = extract_fasta_id(rec.id());
         let seq = rec.seq();
-        let chrom_len = seq.len() as u32;
+        let chrom_len = u32::try_from(seq.len()).map_err(|_| {
+            LangurError::InvalidParam(format!(
+                "chromosome '{chrom_name}' length {} exceeds u32::MAX",
+                seq.len()
+            ))
+        })?;
 
         let Some(genes_on_chr) = chrom_genes.get(&chrom_name) else {
             continue;
@@ -521,6 +527,45 @@ fn finalize_and_write_index(
     sj_junctions_loaded: usize,
     cfg: &IndexBuildConfig,
 ) -> Result<IndexBuildStats> {
+    if all_graphs.len() > (PackedSeedHit::MAX_GENE_ID as usize) + 1 {
+        return Err(LangurError::InvalidParam(format!(
+            "index gene count {} exceeds 20-bit PackedSeedHit limit ({})",
+            all_graphs.len(),
+            (PackedSeedHit::MAX_GENE_ID as usize) + 1
+        )));
+    }
+    for sg in all_graphs {
+        if sg.nodes.len() > (PackedSeedHit::MAX_NODE_ID as usize) + 1 {
+            return Err(LangurError::InvalidParam(format!(
+                "gene '{}' has {} nodes, exceeding 16-bit limit ({})",
+                sg.gene_id,
+                sg.nodes.len(),
+                (PackedSeedHit::MAX_NODE_ID as usize) + 1
+            )));
+        }
+        if sg.anno_junctions.len() > (1usize << 20) {
+            return Err(LangurError::InvalidParam(format!(
+                "gene '{}' has {} annotated junctions, exceeding 20-bit limit",
+                sg.gene_id,
+                sg.anno_junctions.len()
+            )));
+        }
+        for nd in &sg.nodes {
+            if nd.len > PackedSeedHit::MAX_NODE_OFFSET + 1 {
+                return Err(LangurError::InvalidParam(format!(
+                    "gene '{}' node length {} exceeds 24-bit PackedSeedHit offset limit",
+                    sg.gene_id, nd.len
+                )));
+            }
+        }
+    }
+    if decoys.len() > (PackedSeedHit::MAX_DECOY_ID as usize) + 1 {
+        return Err(LangurError::InvalidParam(format!(
+            "decoy count {} exceeds 24-bit PackedSeedHit limit",
+            decoys.len()
+        )));
+    }
+
     let min_table = build_minimizer_table(
         csg_postings,
         decoy_postings,
@@ -741,7 +786,7 @@ pub fn write_exons_tsv_gz(path: &Path, idx: &MmapIndex) -> Result<()> {
         path: path.to_path_buf(),
         source,
     })?;
-    let mut w = BufWriter::new(GzEncoder::new(file, Compression::fast()));
+    let mut w = GzEncoder::new(BufWriter::with_capacity(512 * 1024, file), Compression::fast());
     writeln!(w, "Gene\tPotential_Exon\tWhippet_Nodes\tIs_Annotated")?;
 
     for (gidx, gene) in idx.genes().iter().enumerate() {
@@ -777,7 +822,8 @@ pub fn write_exons_tsv_gz(path: &Path, idx: &MmapIndex) -> Result<()> {
             }
         }
     }
-    w.flush()?;
+    let mut bw = w.finish()?;
+    bw.flush()?;
     Ok(())
 }
 
@@ -802,7 +848,7 @@ pub fn write_paths_tsv_gz(path: &Path, idx: &MmapIndex) -> Result<()> {
         path: path.to_path_buf(),
         source,
     })?;
-    let mut w = BufWriter::new(GzEncoder::new(file, Compression::fast()));
+    let mut w = GzEncoder::new(BufWriter::with_capacity(512 * 1024, file), Compression::fast());
     writeln!(w, "Gene\tIsoform\tPath\tEdges")?;
 
     for (gidx, gene) in idx.genes().iter().enumerate() {
@@ -828,6 +874,7 @@ pub fn write_paths_tsv_gz(path: &Path, idx: &MmapIndex) -> Result<()> {
             writeln!(w)?;
         }
     }
-    w.flush()?;
+    let mut bw = w.finish()?;
+    bw.flush()?;
     Ok(())
 }

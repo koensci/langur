@@ -196,46 +196,56 @@ fn open_raw_stream(path: &Path, force_gz: bool) -> Result<BufReader<Box<dyn Read
     })?;
     let mut magic = [0u8; 2];
     let n = f.read(&mut magic)?;
-    f.seek(SeekFrom::Start(0))?;
+    let seekable = f.seek(SeekFrom::Start(0)).is_ok();
 
     let is_gz = force_gz || (n == 2 && magic == [0x1F, 0x8B]);
 
     if is_gz {
-        #[cfg(unix)]
-        if let Some(gzip_bin) = detect_fast_gzip_path() {
-            // Pass the already-opened file via stdin so filenames starting with '-'
-            // can never be interpreted as CLI flags by igzip/pigz (and avoids path TOCTOU).
-            if let Ok(mut child) = Command::new(gzip_bin)
-                .arg("-dc")
-                .stdin(Stdio::from(f))
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null())
-                .spawn()
-            {
-                if let Some(stdout) = child.stdout.take() {
-                    let reader = FastGzipReader {
-                        stdout,
-                        child: Some(child),
-                    };
-                    return Ok(BufReader::with_capacity(STREAM_BUF_BYTES, Box::new(reader)));
+        if seekable {
+            #[cfg(unix)]
+            if let Some(gzip_bin) = detect_fast_gzip_path() {
+                // Pass the already-opened file via stdin so filenames starting with '-'
+                // can never be interpreted as CLI flags by igzip/pigz (and avoids path TOCTOU).
+                if let Ok(mut child) = Command::new(gzip_bin)
+                    .arg("-dc")
+                    .stdin(Stdio::from(f))
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::null())
+                    .spawn()
+                {
+                    if let Some(stdout) = child.stdout.take() {
+                        let reader = FastGzipReader {
+                            stdout,
+                            child: Some(child),
+                        };
+                        return Ok(BufReader::with_capacity(STREAM_BUF_BYTES, Box::new(reader)));
+                    }
+                    let _ = child.kill();
+                    let _ = child.wait();
                 }
-                let _ = child.kill();
-                let _ = child.wait();
+                // Spawn failed (file handle was moved into Stdio); reopen for zlib-ng fallback.
+                let f_fallback = File::open(path).map_err(|source| LangurError::IoPath {
+                    path: path.to_path_buf(),
+                    source,
+                })?;
+                let dec = MultiGzDecoder::new(BufReader::with_capacity(512 * 1024, f_fallback));
+                return Ok(BufReader::with_capacity(STREAM_BUF_BYTES, Box::new(dec)));
             }
-            // Spawn failed (file handle was moved into Stdio); reopen for zlib-ng fallback.
-            let f_fallback = File::open(path).map_err(|source| LangurError::IoPath {
-                path: path.to_path_buf(),
-                source,
-            })?;
-            let dec = MultiGzDecoder::new(BufReader::with_capacity(512 * 1024, f_fallback));
+
+            // Fallback: flate2 with `zlib-ng` SIMD decompression
+            let dec = MultiGzDecoder::new(BufReader::with_capacity(512 * 1024, f));
             return Ok(BufReader::with_capacity(STREAM_BUF_BYTES, Box::new(dec)));
         }
 
-        // Fallback: flate2 with `zlib-ng` SIMD decompression
-        let dec = MultiGzDecoder::new(BufReader::with_capacity(512 * 1024, f));
+        // Non-seekable stream (FIFO / process substitution `<(...)`): replay peeked magic bytes
+        let chained = io::Cursor::new(magic[..n].to_vec()).chain(f);
+        let dec = MultiGzDecoder::new(BufReader::with_capacity(512 * 1024, chained));
         Ok(BufReader::with_capacity(STREAM_BUF_BYTES, Box::new(dec)))
-    } else {
+    } else if seekable {
         Ok(BufReader::with_capacity(STREAM_BUF_BYTES, Box::new(f)))
+    } else {
+        let chained = io::Cursor::new(magic[..n].to_vec()).chain(f);
+        Ok(BufReader::with_capacity(STREAM_BUF_BYTES, Box::new(chained)))
     }
 }
 
@@ -330,11 +340,16 @@ impl FastFastqReader {
     /// Cross-buffer fallback for a single FASTQ record straddling a 2 MB `BufReader` boundary or EOF.
     /// Returns `Ok(true)` if a record was appended, `Ok(false)` on clean EOF.
     fn read_one_record_slow(&mut self, chunk: &mut FastqChunk, keep_id_qual: bool) -> Result<bool> {
-        // Line 1: @header
+        // Line 1: @header (skip any trailing/inter-record blank lines cleanly)
         if keep_id_qual {
             let id_start = chunk.ids.len();
-            let Some(id_len) = self.append_line(&mut chunk.ids)? else {
-                return Ok(false);
+            let id_len = loop {
+                let Some(l) = self.append_line(&mut chunk.ids)? else {
+                    return Ok(false);
+                };
+                if l > 0 {
+                    break l;
+                }
             };
             if id_len == 0 || chunk.ids[id_start] != b'@' {
                 return Err(LangurError::Fasta(
@@ -351,8 +366,13 @@ impl FastFastqReader {
             }
             chunk.id_offsets.push(chunk.ids.len() as u32);
         } else {
-            let Some((hdr_len, first)) = self.skip_line()? else {
-                return Ok(false);
+            let (hdr_len, first) = loop {
+                let Some((l, b0)) = self.skip_line()? else {
+                    return Ok(false);
+                };
+                if l > 0 {
+                    break (l, b0);
+                }
             };
             if hdr_len == 0 || first != b'@' {
                 return Err(LangurError::Fasta(
@@ -423,6 +443,12 @@ impl FastFastqReader {
 
             // Hot SIMD in-slice 4-line loop: processes all complete records in `avail` with ONE `consume(pos)`!
             while chunk.len() < max_records && pos < len {
+                while pos < len && (avail[pos] == b'\n' || avail[pos] == b'\r') {
+                    pos += 1;
+                }
+                if pos >= len {
+                    break;
+                }
                 let Some(nl1_rel) = memchr(b'\n', &avail[pos..]) else {
                     break;
                 };
@@ -743,6 +769,39 @@ mod tests {
                 }
             }
             assert_eq!(seen, n_recs, "keep_id_qual={keep_id_qual}");
+        }
+    }
+
+    #[test]
+    fn fast_block_parser_handles_trailing_blank_lines_and_fifo() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let fq_path = dir.path().join("trailing_blanks.fastq");
+        std::fs::write(
+            &fq_path,
+            b"@r1\nACGTACGT\n+\nIIIIIIII\n\n\r\n",
+        )
+        .expect("write fastq");
+        let mut reader = FastqBatchReader::open(&fq_path, false, true).expect("open");
+        let batch = reader.next_batch(16).expect("read");
+        assert_eq!(batch.len(), 1);
+        assert_eq!(batch[0].seq, b"ACGTACGT");
+
+        #[cfg(unix)]
+        {
+            let fifo_path = dir.path().join("pipe.fastq");
+            let status = Command::new("mkfifo").arg(&fifo_path).status();
+            if status.map(|s| s.success()).unwrap_or(false) {
+                let fifo_w = fifo_path.clone();
+                let writer = std::thread::spawn(move || {
+                    std::fs::write(&fifo_w, b"@p1\nTTTTAAAA\n+\nJJJJJJJJ\n").expect("write fifo");
+                });
+                let mut freader = FastqBatchReader::open(&fifo_path, false, true).expect("open fifo");
+                let fbatch = freader.next_batch(16).expect("read fifo");
+                writer.join().expect("join writer");
+                assert_eq!(fbatch.len(), 1);
+                assert_eq!(fbatch[0].id, b"p1");
+                assert_eq!(fbatch[0].seq, b"TTTTAAAA");
+            }
         }
     }
 }

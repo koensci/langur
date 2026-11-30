@@ -125,7 +125,7 @@ pub fn quantify_sample(idx: &MmapIndex, cfg: &QuantConfig) -> Result<QuantSummar
         let (tx_free1, rx_free1) = std::sync::mpsc::sync_channel::<FastqChunk>(pool_cap);
         let (tx_free2, rx_free2) = std::sync::mpsc::sync_channel::<FastqChunk>(pool_cap);
 
-        let producer = std::thread::spawn(move || {
+        let producer = std::thread::spawn(move || -> Result<()> {
             let (tx1, rx1) = std::sync::mpsc::sync_channel::<Result<FastqChunk>>(chunks_per_wave);
             let (tx2, rx2) = std::sync::mpsc::sync_channel::<Result<FastqChunk>>(chunks_per_wave);
 
@@ -223,8 +223,14 @@ pub fn quantify_sample(idx: &MmapIndex, cfg: &QuantConfig) -> Result<QuantSummar
             }
             drop(rx1);
             drop(rx2);
-            let _ = t1.join();
-            let _ = t2.join();
+            let r1_join = t1.join();
+            let r2_join = t2.join();
+            if r1_join.is_err() || r2_join.is_err() {
+                return Err(LangurError::InvalidParam(
+                    "paired FASTQ reader thread panicked".into(),
+                ));
+            }
+            Ok(())
         });
 
         let (tx_merge, rx_merge) = std::sync::mpsc::sync_channel::<(QuantShard, Vec<String>)>(2);
@@ -269,10 +275,12 @@ pub fn quantify_sample(idx: &MmapIndex, cfg: &QuantConfig) -> Result<QuantSummar
         drop(tx_free1);
         drop(tx_free2);
         drop(tx_merge);
-        let _ = producer.join();
+        let prod_join = producer.join();
         let (merged_sc, out_h) = merger
             .join()
             .map_err(|_| LangurError::InvalidParam("merger thread panicked".into()))??;
+        prod_join
+            .map_err(|_| LangurError::InvalidParam("FASTQ producer thread panicked".into()))??;
         sample_counts = merged_sc;
         stdout_handle = out_h;
     } else {
@@ -361,10 +369,12 @@ pub fn quantify_sample(idx: &MmapIndex, cfg: &QuantConfig) -> Result<QuantSummar
         }
         drop(tx_free);
         drop(tx_merge);
-        let _ = producer.join();
+        let prod_join = producer.join();
         let (merged_sc, out_h) = merger
             .join()
             .map_err(|_| LangurError::InvalidParam("merger thread panicked".into()))??;
+        prod_join
+            .map_err(|_| LangurError::InvalidParam("FASTQ producer thread panicked".into()))?;
         sample_counts = merged_sc;
         stdout_handle = out_h;
     }

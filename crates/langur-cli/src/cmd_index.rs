@@ -47,11 +47,11 @@ pub struct IndexArgs {
     pub no_jnc_seeds: bool,
 
     /// Disable genomic decoy indexing
-    #[arg(long = "no-decoys")]
+    #[arg(long = "no-decoys", conflicts_with = "decoys")]
     pub no_decoys: bool,
 
     /// Optional explicit external decoy FASTA file (instead of genome-derived selective decoys)
-    #[arg(long = "decoys")]
+    #[arg(long = "decoys", conflicts_with = "no_decoys")]
     pub decoys: Option<PathBuf>,
 
     /// Flanking padding (bp) around CSG-colliding genomic decoy clusters

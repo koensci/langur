@@ -370,3 +370,29 @@ fn test_cli_index_sj_cryptic_exon_augmentation_and_quant() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_cli_flag_validation_and_conflict_rejection() {
+    // quant invalid parameters & conflicts
+    for args in [
+        vec!["quant", "-x", "dummy.lidx", "r1.fq", "--vb-prior", "-0.1"],
+        vec!["quant", "-x", "dummy.lidx", "r1.fq", "--vb-prior", "NaN"],
+        vec!["quant", "-x", "dummy.lidx", "r1.fq", "--complex-vb-prior", "-1"],
+        vec!["quant", "-x", "dummy.lidx", "r1.fq", "--stack-cap", "0"],
+        vec!["quant", "-x", "dummy.lidx", "r1.fq", "--score-min", "1.5"],
+        vec!["quant", "-x", "dummy.lidx", "r1.fq", "--max-frag-len", "0"],
+        vec!["quant", "-x", "dummy.lidx", "--batch", "m.csv", "r1.fq"],
+        vec!["quant", "-x", "dummy.lidx", "--batch", "m.csv", "--sam"],
+        vec!["index", "--fasta", "g.fa", "--gtf", "g.gtf", "--no-decoys", "--decoys", "d.fa"],
+        vec!["delta", "-a", "a", "-b", "b", "--no-shrink", "--fixed-dispersion", "0.05"],
+    ] {
+        let out = Command::new(langur_bin())
+            .args(&args)
+            .output()
+            .expect("run langur invalid flags");
+        assert!(
+            !out.status.success(),
+            "expected failure for args {args:?}, succeeded unexpectedly"
+        );
+    }
+}
