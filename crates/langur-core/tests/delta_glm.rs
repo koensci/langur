@@ -802,3 +802,192 @@ fn test_delta_default_skips_utr_and_include_utr_preserves_spliced_bit_parity() {
         assert_eq!(res_def[i].lrt.to_bits(), res_utr[i].lrt.to_bits());
     }
 }
+
+#[test]
+fn test_eb_posterior_bit_parity_stratification_continuous_and_omnibus() {
+    use flate2::read::MultiGzDecoder;
+    use std::io::{Read, Write};
+
+    let dir = tempfile::tempdir().unwrap();
+    let hdr = "Gene\tNode\tCoord\tStrand\tType\tPsi\tCI_Width\tCI_Lo,Hi\tTotal_Reads\tComplexity\tEntropy\tInc_Paths\tExc_Paths\tEdges\tInf_Var\n";
+
+    let mut rng = SimpleRng(20261130);
+    let n_tot = 9usize; // 3 groups of 3 for omnibus df=2 test; also 3v3 for 2-group + continuous age
+    let n_ce = 40usize; // first 8 strong DS, next 27 null polymorphic, last 5 constitutive (Psi=1.0)
+    let n_utr = 30usize;
+
+    let mut sample_lines: Vec<String> = (0..n_tot).map(|_| String::from(hdr)).collect();
+    for i in 0..n_ce {
+        let is_ds = i < 8;
+        let is_const = i >= 35;
+        for (s, line) in sample_lines.iter_mut().enumerate() {
+            let grp = s / 3;
+            let psi = if is_const {
+                1.0
+            } else {
+                let mu = if is_ds {
+                    if grp == 0 {
+                        0.85
+                    } else if grp == 1 {
+                        0.20
+                    } else {
+                        0.50
+                    }
+                } else {
+                    0.50
+                };
+                rng.beta_binomial_psi(120, mu, (1.0 - 0.02) / 0.02)
+            };
+            line.push_str(&format!(
+                "GCE_{i}\t1\tchr1:{}-{}\t+\tCE\t{psi:.6}\t0.05\t0.4,0.6\t120.0\tK1\t0.5\t1-2:0.5\t1-3:0.5\t1-2:60.0\t0.002\n",
+                i * 100 + 1,
+                i * 100 + 80
+            ));
+        }
+    }
+    for i in 0..n_utr {
+        let etype = if i % 2 == 0 { "TE" } else { "TS" };
+        for line in &mut sample_lines {
+            let psi = rng.beta_binomial_psi(120, 0.50, (1.0 - 0.15) / 0.15);
+            line.push_str(&format!(
+                "GUTR_{i}\t2\tchr2:{}-{}\t+\t{etype}\t{psi:.6}\t0.05\t0.4,0.6\t120.0\tK2\t0.9\t1-2:0.5\t1-3:0.5\t1-2:60.0\t0.002\n",
+                i * 100 + 1,
+                i * 100 + 80
+            ));
+        }
+    }
+
+    let mut all_paths = Vec::new();
+    let mut design_tsv = String::from("sample\tpsi_file\tgroup\tage\n");
+    for (s, body) in sample_lines.iter().enumerate() {
+        let fname = format!("s{s}.psi.gz");
+        let p = dir.path().join(&fname);
+        let f = std::fs::File::create(&p).unwrap();
+        let mut enc = flate2::write::GzEncoder::new(f, flate2::Compression::fast());
+        enc.write_all(body.as_bytes()).unwrap();
+        enc.finish().unwrap();
+        all_paths.push(p);
+        let grp = match s / 3 {
+            0 => "A",
+            1 => "B",
+            _ => "C",
+        };
+        let age = 20.0 + (s as f64) * 5.0;
+        design_tsv.push_str(&format!("s{s}\t{fname}\t{grp}\t{age}\n"));
+    }
+    let design_path = dir.path().join("design.tsv");
+    std::fs::write(&design_path, &design_tsv).unwrap();
+
+    let read_gz = |p: &std::path::Path| -> Vec<String> {
+        let f = std::fs::File::open(p).unwrap();
+        let mut dec = MultiGzDecoder::new(f);
+        let mut s = String::new();
+        dec.read_to_string(&mut s).unwrap();
+        s.lines().map(String::from).collect()
+    };
+
+    // 1. 2-group (A vs B): verify first 20 columns are byte-for-byte identical with vs without --eb-posterior
+    let d2 = build_two_group_design(all_paths[0..3].to_vec(), all_paths[3..6].to_vec(), "A", "B")
+        .unwrap();
+    let out_base = dir.path().join("base.diff.gz");
+    let out_eb = dir.path().join("eb.diff.gz");
+    let out_eb_utr = dir.path().join("eb_utr.diff.gz");
+
+    process_psi_files_glm(&out_base, &d2, &GlmOptions::default()).unwrap();
+    let opts_eb = GlmOptions {
+        eb_posterior: true,
+        delta_thresh: 0.10,
+        ..Default::default()
+    };
+    process_psi_files_glm(&out_eb, &d2, &opts_eb).unwrap();
+    let mut opts_eb_utr = opts_eb.clone();
+    opts_eb_utr.cohort.include_utr = true;
+    process_psi_files_glm(&out_eb_utr, &d2, &opts_eb_utr).unwrap();
+
+    let lines_base = read_gz(&out_base);
+    let lines_eb = read_gz(&out_eb);
+    let lines_eb_utr = read_gz(&out_eb_utr);
+    assert_eq!(lines_base.len(), n_ce + 1);
+    assert_eq!(lines_eb.len(), n_ce + 1);
+    assert_eq!(lines_eb_utr.len(), n_ce + n_utr + 1);
+    assert!(lines_eb[0].ends_with("\tFDR\tPost_DeltaPsi\tLFSR\tSvalue\tProb_Dpsi"));
+
+    let mut poly_pairs: Vec<(f64, f64)> = Vec::new();
+    for i in 1..=n_ce {
+        let cols_base: Vec<&str> = lines_base[i].split('\t').collect();
+        let cols_eb: Vec<&str> = lines_eb[i].split('\t').collect();
+        let cols_utr: Vec<&str> = lines_eb_utr[i].split('\t').collect();
+        assert_eq!(cols_base.len(), 20);
+        assert_eq!(cols_eb.len(), 24);
+        assert_eq!(cols_utr.len(), 24);
+        // Exact byte-for-byte parity on first 20 columns vs non-EB default
+        assert_eq!(cols_base[..20], cols_eb[..20]);
+        // Exact bit-for-bit parity on ALL 24 columns (including Post_DeltaPsi, LFSR, Svalue, Prob_Dpsi) vs --include-utr!
+        assert_eq!(cols_eb, cols_utr);
+
+        let dpsi: f64 = cols_eb[13].parse().unwrap();
+        let pv: f64 = cols_eb[18].parse().unwrap();
+        let post_dpsi: f64 = cols_eb[20].parse().unwrap();
+        let lfsr: f64 = cols_eb[21].parse().unwrap();
+        let svalue: f64 = cols_eb[22].parse().unwrap();
+        let prob: f64 = cols_eb[23].parse().unwrap();
+
+        assert!(post_dpsi.is_finite() && lfsr.is_finite() && svalue.is_finite() && prob.is_finite());
+        assert!((0.0..=1.0).contains(&lfsr));
+        assert!((0.0..=1.0).contains(&svalue));
+        assert!(svalue <= lfsr + 1e-6, "svalue ({svalue}) must be <= lfsr ({lfsr})");
+        assert!((0.0..=1.0).contains(&prob));
+        assert!(post_dpsi.abs() <= dpsi.abs() + 1e-4);
+        if i <= 35 {
+            poly_pairs.push((pv, lfsr));
+        } else {
+            // Constitutive event gets exact null posterior
+            assert_eq!(post_dpsi, 0.0);
+            assert_eq!(lfsr, 1.0);
+            assert_eq!(svalue, 1.0);
+            assert_eq!(prob, 0.0);
+        }
+    }
+    // Strict p-value monotonicity of LFSR under ET model within spliced stratum
+    poly_pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
+    for w in poly_pairs.windows(2) {
+        assert!(
+            w[0].1 <= w[1].1 + 1e-5,
+            "ET LFSR must be monotone in p-value: p={} lfsr={} vs p={} lfsr={}",
+            w[0].0,
+            w[0].1,
+            w[1].0,
+            w[1].1
+        );
+    }
+
+    // 2. Continuous covariate (df=1, !is_two_group): emits finite posteriors in 22-col schema
+    let d_cont =
+        build_design_from_table(&design_path, "~ age", "age", dir.path(), "psi_file").unwrap();
+    let out_cont = dir.path().join("cont_eb.diff.gz");
+    process_psi_files_glm(&out_cont, &d_cont, &opts_eb).unwrap();
+    let lines_cont = read_gz(&out_cont);
+    assert_eq!(lines_cont[0].split('\t').count(), 22);
+    for line in &lines_cont[1..] {
+        let c: Vec<&str> = line.split('\t').collect();
+        assert_eq!(c.len(), 22);
+        for &col in &c[18..22] {
+            let v: f64 = col.parse().expect("continuous df=1 EB column must be numeric");
+            assert!(v.is_finite());
+        }
+    }
+
+    // 3. Omnibus multi-level contrast (df=2): emits NA gracefully in all 4 EB columns
+    let d_omni =
+        build_design_from_table(&design_path, "~ group", "group", dir.path(), "psi_file").unwrap();
+    assert_eq!(d_omni.test_cols.len(), 2);
+    let out_omni = dir.path().join("omni_eb.diff.gz");
+    process_psi_files_glm(&out_omni, &d_omni, &opts_eb).unwrap();
+    let lines_omni = read_gz(&out_omni);
+    assert_eq!(lines_omni[0].split('\t').count(), 22);
+    for line in &lines_omni[1..] {
+        let c: Vec<&str> = line.split('\t').collect();
+        assert_eq!(c.len(), 22);
+        assert_eq!(&c[18..22], &["NA", "NA", "NA", "NA"]);
+    }
+}

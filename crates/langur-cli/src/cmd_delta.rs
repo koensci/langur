@@ -72,6 +72,14 @@ pub struct DeltaArgs {
     /// Include exploratory tandem UTR (TS/TE) events in a separate stratified EB/BH stratum
     #[arg(long = "include-utr")]
     pub include_utr: bool,
+
+    /// Compute opt-in Empirical Bayes effect-size posteriors (Post_DeltaPsi, LFSR, Svalue, Prob_Dpsi)
+    #[arg(long = "eb-posterior")]
+    pub eb_posterior: bool,
+
+    /// Effect-size threshold delta (> 0; strictly in (0, 1) for 2-group contrasts) for P(|DeltaPsi| >= delta | data)
+    #[arg(long = "delta-thresh", default_value_t = 0.10)]
+    pub delta_thresh: f64,
 }
 
 pub fn run(args: DeltaArgs) -> Result<()> {
@@ -155,6 +163,23 @@ pub fn run(args: DeltaArgs) -> Result<()> {
         }
     }
 
+    if args.eb_posterior {
+        let invalid_thresh = !args.delta_thresh.is_finite()
+            || args.delta_thresh <= 0.0
+            || (design.is_two_group && args.delta_thresh >= 1.0);
+        if invalid_thresh {
+            let range_msg = if design.is_two_group {
+                "strictly in (0, 1)"
+            } else {
+                "strictly positive and finite"
+            };
+            return Err(LangurError::InvalidParam(format!(
+                "--delta-thresh must be {range_msg}, got {}",
+                args.delta_thresh
+            )));
+        }
+    }
+
     let opts = GlmOptions {
         cohort: CohortReadOptions {
             min_reads: args.min_reads,
@@ -167,6 +192,8 @@ pub fn run(args: DeltaArgs) -> Result<()> {
         stratify_eb: !args.no_stratify_eb,
         fixed_phi: args.fixed_dispersion,
         ridge: 1e-4,
+        eb_posterior: args.eb_posterior,
+        delta_thresh: args.delta_thresh,
     };
 
     let (events, results, fdr, prior) = process_psi_files_glm(&outfile, &design, &opts)?;

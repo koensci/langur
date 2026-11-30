@@ -178,3 +178,64 @@ fn test_cli_end_to_end_index_quant_batch_and_delta_bom() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_cli_delta_eb_posterior_flags_and_validation() {
+    let dir = std::env::temp_dir().join(format!("langur_cli_eb_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    let hdr = "Gene\tNode\tCoord\tStrand\tType\tPsi\tCI_Width\tCI_Lo,Hi\tTotal_Reads\tComplexity\tEntropy\tInc_Paths\tExc_Paths\tEdges\tInf_Var\n";
+    let make_psi = |name: &str, psi_hi: f64| {
+        let mut s = String::from(hdr);
+        for i in 0..20 {
+            let p = if i < 4 { psi_hi } else { 0.50 + 0.01 * ((i % 3) as f64) };
+            s.push_str(&format!(
+                "G{i}\t1\tchr1:{}-{}\t+\tCE\t{p:.4}\t0.1\t0.4,0.6\t80.0\tK1\t0.5\t1-2:0.5\t1-3:0.5\t1-2:40.0\t0.002\n",
+                i * 100 + 1,
+                i * 100 + 50
+            ));
+        }
+        let path = dir.join(name);
+        fs::write(&path, s).unwrap();
+        path
+    };
+    let a1 = make_psi("a1.psi", 0.85);
+    let a2 = make_psi("a2.psi", 0.82);
+    let b1 = make_psi("b1.psi", 0.15);
+    let b2 = make_psi("b2.psi", 0.18);
+    let a_arg = format!("{},{}", a1.display(), a2.display());
+    let b_arg = format!("{},{}", b1.display(), b2.display());
+
+    // 1. Out-of-range --delta-thresh in 2-group mode must fail cleanly
+    for bad in ["0.0", "-0.1", "1.0", "1.5"] {
+        let out = Command::new(langur_bin())
+            .args(["delta", "-a", &a_arg, "-b", &b_arg, "--eb-posterior"])
+            .arg(format!("--delta-thresh={bad}"))
+            .arg("-o")
+            .arg(dir.join("bad"))
+            .output()
+            .expect("run langur delta");
+        assert!(!out.status.success(), "--delta-thresh={bad} must fail");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("delta-thresh"), "got stderr: {stderr}");
+    }
+
+    // 2. Valid --eb-posterior run succeeds, logs EB posterior summary, and produces 24-col schema
+    let out_ok = Command::new(langur_bin())
+        .args(["delta", "-a", &a_arg, "-b", &b_arg, "--eb-posterior", "--delta-thresh", "0.10", "-o"])
+        .arg(dir.join("ok_eb"))
+        .output()
+        .expect("run langur delta --eb-posterior");
+    assert!(
+        out_ok.status.success(),
+        "delta --eb-posterior failed: {}",
+        String::from_utf8_lossy(&out_ok.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out_ok.stderr);
+    assert!(stderr.contains("EB effect posterior"), "missing EB summary: {stderr}");
+    assert!(stderr.contains("Svalue<=0.05:"), "missing Svalue summary: {stderr}");
+    assert!(dir.join("ok_eb.diff.gz").is_file());
+
+    let _ = fs::remove_dir_all(&dir);
+}

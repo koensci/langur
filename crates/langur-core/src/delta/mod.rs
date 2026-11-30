@@ -6,6 +6,7 @@
 
 pub mod cohort;
 pub mod design;
+pub mod eb_posterior;
 pub mod glm;
 pub mod math;
 
@@ -14,8 +15,10 @@ pub use design::{
     build_design_from_table, build_two_group_design, parse_formula_terms, resolve_glob_or_list,
     DesignSpec,
 };
+pub use eb_posterior::{compute_eb_posteriors, EbEffectPrior, EbPosteriorResult};
 pub use glm::{
-    fit_glm_cohort, output_diff_glm, process_psi_files_glm, EbPriorSummary, GlmOptions, GlmResult,
+    fit_glm_cohort, output_diff_glm, output_diff_glm_with_posteriors, process_psi_files_glm,
+    EbPriorSummary, GlmOptions, GlmResult,
 };
 pub use math::{
     bb_cox_reid_apl, bb_loglik, bh_fdr, fit_bb_beta, logistic, logit, trigamma, Matrix,

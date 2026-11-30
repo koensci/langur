@@ -4,6 +4,7 @@
 
 use crate::delta::cohort::{read_psi_cohort, CohortReadOptions, GlmEventData};
 use crate::delta::design::{build_event_matrices_scaled, DesignSpec};
+use crate::delta::eb_posterior::{compute_eb_posteriors, EbPosteriorResult};
 use crate::delta::math::{
     bb_loglik, bb_saturated_loglik, bh_fdr, cholesky_decompose, cholesky_solve,
     estimate_raw_theta, fit_bb_beta, fit_binomial_beta, fit_depth_dispersion_trend,
@@ -33,6 +34,10 @@ pub struct GlmOptions {
     pub fixed_phi: Option<f64>,
     /// Light ridge penalty on non-intercept coefficients for complete separation stability (default `1e-4`).
     pub ridge: f64,
+    /// Enable opt-in Empirical Bayes effect-size posterior mode (`Post_DeltaPsi`, `LFSR`, `Svalue`, `Prob_Dpsi`).
+    pub eb_posterior: bool,
+    /// Effect-size threshold `delta` (`> 0`, and `< 1` for 2-group contrasts) for posterior `P(|DeltaPsi| >= delta | data)` (default `0.10`).
+    pub delta_thresh: f64,
 }
 
 impl Default for GlmOptions {
@@ -43,6 +48,8 @@ impl Default for GlmOptions {
             stratify_eb: true,
             fixed_phi: None,
             ridge: 1e-4,
+            eb_posterior: false,
+            delta_thresh: 0.10,
         }
     }
 }
@@ -894,10 +901,24 @@ pub fn output_diff_glm(
     fdr: &[f64],
     design: &DesignSpec,
 ) -> Result<()> {
-    let header: &[u8] = if design.is_two_group {
-        b"Gene\tNode\tCoord\tStrand\tType\tComplexity\tEntropy\tSampleCnt_A\tSampleCnt_B\tMeanReads_A\tMeanReads_B\tPsi_A\tPsi_B\tDeltaPsi\tLogOddsRatio\tSE\tDispersion\tLRT\tPvalue\tFDR\n"
-    } else {
-        b"Gene\tNode\tCoord\tStrand\tType\tComplexity\tEntropy\tSampleCnt\tMeanReads\tMeanPsi\tDeltaPsi\tLogOddsRatio\tSE\tDispersion\tLRT\tDF\tPvalue\tFDR\n"
+    output_diff_glm_with_posteriors(outfile, events, results, fdr, design, None)
+}
+
+/// Write differential splicing results to `.diff.gz`, optionally appending Empirical Bayes
+/// effect-size posterior columns (`Post_DeltaPsi`, `LFSR`, `Svalue`, `Prob_Dpsi`).
+pub fn output_diff_glm_with_posteriors(
+    outfile: &Path,
+    events: &[GlmEventData],
+    results: &[GlmResult],
+    fdr: &[f64],
+    design: &DesignSpec,
+    posteriors: Option<&[EbPosteriorResult]>,
+) -> Result<()> {
+    let header: &[u8] = match (design.is_two_group, posteriors.is_some()) {
+        (true, false) => b"Gene\tNode\tCoord\tStrand\tType\tComplexity\tEntropy\tSampleCnt_A\tSampleCnt_B\tMeanReads_A\tMeanReads_B\tPsi_A\tPsi_B\tDeltaPsi\tLogOddsRatio\tSE\tDispersion\tLRT\tPvalue\tFDR\n",
+        (true, true) => b"Gene\tNode\tCoord\tStrand\tType\tComplexity\tEntropy\tSampleCnt_A\tSampleCnt_B\tMeanReads_A\tMeanReads_B\tPsi_A\tPsi_B\tDeltaPsi\tLogOddsRatio\tSE\tDispersion\tLRT\tPvalue\tFDR\tPost_DeltaPsi\tLFSR\tSvalue\tProb_Dpsi\n",
+        (false, false) => b"Gene\tNode\tCoord\tStrand\tType\tComplexity\tEntropy\tSampleCnt\tMeanReads\tMeanPsi\tDeltaPsi\tLogOddsRatio\tSE\tDispersion\tLRT\tDF\tPvalue\tFDR\n",
+        (false, true) => b"Gene\tNode\tCoord\tStrand\tType\tComplexity\tEntropy\tSampleCnt\tMeanReads\tMeanPsi\tDeltaPsi\tLogOddsRatio\tSE\tDispersion\tLRT\tDF\tPvalue\tFDR\tPost_DeltaPsi\tLFSR\tSvalue\tProb_Dpsi\n",
     };
 
     let indices: Vec<usize> = (0..events.len()).collect();
@@ -905,7 +926,7 @@ pub fn output_diff_glm(
     let blocks: Vec<Vec<u8>> = indices
         .par_chunks(chunk_size)
         .map(|chunk| {
-            let mut buf = String::with_capacity(chunk.len() * 160);
+            let mut buf = String::with_capacity(chunk.len() * 192);
             for &i in chunk {
                 let res = &results[i];
                 if !res.tested {
@@ -913,7 +934,7 @@ pub fn output_diff_glm(
                 }
                 let ev = &events[i];
                 if design.is_two_group {
-                    let _ = writeln!(
+                    let _ = write!(
                         buf,
                         "{}\t{}\t{}\t{}\t{}\tK{}\t{:.3}\t{}\t{}\t{:.1}\t{:.1}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
                         ev.gene,
@@ -938,7 +959,7 @@ pub fn output_diff_glm(
                         fmt_pval(fdr[i]),
                     );
                 } else {
-                    let _ = writeln!(
+                    let _ = write!(
                         buf,
                         "{}\t{}\t{}\t{}\t{}\tK{}\t{:.3}\t{}\t{:.1}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
                         ev.gene,
@@ -960,6 +981,19 @@ pub fn output_diff_glm(
                         fmt_pval(res.pvalue),
                         fmt_pval(fdr[i]),
                     );
+                }
+                if let Some(posts) = posteriors {
+                    let p = &posts[i];
+                    let _ = writeln!(
+                        buf,
+                        "\t{}\t{}\t{}\t{}",
+                        fmt_num(p.post_delta_psi, 5),
+                        fmt_pval(p.lfsr),
+                        fmt_pval(p.svalue),
+                        fmt_num(p.prob_dpsi, 5),
+                    );
+                } else {
+                    buf.push('\n');
                 }
             }
             buf.into_bytes()
@@ -1003,6 +1037,50 @@ pub fn process_psi_files_glm(
 ) -> Result<CohortGlmOutput> {
     let events = read_psi_cohort(design, &opts.cohort)?;
     let (results, fdr, prior) = fit_glm_cohort(&events, design, opts);
-    output_diff_glm(outfile, &events, &results, &fdr, design)?;
+    let posteriors = if opts.eb_posterior {
+        let is_poly: Vec<bool> = events.iter().map(is_polymorphic_event).collect();
+        let (posts, sp_eff, utr_eff_opt) = compute_eb_posteriors(
+            &events,
+            &results,
+            &is_poly,
+            design.is_two_group,
+            opts.stratify_eb,
+            opts.delta_thresh,
+        );
+        let n_lfsr05 = posts
+            .iter()
+            .filter(|p| p.lfsr.is_finite() && p.lfsr <= 0.05)
+            .count();
+        let n_sval05 = posts
+            .iter()
+            .filter(|p| p.svalue.is_finite() && p.svalue <= 0.05)
+            .count();
+        let n_prob90 = posts
+            .iter()
+            .filter(|p| p.prob_dpsi.is_finite() && p.prob_dpsi >= 0.90)
+            .count();
+        if let Some(u) = utr_eff_opt {
+            eprintln!(
+                "  EB effect posterior [spliced] (n={}): pi0 = {:.3} | [TS/TE] (n={}): pi0 = {:.3} | Svalue<=0.05: {}, LFSR<=0.05: {}, P(|dPsi|>={:.2})>=0.90: {}",
+                sp_eff.n_events, sp_eff.pi0(), u.n_events, u.pi0(), n_sval05, n_lfsr05, opts.delta_thresh, n_prob90
+            );
+        } else {
+            eprintln!(
+                "  EB effect posterior (n={}): pi0 = {:.3} | Svalue<=0.05: {}, LFSR<=0.05: {}, P(|dPsi|>={:.2})>=0.90: {}",
+                sp_eff.n_events, sp_eff.pi0(), n_sval05, n_lfsr05, opts.delta_thresh, n_prob90
+            );
+        }
+        Some(posts)
+    } else {
+        None
+    };
+    output_diff_glm_with_posteriors(
+        outfile,
+        &events,
+        &results,
+        &fdr,
+        design,
+        posteriors.as_deref(),
+    )?;
     Ok((events, results, fdr, prior))
 }
