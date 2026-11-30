@@ -139,9 +139,9 @@ fn try_fast_inline_pair(
         }
     };
 
-    // Probe non-overlapping minimizers on R1 spaced >= k + 2*(w - 1) bp apart so a single SNP
-    // cannot perturb two distinct counted minimizers in an identical paralog.
-    let min_spacing = (k + 2 * w.saturating_sub(1)) as u32;
+    // Probe non-overlapping minimizers spaced >= k + w - 1 bp apart (so 75 bp reads can
+    // still fit >= 2 non-overlapping unique-CSG anchors per mate while keeping k-mers disjoint).
+    let min_spacing = (k + w.saturating_sub(1)) as u32;
     let target_per_mate = need_1mm.div_ceil(2).max(2);
     let mut target_gene: Option<(u32, bool)> = None;
     let mut r1_anchors: SmallVec<[GeneAnchor; 8]> = SmallVec::new();
@@ -265,7 +265,7 @@ fn try_fast_inline_pair(
     let certified = if pair_score >= max_possible_pair {
         total_nonov >= need_exact && r1_interior_nonov >= 1 && r2_interior_nonov >= 1
     } else if pair_score >= max_possible_pair - mm_drop {
-        total_nonov >= need_1mm && r1_interior_nonov >= 2 && r2_interior_nonov >= 2
+        total_nonov >= need_1mm && r1_interior_nonov >= 1 && r2_interior_nonov >= 1
     } else {
         false
     };
@@ -993,29 +993,39 @@ pub fn compute_pair_fragment_length(
     let mut sum: u64 = 0;
     let mut cnt: u64 = 0;
     let start_off_5p = mate_5p.start_offset_in_first_node();
+    let end_off_5p_last = mate_5p.end_offset_in_last_node();
     let start_off_3p = mate_3p.start_offset_in_first_node();
     let end_off_3p = mate_3p.end_offset_in_last_node();
+    let max_dovetail_left = mate_3p.soft_left.max(mate_5p.soft_right).max(10) + 5;
+    let max_dovetail_right = mate_5p.soft_right.max(mate_3p.soft_left).max(10) + 5;
 
     for rel in 0..num_tx {
         let tid = tx_off + rel;
         let tnodes = idx.transcript_nodes(tid);
-        let Some((idx_5p, _)) = mate_tx_node_range(mate_5p, tnodes) else {
+        let Some((idx_5p_s, idx_5p_e)) = mate_tx_node_range(mate_5p, tnodes) else {
             continue;
         };
         let Some((idx_3p_s, idx_3p_e)) = mate_tx_node_range(mate_3p, tnodes) else {
             continue;
         };
-        if idx_3p_e >= idx_5p && idx_3p_s >= idx_5p {
+        if idx_3p_e >= idx_5p_s {
             let prefix = idx.transcript_prefix_lens(tid);
-            let pos_5p = prefix[idx_5p] + start_off_5p;
+            let pos_5p = prefix[idx_5p_s] + start_off_5p;
+            let pos_5p_end = prefix[idx_5p_e] + end_off_5p_last;
             let pos_3p_start = prefix[idx_3p_s] + start_off_3p;
             let pos_3p_end = prefix[idx_3p_e] + end_off_3p;
-            if pos_3p_end > pos_5p && pos_5p <= pos_3p_start {
-                let flen = pos_3p_end - pos_5p;
-                if flen <= max_frag_len {
-                    compat_txs.push(tid as u32);
-                    sum += flen as u64;
-                    cnt += 1;
+            if pos_3p_end > pos_5p {
+                let left_over = pos_5p.saturating_sub(pos_3p_start);
+                let right_over = pos_5p_end.saturating_sub(pos_3p_end);
+                let orient_ok = (left_over == 0 && right_over == 0)
+                    || (left_over <= max_dovetail_left && right_over <= max_dovetail_right);
+                if orient_ok {
+                    let flen = pos_3p_end - pos_5p;
+                    if flen <= max_frag_len {
+                        compat_txs.push(tid as u32);
+                        sum += flen as u64;
+                        cnt += 1;
+                    }
                 }
             }
         }
@@ -1061,16 +1071,21 @@ pub fn compute_pair_fragment_length(
     let n5_last = mate_5p.last_node() as usize;
     let n3_first = mate_3p.first_node() as usize;
     let n3_last = mate_3p.last_node() as usize;
-    if n3_last < n5_first
-        || n3_first < n5_first
-        || (n3_first == n5_first && start_off_3p < start_off_5p)
-    {
+    if n3_last < n5_first || n3_first < n5_first {
+        return None;
+    }
+    let novel_dovetail_left = if n3_first == n5_first {
+        start_off_5p.saturating_sub(start_off_3p)
+    } else {
+        0
+    };
+    if novel_dovetail_left > max_dovetail_left {
         return None;
     }
 
     // Compute exact transcriptomic span across aligned/bridged segments without inflating
     // by skipped exons inside novel splice junctions or intervening skipped/RI nodes!
-    let span_i64: i64 = if n3_first >= n5_last {
+    let span_i64: i64 = if n3_first >= n5_last && novel_dovetail_left == 0 {
         let end_off_5p = mate_5p.end_offset_in_last_node();
         let inner_gap: i64 = if n3_first == n5_last {
             (start_off_3p as i64) - (end_off_5p as i64)
@@ -1126,10 +1141,15 @@ pub fn compute_pair_fragment_length(
         }
         let ov_seg5 = &mate_5p.segs[pos5];
         if start_off_3p < ov_seg5.node_offset {
-            return None;
+            let dov = ov_seg5.node_offset - start_off_3p;
+            if pos5 != 0 || dov > max_dovetail_left {
+                return None;
+            }
+            (len_3p as i64) - (dov as i64)
+        } else {
+            lead += (start_off_3p - ov_seg5.node_offset).min(ov_seg5.ref_len);
+            (len_5p as i64).max((lead as i64) + (len_3p as i64))
         }
-        lead += (start_off_3p - ov_seg5.node_offset).min(ov_seg5.ref_len);
-        (len_5p as i64).max((lead as i64) + (len_3p as i64))
     };
 
     if span_i64 > 0 && (span_i64 as u64) <= (max_frag_len as u64) {
@@ -1831,6 +1851,25 @@ mod tests {
         assert!(
             compute_pair_fragment_length(&idx, 0, &m5_bs, &m3_in, 2000).is_some(),
             "circRNA partner inside [1..=2] must be accepted"
+        );
+
+        // 5. Read-through dovetail pair (85 bp fragment with 15 bp adapter soft-clip and 2 bp
+        // upstream adapter match) must be accepted with exact flen=85, while an unclipped
+        // outward-facing inverted pair must remain rejected!
+        let mut m5_dov = mk_aln(smallvec![seg(0, 10, 85)], false);
+        m5_dov.soft_right = 15;
+        let mut m3_dov = mk_aln(smallvec![seg(0, 8, 87)], false);
+        m3_dov.soft_left = 13;
+        let (dov_fl, dov_compat) =
+            compute_pair_fragment_length(&idx, 0, &m5_dov, &m3_dov, 2000).unwrap();
+        assert_eq!(dov_fl, 85);
+        assert_eq!(dov_compat.as_slice(), &[0]);
+
+        let m5_inv = mk_aln(smallvec![seg(1, 40, 60), seg(2, 0, 40)], false);
+        let m3_inv = mk_aln(smallvec![seg(1, 0, 100)], false);
+        assert!(
+            compute_pair_fragment_length(&idx, 0, &m5_inv, &m3_inv, 2000).is_none(),
+            "unclipped outward-facing inverted pair must be rejected"
         );
     }
 

@@ -133,9 +133,12 @@ impl FragLenDist {
         }
     }
 
-    /// Exact transcript effective length in O(1):
-    /// `sum_{d=1..=min(len, FLD_MAX_LEN)} pmf[d] * (len - d + 1) = (len + 1) * cdf[L] - first_moment[L]`
-    /// Floored smoothly at `1.0` for ultra-short transcripts.
+    /// Salmon-compatible conditional transcript effective length in O(1):
+    /// - When `cdf[L] >= 1e-3`, computes `(L + 1) - E[d | d <= L] = (L + 1) - first_moment[L] / cdf[L]`
+    ///   (identical to `L - mean + 1` for long transcripts and matching Salmon 2 on short ones).
+    /// - When `cdf[L] < 1e-3` (transcript shorter than essentially all observed fragments,
+    ///   e.g. 60–90 bp snoRNAs/tRNAs), returns `tx_len` (floored at `1.0`) so VBEM never
+    ///   inflates short transcripts by `1 / 1.0` relative to overlapping longer isoforms.
     #[inline]
     pub fn effective_length(&self, tx_len: u32) -> f64 {
         let l = tx_len as usize;
@@ -143,9 +146,12 @@ impl FragLenDist {
             return 1.0;
         }
         let cap = l.min(FLD_MAX_LEN);
-        let eff = ((l + 1) as f64) * self.cdf[cap] - self.first_moment[cap];
-        // Monotone continuous floor at 1.0 (matches single_end_effective_length; avoids any jump)
-        eff.max(1.0)
+        let c = self.cdf[cap];
+        if c >= 1e-3 {
+            (((l + 1) as f64) - self.first_moment[cap] / c).max(1.0)
+        } else {
+            l as f64
+        }
     }
 }
 
@@ -170,9 +176,11 @@ mod tests {
         let eff = fld.effective_length(1000);
         // 1000 - 200 + 1 = 801
         assert!((eff - 801.0).abs() < 1.0, "got eff={eff}");
-        // Effective length must be strictly monotone non-decreasing across short transcripts (no 34x jump!)
-        let mut prev = fld.effective_length(0);
-        for l in 1..=350u32 {
+        // Ultra-short transcript below FLD support (cdf < 1e-3) must keep raw tx_len (never 1.0 blowup!)
+        assert!((fld.effective_length(68) - 68.0).abs() < 1e-6);
+        // Effective length must be strictly monotone non-decreasing across the FLD support (L >= 200)
+        let mut prev = fld.effective_length(200);
+        for l in 201..=350u32 {
             let cur = fld.effective_length(l);
             assert!(
                 cur + 1e-12 >= prev,
