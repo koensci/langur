@@ -1,4 +1,4 @@
-//! Targeted Collapsed Gibbs Sampler for complex (`K_n >= 2`) local splice-graph events.
+//! Targeted Two-Block Data-Augmented Gibbs Sampler for complex (`K_n >= 2`) local splice-graph events.
 //!
 //! - Triggered ONLY when `K_n >= 2 && !ambig_groups.is_empty()` and `gibbs_samples > 0`,
 //!   keeping binary `K_1` events exact closed-form `O(1)`.
@@ -6,7 +6,7 @@
 //!   so outputs are 100% invariant across thread counts.
 //! - Group-balanced priors (`alpha_p = 1/n_inc` for inclusion paths, `1/n_exc` for exclusion paths,
 //!   unless `--complex-vb-prior` is explicitly set) preserve a symmetric `Beta(1, 1)` marginal prior
-//!   on `Psi` regardless of complexity `K_n`.
+//!   on `Psi` under equal path effective lengths regardless of complexity `K_n`.
 //! - Exact Gamma rate parameterization (`theta_p = Gamma(alpha_p + z_p, scale=1) / eff_len[p]`).
 //! - Fractional ambiguous counts `c_g` and `O(K)` depth-independent sequential Binomial-Normal/Poisson
 //!   multinomial draws for `c_g > 50` so high-depth events never stall.
@@ -411,7 +411,9 @@ pub fn sample_complex_event_gibbs(
             d * d
         })
         .sum();
-    let inf_var = (ss / ((b - 1) as f64)).max(0.0);
+    // Clamp Bessel-corrected sample variance to Popoviciu's theoretical bound [0, 0.25] for [0, 1]
+    // so small `--gibbs-samples` (e.g. b = 2..25) cannot exceed 0.25.
+    let inf_var = (ss / ((b - 1) as f64)).clamp(0.0, 0.25);
 
     psi_draws.sort_unstable_by(|a, b| a.total_cmp(b));
     let ci_lo = quantile_sorted(&psi_draws, 0.05).clamp(0.0, 1.0);

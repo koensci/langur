@@ -277,6 +277,21 @@ pub fn write_map_gz(
         if cnt <= 0.0 {
             continue;
         }
+        // Exclude contiguous non-splice boundaries (e.g. AA/AD/RI node transitions) from splice-junction totals
+        let gene = &idx.genes()[gid as usize];
+        let gnodes = idx.gene_nodes(gid);
+        if v == u.saturating_add(1)
+            && (v as usize) < gnodes.len()
+            && if gene.is_pos_strand() {
+                gnodes[u as usize].genomic_coord + gnodes[u as usize].len
+                    == gnodes[v as usize].genomic_coord
+            } else {
+                gnodes[v as usize].genomic_coord + gnodes[v as usize].len
+                    == gnodes[u as usize].genomic_coord
+            }
+        {
+            continue;
+        }
         junc_reads += cnt;
         junc_num += 1;
         let anno_jncs = idx.gene_anno_junctions(gid);

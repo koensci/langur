@@ -139,9 +139,9 @@ fn try_fast_inline_pair(
         }
     };
 
-    // Probe non-overlapping minimizers on R1 (spaced >= k bp apart), stopping as soon as we have
-    // enough unique-CSG hits to certify pigeonhole optimality (skipping SNP-knocked-out or multi-CSG
-    // minimizers, and bailing quickly after 2 misses so unmapped/paralog reads fall back fast).
+    // Probe non-overlapping minimizers on R1 spaced >= k + 2*(w - 1) bp apart so a single SNP
+    // cannot perturb two distinct counted minimizers in an identical paralog.
+    let min_spacing = (k + 2 * w.saturating_sub(1)) as u32;
     let target_per_mate = need_1mm.div_ceil(2).max(2);
     let mut target_gene: Option<(u32, bool)> = None;
     let mut r1_anchors: SmallVec<[GeneAnchor; 8]> = SmallVec::new();
@@ -174,7 +174,7 @@ fn try_fast_inline_pair(
         if zero_decoy && (m.pos as usize) >= w && (m.pos as usize) + k + w <= r1_len {
             r1_interior_nonov += 1;
         }
-        last_end = m.pos + k as u32;
+        last_end = m.pos + min_spacing;
         if r1_nonov >= target_per_mate {
             break;
         }
@@ -208,7 +208,7 @@ fn try_fast_inline_pair(
         if zero_decoy && (m.pos as usize) >= w && (m.pos as usize) + k + w <= r2_len {
             r2_interior_nonov += 1;
         }
-        last_end2 = m.pos + k as u32;
+        last_end2 = m.pos + min_spacing;
         if r2_nonov >= target_per_mate {
             break;
         }
@@ -714,7 +714,11 @@ fn push_scored_pair(
         *best_score = pa.score;
         let cutoff = *best_score - score_tol;
         pairs.retain(|x| x.score >= cutoff);
-        pairs.push(pa);
+        if pairs.len() < max_multi {
+            pairs.push(pa);
+        } else if let Some((min_idx, _)) = pairs.iter().enumerate().min_by_key(|(_, x)| x.score) {
+            pairs[min_idx] = pa;
+        }
     } else if pa.score >= *best_score - score_tol {
         if pairs.len() < max_multi {
             pairs.push(pa);
@@ -853,8 +857,30 @@ pub fn compute_pair_fragment_length(
     let len_3p: u32 = mate_3p.segs.iter().map(|s| s.ref_len).sum();
 
     // Paired-end circular back-splice (`--circ`): either mate crosses a back-splice (`dst <= src`),
-    // so linear CSG node order wraps around the circularized exon(s).
+    // so linear CSG node order wraps around the circularized exon(s). Verify the partner mate
+    // falls within the circularized exon span `[bs_lo..=bs_hi]` so unrelated distant alignments
+    // are not falsely paired as circRNAs.
     if mate_5p.has_circ || mate_3p.has_circ {
+        let find_bs = |aln: &ReadAlignment| -> Option<(u16, u16)> {
+            aln.segs
+                .windows(2)
+                .find(|w| w[1].node_id <= w[0].node_id)
+                .map(|w| (w[1].node_id, w[0].node_id))
+        };
+        let (bs_lo, bs_hi, partner) = if let Some((lo, hi)) = find_bs(mate_5p) {
+            (lo, hi, mate_3p)
+        } else if let Some((lo, hi)) = find_bs(mate_3p) {
+            (lo, hi, mate_5p)
+        } else {
+            return None;
+        };
+        if !partner
+            .segs
+            .iter()
+            .all(|s| s.node_id >= bs_lo && s.node_id <= bs_hi)
+        {
+            return None;
+        }
         let flen = len_5p.saturating_add(len_3p).clamp(1, max_frag_len);
         return Some((flen, compat_txs));
     }
@@ -872,33 +898,167 @@ pub fn compute_pair_fragment_length(
     }
 
     // Compute exact transcriptomic span across aligned/bridged segments without inflating
-    // by skipped exons inside novel splice junctions!
+    // by skipped exons inside novel splice junctions or intervening skipped/RI nodes!
     let span_i64: i64 = if n3_first >= n5_last {
-        let end_5p_abs = nodes[n5_last].gene_seq_offset + mate_5p.end_offset_in_last_node();
-        let start_3p_abs = nodes[n3_first].gene_seq_offset + start_off_3p;
-        (len_5p as i64) + (len_3p as i64) + (start_3p_abs as i64 - end_5p_abs as i64)
-    } else {
-        // Overlapping mates across a novel junction: sum mate_5p bases strictly before mate_3p start + len_3p
-        let mut lead = 0u32;
-        for seg in &mate_5p.segs {
-            let sid = seg.node_id as usize;
-            if sid < n3_first {
-                lead += seg.ref_len;
-            } else if sid == n3_first {
-                if start_off_3p > seg.node_offset {
-                    lead += (start_off_3p - seg.node_offset).min(seg.ref_len);
+        let end_off_5p = mate_5p.end_offset_in_last_node();
+        let inner_gap: i64 = if n3_first == n5_last {
+            (start_off_3p as i64) - (end_off_5p as i64)
+        } else {
+            // Prefer minimum annotated transcript distance between `n5_last` and `n3_first`
+            // so unexpressed intervening RI / skipped cassette exons do not inflate the insert gap.
+            let mut best_tx_gap: Option<i64> = None;
+            let n5_u16 = n5_last as u16;
+            let n3_u16 = n3_first as u16;
+            for rel in 0..num_tx {
+                let tid = tx_off + rel;
+                let tnodes = idx.transcript_nodes(tid);
+                if let (Ok(i5), Ok(i3)) = (tnodes.binary_search(&n5_u16), tnodes.binary_search(&n3_u16))
+                {
+                    if i3 >= i5 {
+                        let prefix = idx.transcript_prefix_lens(tid);
+                        let p5_end = (prefix[i5] + end_off_5p) as i64;
+                        let p3_start = (prefix[i3] + start_off_3p) as i64;
+                        let g_gap = p3_start - p5_end;
+                        if g_gap >= 0 {
+                            best_tx_gap = Some(match best_tx_gap {
+                                Some(cur) => cur.min(g_gap),
+                                None => g_gap,
+                            });
+                        }
+                    }
                 }
-                break;
-            } else {
-                break;
+            }
+            best_tx_gap.unwrap_or_else(|| {
+                let end_5p_abs = nodes[n5_last].gene_seq_offset + end_off_5p;
+                let start_3p_abs = nodes[n3_first].gene_seq_offset + start_off_3p;
+                (start_3p_abs as i64) - (end_5p_abs as i64)
+            })
+        };
+        (len_5p as i64) + (len_3p as i64) + inner_gap
+    } else {
+        // Overlapping mates across a novel junction: verify splice-path consistency!
+        // `n3_first` MUST appear in `mate_5p.segs` AND every overlapping node between `mate_5p`
+        // and `mate_3p` MUST match identically (rejecting contradictory splice paths like [0,2] vs [1]).
+        let pos5 = mate_5p
+            .segs
+            .iter()
+            .position(|s| (s.node_id as usize) == n3_first)?;
+        let ov_nodes = (mate_5p.segs.len() - pos5).min(mate_3p.segs.len());
+        for k in 0..ov_nodes {
+            if mate_5p.segs[pos5 + k].node_id != mate_3p.segs[k].node_id {
+                return None;
             }
         }
-        (lead as i64) + (len_3p as i64)
+        let mut lead = 0u32;
+        for seg in &mate_5p.segs[..pos5] {
+            lead += seg.ref_len;
+        }
+        let ov_seg5 = &mate_5p.segs[pos5];
+        if start_off_3p < ov_seg5.node_offset {
+            return None;
+        }
+        lead += (start_off_3p - ov_seg5.node_offset).min(ov_seg5.ref_len);
+        (len_5p as i64).max((lead as i64) + (len_3p as i64))
     };
 
     if span_i64 > 0 && (span_i64 as u64) <= (max_frag_len as u64) {
         Some((span_i64 as u32, compat_txs))
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::align::AlignedNodeSeg;
+    use crate::index::{build_index_from_files, DecoyMode, IndexBuildConfig};
+    use smallvec::smallvec;
+
+    fn mk_aln(segs: SmallVec<[AlignedNodeSeg; 4]>, has_circ: bool) -> ReadAlignment {
+        ReadAlignment {
+            gene_id: 0,
+            read_is_sense: true,
+            soft_left: 0,
+            soft_right: 0,
+            score: 200,
+            segs,
+            has_circ,
+        }
+    }
+
+    fn seg(node_id: u16, node_offset: u32, ref_len: u32) -> AlignedNodeSeg {
+        AlignedNodeSeg {
+            node_id,
+            node_offset,
+            ref_len,
+            read_len: ref_len,
+            matches: ref_len,
+            mismatches: 0,
+            indels: 0,
+        }
+    }
+
+    #[test]
+    fn test_novel_overlap_rejects_contradictory_splice_paths_and_circ_checks_span() {
+        let dir = tempfile::tempdir().unwrap();
+        let fa = dir.path().join("g.fa");
+        let gtf = dir.path().join("g.gtf");
+        let idx_p = dir.path().join("g.lidx");
+
+        // 4 exons: [101,200], [301,400], [501,600], [701,800]; single annotated transcript includes all 4
+        let seq = "ACGT".repeat(300);
+        std::fs::write(&fa, format!(">chr1\n{seq}\n")).unwrap();
+        std::fs::write(
+            &gtf,
+            "chr1\tt\texon\t101\t200\t.\t+\t.\tgene_id \"G1\"; transcript_id \"T1\";\n\
+             chr1\tt\texon\t301\t400\t.\t+\t.\tgene_id \"G1\"; transcript_id \"T1\";\n\
+             chr1\tt\texon\t501\t600\t.\t+\t.\tgene_id \"G1\"; transcript_id \"T1\";\n\
+             chr1\tt\texon\t701\t800\t.\t+\t.\tgene_id \"G1\"; transcript_id \"T1\";\n",
+        )
+        .unwrap();
+        let cfg = IndexBuildConfig {
+            minimizer_k: 13,
+            minimizer_w: 5,
+            decoy_mode: DecoyMode::None,
+            ..Default::default()
+        };
+        build_index_from_files(&fa, &gtf, &idx_p, &cfg).unwrap();
+        let idx = MmapIndex::open(&idx_p).unwrap();
+
+        // 1. Contradictory novel skip: mate_5p=[0,2] skips node 1, while mate_3p=[1] aligns inside node 1 -> MUST reject!
+        let m5_skip = mk_aln(smallvec![seg(0, 50, 50), seg(2, 0, 50)], false);
+        let m3_in_skipped = mk_aln(smallvec![seg(1, 10, 80)], false);
+        assert!(
+            compute_pair_fragment_length(&idx, 0, &m5_skip, &m3_in_skipped, 2000).is_none(),
+            "contradictory [0,2] vs [1] novel pair must be rejected"
+        );
+
+        // 2. Contradictory overlapping paths: mate_5p=[0,2] vs mate_3p=[0,1,2] -> MUST reject!
+        let m3_diff_path = mk_aln(smallvec![seg(0, 70, 30), seg(1, 0, 50), seg(2, 0, 20)], false);
+        assert!(
+            compute_pair_fragment_length(&idx, 0, &m5_skip, &m3_diff_path, 2000).is_none(),
+            "contradictory [0,2] vs [0,1,2] novel pair must be rejected"
+        );
+
+        // 3. Consistent overlapping novel skip: mate_5p=[0:50..100, 2:0..50], mate_3p=[0:70..100, 2:0..70] -> exact flen=120!
+        let m3_consistent = mk_aln(smallvec![seg(0, 70, 30), seg(2, 0, 70)], false);
+        let (flen, compat) =
+            compute_pair_fragment_length(&idx, 0, &m5_skip, &m3_consistent, 2000).unwrap();
+        assert_eq!(flen, 120);
+        assert!(compat.is_empty());
+
+        // 4. CircRNA partner validation: back-splice 2->1 only allows partner inside [1..=2], NOT node 3!
+        let m5_bs = mk_aln(smallvec![seg(2, 60, 40), seg(1, 0, 60)], true);
+        let m3_out = mk_aln(smallvec![seg(3, 10, 80)], false);
+        assert!(
+            compute_pair_fragment_length(&idx, 0, &m5_bs, &m3_out, 2000).is_none(),
+            "circRNA partner outside [1..=2] must be rejected"
+        );
+        let m3_in = mk_aln(smallvec![seg(1, 20, 80)], false);
+        assert!(
+            compute_pair_fragment_length(&idx, 0, &m5_bs, &m3_in, 2000).is_some(),
+            "circRNA partner inside [1..=2] must be accepted"
+        );
     }
 }

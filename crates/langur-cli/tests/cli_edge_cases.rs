@@ -375,9 +375,9 @@ fn test_cli_index_sj_cryptic_exon_augmentation_and_quant() {
 fn test_cli_flag_validation_and_conflict_rejection() {
     // quant invalid parameters & conflicts
     for args in [
-        vec!["quant", "-x", "dummy.lidx", "r1.fq", "--vb-prior", "-0.1"],
-        vec!["quant", "-x", "dummy.lidx", "r1.fq", "--vb-prior", "NaN"],
-        vec!["quant", "-x", "dummy.lidx", "r1.fq", "--complex-vb-prior", "-1"],
+        vec!["quant", "-x", "dummy.lidx", "r1.fq", "--vb-prior=-0.1"],
+        vec!["quant", "-x", "dummy.lidx", "r1.fq", "--vb-prior=NaN"],
+        vec!["quant", "-x", "dummy.lidx", "r1.fq", "--complex-vb-prior=-1"],
         vec!["quant", "-x", "dummy.lidx", "r1.fq", "--stack-cap", "0"],
         vec!["quant", "-x", "dummy.lidx", "r1.fq", "--score-min", "1.5"],
         vec!["quant", "-x", "dummy.lidx", "r1.fq", "--max-frag-len", "0"],

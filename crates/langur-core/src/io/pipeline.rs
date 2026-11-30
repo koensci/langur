@@ -248,8 +248,15 @@ pub fn quantify_sample(idx: &MmapIndex, cfg: &QuantConfig) -> Result<QuantSummar
             },
         );
 
+        let mut wave_err: Option<LangurError> = None;
         for wave_res in rx_wave {
-            let wave = wave_res?;
+            let wave = match wave_res {
+                Ok(w) => w,
+                Err(e) => {
+                    wave_err = Some(e);
+                    break;
+                }
+            };
             let pw_ref: Option<&[f64]> = locked_primer.as_deref();
             let wave_results: Vec<(QuantShard, Vec<String>)> = wave
                 .par_iter()
@@ -276,11 +283,16 @@ pub fn quantify_sample(idx: &MmapIndex, cfg: &QuantConfig) -> Result<QuantSummar
         drop(tx_free2);
         drop(tx_merge);
         let prod_join = producer.join();
-        let (merged_sc, out_h) = merger
+        let merger_res = merger
             .join()
-            .map_err(|_| LangurError::InvalidParam("merger thread panicked".into()))??;
-        prod_join
-            .map_err(|_| LangurError::InvalidParam("FASTQ producer thread panicked".into()))??;
+            .map_err(|_| LangurError::InvalidParam("merger thread panicked".into()))?;
+        let prod_res = prod_join
+            .map_err(|_| LangurError::InvalidParam("FASTQ producer thread panicked".into()))?;
+        prod_res?;
+        if let Some(e) = wave_err {
+            return Err(e);
+        }
+        let (merged_sc, out_h) = merger_res?;
         sample_counts = merged_sc;
         stdout_handle = out_h;
     } else {
@@ -344,8 +356,15 @@ pub fn quantify_sample(idx: &MmapIndex, cfg: &QuantConfig) -> Result<QuantSummar
             },
         );
 
+        let mut wave_err: Option<LangurError> = None;
         for wave_res in rx_wave {
-            let wave = wave_res?;
+            let wave = match wave_res {
+                Ok(w) => w,
+                Err(e) => {
+                    wave_err = Some(e);
+                    break;
+                }
+            };
             let pw_ref: Option<&[f64]> = locked_primer.as_deref();
             let wave_results: Vec<(QuantShard, Vec<String>)> = wave
                 .par_iter()
@@ -370,11 +389,15 @@ pub fn quantify_sample(idx: &MmapIndex, cfg: &QuantConfig) -> Result<QuantSummar
         drop(tx_free);
         drop(tx_merge);
         let prod_join = producer.join();
-        let (merged_sc, out_h) = merger
+        let merger_res = merger
             .join()
-            .map_err(|_| LangurError::InvalidParam("merger thread panicked".into()))??;
+            .map_err(|_| LangurError::InvalidParam("merger thread panicked".into()))?;
         prod_join
             .map_err(|_| LangurError::InvalidParam("FASTQ producer thread panicked".into()))?;
+        if let Some(e) = wave_err {
+            return Err(e);
+        }
+        let (merged_sc, out_h) = merger_res?;
         sample_counts = merged_sc;
         stdout_handle = out_h;
     }

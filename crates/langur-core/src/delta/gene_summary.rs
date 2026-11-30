@@ -198,7 +198,8 @@ pub fn compute_gene_summaries(
                 let tp = posts[top_i].post_delta_psi;
                 let tsd = posts[top_i].post_sd;
                 if poly_idx.is_empty() {
-                    (0.0, 0.0, 1.0, 1.0, 0.0)
+                    let top_p = posts[top_i];
+                    (tp, tsd, top_p.lfsr, top_p.svalue, top_p.prob_dpsi)
                 } else {
                     let mut ml = f64::INFINITY;
                     let mut ms = f64::INFINITY;
@@ -460,5 +461,19 @@ mod tests {
         assert!(lines[0].starts_with("Gene\tNum_Tested\tNum_Poly\tNum_Sig_Events\tTop_Node\t"));
         assert!(lines[1].starts_with("G_CANON\t1\t1\t1\t2\t"));
         assert!(lines[2].starts_with("G_UTR_HIT\t1\t1\t1\t4\t"));
+
+        // Omnibus (df >= 2) constitutive-only gene must preserve NaN EB fields rather than 0/1 defaults
+        let omni_posts = vec![EbPosteriorResult::nan()];
+        let omni_sum = compute_gene_summaries(
+            &events[2..3],
+            &results[2..3],
+            &fdr[2..3],
+            &is_poly[2..3],
+            false,
+            Some(&omni_posts),
+        );
+        assert!(omni_sum[0].min_lfsr.is_nan());
+        assert!(omni_sum[0].min_svalue.is_nan());
+        assert!(omni_sum[0].max_prob_dpsi.is_nan());
     }
 }

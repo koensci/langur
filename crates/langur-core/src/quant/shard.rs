@@ -281,7 +281,9 @@ impl QuantShard {
         bias_obs: ReadBiasObs<'_>,
     ) {
         if let Some(fl) = pa.frag_len {
-            self.fld.record(fl);
+            if !pa.mate_5p.has_circ && !pa.mate_3p.has_circ {
+                self.fld.record(fl);
+            }
         }
 
         // Record edges/nodes from both mates (avoiding double-counting an identical overlapping segment)

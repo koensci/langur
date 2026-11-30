@@ -932,7 +932,11 @@ impl MmapIndex {
                 .ok_or_else(|| {
                     LangurError::InvalidIndex("DecoyRecord byte range overflow".into())
                 })?;
-            if end > decoy_bytes_len {
+            let base_end_ok = (d.seq_byte_offset as usize)
+                .checked_mul(4)
+                .and_then(|b| b.checked_add(d.seq_len as usize))
+                .is_some();
+            if end > decoy_bytes_len || !base_end_ok {
                 return Err(LangurError::InvalidIndex(
                     "DecoyRecord seq_byte_offset+len exceeds decoy_seq_2bit".into(),
                 ));

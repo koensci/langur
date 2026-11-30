@@ -290,6 +290,8 @@ fn fit_et_t2_mixture(zs: &[f64], nullweight: f64) -> EbEffectPrior {
                             for j in 0..k {
                                 g[j] += row[j] * inv_s;
                             }
+                        } else {
+                            o += -690.7755278982137;
                         }
                     }
                     (g, o)
@@ -319,6 +321,8 @@ fn fit_et_t2_mixture(zs: &[f64], nullweight: f64) -> EbEffectPrior {
                     for j in 0..k {
                         g[j] += row[j] * inv_s;
                     }
+                } else {
+                    o += -690.7755278982137;
                 }
             }
             (g, o)
@@ -536,7 +540,10 @@ fn fit_et_t2_mixture(zs: &[f64], nullweight: f64) -> EbEffectPrior {
             for j in 0..k {
                 let rj = p1[j] - pi[j];
                 let vj = (best_p[j] - p1[j]) - rj;
-                let val = (pi[j] - 2.0 * alpha * rj + alpha * alpha * vj).max(0.0);
+                let mut val = (pi[j] - 2.0 * alpha * rj + alpha * alpha * vj).max(0.0);
+                if j == 0 && penalty_0 > 0.0 {
+                    val = val.max(1e-12);
+                }
                 p_sq[j] = val;
                 sum_sq += val;
             }

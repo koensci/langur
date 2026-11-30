@@ -224,7 +224,11 @@ pub fn push_scored_alignment(
         *best_score = aln.score;
         let cutoff = *best_score - score_tol;
         alns.retain(|x| x.score >= cutoff);
-        alns.push(aln);
+        if alns.len() < max_multi {
+            alns.push(aln);
+        } else if let Some((min_idx, _)) = alns.iter().enumerate().min_by_key(|(_, x)| x.score) {
+            alns[min_idx] = aln;
+        }
     } else if aln.score >= *best_score - score_tol {
         if alns.len() < max_multi {
             alns.push(aln);

@@ -163,6 +163,9 @@ struct FastGzipReader {
 #[cfg(unix)]
 impl Read for FastGzipReader {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
         let n = self.stdout.read(buf)?;
         if n == 0 {
             if let Some(mut child) = self.child.take() {
@@ -195,7 +198,15 @@ fn open_raw_stream(path: &Path, force_gz: bool) -> Result<BufReader<Box<dyn Read
         source,
     })?;
     let mut magic = [0u8; 2];
-    let n = f.read(&mut magic)?;
+    let mut n = 0usize;
+    while n < magic.len() {
+        match f.read(&mut magic[n..]) {
+            Ok(0) => break,
+            Ok(r) => n += r,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
     let seekable = f.seek(SeekFrom::Start(0)).is_ok();
 
     let is_gz = force_gz || (n == 2 && magic == [0x1F, 0x8B]);

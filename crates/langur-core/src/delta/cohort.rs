@@ -180,8 +180,8 @@ fn parse_psi_row(
     }
     let psi_v = psi_str.parse::<f64>().ok()?;
     let num_v = num_str.parse::<f64>().ok()?;
-    // Apply --min-reads strictly on RAW Total_Reads before Inf_Var scaling!
-    if !psi_v.is_finite() || !num_v.is_finite() || psi_v < 0.0 || num_v < min_r {
+    // Apply --min-reads strictly on RAW Total_Reads before Inf_Var scaling (and reject zero-read rows).
+    if !psi_v.is_finite() || !num_v.is_finite() || psi_v < 0.0 || num_v <= 0.0 || num_v < min_r {
         return None;
     }
     let psi_c = psi_v.clamp(0.0, 1.0);

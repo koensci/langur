@@ -149,8 +149,11 @@ pub fn supplement_refset_from_bam(
                         refpos += len;
                     }
                     CigarKind::Skip => {
-                        let donor = refpos.saturating_sub(1);
-                        refpos += len;
+                        if len == 0 || refpos == 0 {
+                            continue;
+                        }
+                        let donor = refpos - 1;
+                        refpos = refpos.saturating_add(len);
                         let accep = refpos;
                         if one_known_required && !known.contains(&donor) && !known.contains(&accep) {
                             continue;
