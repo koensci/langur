@@ -252,3 +252,121 @@ fn test_cli_delta_eb_posterior_flags_and_validation() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_cli_index_sj_cryptic_exon_augmentation_and_quant() {
+    use flate2::read::MultiGzDecoder;
+    use std::io::Read;
+
+    let dir = std::env::temp_dir().join(format!("langur_cli_sj_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    // Deterministic 1500 bp chromosome; GTF has ONLY flanking exons [101, 300] and [701, 900].
+    // Cryptic exon [451, 550] is UNANNOTATED in the GTF and introduced solely via `--sj`!
+    let mut seq = String::with_capacity(1500);
+    let bases = ['A', 'C', 'G', 'T'];
+    let mut x = 987654321u64;
+    for _ in 0..1500 {
+        x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        seq.push(bases[((x >> 32) & 3) as usize]);
+    }
+    let fa = dir.join("g.fa");
+    let gtf = dir.join("g.gtf");
+    fs::write(&fa, format!(">chr1\n{seq}\n")).unwrap();
+    fs::write(
+        &gtf,
+        "chr1\tt\texon\t101\t300\t.\t+\t.\tgene_id \"G_CRYPTIC\"; transcript_id \"T1\";\n\
+         chr1\tt\texon\t701\t900\t.\t+\t.\tgene_id \"G_CRYPTIC\"; transcript_id \"T1\";\n",
+    )
+    .unwrap();
+
+    // Split the two cryptic exon junctions across a STAR SJ.out.tab + a regtools BED12 file
+    // Intron 1: 1-based [301, 450] (donor=300, accep=451); Intron 2: 1-based [551, 700] (donor=550, accep=701)
+    let sj_star = dir.join("c1.SJ.out.tab");
+    fs::write(&sj_star, "chr1\t301\t450\t1\t1\t0\t10\t0\t35\n").unwrap();
+    let sj_bed12 = dir.join("c2.bed");
+    fs::write(
+        &sj_bed12,
+        "chr1\t530\t725\tJ2\t10\t+\t530\t725\t255,0,0\t2\t20,25\t0,170\n",
+    )
+    .unwrap();
+
+    // 1. Invalid --sj-format must fail cleanly
+    let bad = Command::new(langur_bin())
+        .args(["index", "--fasta"])
+        .arg(&fa)
+        .args(["--gtf"])
+        .arg(&gtf)
+        .args(["--sj-format", "bogus", "-x"])
+        .arg(dir.join("bad.lidx"))
+        .output()
+        .expect("run langur index bad sj-format");
+    assert!(!bad.status.success());
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("--sj-format"));
+
+    // 2. Build augmented index combining STAR + regtools BED12 via comma-separated --sj
+    let idx_sj = dir.join("aug.lidx");
+    let sj_arg = format!("{},{}", sj_star.display(), sj_bed12.display());
+    let st = Command::new(langur_bin())
+        .args(["index", "--fasta"])
+        .arg(&fa)
+        .args(["--gtf"])
+        .arg(&gtf)
+        .args(["--sj", &sj_arg, "--sj-min-reads", "5", "-k", "13", "-w", "5", "--no-decoys", "-x"])
+        .arg(&idx_sj)
+        .output()
+        .expect("run langur index --sj");
+    assert!(st.status.success(), "index --sj failed: {}", String::from_utf8_lossy(&st.stderr));
+    let idx_err = String::from_utf8_lossy(&st.stderr);
+    assert!(
+        idx_err.contains("2 novel splice sites added from 2 unique junctions"),
+        "expected --sj summary, got: {idx_err}"
+    );
+
+    // 3. Quantify 50% cryptic-inclusion reads (exon1->cryptic + cryptic->exon2) vs 50% skipping reads (exon1->exon2)
+    // Stagger start offsets across 20 distinct overhangs (realistic RNA-seq position diversity).
+    let q100 = "I".repeat(100);
+    let mut fq_txt = String::new();
+    for i in 0..20 {
+        let ov = 25 + i * 2; // left overhang 25..63 bp, right overhang 75..37 bp
+        let rv = 100 - ov;
+        let inc_l = format!("{}{}", &seq[300 - ov..300], &seq[450..450 + rv]); // 300 -> 451
+        let inc_r = format!("{}{}", &seq[550 - ov..550], &seq[700..700 + rv]); // 550 -> 701
+        let exc = format!("{}{}", &seq[300 - ov..300], &seq[700..700 + rv]);   // 300 -> 701
+        fq_txt.push_str(&format!("@il{i}\n{inc_l}\n+\n{q100}\n"));
+        fq_txt.push_str(&format!("@ir{i}\n{inc_r}\n+\n{q100}\n"));
+        fq_txt.push_str(&format!("@ex{i}\n{exc}\n+\n{q100}\n"));
+    }
+    let fq = dir.join("reads.fq");
+    fs::write(&fq, &fq_txt).unwrap();
+
+    let out_pref = dir.join("q_cryptic");
+    let st_q = Command::new(langur_bin())
+        .args(["quant", "-x"])
+        .arg(&idx_sj)
+        .arg(&fq)
+        .args(["-o"])
+        .arg(&out_pref)
+        .output()
+        .expect("run langur quant on --sj index");
+    assert!(st_q.status.success(), "quant failed: {}", String::from_utf8_lossy(&st_q.stderr));
+
+    // Verify the unannotated cryptic exon chr1:451-550 is quantified as a CE with Psi ~ 0.50!
+    let mut psi_txt = String::new();
+    MultiGzDecoder::new(fs::File::open(dir.join("q_cryptic.psi.gz")).unwrap())
+        .read_to_string(&mut psi_txt)
+        .unwrap();
+    let cryptic_row = psi_txt
+        .lines()
+        .find(|l| l.contains("chr1:451-550") && l.contains("\tCE\t"))
+        .unwrap_or_else(|| panic!("missing cryptic exon chr1:451-550 in psi.gz:\n{psi_txt}"));
+    let cols: Vec<&str> = cryptic_row.split('\t').collect();
+    let psi: f64 = cols[5].parse().unwrap();
+    assert!(
+        (psi - 0.50).abs() < 0.15,
+        "expected cryptic exon Psi ~ 0.50, got {psi} (row: {cryptic_row})"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

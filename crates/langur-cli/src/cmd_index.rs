@@ -1,7 +1,7 @@
 use clap::Args;
 use std::path::PathBuf;
 use std::time::Instant;
-use langur_core::annotation::{BamSupplementOptions, GtfOptions};
+use langur_core::annotation::{BamSupplementOptions, GtfOptions, SjFormat, SjSupplementOptions};
 use langur_core::index::{
     build_index_from_files, write_exons_tsv_gz, write_paths_tsv_gz, DecoyMode, IndexBuildConfig,
     MmapIndex,
@@ -78,6 +78,23 @@ pub struct IndexArgs {
     #[arg(long = "bam-both-novel")]
     pub bam_both_novel: bool,
 
+    /// Optional splice-junction table(s) for lightweight cryptic/novel splice-site supplementation
+    /// (supports STAR SJ.out.tab, regtools BED12, Langur .jnc.gz, BED6, or 4-5 col TSV; repeatable or comma-separated)
+    #[arg(long = "sj", value_delimiter = ',')]
+    pub sj: Vec<PathBuf>,
+
+    /// Minimum aggregated spliced read support required to incorporate a novel --sj splice site
+    #[arg(long = "sj-min-reads", default_value_t = 1)]
+    pub sj_min_reads: usize,
+
+    /// Allow --sj splice junctions where neither donor nor acceptor is annotated
+    #[arg(long = "sj-both-novel")]
+    pub sj_both_novel: bool,
+
+    /// Format of --sj input file(s): auto (default), star, bed12, bed, jnc, or tsv
+    #[arg(long = "sj-format", default_value = "auto")]
+    pub sj_format: String,
+
     /// Skip writing auxiliary .exons.tsv.gz and .paths.tsv.gz tables
     #[arg(long = "skip-aux-tsv")]
     pub skip_aux_tsv: bool,
@@ -93,6 +110,8 @@ pub fn run(args: IndexArgs) -> Result<()> {
     } else {
         DecoyMode::SelectiveGenome
     };
+
+    let sj_format = SjFormat::parse_flag(&args.sj_format)?;
 
     let cfg = IndexBuildConfig {
         minimizer_k: args.kmer,
@@ -112,6 +131,12 @@ pub fn run(args: IndexArgs) -> Result<()> {
             min_reads: args.bam_min_reads,
             allow_both_novel: args.bam_both_novel,
             unstranded_fallback: false,
+        },
+        sj_paths: args.sj.clone(),
+        sj_opts: SjSupplementOptions {
+            min_reads: args.sj_min_reads,
+            allow_both_novel: args.sj_both_novel,
+            format: sj_format,
         },
         ..Default::default()
     };
@@ -142,6 +167,18 @@ pub fn run(args: IndexArgs) -> Result<()> {
     }
 
     let elapsed = t0.elapsed().as_secs_f64();
+    if stats.sj_junctions_loaded > 0 || !args.sj.is_empty() {
+        eprintln!(
+            "  --sj supplementation: {} novel splice sites added from {} unique junctions ({} file(s), min_reads={})",
+            stats.sj_novel_ss,
+            stats.sj_junctions_loaded,
+            args.sj.len(),
+            args.sj_min_reads,
+        );
+    }
+    if stats.bam_novel_ss > 0 {
+        eprintln!("  --bam supplementation: {} novel splice sites added", stats.bam_novel_ss);
+    }
     eprintln!(
         "Built {} in {:.2}s ({:.2} MB): {} chroms, {} genes, {} nodes, {} transcripts, {} anno junctions, {} decoys ({:.2} Mb), {} unique minimizers ({} postings, {} hash collisions).",
         idx_path.display(),

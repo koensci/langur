@@ -2,6 +2,7 @@
 //! GTF2.2 (+ optional BAM supplementation) + Genome FASTA -> `.lidx` + `.exons.tsv.gz` + `.paths.tsv.gz`.
 
 use crate::annotation::bam::{supplement_refset_from_bam, BamSupplementOptions};
+use crate::annotation::sj::{supplement_refset_from_sj, SjSupplementOptions};
 use crate::annotation::{load_gtf_file, GtfOptions, RefGene, RefSet};
 use crate::error::{Result, LangurError};
 use crate::graph::{build_splice_graph, BuiltSpliceGraph, GC_BINS, GC_WINDOW_LEN};
@@ -92,6 +93,10 @@ pub struct IndexBuildConfig {
     pub bam_path: Option<PathBuf>,
     /// BAM supplementation options.
     pub bam_opts: BamSupplementOptions,
+    /// Optional splice-junction table files (`STAR SJ.out.tab`, `regtools` BED12, `.jnc.gz`, BED6, TSV).
+    pub sj_paths: Vec<PathBuf>,
+    /// Splice-junction table supplementation options.
+    pub sj_opts: SjSupplementOptions,
 }
 
 impl Default for IndexBuildConfig {
@@ -111,6 +116,8 @@ impl Default for IndexBuildConfig {
             gtf: GtfOptions::default(),
             bam_path: None,
             bam_opts: BamSupplementOptions::default(),
+            sj_paths: Vec::new(),
+            sj_opts: SjSupplementOptions::default(),
         }
     }
 }
@@ -161,10 +168,12 @@ pub struct IndexBuildStats {
     pub num_min_postings: u64,
     pub num_hash_collisions: u64,
     pub bam_novel_ss: usize,
+    pub sj_novel_ss: usize,
+    pub sj_junctions_loaded: usize,
     pub file_size_bytes: u64,
 }
 
-/// Build a `.lidx` index from genome FASTA + GTF2.2 (+ optional BAM) files on disk.
+/// Build a `.lidx` index from genome FASTA + GTF2.2 (+ optional BAM / `--sj` junction tables) on disk.
 /// Uses a 2-pass FASTA stream so peak RAM never holds the entire genome simultaneously.
 pub fn build_index_from_files(
     fasta_path: &Path,
@@ -179,6 +188,11 @@ pub fn build_index_from_files(
         supplement_refset_from_bam(&mut refset, bam_path, &cfg.bam_opts)?
     } else {
         0
+    };
+    let (sj_novel_ss, sj_junctions_loaded) = if !cfg.sj_paths.is_empty() {
+        supplement_refset_from_sj(&mut refset, &cfg.sj_paths, &cfg.sj_opts)?
+    } else {
+        (0, 0)
     };
 
     // Group genes by chromosome name
@@ -342,6 +356,8 @@ pub fn build_index_from_files(
         decoy_postings,
         bucket_bits,
         bam_novel_ss,
+        sj_novel_ss,
+        sj_junctions_loaded,
         cfg,
     )
 }
@@ -483,6 +499,8 @@ pub fn build_index_from_memory(
         decoy_postings,
         bucket_bits,
         0,
+        0,
+        0,
         cfg,
     )
 }
@@ -499,6 +517,8 @@ fn finalize_and_write_index(
     decoy_postings: Vec<RawPosting>,
     bucket_bits: u16,
     bam_novel_ss: usize,
+    sj_novel_ss: usize,
+    sj_junctions_loaded: usize,
     cfg: &IndexBuildConfig,
 ) -> Result<IndexBuildStats> {
     let min_table = build_minimizer_table(
@@ -704,6 +724,8 @@ fn finalize_and_write_index(
         num_min_postings: buffers.min_postings.len() as u64,
         num_hash_collisions: buffers.header.num_hash_collisions,
         bam_novel_ss,
+        sj_novel_ss,
+        sj_junctions_loaded,
         file_size_bytes,
     })
 }

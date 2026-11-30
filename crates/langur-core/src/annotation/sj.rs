@@ -1,0 +1,709 @@
+//! Lightweight splice-junction table supplementation (`--sj`) for `langur index`.
+//!
+//! Ingests one or more plain or gzipped splice-junction tables — auto-detecting:
+//! - **STAR `SJ.out.tab`** (9 cols, 1-based closed intron `[start, end]`, strand `0/1/2`, col 7 unique reads)
+//! - **`regtools junctions extract` BED12** (12 cols, 0-based with anchor block overhangs `blockSizes`/`blockStarts`)
+//! - **Langur / Whippet `.jnc` / `.jnc.gz`** (`CHROM\tDONOR_COORD\tACCEPTOR_COORD\t...\tREADCOUNT\tSTRAND`, 1-based exon edges)
+//! - **BED6 intron files** (`>= 6` cols, 0-based half-open intron `[start, end)`, col 5 score, col 6 strand)
+//! - **Simple 4–5 column TSV** (`chrom\tstart\tend\tstrand[\treads]`, 1-based closed intron, or 0-based if `.bed`/`.bed.gz`)
+//!
+//! Aggregates read counts across multiple input files, assigns junctions to overlapping genes
+//! in `O(J log J + G log J)` via binary search, honors strand strictly when present, and
+//! keeps annotated splice sites immutable during counting (matching `bam.rs` semantics).
+
+use crate::annotation::RefSet;
+use crate::error::{LangurError, Result};
+use flate2::read::MultiGzDecoder;
+use rustc_hash::{FxHashMap, FxHashSet};
+use std::fs::File;
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+
+/// Explicit or auto-detected input format for `--sj` junction tables.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Default)]
+pub enum SjFormat {
+    #[default]
+    Auto,
+    /// STAR `SJ.out.tab` (9 columns, 1-based closed intron `[start, end]`).
+    Star,
+    /// `regtools junctions extract` BED12 (12 columns, 0-based with anchor overhangs).
+    Bed12,
+    /// 0-based half-open BED intron file (4–6+ columns, `[intron_start_0b, intron_end_0b)`).
+    Bed,
+    /// Langur / Whippet `.jnc` / `.jnc.gz` (1-based exon donor/acceptor coordinates).
+    Jnc,
+    /// Generic 4–5 column 1-based closed intron TSV (`chrom\tstart\tend\tstrand[\treads]`).
+    Tsv,
+}
+
+impl SjFormat {
+    pub fn parse_flag(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "star" | "sj" | "sj.out.tab" => Ok(Self::Star),
+            "bed12" | "regtools" => Ok(Self::Bed12),
+            "bed" | "bed6" => Ok(Self::Bed),
+            "jnc" | "langur" | "whippet" => Ok(Self::Jnc),
+            "tsv" | "tab" => Ok(Self::Tsv),
+            other => Err(LangurError::InvalidParam(format!(
+                "unknown --sj-format '{other}' (expected auto, star, bed12, bed, jnc, or tsv)"
+            ))),
+        }
+    }
+}
+
+/// Options controlling splice-junction table supplementation (`--sj`).
+#[derive(Clone, Debug)]
+pub struct SjSupplementOptions {
+    /// Minimum aggregated spliced read support required to add a novel splice site (default 1).
+    pub min_reads: usize,
+    /// If `true`, allow junctions where neither donor nor acceptor is annotated (`--sj-both-novel`).
+    /// Default `false` (requires at least one annotated splice site in the gene, matching `--bam`).
+    pub allow_both_novel: bool,
+    /// Input table format (default `Auto`).
+    pub format: SjFormat,
+}
+
+impl Default for SjSupplementOptions {
+    fn default() -> Self {
+        Self {
+            min_reads: 1,
+            allow_both_novel: false,
+            format: SjFormat::Auto,
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+struct ParsedJunction {
+    /// 1-based genomic coordinate of the left flanking exon's last base (`intron_start_1b - 1`).
+    donor: u32,
+    /// 1-based genomic coordinate of the right flanking exon's first base (`intron_end_1b + 1`).
+    accep: u32,
+    /// `Some(true)` for `+`, `Some(false)` for `-`, `None` for unstranded/unknown.
+    strand: Option<bool>,
+    /// Supporting spliced read count.
+    reads: usize,
+}
+
+fn open_text_or_gz(path: &Path) -> Result<BufReader<Box<dyn Read>>> {
+    let mut f = File::open(path).map_err(|source| LangurError::IoPath {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let mut magic = [0u8; 2];
+    let n = f.read(&mut magic)?;
+    f.seek(SeekFrom::Start(0))?;
+    if n == 2 && magic == [0x1F, 0x8B] {
+        let dec = MultiGzDecoder::new(BufReader::with_capacity(256 * 1024, f));
+        Ok(BufReader::with_capacity(256 * 1024, Box::new(dec)))
+    } else {
+        Ok(BufReader::with_capacity(256 * 1024, Box::new(f)))
+    }
+}
+
+#[inline]
+fn parse_strand_token(tok: &str) -> Option<Option<bool>> {
+    match tok.trim() {
+        "+" | "1" => Some(Some(true)),
+        "-" | "2" => Some(Some(false)),
+        "." | "?" | "0" | "NA" | "*" => Some(None),
+        _ => None,
+    }
+}
+
+#[inline]
+fn parse_read_count(tok: &str) -> Option<usize> {
+    let t = tok.trim();
+    if let Ok(u) = t.parse::<usize>() {
+        return Some(u);
+    }
+    if let Ok(f) = t.parse::<f64>() {
+        if f.is_finite() && f >= 0.0 {
+            return Some(if f > 0.0 && f < 1.0 {
+                1
+            } else {
+                f.round() as usize
+            });
+        }
+    }
+    None
+}
+
+fn path_looks_like_bed(path: &Path) -> bool {
+    let s = path.to_string_lossy().to_ascii_lowercase();
+    s.ends_with(".bed") || s.ends_with(".bed.gz")
+}
+
+fn path_looks_like_jnc(path: &Path) -> bool {
+    let s = path.to_string_lossy().to_ascii_lowercase();
+    s.ends_with(".jnc") || s.ends_with(".jnc.gz")
+}
+
+fn looks_like_header(cols: &[&str]) -> bool {
+    if cols.len() < 3 {
+        return false;
+    }
+    let c0 = cols[0].trim().to_ascii_lowercase();
+    let c1_num = cols[1].trim().parse::<u64>().is_ok();
+    let c2_num = cols[2].trim().parse::<u64>().is_ok();
+    if c1_num && c2_num {
+        return false;
+    }
+    matches!(
+        c0.as_str(),
+        "chr" | "chrom" | "chromosome" | "seqname" | "contig" | "rname"
+    ) || (!c1_num && !c2_num)
+}
+
+fn header_indicates_jnc(cols: &[&str]) -> bool {
+    if cols.len() < 3 {
+        return false;
+    }
+    let c1 = cols[1].trim().to_ascii_lowercase();
+    let c2 = cols[2].trim().to_ascii_lowercase();
+    c1.contains("donor") && c2.contains("acceptor")
+}
+
+fn detect_row_format(cols: &[&str], path: &Path, saw_jnc_header: bool) -> SjFormat {
+    if saw_jnc_header || (path_looks_like_jnc(path) && cols.len() >= 6) {
+        return SjFormat::Jnc;
+    }
+    // regtools BED12: >= 12 cols, blockCount == 2, blockSizes has comma, blockStarts has comma
+    if cols.len() >= 12
+        && cols[9].trim() == "2"
+        && cols[10].contains(',')
+        && cols[11].contains(',')
+    {
+        return SjFormat::Bed12;
+    }
+    // STAR SJ.out.tab: exactly 9 cols, col3 in 0..=2, col4 in 0..=6, col5 in 0..=1, cols 6..9 numeric
+    if cols.len() == 9
+        && matches!(cols[3].trim(), "0" | "1" | "2")
+        && matches!(cols[4].trim(), "0" | "1" | "2" | "3" | "4" | "5" | "6")
+        && matches!(cols[5].trim(), "0" | "1")
+        && cols[6].trim().parse::<usize>().is_ok()
+        && cols[7].trim().parse::<usize>().is_ok()
+        && cols[8].trim().parse::<usize>().is_ok()
+    {
+        return SjFormat::Star;
+    }
+    // Standard 0-based BED6 (col 5 is strand +/-/./?)
+    if cols.len() >= 6 && matches!(cols[5].trim(), "+" | "-" | "." | "?") {
+        return SjFormat::Bed;
+    }
+    if path_looks_like_bed(path) {
+        return SjFormat::Bed;
+    }
+    SjFormat::Tsv
+}
+
+fn parse_sj_row(
+    cols: &[&str],
+    fmt: SjFormat,
+    path: &Path,
+    line_no: usize,
+) -> Result<Option<(String, ParsedJunction)>> {
+    if cols.len() < 3 {
+        return Err(LangurError::InvalidParam(format!(
+            "SJ parse error {} line {}: expected at least 3 tab-separated columns, found {}",
+            path.display(),
+            line_no,
+            cols.len()
+        )));
+    }
+    let chrom = cols[0].trim();
+    if chrom.is_empty() {
+        return Ok(None);
+    }
+    let start: u32 = cols[1].trim().parse().map_err(|_| {
+        LangurError::InvalidParam(format!(
+            "SJ parse error {} line {}: invalid start coordinate '{}'",
+            path.display(),
+            line_no,
+            cols[1]
+        ))
+    })?;
+    let end: u32 = cols[2].trim().parse().map_err(|_| {
+        LangurError::InvalidParam(format!(
+            "SJ parse error {} line {}: invalid end coordinate '{}'",
+            path.display(),
+            line_no,
+            cols[2]
+        ))
+    })?;
+
+    let (donor, accep, strand, reads) = match fmt {
+        SjFormat::Star => {
+            if cols.len() < 7 {
+                return Err(LangurError::InvalidParam(format!(
+                    "STAR SJ parse error {} line {}: expected >= 7 columns, found {}",
+                    path.display(),
+                    line_no,
+                    cols.len()
+                )));
+            }
+            if start < 2 || end < start {
+                return Ok(None);
+            }
+            let donor = start - 1;
+            let accep = end.saturating_add(1);
+            let strand = match cols[3].trim() {
+                "1" => Some(true),
+                "2" => Some(false),
+                _ => None,
+            };
+            let reads = cols[6].trim().parse::<usize>().unwrap_or(0);
+            (donor, accep, strand, reads)
+        }
+        SjFormat::Bed12 => {
+            if cols.len() < 12 {
+                return Err(LangurError::InvalidParam(format!(
+                    "BED12 SJ parse error {} line {}: expected 12 columns, found {}",
+                    path.display(),
+                    line_no,
+                    cols.len()
+                )));
+            }
+            if cols[9].trim() != "2" {
+                return Ok(None);
+            }
+            let bs: Vec<u32> = cols[10]
+                .trim()
+                .trim_end_matches(',')
+                .split(',')
+                .filter_map(|t| t.trim().parse::<u32>().ok())
+                .collect();
+            let bstarts: Vec<u32> = cols[11]
+                .trim()
+                .trim_end_matches(',')
+                .split(',')
+                .filter_map(|t| t.trim().parse::<u32>().ok())
+                .collect();
+            if bs.len() < 2 || bstarts.len() < 2 {
+                return Err(LangurError::InvalidParam(format!(
+                    "BED12 SJ parse error {} line {}: malformed blockSizes/blockStarts",
+                    path.display(),
+                    line_no
+                )));
+            }
+            // 0-based block1 = [start, start + bs[0]) -> 1-based last exon base = start + bs[0]
+            // 0-based block2 = [start + bstarts[1], ...) -> 1-based first exon base = start + bstarts[1] + 1
+            let donor = start.saturating_add(bs[0]);
+            let accep = start.saturating_add(bstarts[1]).saturating_add(1);
+            if accep <= donor + 1 {
+                return Ok(None);
+            }
+            let strand = parse_strand_token(cols[5]).unwrap_or(None);
+            let reads = parse_read_count(cols[4]).unwrap_or(1);
+            (donor, accep, strand, reads)
+        }
+        SjFormat::Jnc => {
+            if cols.len() < 6 {
+                return Err(LangurError::InvalidParam(format!(
+                    "JNC parse error {} line {}: expected >= 6 columns, found {}",
+                    path.display(),
+                    line_no,
+                    cols.len()
+                )));
+            }
+            // Skip circular back-splicing junctions (donor >= accep or :CIRC_BS)
+            if cols[3].ends_with(":CIRC_BS") || end <= start + 1 {
+                return Ok(None);
+            }
+            let reads = parse_read_count(cols[4]).unwrap_or(1);
+            let strand = parse_strand_token(cols[5]).unwrap_or(None);
+            (start, end, strand, reads)
+        }
+        SjFormat::Bed => {
+            // 0-based half-open intron [start, end) -> donor = start, accep = end + 1
+            if start == 0 || end <= start {
+                return Ok(None);
+            }
+            let donor = start;
+            let accep = end.saturating_add(1);
+            let (strand, reads) = if cols.len() >= 6 {
+                let st = parse_strand_token(cols[5]).unwrap_or(None);
+                let rd = parse_read_count(cols[4]).unwrap_or(1);
+                (st, rd)
+            } else if cols.len() >= 4 {
+                if let Some(st) = parse_strand_token(cols[3]) {
+                    let rd = cols.get(4).and_then(|s| parse_read_count(s)).unwrap_or(1);
+                    (st, rd)
+                } else {
+                    let rd = cols.get(4).and_then(|s| parse_read_count(s)).unwrap_or(1);
+                    (None, rd)
+                }
+            } else {
+                (None, 1)
+            };
+            (donor, accep, strand, reads)
+        }
+        SjFormat::Tsv | SjFormat::Auto => {
+            // 1-based closed intron [start, end] -> donor = start - 1, accep = end + 1
+            if start < 2 || end < start {
+                return Ok(None);
+            }
+            let donor = start - 1;
+            let accep = end.saturating_add(1);
+            let strand = cols
+                .get(3)
+                .and_then(|s| parse_strand_token(s))
+                .unwrap_or(None);
+            let reads = cols
+                .get(4)
+                .and_then(|s| parse_read_count(s))
+                .unwrap_or(1);
+            (donor, accep, strand, reads)
+        }
+    };
+
+    if donor == 0 || accep <= donor + 1 || reads == 0 {
+        return Ok(None);
+    }
+
+    Ok(Some((
+        chrom.to_owned(),
+        ParsedJunction {
+            donor,
+            accep,
+            strand,
+            reads,
+        },
+    )))
+}
+
+/// Supplement a `RefSet` in place with novel donor/acceptor splice sites from one or more
+/// splice-junction tables (`STAR SJ.out.tab`, `regtools` BED12, Langur `.jnc.gz`, BED6, or TSV).
+///
+/// Aggregates read support across all provided files, assigns junctions to overlapping genes
+/// via binary search, and appends novel sites cleanly (composing with `--bam` if both are used).
+/// Returns `(total_novel_ss_added, total_unique_junctions_loaded)`.
+pub fn supplement_refset_from_sj(
+    refset: &mut RefSet,
+    sj_paths: &[PathBuf],
+    opts: &SjSupplementOptions,
+) -> Result<(usize, usize)> {
+    if sj_paths.is_empty() {
+        return Ok((0, 0));
+    }
+
+    // Aggregate read counts across all input files by (chrom, donor, accep, strand_code)
+    // strand_code: 0 = unstranded, 1 = '+', 2 = '-'
+    let mut agg: FxHashMap<(String, u32, u32, u8), usize> = FxHashMap::default();
+
+    for path in sj_paths {
+        let reader = open_text_or_gz(path)?;
+        let mut resolved_fmt = opts.format;
+        let mut saw_jnc_header = false;
+        let mut saw_first_data = false;
+
+        for (idx, line_res) in reader.lines().enumerate() {
+            let line_no = idx + 1;
+            let mut line = line_res?;
+            if idx == 0 {
+                if let Some(stripped) = line.strip_prefix('\u{FEFF}') {
+                    line = stripped.to_owned();
+                }
+            }
+            let trimmed = line.trim();
+            if trimmed.is_empty()
+                || trimmed.starts_with('#')
+                || trimmed.starts_with("track ")
+                || trimmed.starts_with("browser ")
+            {
+                continue;
+            }
+            let cols: Vec<&str> = trimmed.split('\t').collect();
+            if !saw_first_data && looks_like_header(&cols) {
+                if header_indicates_jnc(&cols) {
+                    saw_jnc_header = true;
+                }
+                continue;
+            }
+            saw_first_data = true;
+            if resolved_fmt == SjFormat::Auto {
+                resolved_fmt = detect_row_format(&cols, path, saw_jnc_header);
+            }
+            if let Some((chrom, jnc)) = parse_sj_row(&cols, resolved_fmt, path, line_no)? {
+                let sc: u8 = match jnc.strand {
+                    Some(true) => 1,
+                    Some(false) => 2,
+                    None => 0,
+                };
+                *agg.entry((chrom, jnc.donor, jnc.accep, sc)).or_insert(0) += jnc.reads;
+            }
+        }
+    }
+
+    let total_jncs = agg.len();
+    if total_jncs == 0 {
+        return Ok((0, 0));
+    }
+
+    // Group aggregated junctions by chromosome and sort by donor coordinate for O(log J) gene queries
+    let mut by_chrom: FxHashMap<String, Vec<ParsedJunction>> = FxHashMap::default();
+    for ((chrom, donor, accep, sc), reads) in agg {
+        let strand = match sc {
+            1 => Some(true),
+            2 => Some(false),
+            _ => None,
+        };
+        by_chrom.entry(chrom).or_default().push(ParsedJunction {
+            donor,
+            accep,
+            strand,
+            reads,
+        });
+    }
+    for list in by_chrom.values_mut() {
+        list.sort_unstable_by_key(|j| (j.donor, j.accep, j.strand));
+    }
+
+    let one_known_required = !opts.allow_both_novel;
+    let mut total_novel_ss = 0usize;
+
+    for gene in &mut refset.genes {
+        let Some(jncs) = by_chrom.get(&gene.chrom) else {
+            continue;
+        };
+        let (min_s, max_e) = gene.genomic_span();
+        if min_s == 0 || max_e < min_s {
+            continue;
+        }
+
+        // Keep `known` immutable during accumulation (prevents low-count noise chaining)
+        let known: FxHashSet<u32> = gene.acc.iter().chain(gene.don.iter()).copied().collect();
+        let mut novel_don_counts: FxHashMap<u32, usize> = FxHashMap::default();
+        let mut novel_acc_counts: FxHashMap<u32, usize> = FxHashMap::default();
+
+        let start_idx = jncs.partition_point(|j| j.donor < min_s);
+        for j in &jncs[start_idx..] {
+            if j.donor > max_e {
+                break;
+            }
+            if j.accep > max_e {
+                continue;
+            }
+            // Honor explicit junction strand strictly; accept unstranded (None) junctions
+            // if they fall within the gene span and pass known-site filtering.
+            if let Some(j_pos) = j.strand {
+                if j_pos != gene.strand {
+                    continue;
+                }
+            }
+            if one_known_required && !known.contains(&j.donor) && !known.contains(&j.accep) {
+                continue;
+            }
+            *novel_don_counts.entry(j.donor).or_insert(0) += j.reads;
+            *novel_acc_counts.entry(j.accep).or_insert(0) += j.reads;
+        }
+
+        if novel_don_counts.is_empty() && novel_acc_counts.is_empty() {
+            continue;
+        }
+
+        let anno_don_set: FxHashSet<u32> = gene.don.iter().copied().collect();
+        let anno_acc_set: FxHashSet<u32> = gene.acc.iter().copied().collect();
+
+        let mut new_don: Vec<u32> = novel_don_counts
+            .into_iter()
+            .filter(|&(pos, cnt)| cnt >= opts.min_reads && pos >= min_s && pos <= max_e)
+            .map(|(pos, _)| pos)
+            .collect();
+        let mut new_acc: Vec<u32> = novel_acc_counts
+            .into_iter()
+            .filter(|&(pos, cnt)| cnt >= opts.min_reads && pos >= min_s && pos <= max_e)
+            .map(|(pos, _)| pos)
+            .collect();
+
+        if new_don.is_empty() && new_acc.is_empty() {
+            continue;
+        }
+
+        new_don.sort_unstable();
+        new_acc.sort_unstable();
+
+        let prev_don_len = gene.don.len();
+        let prev_acc_len = gene.acc.len();
+
+        gene.don.extend_from_slice(&new_don);
+        gene.don.sort_unstable();
+        gene.don.dedup();
+        gene.acc.extend_from_slice(&new_acc);
+        gene.acc.sort_unstable();
+        gene.acc.dedup();
+
+        // Re-clean txst/txen against updated splice sites
+        let updated_acc: FxHashSet<u32> = gene.acc.iter().copied().collect();
+        let updated_don: FxHashSet<u32> = gene.don.iter().copied().collect();
+        gene.txst.retain(|x| !updated_acc.contains(x));
+        gene.txen.retain(|x| !updated_don.contains(x));
+
+        // Append newly added sites (preserving any previously added `--bam` novel sites)
+        for x in new_don {
+            if !anno_don_set.contains(&x) {
+                gene.novel_don.push(x);
+            }
+        }
+        gene.novel_don.sort_unstable();
+        gene.novel_don.dedup();
+
+        for x in new_acc {
+            if !anno_acc_set.contains(&x) {
+                gene.novel_acc.push(x);
+            }
+        }
+        gene.novel_acc.sort_unstable();
+        gene.novel_acc.dedup();
+
+        total_novel_ss += (gene.don.len() - prev_don_len) + (gene.acc.len() - prev_acc_len);
+    }
+
+    Ok((total_novel_ss, total_jncs))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::annotation::{load_gtf_file, GtfOptions};
+    use flate2::write::GzEncoder;
+    use flate2::Compression;
+    use std::io::Write;
+
+    /// Build a minimal 2-gene GTF (+ strand G_POS, - strand G_NEG), each with exons
+    /// [101, 300] and [701, 900], so a cryptic exon [451, 550] connects via junctions:
+    ///   intron 1: 1-based [301, 450] -> donor=300, accep=451
+    ///   intron 2: 1-based [551, 700] -> donor=550, accep=701
+    fn write_test_gtf(path: &Path) {
+        let gtf = "\
+chr1\tsrc\texon\t101\t300\t.\t+\t.\tgene_id \"G_POS\"; transcript_id \"T1\";\n\
+chr1\tsrc\texon\t701\t900\t.\t+\t.\tgene_id \"G_POS\"; transcript_id \"T1\";\n\
+chr2\tsrc\texon\t101\t300\t.\t-\t.\tgene_id \"G_NEG\"; transcript_id \"T2\";\n\
+chr2\tsrc\texon\t701\t900\t.\t-\t.\tgene_id \"G_NEG\"; transcript_id \"T2\";\n";
+        std::fs::write(path, gtf).unwrap();
+    }
+
+    #[test]
+    fn test_all_five_sj_formats_resolve_exact_cryptic_exon_coordinates() {
+        let dir = tempfile::tempdir().unwrap();
+        let gtf_path = dir.path().join("genes.gtf");
+        write_test_gtf(&gtf_path);
+
+        // 1. STAR SJ.out.tab (1-based closed intron [301, 450] and [551, 700])
+        let star_path = dir.path().join("sample.SJ.out.tab");
+        std::fs::write(
+            &star_path,
+            "chr1\t301\t450\t1\t1\t0\t12\t0\t35\n\
+             chr1\t551\t700\t1\t1\t0\t10\t0\t30\n\
+             chr1\t301\t450\t2\t2\t0\t99\t0\t40\n\
+             chr2\t301\t450\t2\t2\t0\t15\t0\t35\n\
+             chr2\t551\t700\t2\t2\t0\t14\t0\t35\n",
+        )
+        .unwrap();
+
+        // 2. regtools BED12 (0-based with 20bp & 25bp overhangs:
+        //    intron [301,450] -> block1=[280,300), block2=[450,475) => start=280, end=475, sizes=20,25, starts=0,170
+        //    intron [551,700] -> block1=[530,550), block2=[700,725) => start=530, end=725, sizes=20,25, starts=0,170)
+        let bed12_path = dir.path().join("regtools.bed");
+        std::fs::write(
+            &bed12_path,
+            "chr1\t280\t475\tJUNC1\t12\t+\t280\t475\t255,0,0\t2\t20,25\t0,170\n\
+             chr1\t530\t725\tJUNC2\t10\t+\t530\t725\t255,0,0\t2\t20,25\t0,170\n\
+             chr2\t280\t475\tJUNC3\t15\t-\t280\t475\t255,0,0\t2\t20,25\t0,170\n\
+             chr2\t530\t725\tJUNC4\t14\t-\t530\t725\t255,0,0\t2\t20,25\t0,170\n",
+        )
+        .unwrap();
+
+        // 3. Langur .jnc.gz (1-based exon donor/acceptor: 300/451 and 550/701, plus CIRC_BS skipped)
+        let jnc_path = dir.path().join("sample.jnc.gz");
+        {
+            let f = File::create(&jnc_path).unwrap();
+            let mut enc = GzEncoder::new(f, Compression::fast());
+            enc.write_all(
+                b"CHROM\tDONOR_COORD\tACCEPTOR_COORD\tGENEID:NODES:TYPE\tREADCOUNT\tSTRAND\tDistinct_Pos\tMax_Stack\n\
+                  chr1\t300\t451\tG_POS:1-2:ALT_UNIQ\t12.00\t+\t5\t3\n\
+                  chr1\t550\t701\tG_POS:2-3:ALT_UNIQ\t10.00\t+\t4\t3\n\
+                  chr1\t700\t101\tG_POS:3-1:CIRC_BS\t50.00\t+\t5\t10\n\
+                  chr2\t300\t451\tG_NEG:2-3:ALT_UNIQ\t15.00\t-\t6\t4\n\
+                  chr2\t550\t701\tG_NEG:1-2:ALT_UNIQ\t14.00\t-\t5\t4\n",
+            )
+            .unwrap();
+            enc.finish().unwrap();
+        }
+
+        // 4. BED6 0-based half-open introns [300, 450) and [550, 700)
+        let bed6_path = dir.path().join("introns.bed");
+        std::fs::write(
+            &bed6_path,
+            "track name=junctions\n\
+             chr1\t300\t450\tj1\t12\t+\n\
+             chr1\t550\t700\tj2\t10\t+\n\
+             chr2\t300\t450\tj3\t15\t-\n\
+             chr2\t550\t700\tj4\t14\t-\n",
+        )
+        .unwrap();
+
+        // 5. Simple 5-col TSV (1-based closed introns [301, 450] and [551, 700]) with UTF-8 BOM + header
+        let tsv_path = dir.path().join("simple.tsv");
+        std::fs::write(
+            &tsv_path,
+            "\u{FEFF}chrom\tstart\tend\tstrand\treads\n\
+             chr1\t301\t450\t+\t12\n\
+             chr1\t551\t700\t+\t10\n\
+             chr2\t301\t450\t-\t15\n\
+             chr2\t551\t700\t-\t14\n",
+        )
+        .unwrap();
+
+        let opts = SjSupplementOptions {
+            min_reads: 5,
+            allow_both_novel: false,
+            format: SjFormat::Auto,
+        };
+
+        for path in [&star_path, &bed12_path, &jnc_path, &bed6_path, &tsv_path] {
+            let mut refset = load_gtf_file(&gtf_path, &GtfOptions::default()).unwrap();
+            let (added, n_jnc) =
+                supplement_refset_from_sj(&mut refset, std::slice::from_ref(path), &opts).unwrap();
+            assert_eq!(added, 4, "format {:?} should add 4 novel splice sites", path);
+            assert!(n_jnc >= 4);
+
+            for g in &refset.genes {
+                assert_eq!(g.don, vec![300, 550], "gene {} don mismatch for {:?}", g.gene_id, path);
+                assert_eq!(g.acc, vec![451, 701], "gene {} acc mismatch for {:?}", g.gene_id, path);
+                assert_eq!(g.novel_don, vec![550]);
+                assert_eq!(g.novel_acc, vec![451]);
+            }
+        }
+    }
+
+    #[test]
+    fn test_multi_file_read_aggregation_and_min_reads_threshold() {
+        let dir = tempfile::tempdir().unwrap();
+        let gtf_path = dir.path().join("genes.gtf");
+        write_test_gtf(&gtf_path);
+
+        // Split 3 + 4 = 7 reads across two STAR files; min_reads=6 should pass ONLY when both are combined!
+        let f1 = dir.path().join("s1.SJ.out.tab");
+        let f2 = dir.path().join("s2.SJ.out.tab");
+        std::fs::write(&f1, "chr1\t301\t450\t1\t1\t0\t3\t0\t25\n").unwrap();
+        std::fs::write(&f2, "chr1\t301\t450\t1\t1\t0\t4\t0\t25\n").unwrap();
+
+        let opts = SjSupplementOptions {
+            min_reads: 6,
+            allow_both_novel: false,
+            format: SjFormat::Auto,
+        };
+
+        let mut rs_single = load_gtf_file(&gtf_path, &GtfOptions::default()).unwrap();
+        let (added_1, _) =
+            supplement_refset_from_sj(&mut rs_single, std::slice::from_ref(&f1), &opts).unwrap();
+        assert_eq!(added_1, 0, "single file with 3 reads must not pass min_reads=6");
+
+        let mut rs_both = load_gtf_file(&gtf_path, &GtfOptions::default()).unwrap();
+        let (added_2, _) = supplement_refset_from_sj(&mut rs_both, &[f1, f2], &opts).unwrap();
+        assert_eq!(added_2, 1, "aggregated 3+4=7 reads must pass min_reads=6");
+        assert_eq!(rs_both.genes[0].novel_acc, vec![451]);
+    }
+}
