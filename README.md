@@ -180,5 +180,5 @@ ln -s "$(pwd)/.agents/skills/langur" ~/.gemini/config/skills/langur
 
 - **Credit & Lineage:** Independent Rust re-architecture building on the Contiguous Splice Graph representation and event taxonomy pioneered by **Tim Sterne-Weiler** and colleagues in **Whippet** (*Molecular Cell*, 2018), alongside independent implementations of published statistical methods from Salmon, edgeR, DESeq2, and MAJIQ. For a modernized Julia 1.9 Whippet2 implementation (which requires a Julia 1.9 `.jls` index rather than legacy Whippet v1.6 `.jls` files), see **[Whippet2-turbo](https://github.com/koensci/Whippet2.jl)** ([DOI: 10.5281/zenodo.24519354](https://doi.org/10.5281/zenodo.24519354)).
 - **AI-Assisted Development:** Developed with AI-assisted design, coding, and debugging (**Google Gemini 4 Neon via Google Antigravity**), with software behavior validated empirically via automated unit and parity tests and orthogonal long-read, eCLIP, and real-cohort benchmarks.
-- **Archive / Citation:** *Langur* (`v1.0.1`), Zenodo: https://doi.org/10.5281/zenodo.24615835.
+- **Archive / Citation:** *Langur* (`v1.1.0`), Zenodo: https://doi.org/10.5281/zenodo.24615835.
 - **License:** MIT — see [LICENSE](LICENSE).
