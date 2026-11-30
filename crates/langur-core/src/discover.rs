@@ -270,30 +270,63 @@ fn extract_boundary_clips(
         return 0;
     }
 
+    let gene = &idx.genes()[aln.gene_id as usize];
+    let is_pos = gene.is_pos_strand();
     let nodes = idx.gene_nodes(aln.gene_id);
     let q_len = q_orient.len() as u32;
     let mut added = 0u64;
 
-    // 1. Donor-side right soft-clip: keep raw clip bases intact and record `end_rem` (0..=4)
+    let nodes_contiguous = |a: usize, b: usize| -> bool {
+        if is_pos {
+            nodes[a].genomic_coord + nodes[a].len == nodes[b].genomic_coord
+        } else {
+            nodes[b].genomic_coord + nodes[b].len == nodes[a].genomic_coord
+        }
+    };
+
+    // 1. Donor-side right soft-clip: keep raw clip bases intact and record `end_rem` (0..=4).
+    // Also back up across 1..=4 bp contiguous AD/RI spillover into `prev_node + 1` (e.g. a
+    // cryptic exon beginning with `G`/`GT` matching the start of a contiguous RI/AD node).
     if aln.soft_right >= cfg.min_clip {
         let last_seg = *aln.segs.last().expect("non-empty segs");
         let node = &nodes[last_seg.node_id as usize];
         let end_rem = node.len.saturating_sub(last_seg.node_offset + last_seg.ref_len);
-        if node.right_edge().is_donor() && end_rem <= MAX_BOUNDARY_SLACK {
-            let clip_start = q_len.saturating_sub(aln.soft_right) as usize;
+        let donor_anchor = if node.right_edge().is_donor() && end_rem <= MAX_BOUNDARY_SLACK {
+            Some((last_seg.node_id, end_rem, aln.soft_right))
+        } else if aln.segs.len() >= 2 {
+            let prev_seg = aln.segs[aln.segs.len() - 2];
+            let prev_node = &nodes[prev_seg.node_id as usize];
+            if last_seg.node_id == prev_seg.node_id + 1
+                && nodes_contiguous(prev_seg.node_id as usize, last_seg.node_id as usize)
+                && last_seg.node_offset == 0
+                && last_seg.read_len <= MAX_BOUNDARY_SLACK
+                && prev_seg.node_offset + prev_seg.ref_len == prev_node.len
+                && prev_node.right_edge().is_donor()
+                && aligned_read_bp.saturating_sub(last_seg.read_len) >= cfg.min_anchor
+            {
+                Some((prev_seg.node_id, 0, aln.soft_right + last_seg.read_len))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        if let Some((anchor_nid, b_off, eff_soft_right)) = donor_anchor {
+            let clip_start = q_len.saturating_sub(eff_soft_right) as usize;
             if clip_start < q_orient.len() {
                 let rem = &q_orient[clip_start..];
-                if rem.len() >= (cfg.min_clip as usize) + (end_rem as usize) {
+                if rem.len() >= (cfg.min_clip as usize) + (b_off as usize) {
                     let take = rem.len().min(MAX_CLIP_PACKED_LEN);
                     let slice = &rem[..take];
-                    if take >= (cfg.min_clip as usize) + (end_rem as usize)
-                        && !is_low_complexity_clip(&slice[end_rem as usize..])
+                    if take >= (cfg.min_clip as usize) + (b_off as usize)
+                        && !is_low_complexity_clip(&slice[b_off as usize..])
                     {
                         if let Some(packed) = pack_clip_2bit(slice) {
                             let key = ClipKey {
-                                node_id: last_seg.node_id,
+                                node_id: anchor_nid,
                                 is_donor_side: true,
-                                boundary_offset: end_rem as u8,
+                                boundary_offset: b_off as u8,
                                 seq_len: take as u8,
                                 seq_packed: packed,
                             };
@@ -307,24 +340,46 @@ fn extract_boundary_clips(
         }
     }
 
-    // 2. Acceptor-side left soft-clip: keep raw clip bases intact and record `start_off` (0..=4)
+    // 2. Acceptor-side left soft-clip: keep raw clip bases intact and record `start_off` (0..=4).
+    // Symmetrically advance past 1..=4 bp contiguous AA/RI spillover preceding `next_node`.
     if aln.soft_left >= cfg.min_clip {
         let first_seg = aln.segs[0];
         let node = &nodes[first_seg.node_id as usize];
         let start_off = first_seg.node_offset;
-        if node.left_edge().is_acceptor() && start_off <= MAX_BOUNDARY_SLACK {
-            let clip_end = aln.soft_left as usize;
-            if clip_end >= (cfg.min_clip as usize) + (start_off as usize) && clip_end <= q_orient.len() {
+        let acceptor_anchor = if node.left_edge().is_acceptor() && start_off <= MAX_BOUNDARY_SLACK {
+            Some((first_seg.node_id, start_off, aln.soft_left))
+        } else if aln.segs.len() >= 2 {
+            let next_seg = aln.segs[1];
+            let next_node = &nodes[next_seg.node_id as usize];
+            if first_seg.node_id + 1 == next_seg.node_id
+                && nodes_contiguous(first_seg.node_id as usize, next_seg.node_id as usize)
+                && first_seg.node_offset + first_seg.ref_len == node.len
+                && first_seg.read_len <= MAX_BOUNDARY_SLACK
+                && next_seg.node_offset == 0
+                && next_node.left_edge().is_acceptor()
+                && aligned_read_bp.saturating_sub(first_seg.read_len) >= cfg.min_anchor
+            {
+                Some((next_seg.node_id, 0, aln.soft_left + first_seg.read_len))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        if let Some((anchor_nid, b_off, eff_soft_left)) = acceptor_anchor {
+            let clip_end = eff_soft_left as usize;
+            if clip_end >= (cfg.min_clip as usize) + (b_off as usize) && clip_end <= q_orient.len() {
                 let take = clip_end.min(MAX_CLIP_PACKED_LEN);
                 let slice = &q_orient[clip_end - take..clip_end];
-                if take >= (cfg.min_clip as usize) + (start_off as usize)
-                    && !is_low_complexity_clip(&slice[..take - (start_off as usize)])
+                if take >= (cfg.min_clip as usize) + (b_off as usize)
+                    && !is_low_complexity_clip(&slice[..take - (b_off as usize)])
                 {
                     if let Some(packed) = pack_clip_2bit(slice) {
                         let key = ClipKey {
-                            node_id: first_seg.node_id,
+                            node_id: anchor_nid,
                             is_donor_side: false,
-                            boundary_offset: start_off as u8,
+                            boundary_offset: b_off as u8,
                             seq_len: take as u8,
                             seq_packed: packed,
                         };

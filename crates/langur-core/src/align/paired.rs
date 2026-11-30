@@ -1392,6 +1392,10 @@ fn rescue_partner_in_gene(
     if probes.is_empty() {
         return None;
     }
+    let mut probe_mask: u64 = 0;
+    for &(pcode, _) in &probes {
+        probe_mask |= 1u64 << (pcode & 63);
+    }
 
     let mut anchors: SmallVec<[GeneAnchor; 8]> = SmallVec::new();
     let mut probe_hits = [0u8; 8];
@@ -1440,18 +1444,20 @@ fn rescue_partner_in_gene(
             if valid_run < K_RESCUE {
                 continue;
             }
-            for (pi, &(pcode, qpos)) in probes.iter().enumerate() {
-                if rolling == pcode && probe_hits[pi] < MAX_HITS_PER_PROBE {
-                    probe_hits[pi] += 1;
-                    let gpos = (win_s + rel + 1 - K_RESCUE) as u32;
-                    push_anchor(gpos, qpos, &mut anchors);
-                    if anchors.len() >= MAX_TOTAL_ANCHORS {
-                        break;
+            if (probe_mask & (1u64 << (rolling & 63))) != 0 {
+                for (pi, &(pcode, qpos)) in probes.iter().enumerate() {
+                    if rolling == pcode && probe_hits[pi] < MAX_HITS_PER_PROBE {
+                        probe_hits[pi] += 1;
+                        let gpos = (win_s + rel + 1 - K_RESCUE) as u32;
+                        push_anchor(gpos, qpos, &mut anchors);
+                        if anchors.len() >= MAX_TOTAL_ANCHORS {
+                            break;
+                        }
                     }
                 }
-            }
-            if anchors.len() >= MAX_TOTAL_ANCHORS {
-                break;
+                if anchors.len() >= MAX_TOTAL_ANCHORS {
+                    break;
+                }
             }
         }
     } else {
@@ -1476,17 +1482,19 @@ fn rescue_partner_in_gene(
             if valid_run < K_RESCUE {
                 continue;
             }
-            for (pi, &(pcode, qpos)) in probes.iter().enumerate() {
-                if rolling == pcode && probe_hits[pi] < MAX_HITS_PER_PROBE {
-                    probe_hits[pi] += 1;
-                    push_anchor(pos as u32, qpos, &mut anchors);
-                    if anchors.len() >= MAX_TOTAL_ANCHORS {
-                        break;
+            if (probe_mask & (1u64 << (rolling & 63))) != 0 {
+                for (pi, &(pcode, qpos)) in probes.iter().enumerate() {
+                    if rolling == pcode && probe_hits[pi] < MAX_HITS_PER_PROBE {
+                        probe_hits[pi] += 1;
+                        push_anchor(pos as u32, qpos, &mut anchors);
+                        if anchors.len() >= MAX_TOTAL_ANCHORS {
+                            break;
+                        }
                     }
                 }
-            }
-            if anchors.len() >= MAX_TOTAL_ANCHORS {
-                break;
+                if anchors.len() >= MAX_TOTAL_ANCHORS {
+                    break;
+                }
             }
         }
     }
@@ -1533,11 +1541,17 @@ fn try_rescue_unseeded_mate(
     let min_r1 = min_valid_score(r1_len, cfg);
     let min_r2 = min_valid_score(r2_len, cfg);
     let mm_drop = (cfg.match_score - cfg.mismatch_penalty).max(1);
-    let max_cands = cfg.max_gene_candidates.min(8);
-
-    // Direction A: R1 anchors strongly (all paralog candidates within 2x of top hit_count) -> rescue R2
+    let max_cands = cfg.max_gene_candidates.min(4);
     let top_h1 = scratch.seed.gene_candidates.first().map(|c| c.hit_count).unwrap_or(0);
-    let n_c1 = scratch.seed.gene_candidates.len().min(max_cands);
+    let top_h2 = scratch.seed_r2.gene_candidates.first().map(|c| c.hit_count).unwrap_or(0);
+
+    // Direction A: R1 anchors strongly while R2 lacks strong minimizer hits elsewhere (`top_h2 < 4`)
+    // and was NOT already tried in the same `(gene_id, exp_r2_sense)` during dual-seeded pairing.
+    let n_c1 = if top_h2 < 4 {
+        scratch.seed.gene_candidates.len().min(max_cands)
+    } else {
+        0
+    };
     for idx1 in 0..n_c1 {
         let c1 = scratch.seed.gene_candidates[idx1].clone();
         if c1.hit_count < 2 || c1.hit_count * 2 < top_h1 {
@@ -1549,6 +1563,14 @@ fn try_rescue_unseeded_mate(
             c1.read_is_sense
         };
         if (exp_r2_sense && !r2_allow_sense) || (!exp_r2_sense && !r2_allow_anti) {
+            continue;
+        }
+        if scratch
+            .seed_r2
+            .gene_candidates
+            .iter()
+            .any(|c2| c2.gene_id == c1.gene_id && c2.read_is_sense == exp_r2_sense)
+        {
             continue;
         }
         let q1: &[u8] = if c1.read_is_sense {
@@ -1619,10 +1641,13 @@ fn try_rescue_unseeded_mate(
         }
     }
 
-    // Direction B: ALWAYS evaluate R2 -> R1 as well (never short-circuit on a weak Direction A hit;
-    // `push_scored_pair` handles score comparison, deduplication, and paralog ties cleanly!)
-    let top_h2 = scratch.seed_r2.gene_candidates.first().map(|c| c.hit_count).unwrap_or(0);
-    let n_c2 = scratch.seed_r2.gene_candidates.len().min(max_cands);
+    // Direction B: ALWAYS evaluate R2 -> R1 as well when R1 lacks strong minimizer hits elsewhere
+    // (`top_h1 < 4`) and was not already attempted in the same `(gene_id, exp_r1_sense)`.
+    let n_c2 = if top_h1 < 4 {
+        scratch.seed_r2.gene_candidates.len().min(max_cands)
+    } else {
+        0
+    };
     for idx2 in 0..n_c2 {
         let c2 = scratch.seed_r2.gene_candidates[idx2].clone();
         if c2.hit_count < 2 || c2.hit_count * 2 < top_h2 {
@@ -1634,6 +1659,14 @@ fn try_rescue_unseeded_mate(
             c2.read_is_sense
         };
         if (exp_r1_sense && !r1_allow_sense) || (!exp_r1_sense && !r1_allow_anti) {
+            continue;
+        }
+        if scratch
+            .seed
+            .gene_candidates
+            .iter()
+            .any(|c1| c1.gene_id == c2.gene_id && c1.read_is_sense == exp_r1_sense)
+        {
             continue;
         }
         let q2: &[u8] = if c2.read_is_sense {
