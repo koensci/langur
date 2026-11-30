@@ -14,10 +14,33 @@ use smallvec::SmallVec;
 pub enum StrandMode {
     /// Unstranded library (tests both sense and antisense orientations).
     Unstranded,
-    /// Forward-stranded (`--stranded`, FR: SE sense, PE R1 sense / R2 antisense).
+    /// Forward-stranded (`--stranded` / `--stranded fr`, FR: SE sense, PE R1 sense / R2 antisense).
     ForwardFR,
-    /// Reverse-stranded (`--stranded-reverse`, RF / TruSeq dUTP: SE antisense, PE R1 antisense / R2 sense).
+    /// Reverse-stranded (`--stranded-reverse` / `--stranded rf`, RF / TruSeq dUTP: SE antisense, PE R1 antisense / R2 sense).
     ReverseRF,
+    /// Auto-detect strandedness (`--stranded auto`) deterministically from the first wave of reads.
+    Auto,
+}
+
+impl StrandMode {
+    pub fn parse_keyword(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "auto" => Some(Self::Auto),
+            "fr" | "forward" | "fwd" | "sense" => Some(Self::ForwardFR),
+            "rf" | "reverse" | "rev" | "antisense" => Some(Self::ReverseRF),
+            "unstranded" | "none" | "u" => Some(Self::Unstranded),
+            _ => None,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Unstranded => "unstranded",
+            Self::ForwardFR => "FR (forward)",
+            Self::ReverseRF => "RF (reverse)",
+            Self::Auto => "auto",
+        }
+    }
 }
 
 /// Alignment and scoring configuration shared identically across CSG and decoy scoring.

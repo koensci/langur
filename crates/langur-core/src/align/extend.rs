@@ -72,7 +72,7 @@ pub fn align_single_read(
     let q_has_n = append_normalized(raw_seq, &mut scratch.fwd_norm);
 
     let (allow_sense, allow_antisense) = match cfg.strand_mode {
-        StrandMode::Unstranded => (true, true),
+        StrandMode::Unstranded | StrandMode::Auto => (true, true),
         StrandMode::ForwardFR => (true, false),
         StrandMode::ReverseRF => (false, true),
     };

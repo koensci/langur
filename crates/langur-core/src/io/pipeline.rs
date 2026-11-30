@@ -3,7 +3,7 @@
 
 use crate::align::{
     align_paired_reads, align_single_read, AlignConfig, AlignScratch, PairedAlignOutcome,
-    SingleAlignOutcome,
+    SingleAlignOutcome, StrandMode,
 };
 use crate::error::{Result, LangurError};
 use crate::events::{quantify_all_events, EventConfig};
@@ -79,6 +79,127 @@ pub struct QuantSummary {
     pub vbem_secs: f64,
     pub events_secs: f64,
     pub write_secs: f64,
+    pub resolved_strand_mode: StrandMode,
+}
+
+const AUTO_STRAND_MAX_PROBE_READS: usize = 50_000;
+
+/// Deterministically resolve `StrandMode::Auto` from unique sense vs. antisense R1 counts.
+#[inline]
+fn classify_auto_strand(n_sense: u64, n_anti: u64) -> StrandMode {
+    let tot = n_sense + n_anti;
+    if tot < 20 {
+        return StrandMode::Unstranded;
+    }
+    let frac = (n_sense as f64) / (tot as f64);
+    if frac >= 0.85 {
+        StrandMode::ForwardFR
+    } else if frac <= 0.15 {
+        StrandMode::ReverseRF
+    } else {
+        StrandMode::Unstranded
+    }
+}
+
+fn probe_strand_paired(
+    idx: &MmapIndex,
+    wave: &[(FastqChunk, FastqChunk)],
+    cfg: &QuantConfig,
+) -> (StrandMode, u64, u64) {
+    let mut probe_align = cfg.align.clone();
+    probe_align.strand_mode = StrandMode::Unstranded;
+    // Cap probe budget across chunks deterministically in wave order
+    let mut budgets: Vec<usize> = Vec::with_capacity(wave.len());
+    let mut rem = AUTO_STRAND_MAX_PROBE_READS;
+    for (c1, _) in wave {
+        let take = c1.len().min(rem);
+        budgets.push(take);
+        rem -= take;
+    }
+    let counts: Vec<(u64, u64)> = wave
+        .par_iter()
+        .zip(budgets.par_iter())
+        .map_init(
+            || AlignScratch::new(&probe_align),
+            |scratch, ((c1, c2), &take)| {
+                let mut ns = 0u64;
+                let mut na = 0u64;
+                for i in 0..take {
+                    if let PairedAlignOutcome::Mapped(pairs) =
+                        align_paired_reads(idx, c1.seq(i), c2.seq(i), &probe_align, scratch)
+                    {
+                        if pairs.len() == 1 {
+                            let p = &pairs[0];
+                            let r1_sense = if probe_align.pair_is_rc {
+                                p.r1_is_5p
+                            } else {
+                                p.mate_5p.read_is_sense
+                            };
+                            if r1_sense {
+                                ns += 1;
+                            } else {
+                                na += 1;
+                            }
+                        }
+                    }
+                }
+                (ns, na)
+            },
+        )
+        .collect();
+    let (mut tot_s, mut tot_a) = (0u64, 0u64);
+    for (s, a) in counts {
+        tot_s += s;
+        tot_a += a;
+    }
+    (classify_auto_strand(tot_s, tot_a), tot_s, tot_a)
+}
+
+fn probe_strand_single(
+    idx: &MmapIndex,
+    wave: &[FastqChunk],
+    cfg: &QuantConfig,
+) -> (StrandMode, u64, u64) {
+    let mut probe_align = cfg.align.clone();
+    probe_align.strand_mode = StrandMode::Unstranded;
+    let mut budgets: Vec<usize> = Vec::with_capacity(wave.len());
+    let mut rem = AUTO_STRAND_MAX_PROBE_READS;
+    for c in wave {
+        let take = c.len().min(rem);
+        budgets.push(take);
+        rem -= take;
+    }
+    let counts: Vec<(u64, u64)> = wave
+        .par_iter()
+        .zip(budgets.par_iter())
+        .map_init(
+            || AlignScratch::new(&probe_align),
+            |scratch, (c, &take)| {
+                let mut ns = 0u64;
+                let mut na = 0u64;
+                for i in 0..take {
+                    if let SingleAlignOutcome::Mapped(alns) =
+                        align_single_read(idx, c.seq(i), &probe_align, scratch)
+                    {
+                        if alns.len() == 1 {
+                            if alns[0].read_is_sense {
+                                ns += 1;
+                            } else {
+                                na += 1;
+                            }
+                        }
+                    }
+                }
+                (ns, na)
+            },
+        )
+        .collect();
+    let (mut tot_s, mut tot_a) = (0u64, 0u64);
+    for (s, a) in counts {
+        tot_s += s;
+        tot_a += a;
+    }
+    (classify_auto_strand(tot_s, tot_a), tot_s, tot_a)
 }
 
 /// Run complete end-to-end short-read quantification for one sample against an open `MmapIndex`.
@@ -95,6 +216,8 @@ pub fn quantify_sample(idx: &MmapIndex, cfg: &QuantConfig) -> Result<QuantSummar
 
     let t_align0 = Instant::now();
     let is_paired = cfg.r2.is_some();
+    let mut active_cfg = cfg.clone();
+    let mut strand_resolved = cfg.align.strand_mode != StrandMode::Auto;
     let sample_counts;
     let mut locked_primer: Option<Vec<f64>> = None;
     let mut init_sc = SampleCounts::with_index_capacity(idx);
@@ -257,12 +380,26 @@ pub fn quantify_sample(idx: &MmapIndex, cfg: &QuantConfig) -> Result<QuantSummar
                     break;
                 }
             };
+            if !strand_resolved {
+                let (detected, ns, na) = probe_strand_paired(idx, &wave, &active_cfg);
+                let tot = ns + na;
+                if tot >= 20 {
+                    active_cfg.align.strand_mode = detected;
+                    strand_resolved = true;
+                    let pct = (ns as f64 / tot as f64) * 100.0;
+                    eprintln!(
+                        "langur quant: --stranded auto detected {} ({pct:.1}% R1 sense over {tot} unique probe pairs)",
+                        detected.as_str()
+                    );
+                }
+            }
+            let wave_cfg = &active_cfg;
             let pw_ref: Option<&[f64]> = locked_primer.as_deref();
             let wave_results: Vec<(QuantShard, Vec<String>)> = wave
                 .par_iter()
                 .map_init(
-                    || AlignScratch::new(&cfg.align),
-                    |scratch, (c1, c2)| process_paired_chunk(idx, c1, c2, cfg, pw_ref, scratch),
+                    || AlignScratch::new(&wave_cfg.align),
+                    |scratch, (c1, c2)| process_paired_chunk(idx, c1, c2, wave_cfg, pw_ref, scratch),
                 )
                 .collect();
             for (c1, c2) in wave {
@@ -365,12 +502,26 @@ pub fn quantify_sample(idx: &MmapIndex, cfg: &QuantConfig) -> Result<QuantSummar
                     break;
                 }
             };
+            if !strand_resolved {
+                let (detected, ns, na) = probe_strand_single(idx, &wave, &active_cfg);
+                let tot = ns + na;
+                if tot >= 20 {
+                    active_cfg.align.strand_mode = detected;
+                    strand_resolved = true;
+                    let pct = (ns as f64 / tot as f64) * 100.0;
+                    eprintln!(
+                        "langur quant: --stranded auto detected {} ({pct:.1}% sense over {tot} unique probe reads)",
+                        detected.as_str()
+                    );
+                }
+            }
+            let wave_cfg = &active_cfg;
             let pw_ref: Option<&[f64]> = locked_primer.as_deref();
             let wave_results: Vec<(QuantShard, Vec<String>)> = wave
                 .par_iter()
                 .map_init(
-                    || AlignScratch::new(&cfg.align),
-                    |scratch, chunk| process_single_chunk(idx, chunk, cfg, pw_ref, scratch),
+                    || AlignScratch::new(&wave_cfg.align),
+                    |scratch, chunk| process_single_chunk(idx, chunk, wave_cfg, pw_ref, scratch),
                 )
                 .collect();
             for chunk in wave {
@@ -400,6 +551,30 @@ pub fn quantify_sample(idx: &MmapIndex, cfg: &QuantConfig) -> Result<QuantSummar
         let (merged_sc, out_h) = merger_res?;
         sample_counts = merged_sc;
         stdout_handle = out_h;
+    }
+
+    if !strand_resolved {
+        active_cfg.align.strand_mode = StrandMode::Unstranded;
+    }
+    // Warn if user ran default Unstranded on a strongly stranded library (>90% single orientation)
+    if cfg.align.strand_mode == StrandMode::Unstranded {
+        let ns = sample_counts.stats.unique_r1_sense;
+        let na = sample_counts.stats.unique_r1_anti;
+        let tot = ns + na;
+        if tot >= 200 {
+            let frac_s = (ns as f64) / (tot as f64);
+            if frac_s >= 0.90 {
+                eprintln!(
+                    "langur quant: WARNING — library appears strongly FR-stranded ({:.1}% R1 sense across {tot} unique reads), but running unstranded! Consider --stranded fr or --stranded auto.",
+                    frac_s * 100.0
+                );
+            } else if frac_s <= 0.10 {
+                eprintln!(
+                    "langur quant: WARNING — library appears strongly RF-stranded ({:.1}% R1 antisense across {tot} unique reads), but running unstranded! Consider --stranded-reverse or --stranded auto.",
+                    (1.0 - frac_s) * 100.0
+                );
+            }
+        }
     }
 
     if let Some(mut out) = stdout_handle {
@@ -545,6 +720,7 @@ pub fn quantify_sample(idx: &MmapIndex, cfg: &QuantConfig) -> Result<QuantSummar
         vbem_secs,
         events_secs,
         write_secs,
+        resolved_strand_mode: active_cfg.align.strand_mode,
     })
 }
 
@@ -620,6 +796,11 @@ fn process_single_chunk(
                 };
 
                 if alns.len() == 1 {
+                    if alns[0].read_is_sense {
+                        shard.stats.unique_r1_sense += 1;
+                    } else {
+                        shard.stats.unique_r1_anti += 1;
+                    }
                     shard.record_single_unique(idx, &alns[0], bias_obs);
                 } else {
                     shard.stats.multimap_reads += 1;
@@ -715,6 +896,16 @@ fn process_paired_chunk(
                 };
 
                 if pairs.len() == 1 {
+                    let r1_sense = if cfg.align.pair_is_rc {
+                        pairs[0].r1_is_5p
+                    } else {
+                        pairs[0].mate_5p.read_is_sense
+                    };
+                    if r1_sense {
+                        shard.stats.unique_r1_sense += 1;
+                    } else {
+                        shard.stats.unique_r1_anti += 1;
+                    }
                     shard.record_paired_unique(&pairs[0], bias_obs);
                 } else {
                     shard.stats.multimap_reads += 1;
@@ -930,4 +1121,92 @@ pub fn quantify_batch_manifest(
     }
 
     Ok(results)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::index::{build_index_from_files, DecoyMode, IndexBuildConfig};
+    use crate::seq::revcomp;
+
+    #[test]
+    fn test_stranded_auto_detects_fr_rf_and_unstranded_identically() {
+        let dir = tempfile::tempdir().unwrap();
+        let fa = dir.path().join("g.fa");
+        let gtf = dir.path().join("g.gtf");
+        let idx_p = dir.path().join("g.lidx");
+
+        let mut seq = String::with_capacity(2000);
+        let bases = ['A', 'C', 'G', 'T'];
+        let mut x = 0x1122_3344_5566_7788u64;
+        for _ in 0..2000 {
+            x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            seq.push(bases[((x >> 32) & 3) as usize]);
+        }
+        std::fs::write(&fa, format!(">chr1\n{seq}\n")).unwrap();
+        std::fs::write(
+            &gtf,
+            "chr1\tt\texon\t101\t400\t.\t+\t.\tgene_id \"G1\"; transcript_id \"T1\";\n\
+             chr1\tt\texon\t701\t1000\t.\t+\t.\tgene_id \"G1\"; transcript_id \"T1\";\n",
+        )
+        .unwrap();
+        let icfg = IndexBuildConfig {
+            minimizer_k: 13,
+            minimizer_w: 5,
+            decoy_mode: DecoyMode::None,
+            ..Default::default()
+        };
+        build_index_from_files(&fa, &gtf, &idx_p, &icfg).unwrap();
+        let idx = MmapIndex::open(&idx_p).unwrap();
+
+        let tx = format!("{}{}", &seq[100..400], &seq[700..1000]);
+        let q80 = "I".repeat(80);
+        let mut r1_rf = String::new();
+        let mut r2_rf = String::new();
+        let mut r1_fr = String::new();
+        let mut r2_fr = String::new();
+        let mut r1_un = String::new();
+        let mut r2_un = String::new();
+        for i in 0..40usize {
+            let s = i * 5;
+            let mate5 = &tx[s..s + 80];
+            let mate3_rc =
+                String::from_utf8(revcomp(&tx.as_bytes()[s + 140..s + 220])).unwrap();
+            r1_fr.push_str(&format!("@fr{i}\n{mate5}\n+\n{q80}\n"));
+            r2_fr.push_str(&format!("@fr{i}\n{mate3_rc}\n+\n{q80}\n"));
+            r1_rf.push_str(&format!("@rf{i}\n{mate3_rc}\n+\n{q80}\n"));
+            r2_rf.push_str(&format!("@rf{i}\n{mate5}\n+\n{q80}\n"));
+            if i.is_multiple_of(2) {
+                r1_un.push_str(&format!("@un{i}\n{mate5}\n+\n{q80}\n"));
+                r2_un.push_str(&format!("@un{i}\n{mate3_rc}\n+\n{q80}\n"));
+            } else {
+                r1_un.push_str(&format!("@un{i}\n{mate3_rc}\n+\n{q80}\n"));
+                r2_un.push_str(&format!("@un{i}\n{mate5}\n+\n{q80}\n"));
+            }
+        }
+
+        for (tag, b1, b2, expected) in [
+            ("fr", r1_fr, r2_fr, StrandMode::ForwardFR),
+            ("rf", r1_rf, r2_rf, StrandMode::ReverseRF),
+            ("un", r1_un, r2_un, StrandMode::Unstranded),
+        ] {
+            let p1 = dir.path().join(format!("{tag}_1.fq"));
+            let p2 = dir.path().join(format!("{tag}_2.fq"));
+            std::fs::write(&p1, b1).unwrap();
+            std::fs::write(&p2, b2).unwrap();
+            let mut qcfg = QuantConfig {
+                r1: p1,
+                r2: Some(p2),
+                out_prefix: dir.path().join(format!("out_{tag}")),
+                ..Default::default()
+            };
+            qcfg.align.strand_mode = StrandMode::Auto;
+            let sum = quantify_sample(&idx, &qcfg).unwrap();
+            assert_eq!(
+                sum.resolved_strand_mode, expected,
+                "auto-strand mismatch on {tag}"
+            );
+            assert_eq!(sum.mapped_reads, 40);
+        }
+    }
 }

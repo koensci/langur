@@ -312,7 +312,11 @@ pub fn align_paired_reads(
     scratch: &mut AlignScratch,
 ) -> PairedAlignOutcome {
     let k = idx.header().minimizer_k as usize;
-    if r1_raw.len() < k || r2_raw.len() < k {
+    const MIN_RESCUE_MATE_LEN: usize = 12;
+    if (r1_raw.len() < k && r2_raw.len() < k)
+        || r1_raw.len() < MIN_RESCUE_MATE_LEN
+        || r2_raw.len() < MIN_RESCUE_MATE_LEN
+    {
         return PairedAlignOutcome::Unmapped;
     }
 
@@ -336,7 +340,7 @@ pub fn align_paired_reads(
                 (false, true, false, true)
             }
         }
-        StrandMode::Unstranded => (true, true, true, true),
+        StrandMode::Unstranded | StrandMode::Auto => (true, true, true, true),
     };
 
     let probed = scratch.fwd_norm.len() >= 80 && scratch.r2_fwd_norm.len() >= 80;
@@ -364,9 +368,6 @@ pub fn align_paired_reads(
             cfg.max_gene_candidates,
             &mut scratch.seed,
         );
-        if scratch.seed.gene_candidates.is_empty() {
-            return PairedAlignOutcome::Unmapped;
-        }
         collect_seeds_from_mins(
             idx,
             scratch.r2_fwd_norm.len() as u32,
@@ -375,32 +376,34 @@ pub fn align_paired_reads(
             cfg.max_gene_candidates,
             &mut scratch.seed_r2,
         );
-        if scratch.seed_r2.gene_candidates.is_empty() {
-            return PairedAlignOutcome::Unmapped;
-        }
     } else {
-        collect_seeds(
-            idx,
-            &scratch.fwd_norm,
-            r1_allow_sense,
-            r1_allow_anti,
-            cfg.max_gene_candidates,
-            &mut scratch.seed,
-        );
-        if scratch.seed.gene_candidates.is_empty() {
-            return PairedAlignOutcome::Unmapped;
+        if scratch.fwd_norm.len() >= k {
+            collect_seeds(
+                idx,
+                &scratch.fwd_norm,
+                r1_allow_sense,
+                r1_allow_anti,
+                cfg.max_gene_candidates,
+                &mut scratch.seed,
+            );
+        } else {
+            scratch.seed.clear();
         }
-        collect_seeds(
-            idx,
-            &scratch.r2_fwd_norm,
-            r2_allow_sense,
-            r2_allow_anti,
-            cfg.max_gene_candidates,
-            &mut scratch.seed_r2,
-        );
-        if scratch.seed_r2.gene_candidates.is_empty() {
-            return PairedAlignOutcome::Unmapped;
+        if scratch.r2_fwd_norm.len() >= k {
+            collect_seeds(
+                idx,
+                &scratch.r2_fwd_norm,
+                r2_allow_sense,
+                r2_allow_anti,
+                cfg.max_gene_candidates,
+                &mut scratch.seed_r2,
+            );
+        } else {
+            scratch.seed_r2.clear();
         }
+    }
+    if scratch.seed.gene_candidates.is_empty() && scratch.seed_r2.gene_candidates.is_empty() {
+        return PairedAlignOutcome::Unmapped;
     }
 
     // For the common case (<= 12 R2 candidates), linear-scan in L1 cache instead of building FxHashMap
@@ -552,6 +555,37 @@ pub fn align_paired_reads(
             pair_tol,
             cfg.max_multi_hits,
         );
+    }
+
+    // Paired-End Mate Rescue: when normal dual-seeded pairing finds no concordant pair,
+    // if one mate anchors strongly to a gene while its partner failed k-mer minimizer seeding
+    // (trimmed < k, SNP-dense, or short microexon mate), run a fast local k=9 CSG window search
+    // restricted to the anchored gene (`<= max_frag_len` window) and extend via `extend_gene_candidate`.
+    if pairs.is_empty() {
+        let rescued = try_rescue_unseeded_mate(
+            idx,
+            r1_raw,
+            r2_raw,
+            r1_has_n,
+            r2_has_n,
+            r1_allow_sense,
+            r1_allow_anti,
+            r2_allow_sense,
+            r2_allow_anti,
+            &mut r1_rc_ready,
+            &mut r2_rc_ready,
+            cfg,
+            scratch,
+        );
+        for pa in rescued {
+            push_scored_pair(
+                &mut pairs,
+                &mut best_pair_score,
+                pa,
+                pair_tol,
+                cfg.max_multi_hits,
+            );
+        }
     }
 
     if pairs.is_empty() {
@@ -968,6 +1002,350 @@ pub fn compute_pair_fragment_length(
     }
 }
 
+/// Fast local `k=9` seed search for an unseeded/trimmed/SNP-dense partner mate restricted to
+/// the anchored gene's bounded CSG window (`<= max_frag_len + 1024 bp`), then full spliced/gapped
+/// extension via `extend_gene_candidate` + fragment-length concordance validation.
+#[allow(clippy::too_many_arguments)]
+fn rescue_partner_in_gene(
+    idx: &MmapIndex,
+    gene_id: u32,
+    anchor_aln: &ReadAlignment,
+    partner_q: &[u8],
+    partner_has_n: bool,
+    partner_is_sense: bool,
+    cfg: &AlignConfig,
+    work: &mut crate::align::extend::AlignWorkBuf,
+) -> Option<ReadAlignment> {
+    const K_LOC: usize = 9;
+    let qlen = partner_q.len();
+    if qlen < K_LOC {
+        return None;
+    }
+    let nodes = idx.gene_nodes(gene_id);
+    if nodes.is_empty() {
+        return None;
+    }
+    let gene_seq = idx.gene_seq(gene_id);
+    if gene_seq.len() < K_LOC {
+        return None;
+    }
+
+    let anc_first = anchor_aln.first_node() as usize;
+    let anc_last = anchor_aln.last_node() as usize;
+    let anc_start = (nodes[anc_first].gene_seq_offset + anchor_aln.start_offset_in_first_node()) as usize;
+    let anc_end = (nodes[anc_last].gene_seq_offset + anchor_aln.end_offset_in_last_node()) as usize;
+    let slack = (cfg.max_frag_len as usize).saturating_add(1024);
+
+    let (win_s, win_e) = if cfg.pair_is_rc {
+        if anchor_aln.read_is_sense {
+            // Anchor is 5' mate -> partner starts at or after anc_start
+            (anc_start, anc_end.saturating_add(slack).min(gene_seq.len()))
+        } else {
+            // Anchor is 3' mate -> partner ends at or before anc_end
+            (anc_start.saturating_sub(slack), anc_end.min(gene_seq.len()))
+        }
+    } else {
+        (
+            anc_start.saturating_sub(slack),
+            anc_end.saturating_add(slack).min(gene_seq.len()),
+        )
+    };
+    if win_e.saturating_sub(win_s) < K_LOC {
+        return None;
+    }
+
+    // Extract up to 8 evenly spaced N-free 9-mer probes from `partner_q`
+    let mut probes: SmallVec<[(u32, u32); 8]> = SmallVec::new();
+    let max_pos = qlen - K_LOC;
+    let n_probes = 8usize.min(max_pos + 1);
+    let step = if n_probes <= 1 { 1 } else { (max_pos / (n_probes - 1)).max(1) };
+    let mut p = 0usize;
+    while p <= max_pos && probes.len() < 8 {
+        let mut code = 0u32;
+        let mut ok = true;
+        for &b in &partner_q[p..p + K_LOC] {
+            let v = match b {
+                b'A' => 0u32,
+                b'C' => 1u32,
+                b'G' => 2u32,
+                b'T' => 3u32,
+                _ => {
+                    ok = false;
+                    break;
+                }
+            };
+            code = (code << 2) | v;
+        }
+        if ok {
+            probes.push((code, p as u32));
+        }
+        p += step;
+    }
+    if probes.is_empty() {
+        return None;
+    }
+
+    // Single linear O(window_len) rolling-2bit scan over `gene_seq[win_s..win_e]`
+    let mask = (1u32 << (2 * K_LOC)) - 1;
+    let mut rolling = 0u32;
+    let mut valid_run = 0usize;
+    let mut anchors: SmallVec<[GeneAnchor; 8]> = SmallVec::new();
+    for (rel, &b) in gene_seq[win_s..win_e].iter().enumerate() {
+        let v = match b {
+            b'A' => 0u32,
+            b'C' => 1u32,
+            b'G' => 2u32,
+            b'T' => 3u32,
+            _ => {
+                valid_run = 0;
+                continue;
+            }
+        };
+        rolling = ((rolling << 2) | v) & mask;
+        valid_run += 1;
+        if valid_run < K_LOC {
+            continue;
+        }
+        for &(pcode, qpos) in &probes {
+            if rolling == pcode {
+                let gpos = (win_s + rel + 1 - K_LOC) as u32;
+                let nid = nodes.partition_point(|n| n.gene_seq_offset + n.len <= gpos);
+                if nid < nodes.len() {
+                    let noff = gpos.saturating_sub(nodes[nid].gene_seq_offset);
+                    if noff < nodes[nid].len {
+                        anchors.push(GeneAnchor::CsgNode {
+                            node_id: nid as u16,
+                            node_offset: noff,
+                            oriented_read_pos: qpos,
+                        });
+                        if anchors.len() >= 16 {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if anchors.len() >= 16 {
+            break;
+        }
+    }
+    if anchors.is_empty() {
+        return None;
+    }
+
+    let rescue_cand = GeneCandidate {
+        gene_id,
+        read_is_sense: partner_is_sense,
+        hit_count: anchors.len() as u32,
+        anchors,
+    };
+    let aln = extend_gene_candidate(idx, &rescue_cand, partner_q, partner_has_n, cfg, work)?;
+    let min_sc = min_valid_score(qlen, cfg);
+    if aln.score >= min_sc {
+        Some(aln)
+    } else {
+        None
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_rescue_unseeded_mate(
+    idx: &MmapIndex,
+    r1_raw: &[u8],
+    r2_raw: &[u8],
+    r1_has_n: bool,
+    r2_has_n: bool,
+    r1_allow_sense: bool,
+    r1_allow_anti: bool,
+    r2_allow_sense: bool,
+    r2_allow_anti: bool,
+    r1_rc_ready: &mut bool,
+    r2_rc_ready: &mut bool,
+    cfg: &AlignConfig,
+    scratch: &mut AlignScratch,
+) -> SmallVec<[PairedAlignment; 2]> {
+    let mut out: SmallVec<[PairedAlignment; 2]> = SmallVec::new();
+    let r1_len = scratch.fwd_norm.len();
+    let r2_len = scratch.r2_fwd_norm.len();
+    let max_r1 = (r1_len as i32) * cfg.match_score;
+    let max_r2 = (r2_len as i32) * cfg.match_score;
+    let min_r1 = min_valid_score(r1_len, cfg);
+    let min_r2 = min_valid_score(r2_len, cfg);
+    let mm_drop = (cfg.match_score - cfg.mismatch_penalty).max(1);
+
+    // Direction A: R1 anchors strongly (top <= 2 candidates with hit_count >= 2) -> rescue R2
+    let n_c1 = scratch.seed.gene_candidates.len().min(2);
+    for idx1 in 0..n_c1 {
+        let c1 = scratch.seed.gene_candidates[idx1].clone();
+        if c1.hit_count < 2 {
+            break;
+        }
+        let exp_r2_sense = if cfg.pair_is_rc {
+            !c1.read_is_sense
+        } else {
+            c1.read_is_sense
+        };
+        if (exp_r2_sense && !r2_allow_sense) || (!exp_r2_sense && !r2_allow_anti) {
+            continue;
+        }
+        let q1: &[u8] = if c1.read_is_sense {
+            &scratch.fwd_norm
+        } else {
+            if !*r1_rc_ready {
+                scratch.rc_norm.clear();
+                append_revcomp_normalized(r1_raw, &mut scratch.rc_norm);
+                *r1_rc_ready = true;
+            }
+            &scratch.rc_norm
+        };
+        let Some(aln1) = extend_gene_candidate(idx, &c1, q1, r1_has_n, cfg, &mut scratch.work)
+        else {
+            continue;
+        };
+        if aln1.score < min_r1 || aln1.score < max_r1 - 2 * mm_drop {
+            continue;
+        }
+        let q2: &[u8] = if exp_r2_sense {
+            &scratch.r2_fwd_norm
+        } else {
+            if !*r2_rc_ready {
+                scratch.r2_rc_norm.clear();
+                append_revcomp_normalized(r2_raw, &mut scratch.r2_rc_norm);
+                *r2_rc_ready = true;
+            }
+            &scratch.r2_rc_norm
+        };
+        let Some(aln2) = rescue_partner_in_gene(
+            idx,
+            c1.gene_id,
+            &aln1,
+            q2,
+            r2_has_n,
+            exp_r2_sense,
+            cfg,
+            &mut scratch.work,
+        ) else {
+            continue;
+        };
+        let (mate_5p, mate_3p, r1_is_5p) = if cfg.pair_is_rc {
+            if c1.read_is_sense {
+                (aln1, aln2, true)
+            } else {
+                (aln2, aln1, false)
+            }
+        } else if (aln1.first_node(), aln1.start_offset_in_first_node())
+            <= (aln2.first_node(), aln2.start_offset_in_first_node())
+        {
+            (aln1, aln2, true)
+        } else {
+            (aln2, aln1, false)
+        };
+        if let Some((frag_len, compat_txs)) =
+            compute_pair_fragment_length(idx, c1.gene_id, &mate_5p, &mate_3p, cfg.max_frag_len)
+        {
+            let score = mate_5p.score + mate_3p.score;
+            out.push(PairedAlignment {
+                gene_id: c1.gene_id,
+                mate_5p,
+                mate_3p,
+                r1_is_5p,
+                score,
+                frag_len: Some(frag_len),
+                compat_txs,
+            });
+        }
+    }
+
+    if !out.is_empty() {
+        return out;
+    }
+
+    // Direction B: R2 anchors strongly -> rescue R1
+    let n_c2 = scratch.seed_r2.gene_candidates.len().min(2);
+    for idx2 in 0..n_c2 {
+        let c2 = scratch.seed_r2.gene_candidates[idx2].clone();
+        if c2.hit_count < 2 {
+            break;
+        }
+        let exp_r1_sense = if cfg.pair_is_rc {
+            !c2.read_is_sense
+        } else {
+            c2.read_is_sense
+        };
+        if (exp_r1_sense && !r1_allow_sense) || (!exp_r1_sense && !r1_allow_anti) {
+            continue;
+        }
+        let q2: &[u8] = if c2.read_is_sense {
+            &scratch.r2_fwd_norm
+        } else {
+            if !*r2_rc_ready {
+                scratch.r2_rc_norm.clear();
+                append_revcomp_normalized(r2_raw, &mut scratch.r2_rc_norm);
+                *r2_rc_ready = true;
+            }
+            &scratch.r2_rc_norm
+        };
+        let Some(aln2) = extend_gene_candidate(idx, &c2, q2, r2_has_n, cfg, &mut scratch.work)
+        else {
+            continue;
+        };
+        if aln2.score < min_r2 || aln2.score < max_r2 - 2 * mm_drop {
+            continue;
+        }
+        let q1: &[u8] = if exp_r1_sense {
+            &scratch.fwd_norm
+        } else {
+            if !*r1_rc_ready {
+                scratch.rc_norm.clear();
+                append_revcomp_normalized(r1_raw, &mut scratch.rc_norm);
+                *r1_rc_ready = true;
+            }
+            &scratch.rc_norm
+        };
+        let Some(aln1) = rescue_partner_in_gene(
+            idx,
+            c2.gene_id,
+            &aln2,
+            q1,
+            r1_has_n,
+            exp_r1_sense,
+            cfg,
+            &mut scratch.work,
+        ) else {
+            continue;
+        };
+        let (mate_5p, mate_3p, r1_is_5p) = if cfg.pair_is_rc {
+            if exp_r1_sense {
+                (aln1, aln2, true)
+            } else {
+                (aln2, aln1, false)
+            }
+        } else if (aln1.first_node(), aln1.start_offset_in_first_node())
+            <= (aln2.first_node(), aln2.start_offset_in_first_node())
+        {
+            (aln1, aln2, true)
+        } else {
+            (aln2, aln1, false)
+        };
+        if let Some((frag_len, compat_txs)) =
+            compute_pair_fragment_length(idx, c2.gene_id, &mate_5p, &mate_3p, cfg.max_frag_len)
+        {
+            let score = mate_5p.score + mate_3p.score;
+            out.push(PairedAlignment {
+                gene_id: c2.gene_id,
+                mate_5p,
+                mate_3p,
+                r1_is_5p,
+                score,
+                frag_len: Some(frag_len),
+                compat_txs,
+            });
+        }
+    }
+
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1060,5 +1438,72 @@ mod tests {
             compute_pair_fragment_length(&idx, 0, &m5_bs, &m3_in, 2000).is_some(),
             "circRNA partner inside [1..=2] must be accepted"
         );
+    }
+
+    #[test]
+    fn test_paired_mate_rescue_recovers_short_trimmed_and_snp_dense_mates() {
+        use crate::seq::revcomp;
+
+        let dir = tempfile::tempdir().unwrap();
+        let fa = dir.path().join("rescue.fa");
+        let gtf = dir.path().join("rescue.gtf");
+        let idx_p = dir.path().join("rescue.lidx");
+
+        // Deterministic pseudo-random 2000 bp chromosome with a 2-exon gene
+        let mut seq = String::with_capacity(2000);
+        let bases = ['A', 'C', 'G', 'T'];
+        let mut x = 0xCAFE_BABE_1234_5678u64;
+        for _ in 0..2000 {
+            x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            seq.push(bases[((x >> 32) & 3) as usize]);
+        }
+        std::fs::write(&fa, format!(">chr1\n{seq}\n")).unwrap();
+        std::fs::write(
+            &gtf,
+            "chr1\tt\texon\t101\t400\t.\t+\t.\tgene_id \"GR\"; transcript_id \"TR\";\n\
+             chr1\tt\texon\t801\t1200\t.\t+\t.\tgene_id \"GR\"; transcript_id \"TR\";\n",
+        )
+        .unwrap();
+        let cfg = IndexBuildConfig {
+            minimizer_k: 17,
+            minimizer_w: 8,
+            decoy_mode: DecoyMode::None,
+            ..Default::default()
+        };
+        build_index_from_files(&fa, &gtf, &idx_p, &cfg).unwrap();
+        let idx = MmapIndex::open(&idx_p).unwrap();
+
+        let acfg = AlignConfig {
+            strand_mode: StrandMode::ForwardFR,
+            ..Default::default()
+        };
+        let mut scratch = AlignScratch::new(&acfg);
+
+        // 1. Short adapter-trimmed R2 (14 bp < k=17): R1 anchors uniquely -> R2 must be rescued!
+        let r1 = &seq.as_bytes()[120..220]; // 100 bp inside exon 1
+        let r2_short = revcomp(&seq.as_bytes()[850..864]); // 14 bp (< k=17) inside exon 2
+        match align_paired_reads(&idx, r1, &r2_short, &acfg, &mut scratch) {
+            PairedAlignOutcome::Mapped(pairs) => {
+                assert_eq!(pairs.len(), 1);
+                assert_eq!(pairs[0].gene_id, 0);
+                assert_eq!(pairs[0].mate_3p.first_node(), 1);
+            }
+            other => panic!("expected short trimmed R2 to be rescued, got {other:?}"),
+        }
+
+        // 2. SNP-dense R1 (45 bp with SNP every 12 bp so ZERO 17-mers match!): R2 anchors -> R1 rescued!
+        let mut r1_snp = seq.as_bytes()[150..195].to_vec();
+        for pos in [10usize, 22, 34] {
+            r1_snp[pos] = if r1_snp[pos] == b'A' { b'T' } else { b'A' };
+        }
+        let r2_clean = revcomp(&seq.as_bytes()[820..920]); // 100 bp clean anchor in exon 2
+        match align_paired_reads(&idx, &r1_snp, &r2_clean, &acfg, &mut scratch) {
+            PairedAlignOutcome::Mapped(pairs) => {
+                assert_eq!(pairs.len(), 1);
+                assert_eq!(pairs[0].gene_id, 0);
+                assert_eq!(pairs[0].mate_5p.first_node(), 0);
+            }
+            other => panic!("expected SNP-dense R1 to be rescued from R2, got {other:?}"),
+        }
     }
 }

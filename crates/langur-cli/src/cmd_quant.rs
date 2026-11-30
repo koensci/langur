@@ -28,9 +28,15 @@ pub struct QuantArgs {
     #[arg(long = "batch")]
     pub batch: Option<PathBuf>,
 
-    /// Forward-stranded library (FR: R1 sense, R2 antisense)
-    #[arg(long = "stranded", conflicts_with = "stranded_reverse")]
-    pub stranded: bool,
+    /// Library strandness: omit for unstranded, `--stranded` / `--stranded fr` for FR,
+    /// `--stranded rf` (or `--stranded-reverse`) for RF / TruSeq dUTP, or `--stranded auto` to auto-detect
+    #[arg(
+        long = "stranded",
+        num_args = 0..=1,
+        default_missing_value = "fr",
+        conflicts_with = "stranded_reverse"
+    )]
+    pub stranded: Option<String>,
 
     /// Reverse-stranded library (RF / Illumina TruSeq dUTP: R1 antisense, R2 sense)
     #[arg(long = "stranded-reverse", conflicts_with = "stranded")]
@@ -93,7 +99,27 @@ pub struct QuantArgs {
     pub score_min: f32,
 }
 
-pub fn run(args: QuantArgs) -> Result<()> {
+pub fn run(mut args: QuantArgs) -> Result<()> {
+    // Preserve backward compatibility for bare `--stranded <R1> [R2]` while supporting `--stranded auto|fr|rf|unstranded`
+    let strand_mode = if args.stranded_reverse {
+        StrandMode::ReverseRF
+    } else if let Some(raw_val) = args.stranded.take() {
+        if let Some(m) = StrandMode::parse_keyword(&raw_val) {
+            m
+        } else if args.batch.is_none() && args.r2.is_none() {
+            // Bare `--stranded` was followed directly by a positional FASTQ path (`<R1>`)
+            args.r2 = args.r1.take();
+            args.r1 = Some(PathBuf::from(raw_val));
+            StrandMode::ForwardFR
+        } else {
+            return Err(LangurError::InvalidParam(format!(
+                "unknown --stranded mode '{raw_val}' (expected auto, fr, rf, or unstranded)"
+            )));
+        }
+    } else {
+        StrandMode::Unstranded
+    };
+
     if args.batch.is_some() && (args.r1.is_some() || args.r2.is_some()) {
         return Err(LangurError::InvalidParam(
             "cannot combine --batch with positional <R1>/<R2> FASTQ arguments".into(),
@@ -159,14 +185,6 @@ pub fn run(args: QuantArgs) -> Result<()> {
         idx.header().num_transcripts,
         idx.header().num_decoys,
     );
-
-    let strand_mode = if args.stranded {
-        StrandMode::ForwardFR
-    } else if args.stranded_reverse {
-        StrandMode::ReverseRF
-    } else {
-        StrandMode::Unstranded
-    };
 
     let align_cfg = AlignConfig {
         strand_mode,

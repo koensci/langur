@@ -82,8 +82,10 @@ impl FeatureCount {
 #[derive(Clone, Debug, Default)]
 pub struct JunctionStats {
     pub count: FeatureCount,
-    /// Exact per-overhang read counts (`(left_overhang_u16, count)`), kept inline for `<= 4` positions.
-    /// Unclamped up to `u16::MAX` so 100–300 bp reads with `left_overhang >= 63` remain distinct.
+    /// 256-bit bitmask of distinct left-overhang offsets (`0..=255`) for O(1) popcount & bitwise-OR merge.
+    pub overhang_mask: [u64; 4],
+    /// Sorted per-overhang read counts (`(left_overhang_u16, count)`), kept inline for `<= 4` positions.
+    /// Maintained in sorted key order so merges run in O(L1 + L2) rather than O(L1 * L2) on 2x150/2x300 bp reads.
     pub pos_counts: SmallVec<[(u16, u32); 4]>,
     /// Count of raw reads (before VBEM/bias scaling) supporting this junction.
     pub raw_reads: u32,
@@ -93,41 +95,83 @@ impl JunctionStats {
     #[inline]
     pub fn record_overhang(&mut self, left_overhang: u32) {
         let pos = left_overhang.min(u16::MAX as u32) as u16;
-        self.raw_reads = self.raw_reads.saturating_add(1);
-        if let Some(entry) = self.pos_counts.iter_mut().find(|e| e.0 == pos) {
-            entry.1 = entry.1.saturating_add(1);
-        } else {
-            self.pos_counts.push((pos, 1));
+        if pos < 256 {
+            self.overhang_mask[(pos >> 6) as usize] |= 1u64 << (pos & 63);
         }
+        self.raw_reads = self.raw_reads.saturating_add(1);
+        match self.pos_counts.binary_search_by_key(&pos, |e| e.0) {
+            Ok(idx) => {
+                self.pos_counts[idx].1 = self.pos_counts[idx].1.saturating_add(1);
+            }
+            Err(idx) => {
+                self.pos_counts.insert(idx, (pos, 1));
+            }
+        }
+    }
+
+    fn merge_sorted_pos_counts(dst: &mut SmallVec<[(u16, u32); 4]>, src: &[(u16, u32)]) {
+        if src.is_empty() {
+            return;
+        }
+        if dst.is_empty() {
+            dst.extend_from_slice(src);
+            return;
+        }
+        // Fast path: O(L1 + L2) two-pointer merge of sorted slices
+        let mut merged: SmallVec<[(u16, u32); 4]> = SmallVec::with_capacity(dst.len() + src.len());
+        let (mut i, mut j) = (0usize, 0usize);
+        while i < dst.len() && j < src.len() {
+            let (p1, c1) = dst[i];
+            let (p2, c2) = src[j];
+            if p1 < p2 {
+                merged.push((p1, c1));
+                i += 1;
+            } else if p2 < p1 {
+                merged.push((p2, c2));
+                j += 1;
+            } else {
+                merged.push((p1, c1.saturating_add(c2)));
+                i += 1;
+                j += 1;
+            }
+        }
+        if i < dst.len() {
+            merged.extend_from_slice(&dst[i..]);
+        }
+        if j < src.len() {
+            merged.extend_from_slice(&src[j..]);
+        }
+        *dst = merged;
     }
 
     pub fn merge_from(&mut self, other: &Self) {
         self.count.merge_from(&other.count);
-        self.raw_reads = self.raw_reads.saturating_add(other.raw_reads);
-        for &(pos, cnt) in &other.pos_counts {
-            if let Some(entry) = self.pos_counts.iter_mut().find(|e| e.0 == pos) {
-                entry.1 = entry.1.saturating_add(cnt);
-            } else {
-                self.pos_counts.push((pos, cnt));
-            }
+        for w in 0..4 {
+            self.overhang_mask[w] |= other.overhang_mask[w];
         }
+        self.raw_reads = self.raw_reads.saturating_add(other.raw_reads);
+        Self::merge_sorted_pos_counts(&mut self.pos_counts, &other.pos_counts);
     }
 
     pub fn merge_owned(&mut self, other: Self) {
         self.count.merge_owned(other.count);
-        self.raw_reads = self.raw_reads.saturating_add(other.raw_reads);
-        for &(pos, cnt) in &other.pos_counts {
-            if let Some(entry) = self.pos_counts.iter_mut().find(|e| e.0 == pos) {
-                entry.1 = entry.1.saturating_add(cnt);
-            } else {
-                self.pos_counts.push((pos, cnt));
-            }
+        for w in 0..4 {
+            self.overhang_mask[w] |= other.overhang_mask[w];
         }
+        self.raw_reads = self.raw_reads.saturating_add(other.raw_reads);
+        Self::merge_sorted_pos_counts(&mut self.pos_counts, &other.pos_counts);
     }
 
     #[inline]
     pub fn distinct_positions(&self) -> u32 {
-        self.pos_counts.len() as u32
+        if self.pos_counts.last().is_some_and(|&(p, _)| p >= 256) {
+            self.pos_counts.len() as u32
+        } else {
+            self.overhang_mask[0].count_ones()
+                + self.overhang_mask[1].count_ones()
+                + self.overhang_mask[2].count_ones()
+                + self.overhang_mask[3].count_ones()
+        }
     }
 
     #[inline]
@@ -159,6 +203,10 @@ pub struct SampleMapStats {
     pub decoy_filtered_reads: u64,
     pub read_len_sum: u64,
     pub read_len_cnt: u64,
+    /// Unique reads/pairs whose R1 aligned on the transcript sense strand (for strandedness QC).
+    pub unique_r1_sense: u64,
+    /// Unique reads/pairs whose R1 aligned on the transcript antisense strand (for strandedness QC).
+    pub unique_r1_anti: u64,
 }
 
 impl SampleMapStats {
@@ -169,6 +217,8 @@ impl SampleMapStats {
         self.decoy_filtered_reads += other.decoy_filtered_reads;
         self.read_len_sum += other.read_len_sum;
         self.read_len_cnt += other.read_len_cnt;
+        self.unique_r1_sense += other.unique_r1_sense;
+        self.unique_r1_anti += other.unique_r1_anti;
     }
 
     #[inline]
@@ -696,5 +746,16 @@ mod tests {
         js.merge_from(&js2);
         assert_eq!(js.distinct_positions(), 21);
         assert_eq!(js.max_stack(), 2);
+
+        // Overhang >= 256 bp (e.g. 2x300 bp reads) also stays distinct and sorted
+        let mut js_long = JunctionStats::default();
+        js_long.record_overhang(280);
+        js_long.record_overhang(10);
+        js_long.record_overhang(280);
+        assert_eq!(js_long.distinct_positions(), 2);
+        assert_eq!(js_long.max_stack(), 2);
+        js.merge_owned(js_long);
+        assert_eq!(js.distinct_positions(), 23);
+        assert!(js.pos_counts.windows(2).all(|w| w[0].0 < w[1].0));
     }
 }
