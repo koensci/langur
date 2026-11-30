@@ -221,21 +221,34 @@ fn test_cli_delta_eb_posterior_flags_and_validation() {
         assert!(stderr.contains("delta-thresh"), "got stderr: {stderr}");
     }
 
-    // 2. Valid --eb-posterior run succeeds, logs EB posterior summary, and produces 24-col schema
+    // 2. Valid --eb-posterior --gene-summary run succeeds, logs summaries, and writes both outputs
     let out_ok = Command::new(langur_bin())
-        .args(["delta", "-a", &a_arg, "-b", &b_arg, "--eb-posterior", "--delta-thresh", "0.10", "-o"])
+        .args([
+            "delta",
+            "-a",
+            &a_arg,
+            "-b",
+            &b_arg,
+            "--eb-posterior",
+            "--delta-thresh",
+            "0.10",
+            "--gene-summary",
+            "-o",
+        ])
         .arg(dir.join("ok_eb"))
         .output()
-        .expect("run langur delta --eb-posterior");
+        .expect("run langur delta --eb-posterior --gene-summary");
     assert!(
         out_ok.status.success(),
-        "delta --eb-posterior failed: {}",
+        "delta --eb-posterior --gene-summary failed: {}",
         String::from_utf8_lossy(&out_ok.stderr)
     );
     let stderr = String::from_utf8_lossy(&out_ok.stderr);
     assert!(stderr.contains("EB effect posterior"), "missing EB summary: {stderr}");
     assert!(stderr.contains("Svalue<=0.05:"), "missing Svalue summary: {stderr}");
+    assert!(stderr.contains("Gene summary:"), "missing Gene summary: {stderr}");
     assert!(dir.join("ok_eb.diff.gz").is_file());
+    assert!(dir.join("ok_eb.gene.diff.gz").is_file());
 
     let _ = fs::remove_dir_all(&dir);
 }

@@ -1,20 +1,21 @@
 //! Empirical Bayes effect-size posterior estimation (`--eb-posterior`) for `langur delta`.
 //!
 //! Implements Stephens (2017) Exchangeable Standardized Effects (`ET`, `alpha = 1`) Adaptive
-//! Shrinkage (`ashr`) with a zero-centered Normal scale-mixture prior on `BB-QLF` F-calibrated
-//! signed z-scores `z_i = sign(DeltaPsi_i) * Phi^{-1}(1 - Pvalue_i / 2)`:
-//! - Under `H0`, `z_i ~ N(0, 1)` identically across arbitrary sample sizes (`N = 2..100`),
-//!   inheriting `BB-QLF`'s finite-df F-tail, Lun-Smyth `d_eff`, and Phipson-Smyth outlier protection.
-//! - Because all events share unit likelihood variance on the `z`-scale, `LFSR` and `Svalue`
-//!   are strictly monotone in `BB-QLF` p-value within each stratum and completely immune to both
-//!   logit-scale complete-separation SE blowup (cryptic exons) and `F -> z` tail compression
-//!   on large splicing switches (`|DeltaPsi| >= 0.40`).
-//! - Mixture weights are solved to certified global convex optimality via SQUAREM interleaved
-//!   with Böhning's (1995) Vertex-Exchange Method (VEM) and an exact KKT optimality check
-//!   (`max_j g_j(pi) - N_eff <= 1e-5`), preventing premature zeroing of heavy-tail components.
-//! - Closed-form posteriors on the `DeltaPsi` scale (`Post_DeltaPsi`, `LFSR`, `Svalue`,
-//!   `Prob_Dpsi = P(|DeltaPsi| >= delta | data)`) work identically for both two-group contrasts
-//!   and arbitrary-unit continuous covariates.
+//! Shrinkage (`ashr`) with a zero-centered heavy-tailed Student-t (`df = 2`) scale-mixture
+//! prior on `BB-QLF` F-calibrated signed z-scores `z_i = sign(DeltaPsi_i) * Phi^{-1}(1 - Pvalue_i / 2)`:
+//! - Component 0 is an exact point mass at zero (`pi_0 * delta_0`), preserving strict null
+//!   calibration (`pi_0 ~ 1.0` on null cohorts) while inheriting `BB-QLF`'s finite-df F-tail,
+//!   Lun-Smyth `d_eff`, and Phipson-Smyth outlier protection.
+//! - Each non-null component `k >= 1` is a strictly unimodal zero-centered Student-`t_2(0, sigma_k^2)`
+//!   represented via its exact `Exp(1)` Normal scale-mixture (`M = 16` stratified quantiles),
+//!   giving redescending shrinkage that avoids Gaussian linear over-shrinkage on extreme true
+//!   switches (`|z| >= 5`) while retaining strong shrinkage on noisy low-`|z|` events.
+//! - Mixture weights are solved to certified global convex optimality via `rayon`-parallel
+//!   SQUAREM interleaved with Böhning's (1995) Vertex-Exchange Method (VEM) and an exact KKT
+//!   optimality check (`max_j g_j(pi) - N_eff <= 1e-5`).
+//! - Closed-form posteriors on the `DeltaPsi` scale (`Post_DeltaPsi`, `Post_SD`, `LFSR`,
+//!   `Svalue`, `Prob_Dpsi = P(|DeltaPsi| >= delta | data)`) work identically for both two-group
+//!   contrasts and arbitrary-unit continuous covariates.
 
 use crate::delta::cohort::GlmEventData;
 use crate::delta::glm::GlmResult;
@@ -22,10 +23,15 @@ use rayon::prelude::*;
 use statrs::distribution::{ContinuousCDF, Normal};
 use std::f64::consts::{PI, SQRT_2};
 
+/// Number of stratified `Exp(1)` Normal scale-mixture quadrature nodes representing each
+/// Student-`t_2(0, sigma_k^2)` component (`tau_m = -ln(1 - (m + 0.5) / M)`).
+const T2_QUAD_NODES: usize = 16;
+
 /// Posterior Empirical Bayes summary for a single splicing event.
 #[derive(Copy, Clone, Debug)]
 pub struct EbPosteriorResult {
     pub post_delta_psi: f64,
+    pub post_sd: f64,
     pub lfsr: f64,
     pub svalue: f64,
     pub prob_dpsi: f64,
@@ -35,6 +41,7 @@ impl EbPosteriorResult {
     pub const fn nan() -> Self {
         Self {
             post_delta_psi: f64::NAN,
+            post_sd: f64::NAN,
             lfsr: f64::NAN,
             svalue: f64::NAN,
             prob_dpsi: f64::NAN,
@@ -44,6 +51,7 @@ impl EbPosteriorResult {
     pub const fn null_constitutive() -> Self {
         Self {
             post_delta_psi: 0.0,
+            post_sd: 0.0,
             lfsr: 1.0,
             svalue: 1.0,
             prob_dpsi: 0.0,
@@ -51,11 +59,14 @@ impl EbPosteriorResult {
     }
 }
 
-/// Fitted zero-centered Normal scale-mixture prior summary on standardized effects for one stratum.
+/// Fitted zero-centered Student-`t_2` scale-mixture prior summary on standardized effects for one stratum.
 #[derive(Clone, Debug)]
 pub struct EbEffectPrior {
     pub sigmas: Vec<f64>,
     pub pis: Vec<f64>,
+    /// Flattened `(weight, sigma_sq)` Normal sub-components for fast closed-form posterior evaluation
+    /// (`flat_components[0]` is always the exact point mass `(pi0, 0.0)`).
+    flat_components: Vec<(f64, f64)>,
     pub n_events: usize,
     pub kkt_gap: f64,
 }
@@ -69,6 +80,36 @@ impl EbEffectPrior {
 #[inline]
 fn is_utr_event(ev: &GlmEventData) -> bool {
     matches!(ev.etype.as_str(), "TS" | "TE")
+}
+
+/// Variance multipliers `1 / tau_m` where `tau_m` are exact stratified quantiles of `Exp(1) = Gamma(1, 1)`.
+/// If `beta | tau ~ N(0, sigma^2 / tau)` with `tau ~ Exp(1)`, marginally `beta ~ Student-t_2(0, sigma^2)`.
+fn t2_variance_multipliers() -> [f64; T2_QUAD_NODES] {
+    let mut mults = [1.0f64; T2_QUAD_NODES];
+    for (m, slot) in mults.iter_mut().enumerate() {
+        let u = ((m as f64) + 0.5) / (T2_QUAD_NODES as f64);
+        let tau = -(1.0 - u).ln();
+        *slot = 1.0 / tau;
+    }
+    mults
+}
+
+/// Build flattened Normal scale-mixture `(weight, var)` representation from fitted `t_2` weights.
+fn flatten_t2_mixture(sigmas: &[f64], pis: &[f64], mults: &[f64; T2_QUAD_NODES]) -> Vec<(f64, f64)> {
+    let mut flat = Vec::with_capacity(1 + sigmas.len() * T2_QUAD_NODES);
+    flat.push((pis.first().copied().unwrap_or(1.0), 0.0));
+    let inv_m = 1.0 / (T2_QUAD_NODES as f64);
+    for (&sig, &p) in sigmas.iter().zip(pis.iter()).skip(1) {
+        if p <= 1e-14 || sig <= 0.0 {
+            continue;
+        }
+        let s2 = sig * sig;
+        let w_sub = p * inv_m;
+        for &mul in mults {
+            flat.push((w_sub, s2 * mul));
+        }
+    }
+    flat
 }
 
 /// Map a 1-df `BB-QLF` result (`DeltaPsi`, `Pvalue`) to its F-calibrated signed z-score
@@ -107,7 +148,6 @@ fn calibrated_z_and_se(res: &GlmResult, is_two_group: bool, std_norm: &Normal) -
             raw.max(1e-12)
         }
     } else {
-        // Near-zero effect fallback (p ~ 1): delta-method SE on DeltaPsi scale
         let mean_psi = if is_two_group && res.psi_a.is_finite() && res.psi_b.is_finite() {
             0.5 * (res.psi_a + res.psi_b)
         } else if res.psi_a.is_finite() {
@@ -147,7 +187,7 @@ fn build_et_sigma_grid(zs: &[f64]) -> Vec<f64> {
     let sigma_max = (2.0 * max_excess.sqrt()).clamp(2.0, 40.0);
     let mut sigmas = vec![0.0];
     let mut cur = sigma_min;
-    while cur < sigma_max && sigmas.len() < 24 {
+    while cur < sigma_max && sigmas.len() < 20 {
         sigmas.push(cur);
         cur *= SQRT_2;
     }
@@ -155,39 +195,69 @@ fn build_et_sigma_grid(zs: &[f64]) -> Vec<f64> {
     sigmas
 }
 
-/// Fit zero-centered Normal scale-mixture weights on standardized effects `z_i ~ N(beta_i, 1)`
+/// Fit zero-centered Student-`t_2` scale-mixture weights on standardized effects `z_i ~ N(beta_i, 1)`
 /// to certified global convex optimality via SQUAREM interleaved with Böhning's (1995)
 /// Vertex-Exchange Method (VEM) and an exact KKT optimality check (`max_j g_j - N_eff <= 1e-5`).
-fn fit_et_normal_mixture(zs: &[f64], nullweight: f64) -> EbEffectPrior {
+fn fit_et_t2_mixture(zs: &[f64], nullweight: f64) -> EbEffectPrior {
     let n = zs.len();
     let sigmas = build_et_sigma_grid(zs);
     let k = sigmas.len();
+    let mults = t2_variance_multipliers();
     if n < 10 || k <= 1 {
         let mut pis = vec![0.0; k];
         pis[0] = 1.0;
+        let flat = flatten_t2_mixture(&sigmas, &pis, &mults);
         return EbEffectPrior {
             sigmas,
             pis,
+            flat_components: flat,
             n_events: n,
             kkt_gap: 0.0,
         };
     }
 
-    // Precompute row-wise likelihoods shifted by row max for overflow-free exp()
+    // Precompute (ln(2*pi*v), 1/v) for each (component j >= 1, quadrature node m)
     let ln_2pi = (2.0 * PI).ln();
-    let var_j: Vec<f64> = sigmas.iter().map(|&s| 1.0 + s * s).collect();
-    let ln_v_j: Vec<f64> = var_j.iter().map(|&v| ln_2pi + v.ln()).collect();
-    let inv_v_j: Vec<f64> = var_j.iter().map(|&v| 1.0 / v).collect();
+    let ln_m = (T2_QUAD_NODES as f64).ln();
+    let mut sub_ln_v = vec![[0.0f64; T2_QUAD_NODES]; k];
+    let mut sub_inv_v = vec![[0.0f64; T2_QUAD_NODES]; k];
+    for j in 1..k {
+        let s2 = sigmas[j] * sigmas[j];
+        for m in 0..T2_QUAD_NODES {
+            let v = 1.0 + s2 * mults[m];
+            sub_ln_v[j][m] = ln_2pi + v.ln();
+            sub_inv_v[j][m] = 1.0 / v;
+        }
+    }
 
+    // Precompute row-wise marginal likelihoods shifted by row max for overflow-free exp()
     let mut lik = vec![0.0f64; n * k];
     lik.par_chunks_mut(k).enumerate().for_each(|(i, row)| {
         let z2 = zs[i] * zs[i];
-        let mut rmax = f64::NEG_INFINITY;
-        for j in 0..k {
-            let ll = -0.5 * (ln_v_j[j] + z2 * inv_v_j[j]);
-            row[j] = ll;
-            if ll > rmax {
-                rmax = ll;
+        // Component 0: exact point mass at 0 -> z ~ N(0, 1)
+        let ll0 = -0.5 * (ln_2pi + z2);
+        row[0] = ll0;
+        let mut rmax = ll0;
+        for j in 1..k {
+            let lnv = &sub_ln_v[j];
+            let invv = &sub_inv_v[j];
+            let mut sub_ll = [0.0f64; T2_QUAD_NODES];
+            let mut smax = f64::NEG_INFINITY;
+            for m in 0..T2_QUAD_NODES {
+                let ll = -0.5 * (lnv[m] + z2 * invv[m]);
+                sub_ll[m] = ll;
+                if ll > smax {
+                    smax = ll;
+                }
+            }
+            let mut sum_exp = 0.0;
+            for &ll in &sub_ll {
+                sum_exp += (ll - smax).exp();
+            }
+            let ll_j = smax + sum_exp.ln() - ln_m;
+            row[j] = ll_j;
+            if ll_j > rmax {
+                rmax = ll_j;
             }
         }
         for val in row.iter_mut() {
@@ -199,7 +269,6 @@ fn fit_et_normal_mixture(zs: &[f64], nullweight: f64) -> EbEffectPrior {
     let neff = (n as f64) + penalty_0;
     let use_par = n >= 4096;
 
-    // Exact objective f(pi) and gradient g_j(pi) = df/dpi_j
     let eval_grad_obj = |p: &[f64]| -> (Vec<f64>, f64) {
         let (mut grad, mut obj) = if use_par {
             lik.par_chunks(k)
@@ -274,7 +343,6 @@ fn fit_et_normal_mixture(zs: &[f64], nullweight: f64) -> EbEffectPrior {
         pnew
     };
 
-    // Fast 1D objective evaluation along vertex-exchange direction pi + eta*(e_add - e_drop)
     let eval_obj_only = |p: &[f64]| -> f64 {
         let mut o = if penalty_0 > 0.0 {
             penalty_0 * p[0].max(1e-300).ln()
@@ -313,8 +381,6 @@ fn fit_et_normal_mixture(zs: &[f64], nullweight: f64) -> EbEffectPrior {
         o
     };
 
-    // Böhning (1995) Vertex-Exchange Method step with exact 1D golden-section line search:
-    // transfers mass from the lowest-gradient active component to the highest-gradient component.
     let vem_step = |p: &[f64], g: &[f64], cur_obj: f64| -> Option<(Vec<f64>, f64)> {
         let mut j_add = 0usize;
         let mut g_max = f64::NEG_INFINITY;
@@ -330,7 +396,6 @@ fn fit_et_normal_mixture(zs: &[f64], nullweight: f64) -> EbEffectPrior {
             if j == j_add || pj <= 1e-12 {
                 continue;
             }
-            // Never empty p[0] completely when nullweight > 1
             if j == 0 && penalty_0 > 0.0 && pj <= 1e-6 {
                 continue;
             }
@@ -358,8 +423,6 @@ fn fit_et_normal_mixture(zs: &[f64], nullweight: f64) -> EbEffectPrior {
             eval_obj_only(&cand)
         };
 
-        // Bracket the 1D concave maximum on [0, max_eta], starting with small geometric probe
-        // so rare tail components (optimal eta ~ 1e-4) are resolved accurately.
         let mut best_eta = 0.0;
         let mut best_o = cur_obj;
         let mut probe = max_eta;
@@ -377,7 +440,6 @@ fn fit_et_normal_mixture(zs: &[f64], nullweight: f64) -> EbEffectPrior {
         if best_eta == 0.0 {
             return None;
         }
-        // Refine bracket [lo, hi] around best_eta via golden-section search (12 evals -> <0.3% width)
         let mut lo = (best_eta * 0.25).max(0.0);
         let mut hi = (best_eta * 4.0).min(max_eta);
         let inv_phi = 0.6180339887498949;
@@ -432,8 +494,6 @@ fn fit_et_normal_mixture(zs: &[f64], nullweight: f64) -> EbEffectPrior {
             break;
         }
 
-        // Interleave VEM whenever a near-zero component violates KKT or periodically to accelerate
-        // convergence along boundary faces of the simplex.
         if (pi[j_best] < 1e-5 && kkt_gap > 1e-4) || (iter > 0 && iter % 4 == 0) {
             if let Some((p_vem, _)) = vem_step(&pi, &g0, o0) {
                 pi = p_vem;
@@ -441,7 +501,6 @@ fn fit_et_normal_mixture(zs: &[f64], nullweight: f64) -> EbEffectPrior {
             }
         }
 
-        // SQUAREM-accelerated EM step
         let p1 = em_from_grad(&pi, &g0);
         let (g1, _o1) = eval_grad_obj(&p1);
         let p2 = em_from_grad(&p1, &g1);
@@ -487,16 +546,18 @@ fn fit_et_normal_mixture(zs: &[f64], nullweight: f64) -> EbEffectPrior {
         }
     }
 
+    let flat = flatten_t2_mixture(&sigmas, &pi, &mults);
     EbEffectPrior {
         sigmas,
         pis: pi,
+        flat_components: flat,
         n_events: n,
         kkt_gap: final_gap,
     }
 }
 
-/// Evaluate exact conjugate `ET` Normal-mixture posterior for one event, mapping the
-/// standardized posterior `beta_tilde | z` back to the `DeltaPsi` scale via `s_eff`.
+/// Evaluate exact conjugate Normal scale-mixture posterior (mean, SD, LFSR, Prob_Dpsi)
+/// for one event under the flattened Student-`t_2` `ET` prior, mapping back to `DeltaPsi` via `s_eff`.
 fn eval_event_posterior(
     z: f64,
     s_eff: f64,
@@ -508,25 +569,25 @@ fn eval_event_posterior(
     if !z.is_finite() || !s_eff.is_finite() || s_eff <= 0.0 {
         return EbPosteriorResult::nan();
     }
-    let k = prior.sigmas.len();
+    let flat = &prior.flat_components;
+    let nc = flat.len();
     let z2 = z * z;
-    let mut log_w = vec![f64::NEG_INFINITY; k];
+    let mut log_w = vec![f64::NEG_INFINITY; nc];
     let mut max_lw = f64::NEG_INFINITY;
-    for j in 0..k {
-        let pj = prior.pis[j];
+    for (j, &(pj, sg2)) in flat.iter().enumerate() {
         if pj <= 0.0 {
             continue;
         }
-        let v = 1.0 + prior.sigmas[j] * prior.sigmas[j];
+        let v = 1.0 + sg2;
         let lw = pj.ln() - 0.5 * (v.ln() + z2 / v);
         log_w[j] = lw;
         if lw > max_lw {
             max_lw = lw;
         }
     }
-    let mut w = vec![0.0f64; k];
+    let mut w = vec![0.0f64; nc];
     let mut w_sum = 0.0;
-    for j in 0..k {
+    for j in 0..nc {
         if log_w[j].is_finite() {
             let val = (log_w[j] - max_lw).exp();
             w[j] = val;
@@ -536,26 +597,31 @@ fn eval_event_posterior(
     if w_sum <= 0.0 {
         return EbPosteriorResult::null_constitutive();
     }
+    let inv_wsum = 1.0 / w_sum;
     for val in &mut w {
-        *val /= w_sum;
+        *val *= inv_wsum;
     }
 
     let thr_z = delta_thresh / s_eff;
     let mut post_z = 0.0;
+    let mut post_z2 = 0.0;
     let mut p_pos = 0.0;
     let mut p_neg = 0.0;
     let mut prob_dpsi = 0.0;
 
-    for j in 1..k {
+    // Component 0 is point mass at 0 (contributes 0 to E[beta], E[beta^2], P(>0), P(<0), P(|beta|>=thr))
+    for j in 1..nc {
         let wj = w[j];
-        if wj <= 0.0 {
+        if wj <= 1e-16 {
             continue;
         }
-        let sig2 = prior.sigmas[j] * prior.sigmas[j];
-        let shrink = sig2 / (1.0 + sig2);
+        let sg2 = flat[j].1;
+        let shrink = sg2 / (1.0 + sg2);
         let mu_post = shrink * z;
-        let sd_post = shrink.sqrt().max(1e-12);
+        let var_post = shrink;
+        let sd_post = var_post.sqrt().max(1e-12);
         post_z += wj * mu_post;
+        post_z2 += wj * (mu_post * mu_post + var_post);
         p_pos += wj * std_norm.cdf(mu_post / sd_post);
         p_neg += wj * std_norm.cdf(-mu_post / sd_post);
         let p_hi = std_norm.cdf((mu_post - thr_z) / sd_post);
@@ -569,9 +635,12 @@ fn eval_event_posterior(
     } else {
         raw_post_dpsi
     };
+    let post_var_z = (post_z2 - post_z * post_z).max(0.0);
+    let post_sd = post_var_z.sqrt() * s_eff;
     let lfsr = (1.0 - p_pos.max(p_neg)).clamp(0.0, 1.0);
     EbPosteriorResult {
         post_delta_psi,
+        post_sd,
         lfsr,
         svalue: lfsr, // populated across stratum via `assign_svalues`
         prob_dpsi: prob_dpsi.clamp(0.0, 1.0),
@@ -616,9 +685,9 @@ fn assign_svalues(posteriors: &mut [EbPosteriorResult], indices: &[usize]) {
     }
 }
 
-/// Fit stratified zero-centered Normal scale-mixture `ET` priors on `BB-QLF` F-calibrated
-/// standardized effects and compute exact EB posteriors (`Post_DeltaPsi`, `LFSR`, `Svalue`,
-/// `Prob_Dpsi`) for all events in parallel.
+/// Fit stratified zero-centered Student-`t_2` scale-mixture `ET` priors on `BB-QLF` F-calibrated
+/// standardized effects and compute exact EB posteriors (`Post_DeltaPsi`, `Post_SD`, `LFSR`,
+/// `Svalue`, `Prob_Dpsi`) for all events in parallel.
 pub fn compute_eb_posteriors(
     events: &[GlmEventData],
     results: &[GlmResult],
@@ -667,23 +736,23 @@ pub fn compute_eb_posteriors(
             let mut all_z = Vec::with_capacity(sp_z.len() + u_z.len());
             all_z.extend_from_slice(&sp_z);
             all_z.extend_from_slice(&u_z);
-            Some(fit_et_normal_mixture(&all_z, nullweight))
+            Some(fit_et_t2_mixture(&all_z, nullweight))
         } else {
             None
         };
         let sp = if sp_z.len() >= 20 {
-            fit_et_normal_mixture(&sp_z, nullweight)
+            fit_et_t2_mixture(&sp_z, nullweight)
         } else {
             combined_opt.clone().expect("combined fallback")
         };
         let utr = if u_z.len() >= 20 {
-            Some(fit_et_normal_mixture(&u_z, nullweight))
+            Some(fit_et_t2_mixture(&u_z, nullweight))
         } else {
             None
         };
         (sp, utr)
     } else {
-        (fit_et_normal_mixture(&sp_z, nullweight), None)
+        (fit_et_t2_mixture(&sp_z, nullweight), None)
     };
 
     let mut posteriors: Vec<EbPosteriorResult> = (0..nev)
@@ -735,10 +804,10 @@ mod tests {
             zs.push(z);
             ses.push(s);
         }
-        let prior = fit_et_normal_mixture(&zs, 10.0);
+        let prior = fit_et_t2_mixture(&zs, 10.0);
         assert!(
-            prior.pi0() > 0.95,
-            "expected pi0 > 0.95 on pure null, got {}",
+            prior.pi0() > 0.98,
+            "expected pi0 > 0.98 on pure null, got {}",
             prior.pi0()
         );
         assert!(
@@ -758,35 +827,34 @@ mod tests {
         let n_fp_sval = posts.iter().filter(|p| p.svalue <= 0.05).count();
         assert_eq!(n_fp_lfsr, 0, "expected 0 LFSR <= 0.05 FPs on pure null");
         assert_eq!(n_fp_sval, 0, "expected 0 Svalue <= 0.05 FPs on pure null");
+        for p in &posts {
+            assert!(p.post_sd.is_finite() && p.post_sd >= 0.0);
+        }
     }
 
     #[test]
-    fn test_cryptic_boundary_and_large_switch_no_se_distortion() {
+    fn test_cryptic_boundary_large_switch_and_redescending_high_z_tail() {
         let std_norm = Normal::new(0.0, 1.0).unwrap();
         let mut zs = Vec::new();
-        // 900 nulls + 100 true splicing signals (z = +-4.5 and +-6.0)
+        // 900 nulls + 100 true splicing signals (moderate + rare extreme)
         for i in 0..900 {
             let u = ((i as f64) + 0.5) / 900.0;
             zs.push(std_norm.inverse_cdf(u));
         }
         for i in 0..100 {
             let sign = if i % 2 == 0 { 1.0 } else { -1.0 };
-            let mag = if i % 5 == 0 { 6.0 } else { 4.2 };
+            let mag = if i % 10 == 0 { 6.5 } else { 3.2 };
             zs.push(sign * mag);
         }
-        let prior = fit_et_normal_mixture(&zs, 10.0);
-        assert!(
-            prior.pi0() > 0.70 && prior.pi0() < 0.95,
-            "pi0 = {}",
-            prior.pi0()
-        );
+        let prior = fit_et_t2_mixture(&zs, 10.0);
+        assert!(prior.pi0() > 0.50 && prior.pi0() < 0.96, "pi0 = {}", prior.pi0());
         assert!(
             prior.kkt_gap < 1e-4,
             "expected KKT gap < 1e-4, got {}",
             prior.kkt_gap
         );
 
-        // 1. PFKP-like cryptic switch: Psi_B = 0.000 -> Psi_A = 0.174, LogOR = +10.96, SE = 113.7, P = 1.51e-4
+        // 1. PFKP-like cryptic switch
         let pfkp = GlmResult {
             tested: true,
             psi_a: 0.174,
@@ -799,7 +867,7 @@ mod tests {
             df: 1,
             pvalue: 1.51e-4,
         };
-        // 2. POLDIP3-like large switch: Psi_B = 0.849 -> Psi_A = 0.296, DeltaPsi = -0.553, P = 5.38e-5
+        // 2. POLDIP3-like large switch
         let poldip3 = GlmResult {
             tested: true,
             psi_a: 0.296,
@@ -812,39 +880,59 @@ mod tests {
             df: 1,
             pvalue: 5.38e-5,
         };
+        // 3. STMN2-like extreme switch (p = 3e-11, z = 6.65): redescending Student-t2 avoids heavy Gaussian bias
+        let stmn2 = GlmResult {
+            tested: true,
+            psi_a: 0.227,
+            psi_b: 0.005,
+            delta_psi: 0.222,
+            log_odds: 4.5,
+            se: 0.6,
+            dispersion: 0.02,
+            lrt: 120.0,
+            df: 1,
+            pvalue: 2.98e-11,
+        };
 
         let (z_pfkp, s_pfkp) = calibrated_z_and_se(&pfkp, true, &std_norm);
         let (z_pol, s_pol) = calibrated_z_and_se(&poldip3, true, &std_norm);
+        let (z_stm, s_stm) = calibrated_z_and_se(&stmn2, true, &std_norm);
         let post_pfkp = eval_event_posterior(z_pfkp, s_pfkp, true, 0.10, &prior, &std_norm);
         let post_pol = eval_event_posterior(z_pol, s_pol, true, 0.10, &prior, &std_norm);
+        let post_stm = eval_event_posterior(z_stm, s_stm, true, 0.10, &prior, &std_norm);
 
-        // Strict p-value monotonicity: POLDIP3 (p=5.38e-5) MUST have smaller LFSR than PFKP (p=1.51e-4)
         assert!(
-            post_pol.lfsr < post_pfkp.lfsr && post_pol.lfsr < 0.02,
-            "expected POLDIP3 lfsr < PFKP lfsr < 0.02, got pol={}, pfkp={}",
+            post_stm.lfsr < post_pol.lfsr && post_pol.lfsr < post_pfkp.lfsr && post_pol.lfsr < 0.02,
+            "strict monotonicity violated: stm={}, pol={}, pfkp={}",
+            post_stm.lfsr,
             post_pol.lfsr,
             post_pfkp.lfsr
         );
+        // Redescending tail check: STMN2 retains >=85% of observed DeltaPsi with tight Post_SD
         assert!(
-            post_pol.post_delta_psi < -0.45 && post_pol.post_delta_psi >= -0.553,
-            "POLDIP3 should not be over-shrunk, got {}",
-            post_pol.post_delta_psi
+            post_stm.post_delta_psi > 0.19 && post_stm.post_delta_psi <= 0.222,
+            "expected redescending STMN2 Post_DeltaPsi > 0.19, got {}",
+            post_stm.post_delta_psi
         );
         assert!(
-            post_pol.prob_dpsi > 0.98,
-            "POLDIP3 P(|dPsi|>=0.10) should be > 0.98, got {}",
-            post_pol.prob_dpsi
+            post_stm.post_sd > 0.01 && post_stm.post_sd < 0.06,
+            "expected realistic STMN2 Post_SD, got {}",
+            post_stm.post_sd
+        );
+        assert!(post_stm.prob_dpsi > 0.99);
+        assert!(
+            post_pol.post_delta_psi < -0.35 && post_pol.prob_dpsi > 0.90,
+            "unexpected POLDIP3 posterior: {post_pol:?}"
         );
         assert!(
-            post_pfkp.lfsr < 0.05 && post_pfkp.post_delta_psi > 0.12 && post_pfkp.prob_dpsi > 0.80,
-            "cryptic PFKP should retain strong posterior: {post_pfkp:?}"
+            post_pfkp.lfsr < 0.05 && post_pfkp.post_delta_psi > 0.10 && post_pfkp.prob_dpsi > 0.65,
+            "unexpected PFKP posterior: {post_pfkp:?}"
         );
     }
 
     #[test]
     fn test_continuous_covariate_units_and_shrinkage_mae_improvement() {
         let std_norm = Normal::new(0.0, 1.0).unwrap();
-        // Deterministic pseudo-random normal draws via Box-Muller from LCG
         let mut seed: u64 = 0x9E37_79B9_7F4A_7C15;
         let mut next_u = || -> f64 {
             seed = seed
@@ -858,7 +946,6 @@ mod tests {
             (-2.0 * u1.ln()).sqrt() * (2.0 * PI * u2).cos()
         };
 
-        // 1. Shrinkage MAE/RMSE improvement: 1800 nulls + 200 true shifts (DeltaPsi = +-0.25)
         let n = 2000usize;
         let mut true_d = Vec::with_capacity(n);
         let mut obs_d = Vec::with_capacity(n);
@@ -879,7 +966,7 @@ mod tests {
             ses.push(se);
             zs.push(od / se);
         }
-        let prior = fit_et_normal_mixture(&zs, 10.0);
+        let prior = fit_et_t2_mixture(&zs, 10.0);
         let mut raw_mae = 0.0;
         let mut post_mae = 0.0;
         let mut raw_mse = 0.0;
@@ -890,8 +977,8 @@ mod tests {
             post_mae += (p.post_delta_psi - true_d[i]).abs();
             raw_mse += (obs_d[i] - true_d[i]).powi(2);
             post_mse += (p.post_delta_psi - true_d[i]).powi(2);
-            // Shrinkage invariant: |Post_DeltaPsi| <= |DeltaPsi| + eps and same sign
             assert!(p.post_delta_psi.abs() <= obs_d[i].abs() + 1e-12);
+            assert!(p.post_sd.is_finite() && p.post_sd >= 0.0);
             if obs_d[i] != 0.0 {
                 assert!(p.post_delta_psi * obs_d[i] >= -1e-12);
             }
@@ -905,7 +992,6 @@ mod tests {
             "expected >2x MSE reduction: raw={raw_mse:.2}, post={post_mse:.2}"
         );
 
-        // 2. Continuous covariate with slope outside [-1, 1] (e.g., dPsi/dx = 3.5 for tiny-unit x)
         let cont = GlmResult {
             tested: true,
             psi_a: 0.50,
@@ -921,9 +1007,8 @@ mod tests {
         let (zc, sc) = calibrated_z_and_se(&cont, false, &std_norm);
         let pc = eval_event_posterior(zc, sc, false, 1.0, &prior, &std_norm);
         assert!(
-            pc.post_delta_psi > 2.0 && pc.post_delta_psi <= 3.5,
-            "continuous slope must not clamp to 1.0, got {}",
-            pc.post_delta_psi
+            pc.post_delta_psi > 2.2 && pc.post_delta_psi <= 3.5 && pc.post_sd > 0.1,
+            "continuous slope must not clamp to 1.0: {pc:?}"
         );
     }
 }

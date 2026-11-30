@@ -73,13 +73,17 @@ pub struct DeltaArgs {
     #[arg(long = "include-utr")]
     pub include_utr: bool,
 
-    /// Compute opt-in Empirical Bayes effect-size posteriors (Post_DeltaPsi, LFSR, Svalue, Prob_Dpsi)
+    /// Compute opt-in Empirical Bayes effect-size posteriors (Post_DeltaPsi, Post_SD, LFSR, Svalue, Prob_Dpsi)
     #[arg(long = "eb-posterior")]
     pub eb_posterior: bool,
 
     /// Effect-size threshold delta (> 0; strictly in (0, 1) for 2-group contrasts) for P(|DeltaPsi| >= delta | data)
     #[arg(long = "delta-thresh", default_value_t = 0.10)]
     pub delta_thresh: f64,
+
+    /// Write companion gene-level Simes differential splicing summary (<out>.gene.diff.gz)
+    #[arg(long = "gene-summary")]
+    pub gene_summary: bool,
 }
 
 pub fn run(args: DeltaArgs) -> Result<()> {
@@ -194,6 +198,7 @@ pub fn run(args: DeltaArgs) -> Result<()> {
         ridge: 1e-4,
         eb_posterior: args.eb_posterior,
         delta_thresh: args.delta_thresh,
+        gene_summary: args.gene_summary,
     };
 
     let (events, results, fdr, prior) = process_psi_files_glm(&outfile, &design, &opts)?;

@@ -897,6 +897,7 @@ fn test_eb_posterior_bit_parity_stratification_continuous_and_omnibus() {
     let opts_eb = GlmOptions {
         eb_posterior: true,
         delta_thresh: 0.10,
+        gene_summary: true,
         ..Default::default()
     };
     process_psi_files_glm(&out_eb, &d2, &opts_eb).unwrap();
@@ -910,7 +911,7 @@ fn test_eb_posterior_bit_parity_stratification_continuous_and_omnibus() {
     assert_eq!(lines_base.len(), n_ce + 1);
     assert_eq!(lines_eb.len(), n_ce + 1);
     assert_eq!(lines_eb_utr.len(), n_ce + n_utr + 1);
-    assert!(lines_eb[0].ends_with("\tFDR\tPost_DeltaPsi\tLFSR\tSvalue\tProb_Dpsi"));
+    assert!(lines_eb[0].ends_with("\tFDR\tPost_DeltaPsi\tPost_SD\tLFSR\tSvalue\tProb_Dpsi"));
 
     let mut poly_pairs: Vec<(f64, f64)> = Vec::new();
     for i in 1..=n_ce {
@@ -918,21 +919,29 @@ fn test_eb_posterior_bit_parity_stratification_continuous_and_omnibus() {
         let cols_eb: Vec<&str> = lines_eb[i].split('\t').collect();
         let cols_utr: Vec<&str> = lines_eb_utr[i].split('\t').collect();
         assert_eq!(cols_base.len(), 20);
-        assert_eq!(cols_eb.len(), 24);
-        assert_eq!(cols_utr.len(), 24);
+        assert_eq!(cols_eb.len(), 25);
+        assert_eq!(cols_utr.len(), 25);
         // Exact byte-for-byte parity on first 20 columns vs non-EB default
         assert_eq!(cols_base[..20], cols_eb[..20]);
-        // Exact bit-for-bit parity on ALL 24 columns (including Post_DeltaPsi, LFSR, Svalue, Prob_Dpsi) vs --include-utr!
+        // Exact bit-for-bit parity on ALL 25 columns (including Post_DeltaPsi, Post_SD, LFSR, Svalue, Prob_Dpsi) vs --include-utr!
         assert_eq!(cols_eb, cols_utr);
 
         let dpsi: f64 = cols_eb[13].parse().unwrap();
         let pv: f64 = cols_eb[18].parse().unwrap();
         let post_dpsi: f64 = cols_eb[20].parse().unwrap();
-        let lfsr: f64 = cols_eb[21].parse().unwrap();
-        let svalue: f64 = cols_eb[22].parse().unwrap();
-        let prob: f64 = cols_eb[23].parse().unwrap();
+        let post_sd: f64 = cols_eb[21].parse().unwrap();
+        let lfsr: f64 = cols_eb[22].parse().unwrap();
+        let svalue: f64 = cols_eb[23].parse().unwrap();
+        let prob: f64 = cols_eb[24].parse().unwrap();
 
-        assert!(post_dpsi.is_finite() && lfsr.is_finite() && svalue.is_finite() && prob.is_finite());
+        assert!(
+            post_dpsi.is_finite()
+                && post_sd.is_finite()
+                && post_sd >= 0.0
+                && lfsr.is_finite()
+                && svalue.is_finite()
+                && prob.is_finite()
+        );
         assert!((0.0..=1.0).contains(&lfsr));
         assert!((0.0..=1.0).contains(&svalue));
         assert!(svalue <= lfsr + 1e-6, "svalue ({svalue}) must be <= lfsr ({lfsr})");
@@ -943,10 +952,32 @@ fn test_eb_posterior_bit_parity_stratification_continuous_and_omnibus() {
         } else {
             // Constitutive event gets exact null posterior
             assert_eq!(post_dpsi, 0.0);
+            assert_eq!(post_sd, 0.0);
             assert_eq!(lfsr, 1.0);
             assert_eq!(svalue, 1.0);
             assert_eq!(prob, 0.0);
         }
+    }
+
+    // Verify companion <out>.gene.diff.gz (18 cols with EB) and exact canonical parity vs --include-utr
+    let gene_eb_lines = read_gz(&dir.path().join("eb.gene.diff.gz"));
+    let gene_utr_lines = read_gz(&dir.path().join("eb_utr.gene.diff.gz"));
+    assert_eq!(gene_eb_lines.len(), n_ce + 1);
+    assert_eq!(gene_utr_lines.len(), n_ce + n_utr + 1);
+    assert_eq!(gene_eb_lines[0].split('\t').count(), 18);
+    let gene_utr_map: std::collections::HashMap<&str, &str> = gene_utr_lines[1..]
+        .iter()
+        .map(|l| (l.split('\t').next().unwrap(), l.as_str()))
+        .collect();
+    for line in &gene_eb_lines[1..] {
+        let c: Vec<&str> = line.split('\t').collect();
+        assert_eq!(c.len(), 18);
+        assert_eq!(
+            gene_utr_map.get(c[0]).copied(),
+            Some(line.as_str()),
+            "canonical gene summary must be bit-identical under --include-utr for {}",
+            c[0]
+        );
     }
     // Strict p-value monotonicity of LFSR under ET model within spliced stratum
     poly_pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -961,33 +992,38 @@ fn test_eb_posterior_bit_parity_stratification_continuous_and_omnibus() {
         );
     }
 
-    // 2. Continuous covariate (df=1, !is_two_group): emits finite posteriors in 22-col schema
+    // 2. Continuous covariate (df=1, !is_two_group): emits finite posteriors in 23-col schema
     let d_cont =
         build_design_from_table(&design_path, "~ age", "age", dir.path(), "psi_file").unwrap();
     let out_cont = dir.path().join("cont_eb.diff.gz");
-    process_psi_files_glm(&out_cont, &d_cont, &opts_eb).unwrap();
+    let opts_eb_no_gene = GlmOptions {
+        eb_posterior: true,
+        delta_thresh: 0.10,
+        ..Default::default()
+    };
+    process_psi_files_glm(&out_cont, &d_cont, &opts_eb_no_gene).unwrap();
     let lines_cont = read_gz(&out_cont);
-    assert_eq!(lines_cont[0].split('\t').count(), 22);
+    assert_eq!(lines_cont[0].split('\t').count(), 23);
     for line in &lines_cont[1..] {
         let c: Vec<&str> = line.split('\t').collect();
-        assert_eq!(c.len(), 22);
-        for &col in &c[18..22] {
+        assert_eq!(c.len(), 23);
+        for &col in &c[18..23] {
             let v: f64 = col.parse().expect("continuous df=1 EB column must be numeric");
             assert!(v.is_finite());
         }
     }
 
-    // 3. Omnibus multi-level contrast (df=2): emits NA gracefully in all 4 EB columns
+    // 3. Omnibus multi-level contrast (df=2): emits NA gracefully in all 5 EB columns
     let d_omni =
         build_design_from_table(&design_path, "~ group", "group", dir.path(), "psi_file").unwrap();
     assert_eq!(d_omni.test_cols.len(), 2);
     let out_omni = dir.path().join("omni_eb.diff.gz");
-    process_psi_files_glm(&out_omni, &d_omni, &opts_eb).unwrap();
+    process_psi_files_glm(&out_omni, &d_omni, &opts_eb_no_gene).unwrap();
     let lines_omni = read_gz(&out_omni);
-    assert_eq!(lines_omni[0].split('\t').count(), 22);
+    assert_eq!(lines_omni[0].split('\t').count(), 23);
     for line in &lines_omni[1..] {
         let c: Vec<&str> = line.split('\t').collect();
-        assert_eq!(c.len(), 22);
-        assert_eq!(&c[18..22], &["NA", "NA", "NA", "NA"]);
+        assert_eq!(c.len(), 23);
+        assert_eq!(&c[18..23], &["NA", "NA", "NA", "NA", "NA"]);
     }
 }

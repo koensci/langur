@@ -7,6 +7,7 @@
 pub mod cohort;
 pub mod design;
 pub mod eb_posterior;
+pub mod gene_summary;
 pub mod glm;
 pub mod math;
 
@@ -16,6 +17,9 @@ pub use design::{
     DesignSpec,
 };
 pub use eb_posterior::{compute_eb_posteriors, EbEffectPrior, EbPosteriorResult};
+pub use gene_summary::{
+    compute_gene_summaries, simes_pvalue, write_gene_summary_gz, GeneDiffSummary,
+};
 pub use glm::{
     fit_glm_cohort, output_diff_glm, output_diff_glm_with_posteriors, process_psi_files_glm,
     EbPriorSummary, GlmOptions, GlmResult,

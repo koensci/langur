@@ -5,6 +5,7 @@
 use crate::delta::cohort::{read_psi_cohort, CohortReadOptions, GlmEventData};
 use crate::delta::design::{build_event_matrices_scaled, DesignSpec};
 use crate::delta::eb_posterior::{compute_eb_posteriors, EbPosteriorResult};
+use crate::delta::gene_summary::{compute_gene_summaries, write_gene_summary_gz};
 use crate::delta::math::{
     bb_loglik, bb_saturated_loglik, bh_fdr, cholesky_decompose, cholesky_solve,
     estimate_raw_theta, fit_bb_beta, fit_binomial_beta, fit_depth_dispersion_trend,
@@ -34,10 +35,12 @@ pub struct GlmOptions {
     pub fixed_phi: Option<f64>,
     /// Light ridge penalty on non-intercept coefficients for complete separation stability (default `1e-4`).
     pub ridge: f64,
-    /// Enable opt-in Empirical Bayes effect-size posterior mode (`Post_DeltaPsi`, `LFSR`, `Svalue`, `Prob_Dpsi`).
+    /// Enable opt-in Empirical Bayes effect-size posterior mode (`Post_DeltaPsi`, `Post_SD`, `LFSR`, `Svalue`, `Prob_Dpsi`).
     pub eb_posterior: bool,
     /// Effect-size threshold `delta` (`> 0`, and `< 1` for 2-group contrasts) for posterior `P(|DeltaPsi| >= delta | data)` (default `0.10`).
     pub delta_thresh: f64,
+    /// Write companion gene-level Simes differential splicing summary (`<out>.gene.diff.gz`).
+    pub gene_summary: bool,
 }
 
 impl Default for GlmOptions {
@@ -50,6 +53,7 @@ impl Default for GlmOptions {
             ridge: 1e-4,
             eb_posterior: false,
             delta_thresh: 0.10,
+            gene_summary: false,
         }
     }
 }
@@ -905,7 +909,7 @@ pub fn output_diff_glm(
 }
 
 /// Write differential splicing results to `.diff.gz`, optionally appending Empirical Bayes
-/// effect-size posterior columns (`Post_DeltaPsi`, `LFSR`, `Svalue`, `Prob_Dpsi`).
+/// effect-size posterior columns (`Post_DeltaPsi`, `Post_SD`, `LFSR`, `Svalue`, `Prob_Dpsi`).
 pub fn output_diff_glm_with_posteriors(
     outfile: &Path,
     events: &[GlmEventData],
@@ -916,9 +920,9 @@ pub fn output_diff_glm_with_posteriors(
 ) -> Result<()> {
     let header: &[u8] = match (design.is_two_group, posteriors.is_some()) {
         (true, false) => b"Gene\tNode\tCoord\tStrand\tType\tComplexity\tEntropy\tSampleCnt_A\tSampleCnt_B\tMeanReads_A\tMeanReads_B\tPsi_A\tPsi_B\tDeltaPsi\tLogOddsRatio\tSE\tDispersion\tLRT\tPvalue\tFDR\n",
-        (true, true) => b"Gene\tNode\tCoord\tStrand\tType\tComplexity\tEntropy\tSampleCnt_A\tSampleCnt_B\tMeanReads_A\tMeanReads_B\tPsi_A\tPsi_B\tDeltaPsi\tLogOddsRatio\tSE\tDispersion\tLRT\tPvalue\tFDR\tPost_DeltaPsi\tLFSR\tSvalue\tProb_Dpsi\n",
+        (true, true) => b"Gene\tNode\tCoord\tStrand\tType\tComplexity\tEntropy\tSampleCnt_A\tSampleCnt_B\tMeanReads_A\tMeanReads_B\tPsi_A\tPsi_B\tDeltaPsi\tLogOddsRatio\tSE\tDispersion\tLRT\tPvalue\tFDR\tPost_DeltaPsi\tPost_SD\tLFSR\tSvalue\tProb_Dpsi\n",
         (false, false) => b"Gene\tNode\tCoord\tStrand\tType\tComplexity\tEntropy\tSampleCnt\tMeanReads\tMeanPsi\tDeltaPsi\tLogOddsRatio\tSE\tDispersion\tLRT\tDF\tPvalue\tFDR\n",
-        (false, true) => b"Gene\tNode\tCoord\tStrand\tType\tComplexity\tEntropy\tSampleCnt\tMeanReads\tMeanPsi\tDeltaPsi\tLogOddsRatio\tSE\tDispersion\tLRT\tDF\tPvalue\tFDR\tPost_DeltaPsi\tLFSR\tSvalue\tProb_Dpsi\n",
+        (false, true) => b"Gene\tNode\tCoord\tStrand\tType\tComplexity\tEntropy\tSampleCnt\tMeanReads\tMeanPsi\tDeltaPsi\tLogOddsRatio\tSE\tDispersion\tLRT\tDF\tPvalue\tFDR\tPost_DeltaPsi\tPost_SD\tLFSR\tSvalue\tProb_Dpsi\n",
     };
 
     let indices: Vec<usize> = (0..events.len()).collect();
@@ -986,8 +990,9 @@ pub fn output_diff_glm_with_posteriors(
                     let p = &posts[i];
                     let _ = writeln!(
                         buf,
-                        "\t{}\t{}\t{}\t{}",
+                        "\t{}\t{}\t{}\t{}\t{}",
                         fmt_num(p.post_delta_psi, 5),
+                        fmt_num(p.post_sd, 5),
                         fmt_pval(p.lfsr),
                         fmt_pval(p.svalue),
                         fmt_num(p.prob_dpsi, 5),
@@ -1037,12 +1042,17 @@ pub fn process_psi_files_glm(
 ) -> Result<CohortGlmOutput> {
     let events = read_psi_cohort(design, &opts.cohort)?;
     let (results, fdr, prior) = fit_glm_cohort(&events, design, opts);
+    let is_poly_opt: Option<Vec<bool>> = if opts.eb_posterior || opts.gene_summary {
+        Some(events.iter().map(is_polymorphic_event).collect())
+    } else {
+        None
+    };
     let posteriors = if opts.eb_posterior {
-        let is_poly: Vec<bool> = events.iter().map(is_polymorphic_event).collect();
+        let is_poly = is_poly_opt.as_deref().expect("is_poly computed");
         let (posts, sp_eff, utr_eff_opt) = compute_eb_posteriors(
             &events,
             &results,
-            &is_poly,
+            is_poly,
             design.is_two_group,
             opts.stratify_eb,
             opts.delta_thresh,
@@ -1082,5 +1092,35 @@ pub fn process_psi_files_glm(
         design,
         posteriors.as_deref(),
     )?;
+    if opts.gene_summary {
+        let is_poly = is_poly_opt.as_deref().expect("is_poly computed");
+        let gene_rows = compute_gene_summaries(
+            &events,
+            &results,
+            &fdr,
+            is_poly,
+            opts.stratify_eb,
+            posteriors.as_deref(),
+        );
+        let out_str = outfile.to_string_lossy();
+        let gene_path = if let Some(prefix) = out_str.strip_suffix(".diff.gz") {
+            std::path::PathBuf::from(format!("{prefix}.gene.diff.gz"))
+        } else {
+            std::path::PathBuf::from(format!("{out_str}.gene.diff.gz"))
+        };
+        write_gene_summary_gz(&gene_path, &gene_rows, posteriors.is_some())?;
+        let n_poly_genes = gene_rows.iter().filter(|g| g.num_poly > 0).count();
+        let n_sig_genes = gene_rows
+            .iter()
+            .filter(|g| g.num_poly > 0 && g.gene_fdr.is_finite() && g.gene_fdr <= 0.05)
+            .count();
+        eprintln!(
+            "  Gene summary: {} genes ({} polymorphic, {} at Simes Gene_FDR <= 0.05) -> {}",
+            gene_rows.len(),
+            n_poly_genes,
+            n_sig_genes,
+            gene_path.display()
+        );
+    }
     Ok((events, results, fdr, prior))
 }
