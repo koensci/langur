@@ -701,4 +701,48 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
+
+    #[test]
+    fn fast_block_parser_crosses_2mb_buffer_boundary_with_at_and_plus_qualities() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let fq_path = dir.path().join("large_boundary.fastq");
+        // Write > 2.5 MB of FASTQ records whose quality strings start with '@' and '+'
+        let n_recs = 14_000usize;
+        let seq = "ACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGT";
+        let qual_at = "@IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII";
+        let qual_plus = "+JJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJ";
+        assert_eq!(seq.len(), qual_at.len());
+        assert_eq!(seq.len(), qual_plus.len());
+
+        let mut body = String::with_capacity(n_recs * 180);
+        for i in 0..n_recs {
+            let q = if i.is_multiple_of(2) { qual_at } else { qual_plus };
+            body.push_str(&format!("@read_{i} extra\n{seq}\n+\n{q}\n"));
+        }
+        assert!(body.len() > STREAM_BUF_BYTES + 200_000);
+        std::fs::write(&fq_path, body.as_bytes()).expect("write large fastq");
+
+        for keep_id_qual in [false, true] {
+            let mut reader = FastqBatchReader::open(&fq_path, false, keep_id_qual).expect("open");
+            let mut chunk = FastqChunk::with_capacity(1024, keep_id_qual);
+            let mut seen = 0usize;
+            loop {
+                reader.fill_chunk(&mut chunk, 1024).expect("fill_chunk");
+                if chunk.is_empty() {
+                    break;
+                }
+                for j in 0..chunk.len() {
+                    assert_eq!(chunk.seq(j), seq.as_bytes());
+                    if keep_id_qual {
+                        let expected_id = format!("read_{seen}");
+                        assert_eq!(chunk.id(j), expected_id.as_bytes());
+                        let expected_q = if seen.is_multiple_of(2) { qual_at } else { qual_plus };
+                        assert_eq!(chunk.qual(j), expected_q.as_bytes());
+                    }
+                    seen += 1;
+                }
+            }
+            assert_eq!(seen, n_recs, "keep_id_qual={keep_id_qual}");
+        }
+    }
 }

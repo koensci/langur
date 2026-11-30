@@ -654,7 +654,7 @@ fn finalize_and_write_index(
     if cfg.include_jnc_seeds {
         header_flags |= FLAG_HAS_JNC_SEEDS;
     }
-    if bam_novel_ss > 0 {
+    if bam_novel_ss > 0 || sj_novel_ss > 0 {
         header_flags |= FLAG_HAS_BAM_NOVEL;
     }
     if min_table.hash_may_collide {

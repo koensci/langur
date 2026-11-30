@@ -100,20 +100,51 @@ pub fn compute_gene_summaries(
 
     for gene in gene_names {
         let all_idx = &by_gene[gene];
-        // Preserve strict --include-utr bit-for-bit parity on canonical genes:
-        // when stratify_eb is enabled and a gene has canonical spliced events, aggregate
-        // canonical spliced events; use TS/TE events only for UTR-only genes.
-        let has_canonical = stratify_eb && all_idx.iter().any(|&i| !is_utr_event(&events[i]));
-        let active_idx: Vec<usize> = if has_canonical {
-            all_idx
+        // Preserve strict --include-utr bit-for-bit parity on canonical polymorphic genes:
+        // when stratify_eb is enabled, genes with >=1 polymorphic canonical event aggregate
+        // canonical events in the canonical stratum; genes whose ONLY polymorphic events are
+        // TS/TE (even if they also have constitutive canonical exons) aggregate TS/TE in the
+        // UTR stratum so constitutive exons never suppress significant TS/TE calls.
+        let has_poly_canonical = stratify_eb
+            && all_idx
                 .iter()
-                .copied()
-                .filter(|&i| !is_utr_event(&events[i]))
-                .collect()
+                .any(|&i| !is_utr_event(&events[i]) && is_poly[i]);
+        let has_poly_utr = stratify_eb
+            && all_idx
+                .iter()
+                .any(|&i| is_utr_event(&events[i]) && is_poly[i]);
+        let has_any_canonical = stratify_eb && all_idx.iter().any(|&i| !is_utr_event(&events[i]));
+        let (active_idx, is_utr_only): (Vec<usize>, bool) = if has_poly_canonical {
+            (
+                all_idx
+                    .iter()
+                    .copied()
+                    .filter(|&i| !is_utr_event(&events[i]))
+                    .collect(),
+                false,
+            )
+        } else if has_poly_utr {
+            (
+                all_idx
+                    .iter()
+                    .copied()
+                    .filter(|&i| is_utr_event(&events[i]))
+                    .collect(),
+                true,
+            )
+        } else if has_any_canonical {
+            (
+                all_idx
+                    .iter()
+                    .copied()
+                    .filter(|&i| !is_utr_event(&events[i]))
+                    .collect(),
+                false,
+            )
         } else {
-            all_idx.clone()
+            let utr_only = stratify_eb && all_idx.iter().all(|&i| is_utr_event(&events[i]));
+            (all_idx.clone(), utr_only)
         };
-        let is_utr_only = stratify_eb && !has_canonical && active_idx.iter().all(|&i| is_utr_event(&events[i]));
 
         let poly_idx: Vec<usize> = active_idx
             .iter()
@@ -340,5 +371,93 @@ mod tests {
         assert!((simes_pvalue(&[0.123]) - 0.123).abs() < 1e-12);
         // Empty returns 1.0
         assert_eq!(simes_pvalue(&[]), 1.0);
+    }
+
+    #[test]
+    fn test_gene_summary_constitutive_canonical_does_not_suppress_significant_utr_and_writes_gz() {
+        use flate2::read::MultiGzDecoder;
+        use std::io::Read;
+
+        let mk_ev = |gene: &str, node: &str, etype: &str| GlmEventData {
+            gene: gene.into(),
+            node: node.into(),
+            coord: "chr1:100-200".into(),
+            strand: "+".into(),
+            etype: etype.into(),
+            complexity: 0,
+            entropy: 0.4,
+            valid_idx: vec![0, 1],
+            psi: vec![0.1, 0.9],
+            eff_reads: vec![40.0, 40.0],
+            samp_a: 1,
+            samp_b: 1,
+            mean_reads_a: 40.0,
+            mean_reads_b: 40.0,
+        };
+        let mk_res = |dpsi: f64, pv: f64| GlmResult {
+            tested: true,
+            psi_a: 0.5 + 0.5 * dpsi,
+            psi_b: 0.5 - 0.5 * dpsi,
+            delta_psi: dpsi,
+            log_odds: dpsi * 3.0,
+            se: 0.2,
+            dispersion: 0.02,
+            lrt: 12.0,
+            df: 1,
+            pvalue: pv,
+        };
+
+        // G_CANON has polymorphic CE + polymorphic TE -> must report CE only (canonical parity)
+        // G_UTR_HIT has constitutive CE (is_poly=false) + significant polymorphic TE -> must report TE!
+        let events = vec![
+            mk_ev("G_CANON", "2", "CE"),
+            mk_ev("G_CANON", "5", "TE"),
+            mk_ev("G_UTR_HIT", "1", "CE"),
+            mk_ev("G_UTR_HIT", "4", "TE"),
+        ];
+        let results = vec![
+            mk_res(0.40, 1e-4),
+            mk_res(0.60, 1e-9),
+            mk_res(0.00, 1.0),
+            mk_res(0.55, 1e-7),
+        ];
+        let fdr = vec![1e-3, 1e-8, 1.0, 1e-6];
+        let is_poly = vec![true, true, false, true];
+
+        // Parity check: G_CANON must be identical without vs with stratify_eb UTR events
+        let canon_only = compute_gene_summaries(
+            &events[0..1],
+            &results[0..1],
+            &fdr[0..1],
+            &is_poly[0..1],
+            false,
+            None,
+        );
+        let with_utr = compute_gene_summaries(&events, &results, &fdr, &is_poly, true, None);
+        assert_eq!(with_utr.len(), 2);
+        let g_canon = with_utr.iter().find(|g| g.gene == "G_CANON").unwrap();
+        let g_utr = with_utr.iter().find(|g| g.gene == "G_UTR_HIT").unwrap();
+        assert_eq!(g_canon.top_type, "CE");
+        assert_eq!(g_canon.gene_pvalue.to_bits(), canon_only[0].gene_pvalue.to_bits());
+        assert_eq!(g_canon.gene_fdr.to_bits(), canon_only[0].gene_fdr.to_bits());
+
+        assert_eq!(g_utr.top_type, "TE");
+        assert_eq!(g_utr.num_poly, 1);
+        assert_eq!(g_utr.num_sig_events, 1);
+        assert!(g_utr.gene_pvalue < 1e-6);
+        assert!(g_utr.gene_fdr < 1e-6);
+
+        // Verify .gene.diff.gz writer schema and content
+        let dir = tempfile::tempdir().unwrap();
+        let out_path = dir.path().join("test.gene.diff.gz");
+        write_gene_summary_gz(&out_path, &with_utr, false).unwrap();
+        let mut gz = MultiGzDecoder::new(File::open(&out_path).unwrap());
+        let mut txt = String::new();
+        gz.read_to_string(&mut txt).unwrap();
+        let lines: Vec<&str> = txt.lines().collect();
+        assert_eq!(lines.len(), 3);
+        assert!(lines[0].starts_with("Gene\tNum_Tested\tNum_Poly\tNum_Sig_Events\tTop_Node\t"));
+        assert!(lines[1].starts_with("G_CANON\t1\t1\t1\t2\t"));
+        assert!(lines[2].starts_with("G_UTR_HIT\t1\t1\t1\t4\t"));
     }
 }

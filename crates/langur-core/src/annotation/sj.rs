@@ -105,9 +105,9 @@ fn open_text_or_gz(path: &Path) -> Result<BufReader<Box<dyn Read>>> {
 #[inline]
 fn parse_strand_token(tok: &str) -> Option<Option<bool>> {
     match tok.trim() {
-        "+" | "1" => Some(Some(true)),
-        "-" | "2" => Some(Some(false)),
-        "." | "?" | "0" | "NA" | "*" => Some(None),
+        "+" => Some(Some(true)),
+        "-" => Some(Some(false)),
+        "." | "?" | "NA" | "*" => Some(None),
         _ => None,
     }
 }
@@ -122,8 +122,10 @@ fn parse_read_count(tok: &str) -> Option<usize> {
         if f.is_finite() && f >= 0.0 {
             return Some(if f > 0.0 && f < 1.0 {
                 1
+            } else if f >= (u64::MAX as f64) {
+                usize::MAX
             } else {
-                f.round() as usize
+                (f.round() as u64).min(usize::MAX as u64) as usize
             });
         }
     }
@@ -169,11 +171,13 @@ fn detect_row_format(cols: &[&str], path: &Path, saw_jnc_header: bool) -> SjForm
     if saw_jnc_header || (path_looks_like_jnc(path) && cols.len() >= 6) {
         return SjFormat::Jnc;
     }
-    // regtools BED12: >= 12 cols, blockCount == 2, blockSizes has comma, blockStarts has comma
+    // regtools BED12: >= 12 cols with valid strand, thickStart/thickEnd, and integer blockCount
+    // (allows row 1 to have blockCount != 2 without misclassifying the whole file as BED6)
     if cols.len() >= 12
-        && cols[9].trim() == "2"
-        && cols[10].contains(',')
-        && cols[11].contains(',')
+        && matches!(cols[5].trim(), "+" | "-" | "." | "?")
+        && cols[6].trim().parse::<u32>().is_ok()
+        && cols[7].trim().parse::<u32>().is_ok()
+        && cols[9].trim().parse::<u32>().is_ok()
     {
         return SjFormat::Bed12;
     }
@@ -247,7 +251,9 @@ fn parse_sj_row(
                 return Ok(None);
             }
             let donor = start - 1;
-            let accep = end.saturating_add(1);
+            let Some(accep) = end.checked_add(1) else {
+                return Ok(None);
+            };
             let strand = match cols[3].trim() {
                 "1" => Some(true),
                 "2" => Some(false),
@@ -289,9 +295,13 @@ fn parse_sj_row(
             }
             // 0-based block1 = [start, start + bs[0]) -> 1-based last exon base = start + bs[0]
             // 0-based block2 = [start + bstarts[1], ...) -> 1-based first exon base = start + bstarts[1] + 1
-            let donor = start.saturating_add(bs[0]);
-            let accep = start.saturating_add(bstarts[1]).saturating_add(1);
-            if accep <= donor + 1 {
+            let Some(donor) = start.checked_add(bs[0]) else {
+                return Ok(None);
+            };
+            let Some(accep) = start.checked_add(bstarts[1]).and_then(|v| v.checked_add(1)) else {
+                return Ok(None);
+            };
+            if donor == u32::MAX || accep <= donor + 1 {
                 return Ok(None);
             }
             let strand = parse_strand_token(cols[5]).unwrap_or(None);
@@ -308,7 +318,7 @@ fn parse_sj_row(
                 )));
             }
             // Skip circular back-splicing junctions (donor >= accep or :CIRC_BS)
-            if cols[3].ends_with(":CIRC_BS") || end <= start + 1 {
+            if cols[3].ends_with(":CIRC_BS") || start == u32::MAX || end <= start + 1 {
                 return Ok(None);
             }
             let reads = parse_read_count(cols[4]).unwrap_or(1);
@@ -321,7 +331,9 @@ fn parse_sj_row(
                 return Ok(None);
             }
             let donor = start;
-            let accep = end.saturating_add(1);
+            let Some(accep) = end.checked_add(1) else {
+                return Ok(None);
+            };
             let (strand, reads) = if cols.len() >= 6 {
                 let st = parse_strand_token(cols[5]).unwrap_or(None);
                 let rd = parse_read_count(cols[4]).unwrap_or(1);
@@ -345,7 +357,9 @@ fn parse_sj_row(
                 return Ok(None);
             }
             let donor = start - 1;
-            let accep = end.saturating_add(1);
+            let Some(accep) = end.checked_add(1) else {
+                return Ok(None);
+            };
             let strand = cols
                 .get(3)
                 .and_then(|s| parse_strand_token(s))
@@ -358,7 +372,7 @@ fn parse_sj_row(
         }
     };
 
-    if donor == 0 || accep <= donor + 1 || reads == 0 {
+    if donor == 0 || donor == u32::MAX || accep <= donor + 1 || reads == 0 {
         return Ok(None);
     }
 
@@ -431,7 +445,8 @@ pub fn supplement_refset_from_sj(
                     Some(false) => 2,
                     None => 0,
                 };
-                *agg.entry((chrom, jnc.donor, jnc.accep, sc)).or_insert(0) += jnc.reads;
+                let entry = agg.entry((chrom, jnc.donor, jnc.accep, sc)).or_insert(0);
+                *entry = entry.saturating_add(jnc.reads);
             }
         }
     }
@@ -495,8 +510,10 @@ pub fn supplement_refset_from_sj(
             if one_known_required && !known.contains(&j.donor) && !known.contains(&j.accep) {
                 continue;
             }
-            *novel_don_counts.entry(j.donor).or_insert(0) += j.reads;
-            *novel_acc_counts.entry(j.accep).or_insert(0) += j.reads;
+            let d_cnt = novel_don_counts.entry(j.donor).or_insert(0);
+            *d_cnt = d_cnt.saturating_add(j.reads);
+            let a_cnt = novel_acc_counts.entry(j.accep).or_insert(0);
+            *a_cnt = a_cnt.saturating_add(j.reads);
         }
 
         if novel_don_counts.is_empty() && novel_acc_counts.is_empty() {
@@ -705,5 +722,66 @@ chr2\tsrc\texon\t701\t900\t.\t-\t.\tgene_id \"G_NEG\"; transcript_id \"T2\";\n";
         let (added_2, _) = supplement_refset_from_sj(&mut rs_both, &[f1, f2], &opts).unwrap();
         assert_eq!(added_2, 1, "aggregated 3+4=7 reads must pass min_reads=6");
         assert_eq!(rs_both.genes[0].novel_acc, vec![451]);
+    }
+
+    #[test]
+    fn test_bed4_bed5_numeric_names_not_misparsed_as_strand_and_bed12_first_row_skip() {
+        let dir = tempfile::tempdir().unwrap();
+        let gtf_path = dir.path().join("genes.gtf");
+        write_test_gtf(&gtf_path);
+
+        // BED5 with numeric names "1" and "2" on a minus-strand gene (chr2) and plus-strand gene (chr1):
+        // "1" must NOT be treated as '+' strand (which would reject chr2 G_NEG!), and "2" must NOT be '-'.
+        let bed5 = dir.path().join("numeric_names.bed");
+        std::fs::write(
+            &bed5,
+            "chr1\t300\t450\t2\t15\n\
+             chr2\t300\t450\t1\t15\n",
+        )
+        .unwrap();
+
+        let opts = SjSupplementOptions {
+            min_reads: 5,
+            allow_both_novel: false,
+            format: SjFormat::Auto,
+        };
+        let mut rs = load_gtf_file(&gtf_path, &GtfOptions::default()).unwrap();
+        let (added, _) =
+            supplement_refset_from_sj(&mut rs, std::slice::from_ref(&bed5), &opts).unwrap();
+        assert_eq!(
+            added, 2,
+            "BED5 numeric names '1'/'2' must stay unstranded and match both genes"
+        );
+
+        // BED12 whose FIRST data row has blockCount=1 (not 2) followed by a valid blockCount=2 junction
+        let bed12_mixed = dir.path().join("mixed_blocks.bed");
+        std::fs::write(
+            &bed12_mixed,
+            "chr1\t100\t200\tSINGLE\t50\t+\t100\t200\t0\t1\t100\t0\n\
+             chr1\t280\t475\tJUNC1\t12\t+\t280\t475\t255,0,0\t2\t20,25\t0,170\n",
+        )
+        .unwrap();
+        let mut rs2 = load_gtf_file(&gtf_path, &GtfOptions::default()).unwrap();
+        let (added2, _) =
+            supplement_refset_from_sj(&mut rs2, std::slice::from_ref(&bed12_mixed), &opts).unwrap();
+        assert_eq!(added2, 1);
+        assert_eq!(rs2.genes[0].novel_acc, vec![451]);
+
+        // Overflowing coordinates (u32::MAX) and giant float read counts must not panic
+        let edge_tsv = dir.path().join("edge.tsv");
+        std::fs::write(
+            &edge_tsv,
+            format!(
+                "chr1\t{}\t{}\t+\t1e30\nchr1\t301\t450\t+\t1e30\n",
+                u32::MAX - 5,
+                u32::MAX
+            ),
+        )
+        .unwrap();
+        let mut rs3 = load_gtf_file(&gtf_path, &GtfOptions::default()).unwrap();
+        let (added3, _) =
+            supplement_refset_from_sj(&mut rs3, std::slice::from_ref(&edge_tsv), &opts).unwrap();
+        assert_eq!(added3, 1);
+        assert_eq!(rs3.genes[0].novel_acc, vec![451]);
     }
 }

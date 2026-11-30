@@ -143,9 +143,9 @@ fn calibrated_z_and_se(res: &GlmResult, is_two_group: bool, std_norm: &Normal) -
     let s_eff = if abs_d > 1e-12 && z_abs > 1e-7 {
         let raw = abs_d / z_abs;
         if is_two_group {
-            raw.clamp(1e-4, 1.0)
+            raw.clamp(1e-15, 1.0)
         } else {
-            raw.max(1e-12)
+            raw.max(1e-15)
         }
     } else {
         let mean_psi = if is_two_group && res.psi_a.is_finite() && res.psi_b.is_finite() {
@@ -268,13 +268,18 @@ fn fit_et_t2_mixture(zs: &[f64], nullweight: f64) -> EbEffectPrior {
     let penalty_0 = (nullweight - 1.0).max(0.0);
     let neff = (n as f64) + penalty_0;
     let use_par = n >= 4096;
+    const PAR_BLOCK_ROWS: usize = 1024;
+    let par_block_len = PAR_BLOCK_ROWS * k;
 
     let eval_grad_obj = |p: &[f64]| -> (Vec<f64>, f64) {
         let (mut grad, mut obj) = if use_par {
-            lik.par_chunks(k)
-                .fold(
-                    || (vec![0.0f64; k], 0.0f64),
-                    |(mut g, mut o), row| {
+            // Fixed-chunk parallel map + deterministic sequential reduction for bit-exact thread invariance
+            let partials: Vec<(Vec<f64>, f64)> = lik
+                .par_chunks(par_block_len)
+                .map(|block| {
+                    let mut g = vec![0.0f64; k];
+                    let mut o = 0.0f64;
+                    for row in block.chunks_exact(k) {
                         let mut s = 0.0;
                         for j in 0..k {
                             s += p[j] * row[j];
@@ -286,18 +291,19 @@ fn fit_et_t2_mixture(zs: &[f64], nullweight: f64) -> EbEffectPrior {
                                 g[j] += row[j] * inv_s;
                             }
                         }
-                        (g, o)
-                    },
-                )
-                .reduce(
-                    || (vec![0.0f64; k], 0.0f64),
-                    |(mut g1, o1), (g2, o2)| {
-                        for j in 0..k {
-                            g1[j] += g2[j];
-                        }
-                        (g1, o1 + o2)
-                    },
-                )
+                    }
+                    (g, o)
+                })
+                .collect();
+            let mut g_tot = vec![0.0f64; k];
+            let mut o_tot = 0.0f64;
+            for (g_part, o_part) in partials {
+                for j in 0..k {
+                    g_tot[j] += g_part[j];
+                }
+                o_tot += o_part;
+            }
+            (g_tot, o_tot)
         } else {
             let mut g = vec![0.0f64; k];
             let mut o = 0.0f64;
@@ -350,20 +356,27 @@ fn fit_et_t2_mixture(zs: &[f64], nullweight: f64) -> EbEffectPrior {
             0.0
         };
         if use_par {
-            o += lik
-                .par_chunks(k)
-                .map(|row| {
-                    let mut s = 0.0;
-                    for j in 0..k {
-                        s += p[j] * row[j];
+            let partials: Vec<f64> = lik
+                .par_chunks(par_block_len)
+                .map(|block| {
+                    let mut ob = 0.0f64;
+                    for row in block.chunks_exact(k) {
+                        let mut s = 0.0;
+                        for j in 0..k {
+                            s += p[j] * row[j];
+                        }
+                        ob += if s > 1e-300 {
+                            s.ln()
+                        } else {
+                            -690.7755278982137
+                        };
                     }
-                    if s > 1e-300 {
-                        s.ln()
-                    } else {
-                        -690.7755278982137
-                    }
+                    ob
                 })
-                .sum::<f64>();
+                .collect();
+            for ob in partials {
+                o += ob;
+            }
         } else {
             for i in 0..n {
                 let row = &lik[i * k..(i + 1) * k];
@@ -602,7 +615,7 @@ fn eval_event_posterior(
         *val *= inv_wsum;
     }
 
-    let thr_z = delta_thresh / s_eff;
+    let thr_z = (delta_thresh / s_eff).min(1e12);
     let mut post_z = 0.0;
     let mut post_z2 = 0.0;
     let mut p_pos = 0.0;
@@ -731,19 +744,13 @@ pub fn compute_eb_posteriors(
 
     let nullweight = 10.0;
     let (sp_prior, utr_prior_opt) = if stratify_eb && !u_z.is_empty() {
-        let need_combined = sp_z.len() < 20 || u_z.len() < 20;
-        let combined_opt = if need_combined {
-            let mut all_z = Vec::with_capacity(sp_z.len() + u_z.len());
-            all_z.extend_from_slice(&sp_z);
-            all_z.extend_from_slice(&u_z);
-            Some(fit_et_t2_mixture(&all_z, nullweight))
-        } else {
-            None
-        };
         let sp = if sp_z.len() >= 20 {
             fit_et_t2_mixture(&sp_z, nullweight)
         } else {
-            combined_opt.clone().expect("combined fallback")
+            let mut all_z = Vec::with_capacity(sp_z.len() + u_z.len());
+            all_z.extend_from_slice(&sp_z);
+            all_z.extend_from_slice(&u_z);
+            fit_et_t2_mixture(&all_z, nullweight)
         };
         let utr = if u_z.len() >= 20 {
             Some(fit_et_t2_mixture(&u_z, nullweight))
@@ -775,7 +782,7 @@ pub fn compute_eb_posteriors(
         })
         .collect();
 
-    if stratify_eb && utr_prior_opt.is_some() {
+    if stratify_eb {
         assign_svalues(&mut posteriors, &sp_idx);
         assign_svalues(&mut posteriors, &u_idx);
     } else {
@@ -1010,5 +1017,145 @@ mod tests {
             pc.post_delta_psi > 2.2 && pc.post_delta_psi <= 3.5 && pc.post_sd > 0.1,
             "continuous slope must not clamp to 1.0: {pc:?}"
         );
+    }
+
+    #[test]
+    fn test_small_effect_high_z_never_anti_shrinks() {
+        let std_norm = Normal::new(0.0, 1.0).unwrap();
+        let mut zs = Vec::new();
+        for i in 0..900 {
+            let u = ((i as f64) + 0.5) / 900.0;
+            zs.push(std_norm.inverse_cdf(u));
+        }
+        zs.extend(std::iter::repeat_n(6.0, 100));
+        let prior = fit_et_t2_mixture(&zs, 10.0);
+
+        // Very small DeltaPsi (0.0004) with high z (~8.0): raw s_eff = 5e-5 (< old 1e-4 floor)
+        let tiny = GlmResult {
+            tested: true,
+            psi_a: 0.5004,
+            psi_b: 0.5000,
+            delta_psi: 0.0004,
+            log_odds: 0.0016,
+            se: 0.0002,
+            dispersion: 0.001,
+            lrt: 64.0,
+            df: 1,
+            pvalue: 1e-15,
+        };
+        let (z, s) = calibrated_z_and_se(&tiny, true, &std_norm);
+        let p = eval_event_posterior(z, s, true, 0.10, &prior, &std_norm);
+        assert!(
+            p.post_delta_psi.abs() <= tiny.delta_psi.abs() + 1e-12,
+            "anti-shrinkage detected: Post_DeltaPsi={} > DeltaPsi={}",
+            p.post_delta_psi,
+            tiny.delta_psi
+        );
+        assert!(p.post_delta_psi > 0.0);
+    }
+
+    #[test]
+    fn test_include_utr_small_utr_count_preserves_canonical_svalue_invariance() {
+        let mk_ev = |gene: &str, etype: &str| GlmEventData {
+            gene: gene.into(),
+            node: "1".into(),
+            coord: "chr1:1-100".into(),
+            strand: "+".into(),
+            etype: etype.into(),
+            complexity: 0,
+            entropy: 0.5,
+            valid_idx: vec![0, 1],
+            psi: vec![0.2, 0.8],
+            eff_reads: vec![50.0, 50.0],
+            samp_a: 1,
+            samp_b: 1,
+            mean_reads_a: 50.0,
+            mean_reads_b: 50.0,
+        };
+        let mk_res = |dpsi: f64, pv: f64| GlmResult {
+            tested: true,
+            psi_a: 0.5 + 0.5 * dpsi,
+            psi_b: 0.5 - 0.5 * dpsi,
+            delta_psi: dpsi,
+            log_odds: dpsi * 4.0,
+            se: 0.2,
+            dispersion: 0.02,
+            lrt: 10.0,
+            df: 1,
+            pvalue: pv,
+        };
+
+        // 40 canonical events (mix of strong hits and nulls)
+        let mut base_events = Vec::new();
+        let mut base_results = Vec::new();
+        for i in 0..40 {
+            base_events.push(mk_ev(&format!("G{i}"), "CE"));
+            let (d, p) = if i < 5 { (0.35, 1e-6) } else { (0.01, 0.70) };
+            base_results.push(mk_res(d, p));
+        }
+        let base_poly = vec![true; base_events.len()];
+        let (base_posts, _, _) =
+            compute_eb_posteriors(&base_events, &base_results, &base_poly, true, false, 0.10);
+
+        // Add 5 UTR events (1 <= u_z.len() < 20) with extreme p-values; canonical Svalues must be bit-identical
+        let mut with_utr_events = base_events.clone();
+        let mut with_utr_results = base_results.clone();
+        for i in 0..5 {
+            with_utr_events.push(mk_ev(&format!("U{i}"), "TE"));
+            with_utr_results.push(mk_res(0.60, 1e-12));
+        }
+        let with_utr_poly = vec![true; with_utr_events.len()];
+        let (utr_posts, _, _) = compute_eb_posteriors(
+            &with_utr_events,
+            &with_utr_results,
+            &with_utr_poly,
+            true,
+            true,
+            0.10,
+        );
+
+        for i in 0..base_events.len() {
+            assert_eq!(
+                base_posts[i].post_delta_psi.to_bits(),
+                utr_posts[i].post_delta_psi.to_bits(),
+                "canonical Post_DeltaPsi drifted at {i}"
+            );
+            assert_eq!(
+                base_posts[i].lfsr.to_bits(),
+                utr_posts[i].lfsr.to_bits(),
+                "canonical LFSR drifted at {i}"
+            );
+            assert_eq!(
+                base_posts[i].svalue.to_bits(),
+                utr_posts[i].svalue.to_bits(),
+                "canonical Svalue drifted at {i} when 1 <= n_utr < 20"
+            );
+        }
+    }
+
+    #[test]
+    fn test_parallel_mixture_fit_is_bit_deterministic_above_4096() {
+        let std_norm = Normal::new(0.0, 1.0).unwrap();
+        let n = 5000usize;
+        let mut zs = Vec::with_capacity(n);
+        for i in 0..n {
+            let u = ((i as f64) + 0.5) / (n as f64);
+            let z = if i % 25 == 0 {
+                4.2
+            } else {
+                std_norm.inverse_cdf(u)
+            };
+            zs.push(z);
+        }
+        let p1 = fit_et_t2_mixture(&zs, 10.0);
+        let p2 = fit_et_t2_mixture(&zs, 10.0);
+        assert_eq!(p1.sigmas.len(), p2.sigmas.len());
+        for j in 0..p1.pis.len() {
+            assert_eq!(
+                p1.pis[j].to_bits(),
+                p2.pis[j].to_bits(),
+                "non-deterministic parallel weight at component {j}"
+            );
+        }
     }
 }
