@@ -1,9 +1,11 @@
 //! Streaming FASTQ reader backed by optional `igzip -dc` / `pigz -dc` (auto-detected on Unix)
 //! with seamless fallback to `flate2` (`zlib-ng`) + `needletail`, delivering
-//! fixed-size flat-buffer read batches for deterministic `rayon` waves.
+//! recycled flat-buffer read batches via SIMD `memchr` in-slice 4-line block scanning
+//! for deterministic `rayon` waves.
 
-use crate::error::{Result, LangurError};
+use crate::error::{LangurError, Result};
 use flate2::read::MultiGzDecoder;
+use memchr::memchr;
 use needletail::{parse_fastx_reader, FastxReader};
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
@@ -14,6 +16,10 @@ use std::path::PathBuf;
 use std::process::{Child, ChildStdout, Command, Stdio};
 #[cfg(unix)]
 use std::sync::OnceLock;
+
+/// Single-layer 2 MB streaming buffer size (eliminates redundant inner BufReader copies
+/// and amortizes `fill_buf`/`consume` over ~4,000 FASTQ records per refill).
+const STREAM_BUF_BYTES: usize = 2 * 1024 * 1024;
 
 /// Compact owned FASTQ record inside a batch.
 #[derive(Clone, Debug)]
@@ -60,6 +66,22 @@ impl FastqChunk {
             id_offsets,
             quals,
             qual_offsets,
+        }
+    }
+
+    /// Reset lengths to empty while preserving all heap capacities for zero-page-fault reuse.
+    #[inline]
+    pub fn clear_for_reuse(&mut self, keep_id_qual: bool) {
+        self.seqs.clear();
+        self.seq_offsets.clear();
+        self.seq_offsets.push(0);
+        self.ids.clear();
+        self.id_offsets.clear();
+        self.quals.clear();
+        self.qual_offsets.clear();
+        if keep_id_qual {
+            self.id_offsets.push(0);
+            self.qual_offsets.push(0);
         }
     }
 
@@ -134,7 +156,7 @@ fn detect_fast_gzip_path() -> Option<&'static PathBuf> {
 
 #[cfg(unix)]
 struct FastGzipReader {
-    stdout: BufReader<ChildStdout>,
+    stdout: ChildStdout,
     child: Option<Child>,
 }
 
@@ -192,10 +214,10 @@ fn open_raw_stream(path: &Path, force_gz: bool) -> Result<BufReader<Box<dyn Read
             {
                 if let Some(stdout) = child.stdout.take() {
                     let reader = FastGzipReader {
-                        stdout: BufReader::with_capacity(512 * 1024, stdout),
+                        stdout,
                         child: Some(child),
                     };
-                    return Ok(BufReader::with_capacity(512 * 1024, Box::new(reader)));
+                    return Ok(BufReader::with_capacity(STREAM_BUF_BYTES, Box::new(reader)));
                 }
                 let _ = child.kill();
                 let _ = child.wait();
@@ -206,25 +228,28 @@ fn open_raw_stream(path: &Path, force_gz: bool) -> Result<BufReader<Box<dyn Read
                 source,
             })?;
             let dec = MultiGzDecoder::new(BufReader::with_capacity(512 * 1024, f_fallback));
-            return Ok(BufReader::with_capacity(512 * 1024, Box::new(dec)));
+            return Ok(BufReader::with_capacity(STREAM_BUF_BYTES, Box::new(dec)));
         }
 
         // Fallback: flate2 with `zlib-ng` SIMD decompression
         let dec = MultiGzDecoder::new(BufReader::with_capacity(512 * 1024, f));
-        Ok(BufReader::with_capacity(512 * 1024, Box::new(dec)))
+        Ok(BufReader::with_capacity(STREAM_BUF_BYTES, Box::new(dec)))
     } else {
-        Ok(BufReader::with_capacity(512 * 1024, Box::new(f)))
+        Ok(BufReader::with_capacity(STREAM_BUF_BYTES, Box::new(f)))
     }
 }
 
-fn open_fastx_reader(path: &Path, force_gz: bool) -> Result<Box<dyn FastxReader>> {
-    let stream = open_raw_stream(path, force_gz)?;
-    parse_fastx_reader(stream)
-        .map_err(|e| LangurError::Fasta(format!("FASTQ open error {}: {e}", path.display())))
+#[inline]
+fn strip_cr(slice: &[u8]) -> &[u8] {
+    if slice.last() == Some(&b'\r') {
+        &slice[..slice.len() - 1]
+    } else {
+        slice
+    }
 }
 
-/// Zero-copy 4-line FASTQ block scanner directly over `BufReader` (skips header/plus/qual
-/// copies completely when `!keep_id_qual`, validating `@`, `+`, and `seq.len() == qual.len()`).
+/// Zero-copy 4-line FASTQ block scanner directly over a 2 MB `BufReader` using SIMD `memchr`
+/// to parse ~4,000 records per buffer refill without per-read `BufReader` calls.
 struct FastFastqReader {
     buf: BufReader<Box<dyn Read + Send>>,
 }
@@ -252,7 +277,7 @@ impl FastFastqReader {
                 first = avail[0];
                 saw_any = true;
             }
-            if let Some(pos) = avail.iter().position(|&b| b == b'\n') {
+            if let Some(pos) = memchr(b'\n', avail) {
                 let mut line_len = pos;
                 if line_len > 0 && avail[line_len - 1] == b'\r' {
                     line_len -= 1;
@@ -287,7 +312,7 @@ impl FastFastqReader {
                 return Ok(Some(dst.len() - start_len));
             }
             saw_any = true;
-            if let Some(pos) = avail.iter().position(|&b| b == b'\n') {
+            if let Some(pos) = memchr(b'\n', avail) {
                 let slice = &avail[..pos];
                 dst.extend_from_slice(slice);
                 if dst.len() > start_len && dst[dst.len() - 1] == b'\r' {
@@ -302,83 +327,190 @@ impl FastFastqReader {
         }
     }
 
-    fn next_chunk(&mut self, max_records: usize, keep_id_qual: bool) -> Result<FastqChunk> {
-        let mut chunk = FastqChunk::with_capacity(max_records, keep_id_qual);
-        while chunk.len() < max_records {
-            // Line 1: @header
-            if keep_id_qual {
-                let id_start = chunk.ids.len();
-                let Some(id_len) = self.append_line(&mut chunk.ids)? else {
-                    break;
-                };
-                if id_len == 0 || chunk.ids[id_start] != b'@' {
-                    return Err(LangurError::Fasta(
-                        "FASTQ parse error: expected '@' header line".into(),
-                    ));
-                }
-                // Remove leading '@' and keep up to first whitespace (matching needletail `rec.id()`)
-                chunk.ids.remove(id_start);
-                if let Some(ws) = chunk.ids[id_start..]
-                    .iter()
-                    .position(|&b| b == b' ' || b == b'\t')
-                {
-                    chunk.ids.truncate(id_start + ws);
-                }
-                chunk.id_offsets.push(chunk.ids.len() as u32);
-            } else {
-                let Some((hdr_len, first)) = self.skip_line()? else {
-                    break;
-                };
-                if hdr_len == 0 || first != b'@' {
-                    return Err(LangurError::Fasta(
-                        "FASTQ parse error: expected '@' header line".into(),
-                    ));
-                }
-            }
-
-            // Line 2: sequence
-            let Some(seq_len) = self.append_line(&mut chunk.seqs)? else {
-                return Err(LangurError::Fasta(
-                    "FASTQ parse error: truncated record before sequence line".into(),
-                ));
+    /// Cross-buffer fallback for a single FASTQ record straddling a 2 MB `BufReader` boundary or EOF.
+    /// Returns `Ok(true)` if a record was appended, `Ok(false)` on clean EOF.
+    fn read_one_record_slow(&mut self, chunk: &mut FastqChunk, keep_id_qual: bool) -> Result<bool> {
+        // Line 1: @header
+        if keep_id_qual {
+            let id_start = chunk.ids.len();
+            let Some(id_len) = self.append_line(&mut chunk.ids)? else {
+                return Ok(false);
             };
-            chunk.seq_offsets.push(chunk.seqs.len() as u32);
-
-            // Line 3: '+' separator
-            let Some((plus_len, plus_first)) = self.skip_line()? else {
+            if id_len == 0 || chunk.ids[id_start] != b'@' {
                 return Err(LangurError::Fasta(
-                    "FASTQ parse error: truncated record before '+' line".into(),
-                ));
-            };
-            if plus_len == 0 || plus_first != b'+' {
-                return Err(LangurError::Fasta(
-                    "FASTQ parse error: expected '+' separator line".into(),
+                    "FASTQ parse error: expected '@' header line".into(),
                 ));
             }
-
-            // Line 4: quality
-            let qual_len = if keep_id_qual {
-                let Some(ql) = self.append_line(&mut chunk.quals)? else {
-                    return Err(LangurError::Fasta(
-                        "FASTQ parse error: truncated record before quality line".into(),
-                    ));
-                };
-                chunk.qual_offsets.push(chunk.quals.len() as u32);
-                ql
-            } else {
-                let Some((ql, _)) = self.skip_line()? else {
-                    return Err(LangurError::Fasta(
-                        "FASTQ parse error: truncated record before quality line".into(),
-                    ));
-                };
-                ql
+            // Remove leading '@' and keep up to first whitespace (matching needletail `rec.id()`)
+            chunk.ids.remove(id_start);
+            if let Some(ws) = chunk.ids[id_start..]
+                .iter()
+                .position(|&b| b == b' ' || b == b'\t')
+            {
+                chunk.ids.truncate(id_start + ws);
+            }
+            chunk.id_offsets.push(chunk.ids.len() as u32);
+        } else {
+            let Some((hdr_len, first)) = self.skip_line()? else {
+                return Ok(false);
             };
-            if qual_len != seq_len {
-                return Err(LangurError::Fasta(format!(
-                    "FASTQ parse error: sequence length ({seq_len}) != quality length ({qual_len})"
-                )));
+            if hdr_len == 0 || first != b'@' {
+                return Err(LangurError::Fasta(
+                    "FASTQ parse error: expected '@' header line".into(),
+                ));
             }
         }
+
+        // Line 2: sequence
+        let Some(seq_len) = self.append_line(&mut chunk.seqs)? else {
+            return Err(LangurError::Fasta(
+                "FASTQ parse error: truncated record before sequence line".into(),
+            ));
+        };
+        chunk.seq_offsets.push(chunk.seqs.len() as u32);
+
+        // Line 3: '+' separator
+        let Some((plus_len, plus_first)) = self.skip_line()? else {
+            return Err(LangurError::Fasta(
+                "FASTQ parse error: truncated record before '+' line".into(),
+            ));
+        };
+        if plus_len == 0 || plus_first != b'+' {
+            return Err(LangurError::Fasta(
+                "FASTQ parse error: expected '+' separator line".into(),
+            ));
+        }
+
+        // Line 4: quality
+        let qual_len = if keep_id_qual {
+            let Some(ql) = self.append_line(&mut chunk.quals)? else {
+                return Err(LangurError::Fasta(
+                    "FASTQ parse error: truncated record before quality line".into(),
+                ));
+            };
+            chunk.qual_offsets.push(chunk.quals.len() as u32);
+            ql
+        } else {
+            let Some((ql, _)) = self.skip_line()? else {
+                return Err(LangurError::Fasta(
+                    "FASTQ parse error: truncated record before quality line".into(),
+                ));
+            };
+            ql
+        };
+        if qual_len != seq_len {
+            return Err(LangurError::Fasta(format!(
+                "FASTQ parse error: sequence length ({seq_len}) != quality length ({qual_len})"
+            )));
+        }
+        Ok(true)
+    }
+
+    fn fill_chunk(
+        &mut self,
+        chunk: &mut FastqChunk,
+        max_records: usize,
+        keep_id_qual: bool,
+    ) -> Result<()> {
+        chunk.clear_for_reuse(keep_id_qual);
+        while chunk.len() < max_records {
+            let avail = self.buf.fill_buf()?;
+            if avail.is_empty() {
+                break;
+            }
+            let mut pos = 0usize;
+            let len = avail.len();
+
+            // Hot SIMD in-slice 4-line loop: processes all complete records in `avail` with ONE `consume(pos)`!
+            while chunk.len() < max_records && pos < len {
+                let Some(nl1_rel) = memchr(b'\n', &avail[pos..]) else {
+                    break;
+                };
+                let nl1 = pos + nl1_rel;
+                let s2_start = nl1 + 1;
+                if s2_start >= len {
+                    break;
+                }
+                let Some(nl2_rel) = memchr(b'\n', &avail[s2_start..]) else {
+                    break;
+                };
+                let nl2 = s2_start + nl2_rel;
+                let s3_start = nl2 + 1;
+                if s3_start >= len {
+                    break;
+                }
+                let Some(nl3_rel) = memchr(b'\n', &avail[s3_start..]) else {
+                    break;
+                };
+                let nl3 = s3_start + nl3_rel;
+                let s4_start = nl3 + 1;
+                if s4_start >= len {
+                    break;
+                }
+                let Some(nl4_rel) = memchr(b'\n', &avail[s4_start..]) else {
+                    break;
+                };
+                let nl4 = s4_start + nl4_rel;
+
+                // Validate header '@' and separator '+'
+                let hdr = strip_cr(&avail[pos..nl1]);
+                if hdr.is_empty() || hdr[0] != b'@' {
+                    self.buf.consume(pos);
+                    return Err(LangurError::Fasta(
+                        "FASTQ parse error: expected '@' header line".into(),
+                    ));
+                }
+                let plus = strip_cr(&avail[s3_start..nl3]);
+                if plus.is_empty() || plus[0] != b'+' {
+                    self.buf.consume(pos);
+                    return Err(LangurError::Fasta(
+                        "FASTQ parse error: expected '+' separator line".into(),
+                    ));
+                }
+
+                let seq = strip_cr(&avail[s2_start..nl2]);
+                let qual = strip_cr(&avail[s4_start..nl4]);
+                if qual.len() != seq.len() {
+                    let (slen, qlen) = (seq.len(), qual.len());
+                    self.buf.consume(pos);
+                    return Err(LangurError::Fasta(format!(
+                        "FASTQ parse error: sequence length ({slen}) != quality length ({qlen})"
+                    )));
+                }
+
+                chunk.seqs.extend_from_slice(seq);
+                chunk.seq_offsets.push(chunk.seqs.len() as u32);
+                if keep_id_qual {
+                    let id_raw = &hdr[1..];
+                    let id_end = id_raw
+                        .iter()
+                        .position(|&b| b == b' ' || b == b'\t')
+                        .unwrap_or(id_raw.len());
+                    chunk.ids.extend_from_slice(&id_raw[..id_end]);
+                    chunk.id_offsets.push(chunk.ids.len() as u32);
+                    chunk.quals.extend_from_slice(qual);
+                    chunk.qual_offsets.push(chunk.quals.len() as u32);
+                }
+
+                pos = nl4 + 1;
+            }
+
+            if pos > 0 {
+                self.buf.consume(pos);
+                continue;
+            }
+
+            // Record straddles buffer boundary (or final record lacks trailing newline): use slow path once.
+            if !self.read_one_record_slow(chunk, keep_id_qual)? {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    fn next_chunk(&mut self, max_records: usize, keep_id_qual: bool) -> Result<FastqChunk> {
+        let mut chunk = FastqChunk::with_capacity(max_records, keep_id_qual);
+        self.fill_chunk(&mut chunk, max_records, keep_id_qual)?;
         Ok(chunk)
     }
 }
@@ -415,11 +547,12 @@ impl FastqBatchReader {
         })
     }
 
-    pub fn next_chunk(&mut self, max_records: usize) -> Result<FastqChunk> {
+    /// Fill an existing `FastqChunk` in-place (reusing heap buffers without allocations/page faults).
+    pub fn fill_chunk(&mut self, chunk: &mut FastqChunk, max_records: usize) -> Result<()> {
         match &mut self.inner {
-            BatchReaderInner::FastFastq(r) => r.next_chunk(max_records, self.keep_id_qual),
+            BatchReaderInner::FastFastq(r) => r.fill_chunk(chunk, max_records, self.keep_id_qual),
             BatchReaderInner::Needletail(reader) => {
-                let mut chunk = FastqChunk::with_capacity(max_records, self.keep_id_qual);
+                chunk.clear_for_reuse(self.keep_id_qual);
                 while chunk.len() < max_records {
                     let Some(rec_res) = reader.next() else {
                         break;
@@ -437,6 +570,17 @@ impl FastqBatchReader {
                         chunk.qual_offsets.push(chunk.quals.len() as u32);
                     }
                 }
+                Ok(())
+            }
+        }
+    }
+
+    pub fn next_chunk(&mut self, max_records: usize) -> Result<FastqChunk> {
+        match &mut self.inner {
+            BatchReaderInner::FastFastq(r) => r.next_chunk(max_records, self.keep_id_qual),
+            BatchReaderInner::Needletail(_) => {
+                let mut chunk = FastqChunk::with_capacity(max_records, self.keep_id_qual);
+                self.fill_chunk(&mut chunk, max_records)?;
                 Ok(chunk)
             }
         }
@@ -458,64 +602,40 @@ impl FastqBatchReader {
 
 /// Synchronized paired-end streaming batch FASTQ reader (R1 + R2).
 pub struct PairedFastqBatchReader {
-    r1: Box<dyn FastxReader>,
-    r2: Box<dyn FastxReader>,
-    keep_id_qual: bool,
+    r1: FastqBatchReader,
+    r2: FastqBatchReader,
 }
 
 impl PairedFastqBatchReader {
     pub fn open(r1_path: &Path, r2_path: &Path, force_gz: bool, keep_id_qual: bool) -> Result<Self> {
         Ok(Self {
-            r1: open_fastx_reader(r1_path, force_gz)?,
-            r2: open_fastx_reader(r2_path, force_gz)?,
-            keep_id_qual,
+            r1: FastqBatchReader::open(r1_path, force_gz, keep_id_qual)?,
+            r2: FastqBatchReader::open(r2_path, force_gz, keep_id_qual)?,
         })
     }
 
     pub fn next_batch(&mut self, max_pairs: usize) -> Result<Vec<(FastqRec, FastqRec)>> {
-        let mut batch = Vec::with_capacity(max_pairs);
-        while batch.len() < max_pairs {
-            match (self.r1.next(), self.r2.next()) {
-                (Some(res1), Some(res2)) => {
-                    let rec1 = res1
-                        .map_err(|e| LangurError::Fasta(format!("R1 FASTQ parse error: {e}")))?;
-                    let rec2 = res2
-                        .map_err(|e| LangurError::Fasta(format!("R2 FASTQ parse error: {e}")))?;
-                    let f1 = FastqRec {
-                        id: if self.keep_id_qual {
-                            rec1.id().to_vec()
-                        } else {
-                            Vec::new()
-                        },
-                        seq: rec1.seq().into_owned(),
-                        qual: if self.keep_id_qual {
-                            rec1.qual().map(|q| q.to_vec()).unwrap_or_default()
-                        } else {
-                            Vec::new()
-                        },
-                    };
-                    let f2 = FastqRec {
-                        id: if self.keep_id_qual {
-                            rec2.id().to_vec()
-                        } else {
-                            Vec::new()
-                        },
-                        seq: rec2.seq().into_owned(),
-                        qual: if self.keep_id_qual {
-                            rec2.qual().map(|q| q.to_vec()).unwrap_or_default()
-                        } else {
-                            Vec::new()
-                        },
-                    };
-                    batch.push((f1, f2));
-                }
-                (None, None) => break,
-                _ => {
-                    return Err(LangurError::Fasta(
-                        "paired FASTQ files have different numbers of reads".into(),
-                    ));
-                }
-            }
+        let c1 = self.r1.next_chunk(max_pairs)?;
+        let c2 = self.r2.next_chunk(max_pairs)?;
+        if c1.len() != c2.len() {
+            return Err(LangurError::Fasta(
+                "paired FASTQ files have different numbers of reads".into(),
+            ));
+        }
+        let mut batch = Vec::with_capacity(c1.len());
+        for i in 0..c1.len() {
+            batch.push((
+                FastqRec {
+                    id: c1.id(i).to_vec(),
+                    seq: c1.seq(i).to_vec(),
+                    qual: c1.qual(i).to_vec(),
+                },
+                FastqRec {
+                    id: c2.id(i).to_vec(),
+                    seq: c2.seq(i).to_vec(),
+                    qual: c2.qual(i).to_vec(),
+                },
+            ));
         }
         Ok(batch)
     }
@@ -544,6 +664,41 @@ mod tests {
         let batch = reader.next_batch(16).expect("read batch");
         assert_eq!(batch.len(), 1);
         assert_eq!(batch[0].seq, b"ACGTACGTACGTACGT");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn fast_block_parser_handles_crlf_missing_trailing_newline_and_recycling() {
+        let tmp = std::env::temp_dir().join(format!("langur_fq_edge_{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).expect("mkdir");
+        let fq_path = tmp.join("edge.fastq");
+        // Mix LF, CRLF, whitespace comments in header, and NO trailing newline on last record
+        let body = b"@r1 comment here\nACGTACGT\n+\nIIIIIIII\n\
+                     @r2\tmore\r\nTGCATGCA\r\n+\r\nJJJJJJJJ\r\n\
+                     @r3\nGGGGCCCC\n+\nKKKKKKKK";
+        std::fs::write(&fq_path, body).expect("write fastq");
+
+        let mut reader = FastqBatchReader::open(&fq_path, false, true).expect("open");
+        let mut chunk = FastqChunk::with_capacity(2, true);
+
+        reader.fill_chunk(&mut chunk, 2).expect("chunk 1");
+        assert_eq!(chunk.len(), 2);
+        assert_eq!(chunk.id(0), b"r1");
+        assert_eq!(chunk.seq(0), b"ACGTACGT");
+        assert_eq!(chunk.qual(0), b"IIIIIIII");
+        assert_eq!(chunk.id(1), b"r2");
+        assert_eq!(chunk.seq(1), b"TGCATGCA");
+        assert_eq!(chunk.qual(1), b"JJJJJJJJ");
+
+        reader.fill_chunk(&mut chunk, 2).expect("chunk 2 recycled");
+        assert_eq!(chunk.len(), 1);
+        assert_eq!(chunk.id(0), b"r3");
+        assert_eq!(chunk.seq(0), b"GGGGCCCC");
+        assert_eq!(chunk.qual(0), b"KKKKKKKK");
+
+        reader.fill_chunk(&mut chunk, 2).expect("eof");
+        assert!(chunk.is_empty());
+
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

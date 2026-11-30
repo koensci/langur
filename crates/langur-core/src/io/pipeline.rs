@@ -121,10 +121,13 @@ pub fn quantify_sample(idx: &MmapIndex, cfg: &QuantConfig) -> Result<QuantSummar
 
         let (tx_wave, rx_wave) =
             std::sync::mpsc::sync_channel::<Result<Vec<(FastqChunk, FastqChunk)>>>(2);
+        let pool_cap = chunks_per_wave * 4;
+        let (tx_free1, rx_free1) = std::sync::mpsc::sync_channel::<FastqChunk>(pool_cap);
+        let (tx_free2, rx_free2) = std::sync::mpsc::sync_channel::<FastqChunk>(pool_cap);
 
         let producer = std::thread::spawn(move || {
-            let (tx1, rx1) = std::sync::mpsc::sync_channel::<Result<FastqChunk>>(4);
-            let (tx2, rx2) = std::sync::mpsc::sync_channel::<Result<FastqChunk>>(4);
+            let (tx1, rx1) = std::sync::mpsc::sync_channel::<Result<FastqChunk>>(chunks_per_wave);
+            let (tx2, rx2) = std::sync::mpsc::sync_channel::<Result<FastqChunk>>(chunks_per_wave);
 
             let t1 = std::thread::spawn(move || {
                 let mut r1 = match FastqBatchReader::open(&r1_p, force_gz, emit_sam) {
@@ -135,10 +138,13 @@ pub fn quantify_sample(idx: &MmapIndex, cfg: &QuantConfig) -> Result<QuantSummar
                     }
                 };
                 loop {
-                    match r1.next_chunk(chunk_size) {
-                        Ok(c) if c.is_empty() => break,
-                        Ok(c) => {
-                            if tx1.send(Ok(c)).is_err() {
+                    let mut chunk = rx_free1
+                        .try_recv()
+                        .unwrap_or_else(|_| FastqChunk::with_capacity(chunk_size, emit_sam));
+                    match r1.fill_chunk(&mut chunk, chunk_size) {
+                        Ok(()) if chunk.is_empty() => break,
+                        Ok(()) => {
+                            if tx1.send(Ok(chunk)).is_err() {
                                 break;
                             }
                         }
@@ -159,10 +165,13 @@ pub fn quantify_sample(idx: &MmapIndex, cfg: &QuantConfig) -> Result<QuantSummar
                     }
                 };
                 loop {
-                    match r2.next_chunk(chunk_size) {
-                        Ok(c) if c.is_empty() => break,
-                        Ok(c) => {
-                            if tx2.send(Ok(c)).is_err() {
+                    let mut chunk = rx_free2
+                        .try_recv()
+                        .unwrap_or_else(|_| FastqChunk::with_capacity(chunk_size, emit_sam));
+                    match r2.fill_chunk(&mut chunk, chunk_size) {
+                        Ok(()) if chunk.is_empty() => break,
+                        Ok(()) => {
+                            if tx2.send(Ok(chunk)).is_err() {
                                 break;
                             }
                         }
@@ -237,12 +246,16 @@ pub fn quantify_sample(idx: &MmapIndex, cfg: &QuantConfig) -> Result<QuantSummar
             let wave = wave_res?;
             let pw_ref: Option<&[f64]> = locked_primer.as_deref();
             let wave_results: Vec<(QuantShard, Vec<String>)> = wave
-                .into_par_iter()
+                .par_iter()
                 .map_init(
                     || AlignScratch::new(&cfg.align),
-                    |scratch, (c1, c2)| process_paired_chunk(idx, &c1, &c2, cfg, pw_ref, scratch),
+                    |scratch, (c1, c2)| process_paired_chunk(idx, c1, c2, cfg, pw_ref, scratch),
                 )
                 .collect();
+            for (c1, c2) in wave {
+                let _ = tx_free1.try_send(c1);
+                let _ = tx_free2.try_send(c2);
+            }
             let mut reduced = reduce_wave_shards(wave_results);
             if wave_idx == 0 && cfg.bias_correct {
                 let w0_model = reduced.0.bias.finalize_primer();
@@ -253,6 +266,8 @@ pub fn quantify_sample(idx: &MmapIndex, cfg: &QuantConfig) -> Result<QuantSummar
                 break;
             }
         }
+        drop(tx_free1);
+        drop(tx_free2);
         drop(tx_merge);
         let _ = producer.join();
         let (merged_sc, out_h) = merger
@@ -268,6 +283,7 @@ pub fn quantify_sample(idx: &MmapIndex, cfg: &QuantConfig) -> Result<QuantSummar
         let chunks_per_wave = cfg.chunks_per_wave;
 
         let (tx_wave, rx_wave) = std::sync::mpsc::sync_channel::<Result<Vec<FastqChunk>>>(2);
+        let (tx_free, rx_free) = std::sync::mpsc::sync_channel::<FastqChunk>(chunks_per_wave * 4);
         let producer = std::thread::spawn(move || {
             let mut reader = match FastqBatchReader::open(&r1_p, force_gz, emit_sam) {
                 Ok(r) => r,
@@ -280,9 +296,12 @@ pub fn quantify_sample(idx: &MmapIndex, cfg: &QuantConfig) -> Result<QuantSummar
                 let mut wave: Vec<FastqChunk> = Vec::with_capacity(chunks_per_wave);
                 let mut err_opt: Option<LangurError> = None;
                 for _ in 0..chunks_per_wave {
-                    match reader.next_chunk(chunk_size) {
-                        Ok(chunk) if chunk.is_empty() => break,
-                        Ok(chunk) => wave.push(chunk),
+                    let mut chunk = rx_free
+                        .try_recv()
+                        .unwrap_or_else(|_| FastqChunk::with_capacity(chunk_size, emit_sam));
+                    match reader.fill_chunk(&mut chunk, chunk_size) {
+                        Ok(()) if chunk.is_empty() => break,
+                        Ok(()) => wave.push(chunk),
                         Err(e) => {
                             err_opt = Some(e);
                             break;
@@ -321,12 +340,15 @@ pub fn quantify_sample(idx: &MmapIndex, cfg: &QuantConfig) -> Result<QuantSummar
             let wave = wave_res?;
             let pw_ref: Option<&[f64]> = locked_primer.as_deref();
             let wave_results: Vec<(QuantShard, Vec<String>)> = wave
-                .into_par_iter()
+                .par_iter()
                 .map_init(
                     || AlignScratch::new(&cfg.align),
-                    |scratch, chunk| process_single_chunk(idx, &chunk, cfg, pw_ref, scratch),
+                    |scratch, chunk| process_single_chunk(idx, chunk, cfg, pw_ref, scratch),
                 )
                 .collect();
+            for chunk in wave {
+                let _ = tx_free.try_send(chunk);
+            }
             let mut reduced = reduce_wave_shards(wave_results);
             if wave_idx == 0 && cfg.bias_correct {
                 let w0_model = reduced.0.bias.finalize_primer();
@@ -337,6 +359,7 @@ pub fn quantify_sample(idx: &MmapIndex, cfg: &QuantConfig) -> Result<QuantSummar
                 break;
             }
         }
+        drop(tx_free);
         drop(tx_merge);
         let _ = producer.join();
         let (merged_sc, out_h) = merger

@@ -657,6 +657,7 @@ dependencies = [
  "crc32fast",
  "criterion",
  "flate2",
+ "memchr",
  "memmap2",
  "needletail",
  "noodles",

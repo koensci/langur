@@ -10,6 +10,7 @@ description = "Core splice-graph, zero-copy mmap index, quantification, and diff
 bytemuck.workspace = true
 crc32fast.workspace = true
 flate2.workspace = true
+memchr.workspace = true
 memmap2.workspace = true
 needletail.workspace = true
 noodles.workspace = true
