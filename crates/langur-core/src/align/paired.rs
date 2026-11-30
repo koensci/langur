@@ -561,6 +561,7 @@ pub fn align_paired_reads(
     // if one mate anchors strongly to a gene while its partner failed k-mer minimizer seeding
     // (trimmed < k, SNP-dense, or short microexon mate), run a fast local k=9 CSG window search
     // restricted to the anchored gene (`<= max_frag_len` window) and extend via `extend_gene_candidate`.
+    let mut used_rescue = false;
     if pairs.is_empty() {
         let rescued = try_rescue_unseeded_mate(
             idx,
@@ -577,6 +578,9 @@ pub fn align_paired_reads(
             cfg,
             scratch,
         );
+        if !rescued.is_empty() {
+            used_rescue = true;
+        }
         for pa in rescued {
             push_scored_pair(
                 &mut pairs,
@@ -594,12 +598,136 @@ pub fn align_paired_reads(
 
     // Paired selective decoy validation (strict `best_decoy_pair_score > best_pair_score`).
     // Mathematically impossible for any decoy pair to exceed `max_possible_pair`, so defer decoy
-    // seed collection completely until `best_pair_score < max_possible_pair` and both mates saw
-    // at least one decoy posting!
+    // seed collection completely until `best_pair_score < max_possible_pair`.
     if best_pair_score < max_possible_pair
-        && scratch.seed.has_any_decoy_posting
-        && scratch.seed_r2.has_any_decoy_posting
+        && ((scratch.seed.has_any_decoy_posting && scratch.seed_r2.has_any_decoy_posting)
+            || (used_rescue
+                && (scratch.seed.has_any_decoy_posting || scratch.seed_r2.has_any_decoy_posting)))
     {
+        if used_rescue
+            && !(scratch.seed.has_any_decoy_posting && scratch.seed_r2.has_any_decoy_posting)
+        {
+            // Rescued pair where only one mate seeded minimizers: score the seeded mate against its
+            // decoy hits and locally probe the rescued partner within `max_frag_len` on the decoy.
+            let decoy_gapped = max_possible_pair + cfg.gap_open > best_pair_score;
+            let anchor_is_r1 = scratch.seed.has_any_decoy_posting;
+            if anchor_is_r1 {
+                collect_decoy_seeds(
+                    idx,
+                    r1_len as u32,
+                    cfg.max_decoy_candidates,
+                    &mut scratch.seed,
+                );
+                let dcs = scratch.seed.decoy_candidates.clone();
+                for dc in dcs {
+                    let q1: &[u8] = if dc.read_is_fwd_on_decoy {
+                        &scratch.fwd_norm
+                    } else {
+                        if !r1_rc_ready {
+                            scratch.rc_norm.clear();
+                            append_revcomp_normalized(r1_raw, &mut scratch.rc_norm);
+                            r1_rc_ready = true;
+                        }
+                        &scratch.rc_norm
+                    };
+                    let sc1 = score_single_decoy(
+                        idx,
+                        dc,
+                        q1,
+                        r1_has_n,
+                        decoy_gapped,
+                        cfg,
+                        &mut scratch.work,
+                    );
+                    if sc1.saturating_add(max_r2) <= best_pair_score {
+                        continue;
+                    }
+                    let want_r2_fwd = if cfg.pair_is_rc {
+                        !dc.read_is_fwd_on_decoy
+                    } else {
+                        dc.read_is_fwd_on_decoy
+                    };
+                    let q2: &[u8] = if want_r2_fwd {
+                        &scratch.r2_fwd_norm
+                    } else {
+                        if !r2_rc_ready {
+                            scratch.r2_rc_norm.clear();
+                            append_revcomp_normalized(r2_raw, &mut scratch.r2_rc_norm);
+                            r2_rc_ready = true;
+                        }
+                        &scratch.r2_rc_norm
+                    };
+                    let sc2 = score_partner_on_decoy_window(
+                        idx,
+                        dc,
+                        q2,
+                        cfg,
+                        &mut scratch.work,
+                    );
+                    if sc1.saturating_add(sc2) > best_pair_score {
+                        return PairedAlignOutcome::DecoyFiltered;
+                    }
+                }
+            } else {
+                collect_decoy_seeds(
+                    idx,
+                    r2_len as u32,
+                    cfg.max_decoy_candidates,
+                    &mut scratch.seed_r2,
+                );
+                let max_r1 = (r1_len as i32) * cfg.match_score;
+                let dcs = scratch.seed_r2.decoy_candidates.clone();
+                for dc in dcs {
+                    let q2: &[u8] = if dc.read_is_fwd_on_decoy {
+                        &scratch.r2_fwd_norm
+                    } else {
+                        if !r2_rc_ready {
+                            scratch.r2_rc_norm.clear();
+                            append_revcomp_normalized(r2_raw, &mut scratch.r2_rc_norm);
+                            r2_rc_ready = true;
+                        }
+                        &scratch.r2_rc_norm
+                    };
+                    let sc2 = score_single_decoy(
+                        idx,
+                        dc,
+                        q2,
+                        r2_has_n,
+                        decoy_gapped,
+                        cfg,
+                        &mut scratch.work,
+                    );
+                    if sc2.saturating_add(max_r1) <= best_pair_score {
+                        continue;
+                    }
+                    let want_r1_fwd = if cfg.pair_is_rc {
+                        !dc.read_is_fwd_on_decoy
+                    } else {
+                        dc.read_is_fwd_on_decoy
+                    };
+                    let q1: &[u8] = if want_r1_fwd {
+                        &scratch.fwd_norm
+                    } else {
+                        if !r1_rc_ready {
+                            scratch.rc_norm.clear();
+                            append_revcomp_normalized(r1_raw, &mut scratch.rc_norm);
+                            r1_rc_ready = true;
+                        }
+                        &scratch.rc_norm
+                    };
+                    let sc1 = score_partner_on_decoy_window(
+                        idx,
+                        dc,
+                        q1,
+                        cfg,
+                        &mut scratch.work,
+                    );
+                    if sc1.saturating_add(sc2) > best_pair_score {
+                        return PairedAlignOutcome::DecoyFiltered;
+                    }
+                }
+            }
+        } else {
         collect_decoy_seeds(
             idx,
             r1_len as u32,
@@ -700,6 +828,7 @@ pub fn align_paired_reads(
                     }
                 }
             }
+        }
         }
     }
 
@@ -1005,6 +1134,179 @@ pub fn compute_pair_fragment_length(
 /// Fast local `k=9` seed search for an unseeded/trimmed/SNP-dense partner mate restricted to
 /// the anchored gene's bounded CSG window (`<= max_frag_len + 1024 bp`), then full spliced/gapped
 /// extension via `extend_gene_candidate` + fragment-length concordance validation.
+const K_RESCUE: usize = 9;
+const K_RESCUE_MASK: u32 = (1u32 << (2 * K_RESCUE)) - 1;
+
+/// Extract up to 8 evenly spaced, deduplicated, complexity-filtered 9-mer probes from `q`.
+fn extract_rescue_probes(q: &[u8]) -> SmallVec<[(u32, u32); 8]> {
+    let mut probes: SmallVec<[(u32, u32); 8]> = SmallVec::new();
+    let qlen = q.len();
+    if qlen < K_RESCUE {
+        return probes;
+    }
+    let max_pos = qlen - K_RESCUE;
+    let n_probes = 8usize.min(max_pos + 1);
+    let step = if n_probes <= 1 {
+        1
+    } else {
+        (max_pos / (n_probes - 1)).max(1)
+    };
+    let mut p = 0usize;
+    while p <= max_pos && probes.len() < 8 {
+        let mut code = 0u32;
+        let mut cnt = [0u8; 4];
+        let mut ok = true;
+        for &b in &q[p..p + K_RESCUE] {
+            let v = match b {
+                b'A' => 0u32,
+                b'C' => 1u32,
+                b'G' => 2u32,
+                b'T' => 3u32,
+                _ => {
+                    ok = false;
+                    break;
+                }
+            };
+            cnt[v as usize] += 1;
+            code = (code << 2) | v;
+        }
+        if ok {
+            let distinct = cnt.iter().filter(|&&c| c > 0).count();
+            let max_c = *cnt.iter().max().unwrap_or(&0);
+            // Filter homopolymer / dinucleotide low-complexity probes and deduplicate
+            if distinct >= 3 && max_c <= 6 && !probes.iter().any(|&(c, _)| c == code) {
+                probes.push((code, p as u32));
+            }
+        }
+        p += step;
+    }
+    // Fallback for genuinely low-complexity non-homopolymer short reads: keep >=2 distinct bases
+    if probes.is_empty() {
+        let mut p2 = 0usize;
+        while p2 <= max_pos && probes.len() < 4 {
+            let mut code = 0u32;
+            let mut cnt = [0u8; 4];
+            let mut ok = true;
+            for &b in &q[p2..p2 + K_RESCUE] {
+                let v = match b {
+                    b'A' => 0u32,
+                    b'C' => 1u32,
+                    b'G' => 2u32,
+                    b'T' => 3u32,
+                    _ => {
+                        ok = false;
+                        break;
+                    }
+                };
+                cnt[v as usize] += 1;
+                code = (code << 2) | v;
+            }
+            if ok && cnt.iter().filter(|&&c| c > 0).count() >= 2 && !probes.iter().any(|&(c, _)| c == code) {
+                probes.push((code, p2 as u32));
+            }
+            p2 += step;
+        }
+    }
+    probes
+}
+
+/// Locally score an unseeded/rescued partner mate within `max_frag_len` on the anchored mate's decoy contig.
+fn score_partner_on_decoy_window(
+    idx: &MmapIndex,
+    anchor_dc: crate::align::seed::DecoyCandidate,
+    partner_q: &[u8],
+    cfg: &AlignConfig,
+    work: &mut crate::align::extend::AlignWorkBuf,
+) -> i32 {
+    let qlen = partner_q.len();
+    if qlen < K_RESCUE {
+        return i32::MIN / 4;
+    }
+    let probes = extract_rescue_probes(partner_q);
+    if probes.is_empty() {
+        return i32::MIN / 4;
+    }
+    let drec = &idx.decoys()[anchor_dc.decoy_id as usize];
+    let dlen = drec.seq_len as usize;
+    let doff = anchor_dc.decoy_offset as usize;
+    let max_f = cfg.max_frag_len as usize;
+    let (win_s, win_e) = if cfg.pair_is_rc {
+        if anchor_dc.read_is_fwd_on_decoy {
+            (doff.saturating_sub(qlen), doff.saturating_add(max_f + qlen).min(dlen))
+        } else {
+            (doff.saturating_sub(max_f + qlen), doff.saturating_add(qlen + 64).min(dlen))
+        }
+    } else {
+        (doff.saturating_sub(max_f), doff.saturating_add(max_f + qlen).min(dlen))
+    };
+    if win_e.saturating_sub(win_s) < qlen {
+        return i32::MIN / 4;
+    }
+    idx.unpack_decoy_slice(anchor_dc.decoy_id, win_s, win_e - win_s, &mut work.decoy_buf);
+    let dseq = &work.decoy_buf;
+
+    let mut rolling = 0u32;
+    let mut valid_run = 0usize;
+    let mut best_sc = i32::MIN / 4;
+    let mut probe_hits = [0u8; 8];
+    let mut checked: SmallVec<[usize; 16]> = SmallVec::new();
+    for (rel, &b) in dseq.iter().enumerate() {
+        let v = match b {
+            b'A' => 0u32,
+            b'C' => 1u32,
+            b'G' => 2u32,
+            b'T' => 3u32,
+            _ => {
+                valid_run = 0;
+                continue;
+            }
+        };
+        rolling = ((rolling << 2) | v) & K_RESCUE_MASK;
+        valid_run += 1;
+        if valid_run < K_RESCUE {
+            continue;
+        }
+        let dpos = rel + 1 - K_RESCUE;
+        for (pi, &(pcode, qpos)) in probes.iter().enumerate() {
+            if rolling == pcode && probe_hits[pi] < 4 {
+                probe_hits[pi] += 1;
+                let qp = qpos as usize;
+                if dpos >= qp && dpos - qp + qlen <= dseq.len() {
+                    let start = dpos - qp;
+                    if !checked.contains(&start) {
+                        checked.push(start);
+                        // Ungapped local alignment score (matching AlignConfig scores)
+                        let mut sc = 0i32;
+                        let mut best_local = 0i32;
+                        for (qb, rb) in partner_q.iter().zip(&dseq[start..start + qlen]) {
+                            sc += if *qb == b'N' {
+                                cfg.ambig_score
+                            } else if qb == rb {
+                                cfg.match_score
+                            } else {
+                                cfg.mismatch_penalty
+                            };
+                            if sc > best_local {
+                                best_local = sc;
+                            }
+                            if sc < 0 {
+                                sc = 0;
+                            }
+                        }
+                        if best_local > best_sc {
+                            best_sc = best_local;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    best_sc
+}
+
+/// Local bounded `k=9` mate rescue inside a uniquely anchored gene's CSG window (`<= max_frag_len`).
+/// Scans outward from the anchor with deduplicated, complexity-filtered probes and per-probe caps
+/// so nearby mates are never starved by distant exons or repeats, and handles `--circ` anchors.
 #[allow(clippy::too_many_arguments)]
 fn rescue_partner_in_gene(
     idx: &MmapIndex,
@@ -1016,9 +1318,8 @@ fn rescue_partner_in_gene(
     cfg: &AlignConfig,
     work: &mut crate::align::extend::AlignWorkBuf,
 ) -> Option<ReadAlignment> {
-    const K_LOC: usize = 9;
     let qlen = partner_q.len();
-    if qlen < K_LOC {
+    if qlen < K_RESCUE {
         return None;
     }
     let nodes = idx.gene_nodes(gene_id);
@@ -1026,107 +1327,150 @@ fn rescue_partner_in_gene(
         return None;
     }
     let gene_seq = idx.gene_seq(gene_id);
-    if gene_seq.len() < K_LOC {
+    if gene_seq.len() < K_RESCUE {
         return None;
     }
 
     let anc_first = anchor_aln.first_node() as usize;
     let anc_last = anchor_aln.last_node() as usize;
-    let anc_start = (nodes[anc_first].gene_seq_offset + anchor_aln.start_offset_in_first_node()) as usize;
-    let anc_end = (nodes[anc_last].gene_seq_offset + anchor_aln.end_offset_in_last_node()) as usize;
+    let raw_start = (nodes[anc_first].gene_seq_offset + anchor_aln.start_offset_in_first_node()) as usize;
+    let raw_end = (nodes[anc_last].gene_seq_offset + anchor_aln.end_offset_in_last_node()) as usize;
+    let anc_lo = raw_start.min(raw_end);
+    let anc_hi = raw_start.max(raw_end);
     let slack = (cfg.max_frag_len as usize).saturating_add(1024);
 
-    let (win_s, win_e) = if cfg.pair_is_rc {
+    // Determine search window and outward scan direction (scan_reverse = true scans from win_e down to win_s)
+    let (win_s, win_e, scan_reverse) = if anchor_aln.has_circ {
+        // Circular anchor: search the full circular bounding interval [bs_lo..=bs_hi]
+        let mut bs_lo = anc_first.min(anc_last);
+        let mut bs_hi = anc_first.max(anc_last);
+        for seg in &anchor_aln.segs {
+            let n = seg.node_id as usize;
+            bs_lo = bs_lo.min(n);
+            bs_hi = bs_hi.max(n);
+        }
+        let s = nodes[bs_lo].gene_seq_offset as usize;
+        let e = (nodes[bs_hi].gene_seq_offset + nodes[bs_hi].len) as usize;
+        (s, e.min(gene_seq.len()), false)
+    } else if cfg.pair_is_rc {
         if anchor_aln.read_is_sense {
-            // Anchor is 5' mate -> partner starts at or after anc_start
-            (anc_start, anc_end.saturating_add(slack).min(gene_seq.len()))
+            // Anchor is 5' mate -> partner starts at or after anc_lo; scan left-to-right outward
+            (anc_lo, anc_hi.saturating_add(slack).min(gene_seq.len()), false)
         } else {
-            // Anchor is 3' mate -> partner ends at or before anc_end
-            (anc_start.saturating_sub(slack), anc_end.min(gene_seq.len()))
+            // Anchor is 3' mate -> partner ends at or before anc_hi; scan right-to-left outward
+            (anc_lo.saturating_sub(slack), anc_hi.min(gene_seq.len()), true)
         }
     } else {
         (
-            anc_start.saturating_sub(slack),
-            anc_end.saturating_add(slack).min(gene_seq.len()),
+            anc_lo.saturating_sub(slack),
+            anc_hi.saturating_add(slack).min(gene_seq.len()),
+            false,
         )
     };
-    if win_e.saturating_sub(win_s) < K_LOC {
+    if win_e.saturating_sub(win_s) < K_RESCUE {
         return None;
     }
 
-    // Extract up to 8 evenly spaced N-free 9-mer probes from `partner_q`
-    let mut probes: SmallVec<[(u32, u32); 8]> = SmallVec::new();
-    let max_pos = qlen - K_LOC;
-    let n_probes = 8usize.min(max_pos + 1);
-    let step = if n_probes <= 1 { 1 } else { (max_pos / (n_probes - 1)).max(1) };
-    let mut p = 0usize;
-    while p <= max_pos && probes.len() < 8 {
-        let mut code = 0u32;
-        let mut ok = true;
-        for &b in &partner_q[p..p + K_LOC] {
+    let probes = extract_rescue_probes(partner_q);
+    if probes.is_empty() {
+        return None;
+    }
+
+    let mut anchors: SmallVec<[GeneAnchor; 8]> = SmallVec::new();
+    let mut probe_hits = [0u8; 8];
+    const MAX_HITS_PER_PROBE: u8 = 4;
+    const MAX_TOTAL_ANCHORS: usize = 32;
+
+    let push_anchor = |gpos: u32, qpos: u32, anchors: &mut SmallVec<[GeneAnchor; 8]>| {
+        let nid = nodes.partition_point(|n| n.gene_seq_offset + n.len <= gpos);
+        if nid < nodes.len() {
+            let noff = gpos.saturating_sub(nodes[nid].gene_seq_offset);
+            if noff < nodes[nid].len {
+                let a = GeneAnchor::CsgNode {
+                    node_id: nid as u16,
+                    node_offset: noff,
+                    oriented_read_pos: qpos,
+                };
+                if !anchors.iter().any(|x| match (*x, a) {
+                    (
+                        GeneAnchor::CsgNode { node_id: n1, node_offset: o1, oriented_read_pos: r1 },
+                        GeneAnchor::CsgNode { node_id: n2, node_offset: o2, oriented_read_pos: r2 },
+                    ) => n1 == n2 && o1 == o2 && r1 == r2,
+                    _ => false,
+                }) {
+                    anchors.push(a);
+                }
+            }
+        }
+    };
+
+    if !scan_reverse {
+        let mut rolling = 0u32;
+        let mut valid_run = 0usize;
+        for (rel, &b) in gene_seq[win_s..win_e].iter().enumerate() {
             let v = match b {
                 b'A' => 0u32,
                 b'C' => 1u32,
                 b'G' => 2u32,
                 b'T' => 3u32,
                 _ => {
-                    ok = false;
-                    break;
+                    valid_run = 0;
+                    continue;
                 }
             };
-            code = (code << 2) | v;
-        }
-        if ok {
-            probes.push((code, p as u32));
-        }
-        p += step;
-    }
-    if probes.is_empty() {
-        return None;
-    }
-
-    // Single linear O(window_len) rolling-2bit scan over `gene_seq[win_s..win_e]`
-    let mask = (1u32 << (2 * K_LOC)) - 1;
-    let mut rolling = 0u32;
-    let mut valid_run = 0usize;
-    let mut anchors: SmallVec<[GeneAnchor; 8]> = SmallVec::new();
-    for (rel, &b) in gene_seq[win_s..win_e].iter().enumerate() {
-        let v = match b {
-            b'A' => 0u32,
-            b'C' => 1u32,
-            b'G' => 2u32,
-            b'T' => 3u32,
-            _ => {
-                valid_run = 0;
+            rolling = ((rolling << 2) | v) & K_RESCUE_MASK;
+            valid_run += 1;
+            if valid_run < K_RESCUE {
                 continue;
             }
-        };
-        rolling = ((rolling << 2) | v) & mask;
-        valid_run += 1;
-        if valid_run < K_LOC {
-            continue;
-        }
-        for &(pcode, qpos) in &probes {
-            if rolling == pcode {
-                let gpos = (win_s + rel + 1 - K_LOC) as u32;
-                let nid = nodes.partition_point(|n| n.gene_seq_offset + n.len <= gpos);
-                if nid < nodes.len() {
-                    let noff = gpos.saturating_sub(nodes[nid].gene_seq_offset);
-                    if noff < nodes[nid].len {
-                        anchors.push(GeneAnchor::CsgNode {
-                            node_id: nid as u16,
-                            node_offset: noff,
-                            oriented_read_pos: qpos,
-                        });
-                        if anchors.len() >= 16 {
-                            break;
-                        }
+            for (pi, &(pcode, qpos)) in probes.iter().enumerate() {
+                if rolling == pcode && probe_hits[pi] < MAX_HITS_PER_PROBE {
+                    probe_hits[pi] += 1;
+                    let gpos = (win_s + rel + 1 - K_RESCUE) as u32;
+                    push_anchor(gpos, qpos, &mut anchors);
+                    if anchors.len() >= MAX_TOTAL_ANCHORS {
+                        break;
                     }
                 }
             }
+            if anchors.len() >= MAX_TOTAL_ANCHORS {
+                break;
+            }
         }
-        if anchors.len() >= 16 {
-            break;
+    } else {
+        // Outward right-to-left rolling 2-bit scan starting from `win_e - 1` down to `win_s`
+        // so a 5' mate ~200 bp upstream of a 3' anchor is visited FIRST!
+        let top_shift = 2 * (K_RESCUE - 1);
+        let mut rolling = 0u32;
+        let mut valid_run = 0usize;
+        for pos in (win_s..win_e).rev() {
+            let v = match gene_seq[pos] {
+                b'A' => 0u32,
+                b'C' => 1u32,
+                b'G' => 2u32,
+                b'T' => 3u32,
+                _ => {
+                    valid_run = 0;
+                    continue;
+                }
+            };
+            rolling = (rolling >> 2) | (v << top_shift);
+            valid_run += 1;
+            if valid_run < K_RESCUE {
+                continue;
+            }
+            for (pi, &(pcode, qpos)) in probes.iter().enumerate() {
+                if rolling == pcode && probe_hits[pi] < MAX_HITS_PER_PROBE {
+                    probe_hits[pi] += 1;
+                    push_anchor(pos as u32, qpos, &mut anchors);
+                    if anchors.len() >= MAX_TOTAL_ANCHORS {
+                        break;
+                    }
+                }
+            }
+            if anchors.len() >= MAX_TOTAL_ANCHORS {
+                break;
+            }
         }
     }
     if anchors.is_empty() {
@@ -1172,12 +1516,14 @@ fn try_rescue_unseeded_mate(
     let min_r1 = min_valid_score(r1_len, cfg);
     let min_r2 = min_valid_score(r2_len, cfg);
     let mm_drop = (cfg.match_score - cfg.mismatch_penalty).max(1);
+    let max_cands = cfg.max_gene_candidates.min(8);
 
-    // Direction A: R1 anchors strongly (top <= 2 candidates with hit_count >= 2) -> rescue R2
-    let n_c1 = scratch.seed.gene_candidates.len().min(2);
+    // Direction A: R1 anchors strongly (all paralog candidates within 2x of top hit_count) -> rescue R2
+    let top_h1 = scratch.seed.gene_candidates.first().map(|c| c.hit_count).unwrap_or(0);
+    let n_c1 = scratch.seed.gene_candidates.len().min(max_cands);
     for idx1 in 0..n_c1 {
         let c1 = scratch.seed.gene_candidates[idx1].clone();
-        if c1.hit_count < 2 {
+        if c1.hit_count < 2 || c1.hit_count * 2 < top_h1 {
             break;
         }
         let exp_r2_sense = if cfg.pair_is_rc {
@@ -1256,15 +1602,13 @@ fn try_rescue_unseeded_mate(
         }
     }
 
-    if !out.is_empty() {
-        return out;
-    }
-
-    // Direction B: R2 anchors strongly -> rescue R1
-    let n_c2 = scratch.seed_r2.gene_candidates.len().min(2);
+    // Direction B: ALWAYS evaluate R2 -> R1 as well (never short-circuit on a weak Direction A hit;
+    // `push_scored_pair` handles score comparison, deduplication, and paralog ties cleanly!)
+    let top_h2 = scratch.seed_r2.gene_candidates.first().map(|c| c.hit_count).unwrap_or(0);
+    let n_c2 = scratch.seed_r2.gene_candidates.len().min(max_cands);
     for idx2 in 0..n_c2 {
         let c2 = scratch.seed_r2.gene_candidates[idx2].clone();
-        if c2.hit_count < 2 {
+        if c2.hit_count < 2 || c2.hit_count * 2 < top_h2 {
             break;
         }
         let exp_r1_sense = if cfg.pair_is_rc {

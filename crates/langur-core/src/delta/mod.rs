@@ -19,7 +19,7 @@ pub use design::{
 };
 pub use dge::{
     fit_dge_cohort, process_dge_files_glm, read_gene_tpm_cohort, resolve_gene_tpm_paths,
-    write_dge_diff_gz, DgeCohortData, DgeOptions, DgePriorSummary, DgeResult,
+    write_dge_diff_gz, DgeCohortData, DgeOptions, DgePriorSummary, DgeResult, NbDispersionTrend,
 };
 pub use eb_posterior::{
     compute_eb_posteriors, compute_eb_posteriors_unbounded, EbEffectPrior, EbPosteriorResult,

@@ -82,10 +82,10 @@ impl FeatureCount {
 #[derive(Clone, Debug, Default)]
 pub struct JunctionStats {
     pub count: FeatureCount,
-    /// 256-bit bitmask of distinct left-overhang offsets (`0..=255`) for O(1) popcount & bitwise-OR merge.
-    pub overhang_mask: [u64; 4],
-    /// Sorted per-overhang read counts (`(left_overhang_u16, count)`), kept inline for `<= 4` positions.
-    /// Maintained in sorted key order so merges run in O(L1 + L2) rather than O(L1 * L2) on 2x150/2x300 bp reads.
+    /// Sorted, deduplicated per-overhang read counts (`(left_overhang_u16, count)`), kept inline
+    /// for `<= 4` positions. Sorted keys give O(1) `distinct_positions() == pos_counts.len()`
+    /// across all overhang lengths (`0..=u16::MAX`) and O(L1 + L2) two-pointer merges without
+    /// storing a redundant bitmask.
     pub pos_counts: SmallVec<[(u16, u32); 4]>,
     /// Count of raw reads (before VBEM/bias scaling) supporting this junction.
     pub raw_reads: u32,
@@ -95,9 +95,6 @@ impl JunctionStats {
     #[inline]
     pub fn record_overhang(&mut self, left_overhang: u32) {
         let pos = left_overhang.min(u16::MAX as u32) as u16;
-        if pos < 256 {
-            self.overhang_mask[(pos >> 6) as usize] |= 1u64 << (pos & 63);
-        }
         self.raw_reads = self.raw_reads.saturating_add(1);
         match self.pos_counts.binary_search_by_key(&pos, |e| e.0) {
             Ok(idx) => {
@@ -117,8 +114,8 @@ impl JunctionStats {
             dst.extend_from_slice(src);
             return;
         }
-        // Fast path: O(L1 + L2) two-pointer merge of sorted slices
-        let mut merged: SmallVec<[(u16, u32); 4]> = SmallVec::with_capacity(dst.len() + src.len());
+        // Fast O(L1 + L2) two-pointer merge; stays stack-inline when <= 4 distinct positions
+        let mut merged: SmallVec<[(u16, u32); 4]> = SmallVec::new();
         let (mut i, mut j) = (0usize, 0usize);
         while i < dst.len() && j < src.len() {
             let (p1, c1) = dst[i];
@@ -146,32 +143,19 @@ impl JunctionStats {
 
     pub fn merge_from(&mut self, other: &Self) {
         self.count.merge_from(&other.count);
-        for w in 0..4 {
-            self.overhang_mask[w] |= other.overhang_mask[w];
-        }
         self.raw_reads = self.raw_reads.saturating_add(other.raw_reads);
         Self::merge_sorted_pos_counts(&mut self.pos_counts, &other.pos_counts);
     }
 
     pub fn merge_owned(&mut self, other: Self) {
         self.count.merge_owned(other.count);
-        for w in 0..4 {
-            self.overhang_mask[w] |= other.overhang_mask[w];
-        }
         self.raw_reads = self.raw_reads.saturating_add(other.raw_reads);
         Self::merge_sorted_pos_counts(&mut self.pos_counts, &other.pos_counts);
     }
 
     #[inline]
     pub fn distinct_positions(&self) -> u32 {
-        if self.pos_counts.last().is_some_and(|&(p, _)| p >= 256) {
-            self.pos_counts.len() as u32
-        } else {
-            self.overhang_mask[0].count_ones()
-                + self.overhang_mask[1].count_ones()
-                + self.overhang_mask[2].count_ones()
-                + self.overhang_mask[3].count_ones()
-        }
+        self.pos_counts.len() as u32
     }
 
     #[inline]

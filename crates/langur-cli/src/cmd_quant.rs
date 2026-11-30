@@ -100,21 +100,45 @@ pub struct QuantArgs {
 }
 
 pub fn run(mut args: QuantArgs) -> Result<()> {
-    // Preserve backward compatibility for bare `--stranded <R1> [R2]` while supporting `--stranded auto|fr|rf|unstranded`
+    // Preserve backward compatibility for bare `--stranded <R1> [R2]` (and `<R1> --stranded <R2>`)
+    // while supporting `--stranded auto|fr|rf|unstranded` and rejecting unknown mode keywords.
     let strand_mode = if args.stranded_reverse {
         StrandMode::ReverseRF
     } else if let Some(raw_val) = args.stranded.take() {
         if let Some(m) = StrandMode::parse_keyword(&raw_val) {
             m
-        } else if args.batch.is_none() && args.r2.is_none() {
-            // Bare `--stranded` was followed directly by a positional FASTQ path (`<R1>`)
-            args.r2 = args.r1.take();
-            args.r1 = Some(PathBuf::from(raw_val));
-            StrandMode::ForwardFR
         } else {
-            return Err(LangurError::InvalidParam(format!(
-                "unknown --stranded mode '{raw_val}' (expected auto, fr, rf, or unstranded)"
-            )));
+            let cand = PathBuf::from(&raw_val);
+            let looks_like_fastq_path = cand.exists()
+                || raw_val.contains('/')
+                || raw_val.contains('\\')
+                || raw_val.ends_with(".fq")
+                || raw_val.ends_with(".fastq")
+                || raw_val.ends_with(".gz")
+                || raw_val.ends_with(".fa")
+                || raw_val.ends_with(".fasta");
+            if looks_like_fastq_path && args.batch.is_none() && args.r2.is_none() {
+                if let Some(existing_r1) = args.r1.take() {
+                    // Determine CLI argument order so `<R1> --stranded <R2>` never swaps R1/R2
+                    let argv: Vec<std::ffi::OsString> = std::env::args_os().collect();
+                    let pos_raw = argv.iter().position(|a| a == cand.as_os_str());
+                    let pos_ex = argv.iter().position(|a| a == existing_r1.as_os_str());
+                    if matches!((pos_ex, pos_raw), (Some(pe), Some(pr)) if pe < pr) {
+                        args.r1 = Some(existing_r1);
+                        args.r2 = Some(cand);
+                    } else {
+                        args.r1 = Some(cand);
+                        args.r2 = Some(existing_r1);
+                    }
+                } else {
+                    args.r1 = Some(cand);
+                }
+                StrandMode::ForwardFR
+            } else {
+                return Err(LangurError::InvalidParam(format!(
+                    "unknown --stranded mode '{raw_val}' (expected auto, fr, rf, or unstranded)"
+                )));
+            }
         }
     } else {
         StrandMode::Unstranded

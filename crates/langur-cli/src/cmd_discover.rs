@@ -73,19 +73,38 @@ pub struct DiscoverArgs {
 pub fn run(mut args: DiscoverArgs) -> Result<()> {
     let t0 = Instant::now();
 
-    // Handle `--stranded r1.fq` where clap's num_args=0..=1 greedily consumes positional R1
+    // Handle bare `--stranded <R1> [R2]` and `<R1> --stranded <R2>` without swapping R1/R2
+    // while rejecting unknown mode keywords like `--stranded badmode`.
     let strand_mode = if args.stranded_reverse {
         StrandMode::ReverseRF
     } else if let Some(raw_val) = args.stranded.take() {
         if let Some(m) = StrandMode::parse_keyword(&raw_val) {
             m
         } else {
-            let p = PathBuf::from(&raw_val);
-            if args.r2.is_none() && args.batch.is_none() {
-                if let Some(prev_r1) = args.r1.take() {
-                    args.r2 = Some(prev_r1);
+            let cand = PathBuf::from(&raw_val);
+            let looks_like_fastq_path = cand.exists()
+                || raw_val.contains('/')
+                || raw_val.contains('\\')
+                || raw_val.ends_with(".fq")
+                || raw_val.ends_with(".fastq")
+                || raw_val.ends_with(".gz")
+                || raw_val.ends_with(".fa")
+                || raw_val.ends_with(".fasta");
+            if looks_like_fastq_path && args.r2.is_none() && args.batch.is_none() {
+                if let Some(existing_r1) = args.r1.take() {
+                    let argv: Vec<std::ffi::OsString> = std::env::args_os().collect();
+                    let pos_raw = argv.iter().position(|a| a == cand.as_os_str());
+                    let pos_ex = argv.iter().position(|a| a == existing_r1.as_os_str());
+                    if matches!((pos_ex, pos_raw), (Some(pe), Some(pr)) if pe < pr) {
+                        args.r1 = Some(existing_r1);
+                        args.r2 = Some(cand);
+                    } else {
+                        args.r1 = Some(cand);
+                        args.r2 = Some(existing_r1);
+                    }
+                } else {
+                    args.r1 = Some(cand);
                 }
-                args.r1 = Some(p);
                 StrandMode::ForwardFR
             } else {
                 return Err(LangurError::InvalidParam(format!(

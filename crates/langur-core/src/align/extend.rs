@@ -142,7 +142,7 @@ pub fn align_single_read(
     // Selective decoy validation (Safeguard #1: strict `>` discard!).
     // Mathematically impossible for any decoy to exceed `max_possible`, so defer decoy seed
     // collection completely until `best_score < max_possible && scratch.seed.has_any_decoy_posting`.
-    if best_score < max_possible && scratch.seed.has_any_decoy_posting {
+    if best_score < max_possible && scratch.seed.has_any_decoy_posting && cfg.max_decoy_candidates > 0 {
         collect_decoy_seeds(
             idx,
             read_len as u32,

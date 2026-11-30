@@ -16,9 +16,8 @@ use crate::delta::eb_posterior::{
     compute_eb_posteriors_unbounded, EbEffectPrior, EbPosteriorResult,
 };
 use crate::delta::math::{
-    bh_fdr, cholesky_decompose, cholesky_logdet, cholesky_solve, fit_depth_dispersion_trend,
-    fit_ql_dispersion_prior, matrix_rank_pivoted_qr, maximize_theta, median_in_place,
-    DispersionTrendPrior, Matrix, QlDispersionPrior,
+    bh_fdr, cholesky_decompose, cholesky_logdet, cholesky_solve, fit_ql_dispersion_prior,
+    matrix_rank_pivoted_qr, maximize_theta, median_in_place, Matrix, QlDispersionPrior,
 };
 use crate::error::{LangurError, Result};
 use flate2::read::MultiGzDecoder;
@@ -104,10 +103,124 @@ pub struct DgeResult {
     pub fdr: f64,
 }
 
+/// Parametric asymptotic NB dispersion trend `phi(mu) = phi_asymp + a1 / mu`
+/// fitted on uncensored expression bins so high-expression genes converge to the true
+/// biological asymptote `phi_asymp` without log-linear extrapolation collapse.
+#[derive(Copy, Clone, Debug)]
+pub struct NbDispersionTrend {
+    pub phi_asymp: f64,
+    pub a1: f64,
+    pub n_bins: usize,
+}
+
+impl NbDispersionTrend {
+    #[inline]
+    pub fn eval_phi(&self, base_mean: f64) -> f64 {
+        let phi_min = (-NB_THETA_MAX).exp();
+        let phi_max = (-NB_THETA_MIN).exp();
+        (self.phi_asymp + self.a1 / base_mean.max(1.0)).clamp(phi_min, phi_max)
+    }
+
+    #[inline]
+    pub fn eval_theta(&self, base_mean: f64) -> f64 {
+        (-self.eval_phi(base_mean).ln()).clamp(NB_THETA_MIN, NB_THETA_MAX)
+    }
+}
+
+fn fit_nb_asymptotic_trend(base_means: &[f64], thetas: &[f64]) -> NbDispersionTrend {
+    let mut pairs: Vec<(f64, f64)> = base_means
+        .iter()
+        .zip(thetas.iter())
+        .filter(|(&m, &th)| m.is_finite() && m > 0.0 && th.is_finite())
+        .map(|(&m, &th)| (m, th))
+        .collect();
+    if pairs.is_empty() {
+        return NbDispersionTrend {
+            phi_asymp: 0.05,
+            a1: 0.0,
+            n_bins: 0,
+        };
+    }
+    if pairs.len() < 30 {
+        let mut ths: Vec<f64> = pairs.iter().map(|&(_, th)| th).collect();
+        let med_phi = (-median_in_place(&mut ths)).exp().clamp(1e-4, 10.0);
+        return NbDispersionTrend {
+            phi_asymp: med_phi,
+            a1: 0.0,
+            n_bins: 1,
+        };
+    }
+    pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let n = pairs.len();
+    let n_bins = (n / 30).clamp(4, 16);
+    let mut bin_x = Vec::with_capacity(n_bins);
+    let mut bin_phi = Vec::with_capacity(n_bins);
+    for b in 0..n_bins {
+        let lo = b * n / n_bins;
+        let hi = ((b + 1) * n / n_bins).min(n);
+        if hi <= lo {
+            continue;
+        }
+        let mut mus: Vec<f64> = pairs[lo..hi].iter().map(|&(m, _)| m).collect();
+        let mut ths: Vec<f64> = pairs[lo..hi].iter().map(|&(_, th)| th).collect();
+        let m_med = median_in_place(&mut mus).max(1.0);
+        let p_med = (-median_in_place(&mut ths)).exp().clamp(1e-4, 10.0);
+        bin_x.push(1.0 / m_med);
+        bin_phi.push(p_med);
+    }
+    // Anchor asymptote floor on the top expression quartile (highest-expression bins)
+    let top_start = bin_phi.len() * 3 / 4;
+    let mut top_phis: Vec<f64> = bin_phi[top_start..].to_vec();
+    let top_med = median_in_place(&mut top_phis).max(1e-4);
+
+    // 3-step relative-error IRLS fit for `phi = alpha_0 + alpha_1 * (1 / mu)` with `alpha_0 > 0, alpha_1 >= 0`
+    let mut phi_asymp = top_med;
+    let mut a1 = 0.0f64;
+    for _ in 0..3 {
+        let (mut sw, mut sx, mut sxx, mut sy, mut sxy) = (0.0, 0.0, 0.0, 0.0, 0.0);
+        for (&x, &y) in bin_x.iter().zip(bin_phi.iter()) {
+            let pred = (phi_asymp + a1 * x).max(1e-4);
+            let w = 1.0 / (pred * pred);
+            sw += w;
+            sx += w * x;
+            sxx += w * x * x;
+            sy += w * y;
+            sxy += w * x * y;
+        }
+        let det = sw * sxx - sx * sx;
+        if det > 1e-18 {
+            let cand_a0 = (sxx * sy - sx * sxy) / det;
+            let cand_a1 = (sw * sxy - sx * sy) / det;
+            if cand_a1 < 0.0 {
+                a1 = 0.0;
+                phi_asymp = (sy / sw).max(1e-4);
+            } else {
+                phi_asymp = cand_a0.max(0.5 * top_med).max(1e-4);
+                // Re-solve optimal non-negative slope given floored `phi_asymp`
+                let mut num = 0.0;
+                let mut den = 0.0;
+                for (&x, &y) in bin_x.iter().zip(bin_phi.iter()) {
+                    let pred = (phi_asymp + a1 * x).max(1e-4);
+                    let w = 1.0 / (pred * pred);
+                    num += w * x * (y - phi_asymp);
+                    den += w * x * x;
+                }
+                a1 = if den > 1e-18 { (num / den).max(0.0) } else { 0.0 };
+            }
+        }
+    }
+
+    NbDispersionTrend {
+        phi_asymp: phi_asymp.clamp(1e-4, 10.0),
+        a1: a1.max(0.0),
+        n_bins: bin_x.len(),
+    }
+}
+
 /// Summary of fitted `NB-QLF` Empirical Bayes dispersion priors.
 #[derive(Clone, Debug)]
 pub struct DgePriorSummary {
-    pub nb_trend: DispersionTrendPrior,
+    pub nb_trend: NbDispersionTrend,
     pub ql_prior: QlDispersionPrior,
     pub median_nb_disp: f64,
     pub n_tested: usize,
@@ -285,7 +398,8 @@ pub fn read_gene_tpm_cohort(paths: &[PathBuf]) -> Result<DgeCohortData> {
         for j in 0..n_samples {
             let c = counts[row_off + j];
             let t = tpms[row_off + j];
-            if c > 0.0 && t > 1e-9 {
+            // Require c >= 1.0 && t >= 1e-3 so {:.2}/{:.4} text quantization never distorts c/t
+            if c >= 1.0 && t >= 1e-3 {
                 let r = (c / t) / sample_med_ratio[j];
                 if r.is_finite() && r > 1e-6 {
                     l_rel[row_off + j] = r;
@@ -320,8 +434,9 @@ pub fn read_gene_tpm_cohort(paths: &[PathBuf]) -> Result<DgeCohortData> {
         }
     }
 
-    // 2. DESeq2 / edgeR geometric median-of-ratios size factors on length-adjusted counts
-    //    `c_adj[g, j] = counts[g, j] / l_rel[g, j]`.
+    // 2. DESeq2 median-of-ratios size factors on length-adjusted counts
+    //    `c_adj[g, j] = counts[g, j] / l_rel[g, j]`, with DESeq2 `poscounts` fallback for
+    //    large/sparse cohorts (preserving exact `M_j` cancellation on `l_rel`).
     let mut ref_gmean = Vec::new();
     let mut pos_genes = Vec::new();
     for g in 0..n_genes {
@@ -356,16 +471,59 @@ pub fn read_gene_tpm_cohort(paths: &[PathBuf]) -> Result<DgeCohortData> {
             }
         }
     } else {
-        // Fallback when very few genes are positive across all samples: total library-size scaling
-        let mut lib_sums = vec![0.0f64; n_samples];
+        // DESeq2 `poscounts` fallback: geometric mean over positive entries for genes present
+        // in >= max(2, N/4) samples, then per-sample median ratio over positive genes.
+        let min_pos_s = (n_samples / 4).max(2).min(n_samples);
+        let mut pc_genes = Vec::new();
+        let mut pc_gm = Vec::new();
         for g in 0..n_genes {
+            let row_off = g * n_samples;
+            let mut lsum = 0.0;
+            let mut cnt_pos = 0usize;
             for j in 0..n_samples {
-                lib_sums[j] += counts[g * n_samples + j];
+                let v = counts[row_off + j] / l_rel[row_off + j];
+                if v > 0.0 && v.is_finite() {
+                    lsum += v.ln();
+                    cnt_pos += 1;
+                }
+            }
+            if cnt_pos >= min_pos_s {
+                pc_genes.push(g);
+                pc_gm.push((lsum / (cnt_pos as f64)).exp());
             }
         }
-        let mean_lib = (lib_sums.iter().sum::<f64>() / (n_samples as f64)).max(1.0);
-        for j in 0..n_samples {
-            size_factors[j] = (lib_sums[j] / mean_lib).max(1e-6);
+
+        if pc_genes.len() >= 5 {
+            for j in 0..n_samples {
+                let mut ratios: Vec<f64> = pc_genes
+                    .iter()
+                    .zip(pc_gm.iter())
+                    .filter_map(|(&g, &gm)| {
+                        let v = counts[g * n_samples + j] / l_rel[g * n_samples + j];
+                        if v > 0.0 && v.is_finite() {
+                            Some(v / gm)
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                if !ratios.is_empty() {
+                    size_factors[j] = median_in_place(&mut ratios).max(1e-6);
+                }
+            }
+        } else {
+            // Final fallback: length-adjusted library totals (still cancels M_j cleanly!)
+            let mut lib_sums = vec![0.0f64; n_samples];
+            for g in 0..n_genes {
+                let row_off = g * n_samples;
+                for j in 0..n_samples {
+                    lib_sums[j] += counts[row_off + j] / l_rel[row_off + j];
+                }
+            }
+            let mean_lib = (lib_sums.iter().sum::<f64>() / (n_samples as f64)).max(1.0);
+            for j in 0..n_samples {
+                size_factors[j] = (lib_sums[j] / mean_lib).max(1e-6);
+            }
         }
     }
     // Center size factors to unit geometric mean
@@ -771,41 +929,26 @@ pub fn fit_dge_cohort(
         })
         .collect();
 
-    // Fit smooth mean-expression NB dispersion trend `theta_trend(ln_base_mean)`
-    let mut tr_ln_mu = Vec::new();
+    // Fit uncensored parametric asymptotic NB dispersion trend `phi(mu) = phi_asymp + a1 / mu`
+    // across all finite expressed genes (never censoring low-dispersion NB_THETA_MAX boundary genes).
+    let mut tr_mu = Vec::new();
     let mut tr_th = Vec::new();
-    let mut all_valid_th = Vec::new();
     for g in 0..n_genes {
         if !is_expressed[g] {
             continue;
         }
-        let (th, is_int) = pass1[g];
+        let (th, _) = pass1[g];
         if th.is_finite() {
-            all_valid_th.push(th);
-            if is_int {
-                tr_ln_mu.push(base_means[g].max(1.0).ln());
-                tr_th.push(th);
-            }
+            tr_mu.push(base_means[g].max(1.0));
+            tr_th.push(th);
         }
     }
-    let nb_trend = if tr_th.len() >= 20 {
-        fit_depth_dispersion_trend(&tr_ln_mu, &tr_th)
-    } else {
-        let mut fallback_ln = Vec::new();
-        let mut fallback_th = Vec::new();
-        for g in 0..n_genes {
-            if is_expressed[g] && pass1[g].0.is_finite() {
-                fallback_ln.push(base_means[g].max(1.0).ln());
-                fallback_th.push(pass1[g].0);
-            }
-        }
-        fit_depth_dispersion_trend(&fallback_ln, &fallback_th)
-    };
-    let median_nb_disp = if !all_valid_th.is_empty() {
-        let mut v = all_valid_th;
+    let nb_trend = fit_nb_asymptotic_trend(&tr_mu, &tr_th);
+    let median_nb_disp = if !tr_th.is_empty() {
+        let mut v = tr_th;
         (-median_in_place(&mut v)).exp()
     } else {
-        (-nb_trend.eval_theta(nb_trend.med_ln_n)).exp()
+        nb_trend.phi_asymp
     };
 
     // Pass 2: Fit nested null & full NB GLMs at trended NB dispersion `phi_trend(base_mean)`
@@ -839,15 +982,11 @@ pub fn fit_dge_cohort(
             let y = &cohort.counts[off..off + n_samp];
             let lo = &cohort.log_offsets[off..off + n_samp];
             let th_use = if opts.shrink_dispersion {
-                nb_trend
-                    .eval_theta(base_means[g].max(1.0).ln())
-                    .clamp(NB_THETA_MIN, NB_THETA_MAX)
+                nb_trend.eval_theta(base_means[g])
             } else if pass1[g].0.is_finite() {
                 pass1[g].0.clamp(NB_THETA_MIN, NB_THETA_MAX)
             } else {
-                nb_trend
-                    .eval_theta(base_means[g].max(1.0).ln())
-                    .clamp(NB_THETA_MIN, NB_THETA_MAX)
+                nb_trend.eval_theta(base_means[g])
             };
             let alpha = th_use.exp();
             let phi = 1.0 / alpha;
@@ -882,8 +1021,10 @@ pub fn fit_dge_cohort(
 
             let lrt = (2.0 * (fit_full.loglik - ll_null)).max(0.0);
 
-            // Exact Lun-Smyth zero-boundary effective residual df: d_eff = n_active - rank(X_active)
+            // Exact Lun-Smyth zero-boundary effective residual df for NB: only exclude true
+            // boundary zeros (`y == 0` with fitted `mu < 1e-2`), never genuine non-boundary counts!
             let mut active_rows = Vec::with_capacity(n_samp);
+            let mut has_boundary_zero = false;
             for j in 0..n_samp {
                 let row_off = j * p_full;
                 let mut eta = lo[j];
@@ -891,7 +1032,9 @@ pub fn fit_dge_cohort(
                     eta += x_full.data[row_off + c] * fit_full.beta[c];
                 }
                 let mu = eta.clamp(-25.0, 25.0).exp();
-                if !(y[j] < 0.5 && mu < 0.5) {
+                if y[j] <= 1e-6 && mu < 1e-2 {
+                    has_boundary_zero = true;
+                } else {
                     active_rows.push(j);
                 }
             }
@@ -927,8 +1070,29 @@ pub fn fit_dge_cohort(
                 } else {
                     1.0
                 };
-                log2_fc = (fit_full.beta[t_pos] / sc) * INV_LN2;
-                let mut h_inv = fit_full.fisher_info.clone();
+                let raw_lfc = (fit_full.beta[t_pos] / sc) * INV_LN2;
+                // Under complete separation (all-zero group -> boundary zeros or |LFC| > 8),
+                // stabilize reported Log2FC & SE with edgeR::predFC-style offset-scaled prior count
+                // (0.125) while keeping the exact unpenalized LRT for Pvalue/FDR!
+                let (eff_fit, use_predfc) = if has_boundary_zero || raw_lfc.abs() > 8.0 {
+                    let y_prior: Vec<f64> = y
+                        .iter()
+                        .zip(lo.iter())
+                        .map(|(&yi, &loi)| yi + 0.125 * loi.exp())
+                        .collect();
+                    (
+                        fit_nb_beta(&y_prior, lo, &x_full, alpha, None, opts.ridge, 50, 1e-8),
+                        true,
+                    )
+                } else {
+                    (fit_full, false)
+                };
+                log2_fc = if use_predfc {
+                    (eff_fit.beta[t_pos] / sc) * INV_LN2
+                } else {
+                    raw_lfc
+                };
+                let mut h_inv = eff_fit.fisher_info.clone();
                 for c in 0..p_full {
                     h_inv.add_assign(c, c, if c == 0 { opts.ridge * 0.01 } else { opts.ridge });
                 }
@@ -1336,5 +1500,61 @@ mod tests {
         let bg_fps = results[11..].iter().filter(|r| r.fdr <= 0.05).count();
         assert!(bg_fps <= 2, "too many background FPs: {bg_fps}");
         assert!(out_p.is_file());
+    }
+
+    #[test]
+    fn test_asymptotic_nb_trend_no_high_expr_collapse_and_poscounts_fallback() {
+        // 1. Asymptotic dispersion trend: phi(mu) = 0.05 + 1.2 / mu across 5 orders of magnitude
+        let mut mus = Vec::new();
+        let mut ths = Vec::new();
+        for i in 0..400usize {
+            let mu = 10.0_f64 * (100_000.0_f64).powf((i as f64) / 399.0);
+            let phi = 0.05 + 1.2 / mu;
+            mus.push(mu);
+            ths.push(-phi.ln());
+        }
+        let tr = fit_nb_asymptotic_trend(&mus, &ths);
+        assert!(
+            (tr.phi_asymp - 0.05).abs() < 0.015,
+            "phi_asymp drifted: {tr:?}"
+        );
+        // At mu = 1e6, trend must stay near biological asymptote 0.05 (NOT collapse to 0.001!)
+        let phi_hi = tr.eval_phi(1_000_000.0);
+        assert!(
+            (phi_hi - 0.05).abs() < 0.015,
+            "high-expression dispersion collapsed: {phi_hi}"
+        );
+        // At mu = 15, trend must lift smoothly above phi_asymp
+        assert!(tr.eval_phi(15.0) > phi_hi + 0.03);
+
+        // 2. DESeq2 poscounts fallback: 10 samples where EVERY gene has 1 dropout sample (0 all-positive genes!)
+        let dir = tempfile::tempdir().unwrap();
+        let mut paths = Vec::new();
+        let true_sf = [0.5, 1.0, 2.0, 0.8, 1.5, 0.5, 1.0, 2.0, 0.8, 1.5];
+        for (j, &sf) in true_sf.iter().enumerate() {
+            let mut rows = Vec::new();
+            for g in 0..50usize {
+                let gname = format!("G{g:03}");
+                if g % 10 == j {
+                    rows.push((gname, 0.0, 0.0));
+                } else {
+                    let base = 50.0 + (g as f64) * 2.0;
+                    rows.push((gname, base, base * 4.0 * sf));
+                }
+            }
+            let p = dir.path().join(format!("s{j}.gene.tpm.gz"));
+            let refs: Vec<(&str, f64, f64)> =
+                rows.iter().map(|(g, t, c)| (g.as_str(), *t, *c)).collect();
+            write_tpm_gz(&p, &refs);
+            paths.push(p);
+        }
+        let cohort = read_gene_tpm_cohort(&paths).unwrap();
+        // Size factor ratios must match true_sf ratios within 2% despite 0 all-positive genes!
+        let r02 = cohort.size_factors[2] / cohort.size_factors[0];
+        assert!(
+            (r02 - 4.0).abs() < 0.08,
+            "poscounts size-factor ratio failed: got {r02} (expected 4.0), sfs={:?}",
+            cohort.size_factors
+        );
     }
 }

@@ -106,11 +106,20 @@ fn probe_strand_paired(
     wave: &[(FastqChunk, FastqChunk)],
     cfg: &QuantConfig,
 ) -> (StrandMode, u64, u64) {
+    probe_strand_paired_with_limit(idx, wave, cfg, AUTO_STRAND_MAX_PROBE_READS)
+}
+
+fn probe_strand_paired_with_limit(
+    idx: &MmapIndex,
+    wave: &[(FastqChunk, FastqChunk)],
+    cfg: &QuantConfig,
+    max_probe_reads: usize,
+) -> (StrandMode, u64, u64) {
     let mut probe_align = cfg.align.clone();
     probe_align.strand_mode = StrandMode::Unstranded;
     // Cap probe budget across chunks deterministically in wave order
     let mut budgets: Vec<usize> = Vec::with_capacity(wave.len());
-    let mut rem = AUTO_STRAND_MAX_PROBE_READS;
+    let mut rem = max_probe_reads;
     for (c1, _) in wave {
         let take = c1.len().min(rem);
         budgets.push(take);
@@ -160,10 +169,19 @@ fn probe_strand_single(
     wave: &[FastqChunk],
     cfg: &QuantConfig,
 ) -> (StrandMode, u64, u64) {
+    probe_strand_single_with_limit(idx, wave, cfg, AUTO_STRAND_MAX_PROBE_READS)
+}
+
+fn probe_strand_single_with_limit(
+    idx: &MmapIndex,
+    wave: &[FastqChunk],
+    cfg: &QuantConfig,
+    max_probe_reads: usize,
+) -> (StrandMode, u64, u64) {
     let mut probe_align = cfg.align.clone();
     probe_align.strand_mode = StrandMode::Unstranded;
     let mut budgets: Vec<usize> = Vec::with_capacity(wave.len());
-    let mut rem = AUTO_STRAND_MAX_PROBE_READS;
+    let mut rem = max_probe_reads;
     for c in wave {
         let take = c.len().min(rem);
         budgets.push(take);
@@ -381,15 +399,32 @@ pub fn quantify_sample(idx: &MmapIndex, cfg: &QuantConfig) -> Result<QuantSummar
                 }
             };
             if !strand_resolved {
-                let (detected, ns, na) = probe_strand_paired(idx, &wave, &active_cfg);
+                let (mut detected, mut ns, mut na) = probe_strand_paired(idx, &wave, &active_cfg);
+                if ns + na < 20 {
+                    // Fallback: probe the full Wave 0 if the first 50k reads had <20 unique hits
+                    let (d_full, ns_full, na_full) =
+                        probe_strand_paired_with_limit(idx, &wave, &active_cfg, usize::MAX);
+                    detected = d_full;
+                    ns = ns_full;
+                    na = na_full;
+                }
                 let tot = ns + na;
+                // Always lock strand mode on Wave 0 so Wave 0 and Waves 1..N never mix strand protocols
+                active_cfg.align.strand_mode = if tot >= 20 {
+                    detected
+                } else {
+                    StrandMode::Unstranded
+                };
+                strand_resolved = true;
                 if tot >= 20 {
-                    active_cfg.align.strand_mode = detected;
-                    strand_resolved = true;
                     let pct = (ns as f64 / tot as f64) * 100.0;
                     eprintln!(
                         "langur quant: --stranded auto detected {} ({pct:.1}% R1 sense over {tot} unique probe pairs)",
                         detected.as_str()
+                    );
+                } else {
+                    eprintln!(
+                        "langur quant: --stranded auto found only {tot} unique probe pairs in Wave 0; locking unstranded"
                     );
                 }
             }
@@ -503,15 +538,30 @@ pub fn quantify_sample(idx: &MmapIndex, cfg: &QuantConfig) -> Result<QuantSummar
                 }
             };
             if !strand_resolved {
-                let (detected, ns, na) = probe_strand_single(idx, &wave, &active_cfg);
+                let (mut detected, mut ns, mut na) = probe_strand_single(idx, &wave, &active_cfg);
+                if ns + na < 20 {
+                    let (d_full, ns_full, na_full) =
+                        probe_strand_single_with_limit(idx, &wave, &active_cfg, usize::MAX);
+                    detected = d_full;
+                    ns = ns_full;
+                    na = na_full;
+                }
                 let tot = ns + na;
+                active_cfg.align.strand_mode = if tot >= 20 {
+                    detected
+                } else {
+                    StrandMode::Unstranded
+                };
+                strand_resolved = true;
                 if tot >= 20 {
-                    active_cfg.align.strand_mode = detected;
-                    strand_resolved = true;
                     let pct = (ns as f64 / tot as f64) * 100.0;
                     eprintln!(
                         "langur quant: --stranded auto detected {} ({pct:.1}% sense over {tot} unique probe reads)",
                         detected.as_str()
+                    );
+                } else {
+                    eprintln!(
+                        "langur quant: --stranded auto found only {tot} unique probe reads in Wave 0; locking unstranded"
                     );
                 }
             }
@@ -556,8 +606,8 @@ pub fn quantify_sample(idx: &MmapIndex, cfg: &QuantConfig) -> Result<QuantSummar
     if !strand_resolved {
         active_cfg.align.strand_mode = StrandMode::Unstranded;
     }
-    // Warn if user ran default Unstranded on a strongly stranded library (>90% single orientation)
-    if cfg.align.strand_mode == StrandMode::Unstranded {
+    // Warn if running unstranded (explicit default or auto fallback) on a strongly stranded library
+    if active_cfg.align.strand_mode == StrandMode::Unstranded {
         let ns = sample_counts.stats.unique_r1_sense;
         let na = sample_counts.stats.unique_r1_anti;
         let tot = ns + na;

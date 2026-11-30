@@ -387,6 +387,9 @@ fn test_cli_flag_validation_and_conflict_rejection() {
         vec!["delta", "-a", "a", "-b", "b", "--no-shrink", "--fixed-dispersion", "0.05"],
         vec!["delta", "-a", "a", "-b", "b", "--dge", "--dge-only"],
         vec!["delta", "-a", "a", "-b", "b", "--dge-only", "--gene-summary"],
+        vec!["delta", "-a", "a", "-b", "b", "--dge-only", "--fixed-dispersion", "0.05"],
+        vec!["quant", "-x", "dummy.lidx", "--stranded", "badmode", "r1.fq"],
+        vec!["discover", "-x", "dummy.lidx", "--fasta", "g.fa", "--min-clip", "25", "r1.fq"],
     ] {
         let out = Command::new(langur_bin())
             .args(&args)
@@ -456,8 +459,8 @@ fn test_delta_dge_coupled_and_dge_only_cli() {
         tpm_enc.finish().unwrap();
     }
 
-    // 1. Coupled splicing + DGE + EB posterior + gene-summary
-    let out_coupled = dir.join("coupled");
+    // 1. Coupled splicing + DGE + EB posterior + gene-summary (also verify `-o *.dge.diff.gz` never clobbers DGE!)
+    let out_coupled = dir.join("coupled.dge.diff.gz");
     let st = Command::new(langur_bin())
         .args([
             "delta",
@@ -477,6 +480,7 @@ fn test_delta_dge_coupled_and_dge_only_cli() {
         "delta --dge failed: {}",
         String::from_utf8_lossy(&st.stderr)
     );
+    assert!(dir.join("coupled.diff.gz").is_file(), "missing coupled.diff.gz");
 
     let mut dge_txt = String::new();
     MultiGzDecoder::new(fs::File::open(dir.join("coupled.dge.diff.gz")).unwrap())

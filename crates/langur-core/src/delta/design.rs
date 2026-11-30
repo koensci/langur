@@ -151,7 +151,12 @@ pub fn resolve_glob_or_list_with_suffix(
         let Some(fname) = path.file_name().and_then(|s| s.to_str()) else {
             continue;
         };
-        if fname.contains(trimmed) && fname.contains(suffix_marker) {
+        let matched_ext = if suffix_marker == ".gene.tpm" {
+            fname.ends_with(".gene.tpm.gz") || fname.ends_with(".gene.tpm")
+        } else {
+            fname.contains(suffix_marker)
+        };
+        if fname.contains(trimmed) && matched_ext {
             matches.push(path);
         }
     }

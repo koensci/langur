@@ -91,7 +91,7 @@ pub struct DeltaArgs {
     pub dge: bool,
 
     /// Run NB-QLF differential gene expression only (skip splicing .diff.gz; writes <out>.dge.diff.gz)
-    #[arg(long = "dge-only", conflicts_with = "dge")]
+    #[arg(long = "dge-only", conflicts_with_all = ["dge", "fixed_dispersion"])]
     pub dge_only: bool,
 
     /// Minimum normalized count in >= min-samples for a gene to be tested in --dge / --dge-only
@@ -188,16 +188,8 @@ pub fn run(args: DeltaArgs) -> Result<()> {
         .strip_suffix(".dge.diff.gz")
         .or_else(|| out_str.strip_suffix(".diff.gz"))
         .unwrap_or(&out_str);
-    let outfile = if out_str.ends_with(".diff.gz") {
-        args.out.clone()
-    } else {
-        PathBuf::from(format!("{base_prefix}.diff.gz"))
-    };
-    let dge_outfile = if out_str.ends_with(".dge.diff.gz") {
-        args.out.clone()
-    } else {
-        PathBuf::from(format!("{base_prefix}.dge.diff.gz"))
-    };
+    let outfile = PathBuf::from(format!("{base_prefix}.diff.gz"));
+    let dge_outfile = PathBuf::from(format!("{base_prefix}.dge.diff.gz"));
 
     let run_dge = args.dge || args.dge_only;
     if run_dge {
@@ -249,7 +241,11 @@ pub fn run(args: DeltaArgs) -> Result<()> {
         };
         let dge_opts = DgeOptions {
             min_count: args.dge_min_count,
-            min_total_count: (args.dge_min_count * 1.5).max(15.0),
+            min_total_count: if args.dge_min_count == 0.0 {
+                0.0
+            } else {
+                (args.dge_min_count * 1.5).max(15.0)
+            },
             min_samples: dge_min_samples,
             shrink_dispersion: !args.no_shrink,
             ridge: 1e-4,

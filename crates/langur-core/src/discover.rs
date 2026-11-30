@@ -27,7 +27,7 @@ use needletail::{parse_fastx_reader, FastxReader};
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::fs::File;
-use std::io::{BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -84,9 +84,9 @@ impl DiscoverConfig {
         if self.min_reads == 0 {
             return Err(LangurError::InvalidParam("--min-reads must be >= 1".into()));
         }
-        if (self.min_clip as usize) < SEED_K {
+        if (self.min_clip as usize) < SEED_K || (self.min_clip as usize) > MAX_CLIP_PACKED_LEN {
             return Err(LangurError::InvalidParam(format!(
-                "--min-clip must be >= {SEED_K}, got {}",
+                "--min-clip must be in {SEED_K}..={MAX_CLIP_PACKED_LEN}, got {}",
                 self.min_clip
             )));
         }
@@ -146,11 +146,14 @@ pub struct DiscoverSummary {
 }
 
 /// Compact 16-byte key representing a collapsed boundary soft-clip (zero heap allocations).
-/// `seq_packed` holds up to 24 bases in 2-bit DNA (MSB-first: base `i` at bits `2*(len-1-i)..+2`).
+/// `seq_packed` holds up to 24 raw clip bases in 2-bit DNA (MSB-first: base `i` at bits `2*(len-1-i)..+2`).
+/// `boundary_offset` records `end_rem` (donor-side) or `start_off` (acceptor-side) in `0..=4`
+/// without discarding proximal clip bases during Pass 1.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
 struct ClipKey {
     node_id: u16,
     is_donor_side: bool,
+    boundary_offset: u8,
     seq_len: u8,
     seq_packed: u64,
 }
@@ -227,9 +230,12 @@ fn build_discover_align_cfg(strand_mode: StrandMode, cfg: &DiscoverConfig) -> Al
         // happen to match the downstream exon doesn't spuriously jump past the donor boundary.
         min_anno_overhang: 8,
         min_novel_overhang: 10,
-        // Low score fraction so reads with 20-35 bp anchor + 65-80 bp cryptic clip pass!
-        min_score_frac: 0.20,
+        // Low score fraction so `--min-anchor` (not read length!) governs anchor admission even on >=150 bp reads.
+        min_score_frac: 0.05,
         score_range_frac: 0.05,
+        // Bypass selective intronic decoys in Pass 1 so Alu/repeat-derived cryptic exons are never
+        // discarded before Pass 2's canonical splice-site + unique-hit verification.
+        max_decoy_candidates: 0,
         pair_is_rc: cfg.pair_is_rc,
         ..Default::default()
     }
@@ -268,23 +274,26 @@ fn extract_boundary_clips(
     let q_len = q_orient.len() as u32;
     let mut added = 0u64;
 
-    // 1. Donor-side right soft-clip: read reaches within <= 4 bp of a donor node's 3' end
+    // 1. Donor-side right soft-clip: keep raw clip bases intact and record `end_rem` (0..=4)
     if aln.soft_right >= cfg.min_clip {
         let last_seg = *aln.segs.last().expect("non-empty segs");
         let node = &nodes[last_seg.node_id as usize];
         let end_rem = node.len.saturating_sub(last_seg.node_offset + last_seg.ref_len);
         if node.right_edge().is_donor() && end_rem <= MAX_BOUNDARY_SLACK {
-            let clip_start = (q_len.saturating_sub(aln.soft_right) + end_rem) as usize;
+            let clip_start = q_len.saturating_sub(aln.soft_right) as usize;
             if clip_start < q_orient.len() {
                 let rem = &q_orient[clip_start..];
-                if rem.len() >= (cfg.min_clip as usize) {
+                if rem.len() >= (cfg.min_clip as usize) + (end_rem as usize) {
                     let take = rem.len().min(MAX_CLIP_PACKED_LEN);
                     let slice = &rem[..take];
-                    if !is_low_complexity_clip(slice) {
+                    if take >= (cfg.min_clip as usize) + (end_rem as usize)
+                        && !is_low_complexity_clip(&slice[end_rem as usize..])
+                    {
                         if let Some(packed) = pack_clip_2bit(slice) {
                             let key = ClipKey {
                                 node_id: last_seg.node_id,
                                 is_donor_side: true,
+                                boundary_offset: end_rem as u8,
                                 seq_len: take as u8,
                                 seq_packed: packed,
                             };
@@ -298,21 +307,24 @@ fn extract_boundary_clips(
         }
     }
 
-    // 2. Acceptor-side left soft-clip: read begins within <= 4 bp of an acceptor node's 5' start
+    // 2. Acceptor-side left soft-clip: keep raw clip bases intact and record `start_off` (0..=4)
     if aln.soft_left >= cfg.min_clip {
         let first_seg = aln.segs[0];
         let node = &nodes[first_seg.node_id as usize];
         let start_off = first_seg.node_offset;
         if node.left_edge().is_acceptor() && start_off <= MAX_BOUNDARY_SLACK {
-            let clip_end = aln.soft_left.saturating_sub(start_off) as usize;
-            if clip_end >= (cfg.min_clip as usize) && clip_end <= q_orient.len() {
+            let clip_end = aln.soft_left as usize;
+            if clip_end >= (cfg.min_clip as usize) + (start_off as usize) && clip_end <= q_orient.len() {
                 let take = clip_end.min(MAX_CLIP_PACKED_LEN);
                 let slice = &q_orient[clip_end - take..clip_end];
-                if !is_low_complexity_clip(slice) {
+                if take >= (cfg.min_clip as usize) + (start_off as usize)
+                    && !is_low_complexity_clip(&slice[..take - (start_off as usize)])
+                {
                     if let Some(packed) = pack_clip_2bit(slice) {
                         let key = ClipKey {
                             node_id: first_seg.node_id,
                             is_donor_side: false,
+                            boundary_offset: start_off as u8,
                             seq_len: take as u8,
                             seq_packed: packed,
                         };
@@ -333,10 +345,10 @@ fn process_chunk_for_clips(
     chunk: &FastqChunk,
     align_cfg: &AlignConfig,
     cfg: &DiscoverConfig,
-) -> (GeneClipMap, u64, u64) {
-    let mut local: GeneClipMap = FxHashMap::default();
-    let mut scratch = AlignScratch::new(align_cfg);
-    let mut orient_buf = Vec::with_capacity(256);
+    scratch: &mut AlignScratch,
+    orient_buf: &mut Vec<u8>,
+    local: &mut GeneClipMap,
+) -> (u64, u64) {
     let mut clips = 0u64;
     let n = chunk.len();
 
@@ -345,16 +357,16 @@ fn process_chunk_for_clips(
         if raw.len() < (cfg.min_anchor + cfg.min_clip) as usize {
             continue;
         }
-        let outcome = align_single_read(idx, raw, align_cfg, &mut scratch);
+        let outcome = align_single_read(idx, raw, align_cfg, scratch);
         let SingleAlignOutcome::Mapped(alns) = outcome else {
             continue;
         };
-        // Require unique gene hit (or strictly unique single alignment) to avoid paralog noise
-        if alns.is_empty() {
+        // Select highest-scoring alignment (push_scored_alignment does not sort `alns`)
+        let Some(best) = alns.iter().max_by_key(|a| a.score) else {
             continue;
-        }
-        let best = &alns[0];
-        if alns.len() > 1 && alns[1..].iter().any(|a| a.gene_id != best.gene_id) {
+        };
+        // Require all near-tied alignments to belong to the same gene to avoid paralog noise
+        if alns.len() > 1 && alns.iter().any(|a| a.gene_id != best.gene_id) {
             continue;
         }
         if best.soft_left < cfg.min_clip && best.soft_right < cfg.min_clip {
@@ -362,14 +374,14 @@ fn process_chunk_for_clips(
         }
         orient_buf.clear();
         if best.read_is_sense {
-            append_normalized(raw, &mut orient_buf);
+            append_normalized(raw, orient_buf);
         } else {
-            append_revcomp_normalized(raw, &mut orient_buf);
+            append_revcomp_normalized(raw, orient_buf);
         }
-        clips += extract_boundary_clips(idx, best, &orient_buf, cfg, &mut local);
+        clips += extract_boundary_clips(idx, best, orient_buf, cfg, local);
     }
 
-    (local, n as u64, clips)
+    (n as u64, clips)
 }
 
 fn probe_wave_strand(idx: &MmapIndex, wave: &[FastqChunk], cfg: &DiscoverConfig) -> (StrandMode, u64, u64) {
@@ -468,15 +480,44 @@ fn scan_fastq_file(
         first_wave = false;
 
         let align_cfg = build_discover_align_cfg(strand_mode, cfg);
-        let partial: Vec<(GeneClipMap, u64, u64)> = wave
+        let (wave_map, wave_reads, wave_clips) = wave
             .par_iter()
-            .map(|c| process_chunk_for_clips(idx, c, &align_cfg, cfg))
-            .collect();
-        for (m, nr, nc) in partial {
-            merge_clip_maps(global_clips, m);
-            total_reads += nr;
-            total_clips += nc;
-        }
+            .fold(
+                || {
+                    (
+                        AlignScratch::new(&align_cfg),
+                        Vec::with_capacity(256),
+                        GeneClipMap::default(),
+                        0u64,
+                        0u64,
+                    )
+                },
+                |(mut scratch, mut orient_buf, mut local, mut nr, mut nc), c| {
+                    let (r, cl) = process_chunk_for_clips(
+                        idx,
+                        c,
+                        &align_cfg,
+                        cfg,
+                        &mut scratch,
+                        &mut orient_buf,
+                        &mut local,
+                    );
+                    nr += r;
+                    nc += cl;
+                    (scratch, orient_buf, local, nr, nc)
+                },
+            )
+            .map(|(_, _, local, nr, nc)| (local, nr, nc))
+            .reduce(
+                || (GeneClipMap::default(), 0u64, 0u64),
+                |(mut m1, r1, c1), (m2, r2, c2)| {
+                    merge_clip_maps(&mut m1, m2);
+                    (m1, r1 + r2, c1 + c2)
+                },
+            );
+        merge_clip_maps(global_clips, wave_map);
+        total_reads += wave_reads;
+        total_clips += wave_clips;
     }
 
     Ok((total_reads, total_clips, strand_mode))
@@ -489,11 +530,12 @@ fn open_fasta_reader(path: &Path) -> Result<Box<dyn FastxReader>> {
     })?;
     let mut magic = [0u8; 2];
     let n = f.read(&mut magic)?;
-    f.seek(SeekFrom::Start(0))?;
+    // FIFO-safe header peek via Cursor::chain (zero seek required for process substitution / pipes)
+    let chained = io::Cursor::new(magic[..n].to_vec()).chain(f);
     let stream: Box<dyn Read + Send> = if n == 2 && magic == [0x1F, 0x8B] {
-        Box::new(MultiGzDecoder::new(BufReader::with_capacity(256 * 1024, f)))
+        Box::new(MultiGzDecoder::new(BufReader::with_capacity(256 * 1024, chained)))
     } else {
-        Box::new(BufReader::with_capacity(256 * 1024, f))
+        Box::new(BufReader::with_capacity(256 * 1024, chained))
     };
     parse_fastx_reader(stream)
         .map_err(|e| LangurError::Fasta(format!("failed to open FASTA {}: {e}", path.display())))
@@ -656,6 +698,7 @@ fn discover_gene_junctions(
     }
 
     // Compute tight active search sub-interval [win_lo, win_hi) across qualifying anchors
+    // (padded by ±MAX_BOUNDARY_SLACK so introns near min_intron are always indexed cleanly).
     let mut win_lo = span_len;
     let mut win_hi = 0usize;
     for (&(nid, is_don), &tot) in &anchor_totals {
@@ -664,26 +707,33 @@ fn discover_gene_junctions(
         }
         let (t5, t3) = node_t_bounds(nid);
         if is_don {
-            let lo = (t3 + 1 + cfg.min_intron as usize).min(span_len);
-            let hi = (t3 + 1 + cfg.max_intron as usize + MAX_CLIP_PACKED_LEN).min(span_len);
+            let lo = (t3 + 1 + cfg.min_intron as usize)
+                .saturating_sub(MAX_BOUNDARY_SLACK as usize)
+                .min(span_len);
+            let hi = (t3 + 1 + cfg.max_intron as usize + MAX_CLIP_PACKED_LEN + MAX_BOUNDARY_SLACK as usize)
+                .min(span_len);
             win_lo = win_lo.min(lo);
             win_hi = win_hi.max(hi);
         } else {
-            let lo = t5.saturating_sub(1 + cfg.max_intron as usize + MAX_CLIP_PACKED_LEN);
-            let hi = t5.saturating_sub(cfg.min_intron as usize).min(span_len);
+            let lo = t5.saturating_sub(
+                1 + cfg.max_intron as usize + MAX_CLIP_PACKED_LEN + MAX_BOUNDARY_SLACK as usize,
+            );
+            let hi = t5
+                .saturating_sub(cfg.min_intron as usize)
+                .saturating_add(MAX_BOUNDARY_SLACK as usize)
+                .min(span_len);
             win_lo = win_lo.min(lo);
             win_hi = win_hi.max(hi);
         }
     }
-    if win_hi <= win_lo + SEED_K {
+    if win_hi < win_lo + SEED_K {
         return Vec::new();
     }
 
     let kmer_idx = LocalKmerIndex::build(&gene_tx_seq, win_lo, win_hi);
     let mut novel_counts: FxHashMap<(usize, usize), (&'static str, u32)> = FxHashMap::default();
     let mut clip_buf = [0u8; MAX_CLIP_PACKED_LEN];
-    let mut shifted_buf = [0u8; MAX_CLIP_PACKED_LEN + 4];
-    let mut cand_positions: Vec<usize> = Vec::with_capacity(16);
+    let mut cand_positions: Vec<usize> = Vec::with_capacity(32);
 
     for (key, &cnt) in clips {
         if anchor_totals
@@ -695,106 +745,99 @@ fn discover_gene_junctions(
             continue;
         }
         let clen = unpack_clip_2bit(key.seq_packed, key.seq_len, &mut clip_buf);
-        if clen < (cfg.min_clip as usize) {
+        let b_off = key.boundary_offset as usize;
+        if clen < (cfg.min_clip as usize) + b_off {
             continue;
         }
         let (t5, t3) = node_t_bounds(key.node_id);
 
         if key.is_donor_side {
-            // Try shift = 0 first (exact annotated donor), then ±1..±3 microhomology shifts if needed
-            let mut best_hit: Option<(u8, u32, usize, usize, &'static str)> = None; // (motif_rank, mm, t_d, t_a, motif)
-            let mut tied = false;
-
-            for shift in [0i32, 1, -1, 2, -2, 3, -3] {
-                if shift != 0 && best_hit.is_some() {
-                    break;
-                }
-                let td_i = (t3 as i32) + shift;
-                if td_i < 0 || (td_i as usize) + 3 >= span_len {
+            // Anchor strictly on the annotated donor `td = t3` so every emitted junction is
+            // 100% compatible with `langur index --sj` default (at least one annotated splice site).
+            let td = t3;
+            let Some((m_rank, motif_str)) = donor_motif_rank(&gene_tx_seq, td) else {
+                continue;
+            };
+            // If alignment stopped `b_off` (1..=4) bp short of `t3` (e.g. SNP near boundary),
+            // verify those `b_off` read bases stay within the node and match `t3 + 1 - b_off..=t3` (<= 1 mm).
+            if b_off > 0 {
+                if td + 1 < b_off || td + 1 - b_off < t5 {
                     continue;
                 }
-                let td = td_i as usize;
-                let Some((m_rank, motif_str)) = donor_motif_rank(&gene_tx_seq, td) else {
-                    continue;
-                };
-
-                // Construct effective clip query after applying boundary microhomology shift
-                let q_slice: &[u8] = if shift == 0 {
-                    &clip_buf[..clen]
-                } else if shift > 0 {
-                    let sh = shift as usize;
-                    if clen < sh + (cfg.min_clip as usize) {
-                        continue;
-                    }
-                    // Verify skipped bases match the shifted exonic/intronic prefix at td
-                    if gene_tx_seq[t3 + 1..t3 + 1 + sh] != clip_buf[..sh] {
-                        continue;
-                    }
-                    &clip_buf[sh..clen]
-                } else {
-                    let sh = (-shift) as usize;
-                    if t3 + 1 < sh || clen + sh > shifted_buf.len() {
-                        continue;
-                    }
-                    shifted_buf[..sh].copy_from_slice(&gene_tx_seq[t3 + 1 - sh..t3 + 1]);
-                    shifted_buf[sh..sh + clen].copy_from_slice(&clip_buf[..clen]);
-                    &shifted_buf[..sh + clen]
-                };
-
-                let qlen = q_slice.len();
-                let max_mm = if qlen >= 16 { 1u32 } else { 0u32 };
-                let search_lo = td + 1 + (cfg.min_intron as usize);
-                let search_hi = (td + 1 + (cfg.max_intron as usize)).min(span_len.saturating_sub(qlen));
-                if search_lo > search_hi {
+                if count_mismatches_limited(
+                    &clip_buf[..b_off],
+                    &gene_tx_seq[td + 1 - b_off..=td],
+                    1,
+                )
+                .is_none()
+                {
                     continue;
                 }
+            }
+            let q_slice = &clip_buf[b_off..clen];
+            let qlen = q_slice.len();
+            if qlen < (cfg.min_clip as usize) {
+                continue;
+            }
+            let max_mm = if qlen >= 16 { 1u32 } else { 0u32 };
+            let search_lo = td + 1 + (cfg.min_intron as usize);
+            let search_hi = (td + 1 + (cfg.max_intron as usize)).min(span_len.saturating_sub(qlen));
+            if search_lo > search_hi {
+                continue;
+            }
 
-                cand_positions.clear();
-                // Seed 1: prefix 10-mer at offset 0
-                if let Some(s1) = encode_seed10(&q_slice[..SEED_K]) {
-                    for &(_, pos) in kmer_idx.lookup(s1) {
-                        let ta = pos as usize;
-                        if ta >= search_lo && ta <= search_hi && is_canonical_acceptor(&gene_tx_seq, ta) {
-                            cand_positions.push(ta);
+            cand_positions.clear();
+            if let Some(s1) = encode_seed10(&q_slice[..SEED_K]) {
+                for &(_, pos) in kmer_idx.lookup(s1) {
+                    let ta = pos as usize;
+                    if ta >= search_lo && ta <= search_hi && is_canonical_acceptor(&gene_tx_seq, ta) {
+                        cand_positions.push(ta);
+                        if cand_positions.len() >= 256 {
+                            break;
                         }
                     }
                 }
-                // Seed 2: suffix 10-mer (only when max_mm >= 1 and qlen > SEED_K)
-                if max_mm > 0 && qlen > SEED_K {
-                    let off2 = qlen - SEED_K;
-                    if let Some(s2) = encode_seed10(&q_slice[off2..qlen]) {
-                        for &(_, pos) in kmer_idx.lookup(s2) {
-                            let p = pos as usize;
-                            if p >= off2 {
-                                let ta = p - off2;
-                                if ta >= search_lo
-                                    && ta <= search_hi
-                                    && is_canonical_acceptor(&gene_tx_seq, ta)
-                                    && !cand_positions.contains(&ta)
-                                {
-                                    cand_positions.push(ta);
+            }
+            if max_mm > 0 && qlen > SEED_K && cand_positions.len() < 256 {
+                let off2 = qlen - SEED_K;
+                if let Some(s2) = encode_seed10(&q_slice[off2..qlen]) {
+                    for &(_, pos) in kmer_idx.lookup(s2) {
+                        let p = pos as usize;
+                        if p >= off2 {
+                            let ta = p - off2;
+                            if ta >= search_lo
+                                && ta <= search_hi
+                                && is_canonical_acceptor(&gene_tx_seq, ta)
+                            {
+                                cand_positions.push(ta);
+                                if cand_positions.len() >= 256 {
+                                    break;
                                 }
                             }
                         }
                     }
                 }
+            }
+            cand_positions.sort_unstable();
+            cand_positions.dedup();
 
-                for &ta in &cand_positions {
-                    if let Some(mm) = count_mismatches_limited(q_slice, &gene_tx_seq[ta..ta + qlen], max_mm) {
-                        let cand = (m_rank, mm, td, ta, motif_str);
-                        match best_hit {
-                            None => {
+            let mut best_hit: Option<(u8, u32, usize, &'static str)> = None;
+            let mut tied = false;
+            for &ta in &cand_positions {
+                if let Some(mm) = count_mismatches_limited(q_slice, &gene_tx_seq[ta..ta + qlen], max_mm) {
+                    let cand = (m_rank, mm, ta, motif_str);
+                    match best_hit {
+                        None => {
+                            best_hit = Some(cand);
+                            tied = false;
+                        }
+                        Some(cur) => {
+                            let ord = (m_rank, mm).cmp(&(cur.0, cur.1));
+                            if ord.is_lt() {
                                 best_hit = Some(cand);
                                 tied = false;
-                            }
-                            Some(cur) => {
-                                let ord = (m_rank, mm).cmp(&(cur.0, cur.1));
-                                if ord.is_lt() {
-                                    best_hit = Some(cand);
-                                    tied = false;
-                                } else if ord.is_eq() && (td, ta) != (cur.2, cur.3) {
-                                    tied = true;
-                                }
+                            } else if ord.is_eq() && ta != cur.2 {
+                                tied = true;
                             }
                         }
                     }
@@ -802,7 +845,7 @@ fn discover_gene_junctions(
             }
 
             if !tied {
-                if let Some((_, _, td, ta, motif_str)) = best_hit {
+                if let Some((_, _, ta, motif_str)) = best_hit {
                     if !anno_set.contains(&(td, ta)) {
                         let e = novel_counts.entry((td, ta)).or_insert((motif_str, 0));
                         e.1 = e.1.saturating_add(cnt);
@@ -810,104 +853,93 @@ fn discover_gene_junctions(
                 }
             }
         } else {
-            // Acceptor-side left soft-clip: mirror search upstream for novel donor `td`
-            let mut best_hit: Option<(u8, u32, usize, usize, &'static str)> = None;
-            let mut tied = false;
-
-            for shift in [0i32, -1, 1, -2, 2, -3, 3] {
-                if shift != 0 && best_hit.is_some() {
-                    break;
-                }
-                let ta_i = (t5 as i32) + shift;
-                if ta_i < 2 || (ta_i as usize) >= span_len {
+            // Acceptor-side left soft-clip: anchor strictly on annotated acceptor `ta = t5`
+            let ta = t5;
+            if !is_canonical_acceptor(&gene_tx_seq, ta) {
+                continue;
+            }
+            if b_off > 0 {
+                if ta + b_off > span_len || ta + b_off - 1 > t3 {
                     continue;
                 }
-                let ta = ta_i as usize;
-                if !is_canonical_acceptor(&gene_tx_seq, ta) {
+                if count_mismatches_limited(
+                    &clip_buf[clen - b_off..clen],
+                    &gene_tx_seq[ta..ta + b_off],
+                    1,
+                )
+                .is_none()
+                {
                     continue;
                 }
+            }
+            let q_slice = &clip_buf[..clen - b_off];
+            let qlen = q_slice.len();
+            if qlen < (cfg.min_clip as usize) {
+                continue;
+            }
+            let max_mm = if qlen >= 16 { 1u32 } else { 0u32 };
+            let search_hi = ta.saturating_sub(1 + (cfg.min_intron as usize));
+            let search_lo = ta
+                .saturating_sub(1 + (cfg.max_intron as usize))
+                .max(qlen.saturating_sub(1));
+            if search_lo > search_hi || search_hi + 2 >= span_len {
+                continue;
+            }
 
-                // Effective clip query ending right before `ta`
-                let q_slice: &[u8] = if shift == 0 {
-                    &clip_buf[..clen]
-                } else if shift < 0 {
-                    let sh = (-shift) as usize;
-                    if clen < sh + (cfg.min_clip as usize) || t5 < sh {
-                        continue;
-                    }
-                    if gene_tx_seq[t5 - sh..t5] != clip_buf[clen - sh..clen] {
-                        continue;
-                    }
-                    &clip_buf[..clen - sh]
-                } else {
-                    let sh = shift as usize;
-                    if t5 + sh > span_len || clen + sh > shifted_buf.len() {
-                        continue;
-                    }
-                    shifted_buf[..clen].copy_from_slice(&clip_buf[..clen]);
-                    shifted_buf[clen..clen + sh].copy_from_slice(&gene_tx_seq[t5..t5 + sh]);
-                    &shifted_buf[..clen + sh]
-                };
-
-                let qlen = q_slice.len();
-                let max_mm = if qlen >= 16 { 1u32 } else { 0u32 };
-                // `td` is the last exonic base of the upstream novel donor; clip covers [td + 1 - qlen ..= td]
-                let search_hi = ta.saturating_sub(1 + (cfg.min_intron as usize));
-                let search_lo = ta
-                    .saturating_sub(1 + (cfg.max_intron as usize))
-                    .max(qlen.saturating_sub(1));
-                if search_lo > search_hi || search_hi + 2 >= span_len {
-                    continue;
-                }
-
-                cand_positions.clear();
-                // Seed 1: suffix 10-mer at end of clip (aligns to [td + 1 - SEED_K ..= td])
-                if let Some(s1) = encode_seed10(&q_slice[qlen - SEED_K..qlen]) {
-                    for &(_, pos) in kmer_idx.lookup(s1) {
-                        let td = (pos as usize) + SEED_K - 1;
-                        if td >= search_lo && td <= search_hi && donor_motif_rank(&gene_tx_seq, td).is_some() {
-                            cand_positions.push(td);
+            cand_positions.clear();
+            if let Some(s1) = encode_seed10(&q_slice[qlen - SEED_K..qlen]) {
+                for &(_, pos) in kmer_idx.lookup(s1) {
+                    let td = (pos as usize) + SEED_K - 1;
+                    if td >= search_lo && td <= search_hi && donor_motif_rank(&gene_tx_seq, td).is_some() {
+                        cand_positions.push(td);
+                        if cand_positions.len() >= 256 {
+                            break;
                         }
                     }
                 }
-                // Seed 2: prefix 10-mer (aligns to [td + 1 - qlen .. td + 1 - qlen + SEED_K])
-                if max_mm > 0 && qlen > SEED_K {
-                    if let Some(s2) = encode_seed10(&q_slice[..SEED_K]) {
-                        for &(_, pos) in kmer_idx.lookup(s2) {
-                            let td = (pos as usize) + qlen - 1;
-                            if td >= search_lo
-                                && td <= search_hi
-                                && donor_motif_rank(&gene_tx_seq, td).is_some()
-                                && !cand_positions.contains(&td)
-                            {
-                                cand_positions.push(td);
+            }
+            if max_mm > 0 && qlen > SEED_K && cand_positions.len() < 256 {
+                if let Some(s2) = encode_seed10(&q_slice[..SEED_K]) {
+                    for &(_, pos) in kmer_idx.lookup(s2) {
+                        let td = (pos as usize) + qlen - 1;
+                        if td >= search_lo
+                            && td <= search_hi
+                            && donor_motif_rank(&gene_tx_seq, td).is_some()
+                        {
+                            cand_positions.push(td);
+                            if cand_positions.len() >= 256 {
+                                break;
                             }
                         }
                     }
                 }
+            }
+            cand_positions.sort_unstable();
+            cand_positions.dedup();
 
-                for &td in &cand_positions {
-                    let Some((m_rank, motif_str)) = donor_motif_rank(&gene_tx_seq, td) else {
-                        continue;
-                    };
-                    let ref_start = td + 1 - qlen;
-                    if let Some(mm) =
-                        count_mismatches_limited(q_slice, &gene_tx_seq[ref_start..td + 1], max_mm)
-                    {
-                        let cand = (m_rank, mm, td, ta, motif_str);
-                        match best_hit {
-                            None => {
+            let mut best_hit: Option<(u8, u32, usize, &'static str)> = None;
+            let mut tied = false;
+            for &td in &cand_positions {
+                let Some((m_rank, motif_str)) = donor_motif_rank(&gene_tx_seq, td) else {
+                    continue;
+                };
+                let ref_start = td + 1 - qlen;
+                if let Some(mm) =
+                    count_mismatches_limited(q_slice, &gene_tx_seq[ref_start..td + 1], max_mm)
+                {
+                    let cand = (m_rank, mm, td, motif_str);
+                    match best_hit {
+                        None => {
+                            best_hit = Some(cand);
+                            tied = false;
+                        }
+                        Some(cur) => {
+                            let ord = (m_rank, mm).cmp(&(cur.0, cur.1));
+                            if ord.is_lt() {
                                 best_hit = Some(cand);
                                 tied = false;
-                            }
-                            Some(cur) => {
-                                let ord = (m_rank, mm).cmp(&(cur.0, cur.1));
-                                if ord.is_lt() {
-                                    best_hit = Some(cand);
-                                    tied = false;
-                                } else if ord.is_eq() && (td, ta) != (cur.2, cur.3) {
-                                    tied = true;
-                                }
+                            } else if ord.is_eq() && td != cur.2 {
+                                tied = true;
                             }
                         }
                     }
@@ -915,7 +947,7 @@ fn discover_gene_junctions(
             }
 
             if !tied {
-                if let Some((_, _, td, ta, motif_str)) = best_hit {
+                if let Some((_, _, td, motif_str)) = best_hit {
                     if !anno_set.contains(&(td, ta)) {
                         let e = novel_counts.entry((td, ta)).or_insert((motif_str, 0));
                         e.1 = e.1.saturating_add(cnt);
@@ -998,8 +1030,10 @@ pub fn discover_novel_junctions(
     // Pass 2: Single-pass chromosome-by-chromosome FASTA stream (parallel across genes per chrom)
     let t2 = Instant::now();
     let mut discovered: Vec<DiscoveredJunction> = Vec::new();
+    let mut matched_chroms = 0usize;
     if !by_chrom.is_empty() {
         let mut fa = open_fasta_reader(fasta_path)?;
+        let mut seen_chroms: FxHashSet<String> = FxHashSet::default();
         while let Some(rec_res) = fa.next() {
             let rec = rec_res.map_err(|e| LangurError::Fasta(format!("FASTA parse error: {e}")))?;
             let chrom_name = std::str::from_utf8(rec.id())
@@ -1007,9 +1041,13 @@ pub fn discover_novel_junctions(
                 .split_whitespace()
                 .next()
                 .unwrap_or("");
+            if !seen_chroms.insert(chrom_name.to_owned()) {
+                continue;
+            }
             let Some(gids) = by_chrom.get(chrom_name) else {
                 continue;
             };
+            matched_chroms += 1;
             let seq = rec.seq();
             let per_gene: Vec<Vec<DiscoveredJunction>> = gids
                 .par_iter()
@@ -1039,6 +1077,13 @@ pub fn discover_novel_junctions(
             for v in per_gene {
                 discovered.extend(v);
             }
+        }
+        if matched_chroms == 0 {
+            eprintln!(
+                "langur discover: WARNING — none of the {} candidate chromosomes in the index matched any contig in '{}' (check chr-prefix naming, e.g. 'chr1' vs '1').",
+                by_chrom.len(),
+                fasta_path.display()
+            );
         }
     }
     let pass2_secs = t2.elapsed().as_secs_f64();
@@ -1156,7 +1201,15 @@ pub fn parse_discover_manifest(path: &Path) -> Result<Vec<DiscoverSample>> {
                 // 3-col quant manifest: sample,r1,out  OR  sample,r1,r2
                 3 => {
                     let p2 = resolve(cols[2]);
-                    if p2.is_file() {
+                    let c2_low = cols[2].to_ascii_lowercase();
+                    let looks_like_fq = p2.exists()
+                        || c2_low.ends_with(".fq")
+                        || c2_low.ends_with(".fastq")
+                        || c2_low.ends_with(".fq.gz")
+                        || c2_low.ends_with(".fastq.gz")
+                        || c2_low.ends_with(".fa")
+                        || c2_low.ends_with(".fasta");
+                    if looks_like_fq {
                         (cols[1], cols[2])
                     } else {
                         (cols[1], "")
