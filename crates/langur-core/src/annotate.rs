@@ -30,8 +30,8 @@ use std::path::{Path, PathBuf};
 /// Configuration for `langur annotate`.
 #[derive(Clone, Debug)]
 pub struct AnnotateConfig {
-    /// Minimum distance (nt) downstream of a termination codon to the last
-    /// exon-exon junction required to trigger NMD / PTC prediction (default `50`).
+    /// Distance threshold (nt) downstream of a termination codon to the last
+    /// exon-exon junction (`dist > ejc_dist` triggers NMD / PTC prediction, default `50`).
     pub ejc_dist: usize,
 }
 
@@ -60,6 +60,7 @@ pub struct AnnotateSummary {
     pub annotated_coding: usize,
     pub nmd_on_inclusion: usize,
     pub nmd_on_exclusion: usize,
+    pub ptc_both: usize,
     pub in_frame_cds: usize,
     pub frameshift_no_nmd: usize,
     pub start_or_stop_altered: usize,
@@ -74,19 +75,24 @@ pub struct AnnotateSummary {
 #[derive(Clone, Debug)]
 struct GtfTx {
     tx_id: String,
+    chrom: String,
     is_pos: bool,
+    /// `0` = `protein_coding`, `1` = other/unspecified coding biotype, `2` = `nonsense_mediated_decay` / `non_stop_decay`.
+    biotype_rank: u8,
     /// `0` = `MANE_Select`, `1` = `Ensembl_canonical`, `2` = `appris_principal_1`, `3` = other.
     tag_rank: u8,
     /// Sorted, merged 1-based inclusive genomic exon intervals `(start, end)`.
     exons: Vec<(u32, u32)>,
     tx_start: u32,
     tx_end: u32,
-    exon_len: u32,
+    exon_len: u64,
     /// Total annotated CDS length in bp (`0` for non-coding transcripts).
-    cds_len: u32,
-    /// 1-based inclusive genomic CDS bounds (`(0, 0)` when `cds_len == 0`).
+    cds_len: u64,
+    /// 1-based inclusive genomic ORF bounds including `stop_codon` features (`(0, 0)` when `cds_len == 0`).
     cds_min: u32,
     cds_max: u32,
+    /// 1-based genomic coordinate of the 5'-most `CDS` start base (anchored to CDS, unaffected by `stop_codon`).
+    cds_start_genomic: u32,
     /// GTF phase (`0`, `1`, or `2`) of the 5'-most CDS feature.
     cds_start_phase: u8,
 }
@@ -95,17 +101,20 @@ struct GtfTx {
 struct GtfAnnotIndex {
     /// `gene_id -> Vec<GtfTx>` (sorted deterministically by priority).
     by_gene: FxHashMap<String, Vec<GtfTx>>,
-    /// Fallback stripped-version `gene_id` (e.g. `ENSG00000104435`) -> canonical `gene_id`.
-    by_gene_noversion: FxHashMap<String, String>,
+    /// Fallback `(chrom, stripped-version gene_id)` -> canonical `gene_id` (prevents PAR_Y / alt-contig collisions).
+    by_gene_noversion: FxHashMap<(String, String), String>,
 }
 
 struct TxBuilder {
     tx_id: String,
+    chrom: String,
     gene_id: String,
     is_pos: bool,
+    biotype_rank: u8,
     tag_rank: u8,
     exons: Vec<(u32, u32)>,
     cds_segments: Vec<(u32, u32, u8)>,
+    stop_codons: Vec<(u32, u32)>,
 }
 
 /// Read up to 2 magic bytes safely across short reads and `EINTR` (works on regular files and FIFOs).
@@ -142,7 +151,22 @@ pub(crate) fn open_text_or_gz_fifo_safe(path: &Path) -> Result<BufReader<Box<dyn
     Ok(BufReader::with_capacity(256 * 1024, boxed))
 }
 
-/// FIFO-safe FASTA reader supporting plain and multi-member `.fa.gz` / `bgzip`.
+/// Read up to `N` leading bytes safely across short reads and `EINTR` (works on regular files and FIFOs).
+fn read_exact_up_to<const N: usize>(reader: &mut dyn Read) -> io::Result<([u8; N], usize)> {
+    let mut buf = [0u8; N];
+    let mut filled = 0usize;
+    while filled < N {
+        match reader.read(&mut buf[filled..]) {
+            Ok(0) => break,
+            Ok(k) => filled += k,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok((buf, filled))
+}
+
+/// FIFO-safe, UTF-8 BOM-safe FASTA reader supporting plain and multi-member `.fa.gz` / `bgzip`.
 fn open_fasta_reader_fifo_safe(path: &Path) -> Result<Box<dyn FastxReader>> {
     let mut file = File::open(path).map_err(|source| LangurError::IoPath {
         path: path.to_path_buf(),
@@ -153,19 +177,33 @@ fn open_fasta_reader_fifo_safe(path: &Path) -> Result<Box<dyn FastxReader>> {
         source,
     })?;
     let chained = Cursor::new(magic[..n].to_vec()).chain(file);
-    let reader: Box<dyn Read + Send> = if n == 2 && magic == [0x1f, 0x8b] {
+    let mut decompressed: Box<dyn Read + Send> = if n == 2 && magic == [0x1f, 0x8b] {
         Box::new(MultiGzDecoder::new(chained))
     } else {
         Box::new(chained)
     };
+    // Strip UTF-8 BOM (EF BB BF) from the decompressed FASTA stream if present
+    let (head, hn) = read_exact_up_to::<3>(&mut decompressed).map_err(|source| {
+        LangurError::IoPath {
+            path: path.to_path_buf(),
+            source,
+        }
+    })?;
+    let prefix = if hn == 3 && head == [0xEF, 0xBB, 0xBF] {
+        Vec::new()
+    } else {
+        head[..hn].to_vec()
+    };
+    let reader: Box<dyn Read + Send> = Box::new(Cursor::new(prefix).chain(decompressed));
     parse_fastx_reader(reader).map_err(|e| LangurError::Fasta(format!("{}: {e}", path.display())))
 }
 
-/// Extract quoted attribute value (e.g. `gene_id "ENSG..."`) and inspect `tag "..."` ranks.
-fn parse_gtf_attrs(attrs: &str) -> (Option<&str>, Option<&str>, u8) {
+/// Extract `gene_id`, `transcript_id`, canonical `tag` priority rank, and `transcript_biotype` rank.
+fn parse_gtf_attrs(attrs: &str) -> (Option<&str>, Option<&str>, u8, u8) {
     let mut gene_id: Option<&str> = None;
     let mut tx_id: Option<&str> = None;
     let mut tag_rank: u8 = 3;
+    let mut biotype_rank: u8 = 1;
 
     for raw_part in attrs.split(';') {
         let part = raw_part.trim();
@@ -181,29 +219,49 @@ fn parse_gtf_attrs(attrs: &str) -> (Option<&str>, Option<&str>, u8) {
         match key {
             "gene_id" => gene_id = Some(val),
             "transcript_id" => tx_id = Some(val),
-            "tag" => {
-                let r = if val.eq_ignore_ascii_case("MANE_Select") {
+            "transcript_biotype" | "transcript_type" => {
+                let r = if val.eq_ignore_ascii_case("protein_coding") {
                     0
-                } else if val.eq_ignore_ascii_case("Ensembl_canonical") {
-                    1
-                } else if val.eq_ignore_ascii_case("appris_principal_1") {
+                } else if val.eq_ignore_ascii_case("nonsense_mediated_decay")
+                    || val.eq_ignore_ascii_case("non_stop_decay")
+                {
                     2
                 } else {
-                    3
+                    1
                 };
-                if r < tag_rank {
-                    tag_rank = r;
+                if biotype_rank == 1 || r < biotype_rank {
+                    biotype_rank = r;
+                }
+            }
+            "tag" => {
+                for tok in val.split(',') {
+                    let t = tok.trim().trim_matches('"');
+                    let r = if t.eq_ignore_ascii_case("MANE_Select")
+                        || t.eq_ignore_ascii_case("MANE Select")
+                    {
+                        0
+                    } else if t.eq_ignore_ascii_case("Ensembl_canonical") {
+                        1
+                    } else if t.eq_ignore_ascii_case("appris_principal_1") {
+                        2
+                    } else {
+                        3
+                    };
+                    if r < tag_rank {
+                        tag_rank = r;
+                    }
                 }
             }
             _ => {}
         }
     }
-    (gene_id, tx_id, tag_rank)
+    (gene_id, tx_id, tag_rank, biotype_rank)
 }
 
 fn load_annotation_gtf(path: &Path) -> Result<GtfAnnotIndex> {
     let mut reader = open_text_or_gz_fifo_safe(path)?;
-    let mut tx_map: FxHashMap<String, TxBuilder> = FxHashMap::default();
+    // Key by `(chrom, transcript_id)` so PAR_Y / alt-contig duplicate transcript IDs never merge
+    let mut tx_map: FxHashMap<(String, String), TxBuilder> = FxHashMap::default();
     let mut line = String::new();
     let mut is_first = true;
 
@@ -225,16 +283,20 @@ fn load_annotation_gtf(path: &Path) -> Result<GtfAnnotIndex> {
             continue;
         }
         let mut cols = trimmed.split('\t');
-        let _chrom = match cols.next() {
-            Some(c) => c,
-            None => continue,
+        let chrom = match cols.next() {
+            Some(c) if !c.is_empty() => c,
+            _ => continue,
         };
         let _src = cols.next();
         let feature = match cols.next() {
             Some(f) => f,
             None => continue,
         };
-        if feature != "exon" && feature != "CDS" {
+        if feature != "exon"
+            && feature != "CDS"
+            && feature != "stop_codon"
+            && feature != "transcript"
+        {
             continue;
         }
         let start: u32 = match cols.next().and_then(|v| v.parse().ok()) {
@@ -261,32 +323,45 @@ fn load_annotation_gtf(path: &Path) -> Result<GtfAnnotIndex> {
             Some(a) => a,
             None => continue,
         };
-        let (Some(gid), Some(tid), rank) = parse_gtf_attrs(attrs) else {
+        let (Some(gid), Some(tid), rank, bt_rank) = parse_gtf_attrs(attrs) else {
             continue;
         };
 
-        let entry = tx_map.entry(tid.to_owned()).or_insert_with(|| TxBuilder {
+        let key = (chrom.to_owned(), tid.to_owned());
+        let entry = tx_map.entry(key).or_insert_with(|| TxBuilder {
             tx_id: tid.to_owned(),
+            chrom: chrom.to_owned(),
             gene_id: gid.to_owned(),
             is_pos,
+            biotype_rank: bt_rank,
             tag_rank: rank,
             exons: Vec::new(),
             cds_segments: Vec::new(),
+            stop_codons: Vec::new(),
         });
         if rank < entry.tag_rank {
             entry.tag_rank = rank;
         }
-        if feature == "exon" {
-            entry.exons.push((start, end));
-        } else {
-            entry.cds_segments.push((start, end, phase));
+        if (entry.biotype_rank == 1 && bt_rank != 1) || bt_rank < entry.biotype_rank {
+            entry.biotype_rank = bt_rank;
+        }
+        match feature {
+            "exon" => entry.exons.push((start, end)),
+            "CDS" => entry.cds_segments.push((start, end, phase)),
+            "stop_codon" => entry.stop_codons.push((start, end)),
+            _ => {}
         }
     }
 
     let mut idx = GtfAnnotIndex::default();
-    // Deterministic materialization across genes
+    // Deterministic materialization across genes & contigs
     let mut txs_all: Vec<TxBuilder> = tx_map.into_values().collect();
-    txs_all.sort_by(|a, b| a.gene_id.cmp(&b.gene_id).then_with(|| a.tx_id.cmp(&b.tx_id)));
+    txs_all.sort_by(|a, b| {
+        a.gene_id
+            .cmp(&b.gene_id)
+            .then_with(|| a.chrom.cmp(&b.chrom))
+            .then_with(|| a.tx_id.cmp(&b.tx_id))
+    });
 
     for mut tb in txs_all {
         if tb.exons.is_empty() {
@@ -302,43 +377,60 @@ fn load_annotation_gtf(path: &Path) -> Result<GtfAnnotIndex> {
         }
         let tx_start = exons[0].0;
         let tx_end = exons[exons.len() - 1].1;
-        let exon_len: u32 = exons.iter().map(|&(s, e)| e - s + 1).sum();
+        let exon_len: u64 = exons.iter().map(|&(s, e)| (e as u64) - (s as u64) + 1).sum();
 
-        let (cds_len, cds_min, cds_max, cds_start_phase) = if tb.cds_segments.is_empty() {
-            (0u32, 0u32, 0u32, 0u8)
-        } else {
-            tb.cds_segments.sort_unstable_by_key(|&(s, e, _)| (s, e));
-            let cmin = tb.cds_segments[0].0;
-            let cmax = tb.cds_segments.iter().map(|&(_, e, _)| e).max().unwrap_or(0);
-            let phase = if tb.is_pos {
-                tb.cds_segments[0].2
+        let (cds_len, cds_min, cds_max, cds_start_genomic, cds_start_phase) =
+            if tb.cds_segments.is_empty() {
+                (0u64, 0u32, 0u32, 0u32, 0u8)
             } else {
-                // 5'-most CDS on '-' strand is the segment with maximum genomic end coordinate
-                tb.cds_segments
+                tb.cds_segments.sort_unstable_by_key(|&(s, e, _)| (s, e));
+                let mut cmin = tb.cds_segments[0].0;
+                let mut cmax = tb.cds_segments.iter().map(|&(_, e, _)| e).max().unwrap_or(0);
+                let (start_gen, phase) = if tb.is_pos {
+                    (tb.cds_segments[0].0, tb.cds_segments[0].2)
+                } else {
+                    // 5'-most CDS on '-' strand is the segment with maximum genomic end coordinate
+                    tb.cds_segments
+                        .iter()
+                        .max_by_key(|&&(s, e, _)| (e, s))
+                        .map(|&(_, e, p)| (e, p))
+                        .unwrap_or((0, 0))
+                };
+                // GENCODE excludes the 3-bp stop_codon from CDS features; extend ORF bounds so
+                // events overlapping the native stop codon classify as CDS (not 3UTR / UTR_Only).
+                for &(ss, se) in &tb.stop_codons {
+                    if ss < cmin {
+                        cmin = ss;
+                    }
+                    if se > cmax {
+                        cmax = se;
+                    }
+                }
+                let merged_cds = normalize_intervals(
+                    &tb.cds_segments
+                        .iter()
+                        .map(|&(s, e, _)| (s, e))
+                        .collect::<Vec<_>>(),
+                );
+                let clen: u64 = merged_cds
                     .iter()
-                    .max_by_key(|&&(s, e, _)| (e, s))
-                    .map(|&(_, _, p)| p)
-                    .unwrap_or(0)
+                    .map(|&(s, e)| (e as u64) - (s as u64) + 1)
+                    .sum();
+                (clen, cmin, cmax, start_gen, phase)
             };
-            let merged_cds = normalize_intervals(
-                &tb.cds_segments
-                    .iter()
-                    .map(|&(s, e, _)| (s, e))
-                    .collect::<Vec<_>>(),
-            );
-            let clen: u32 = merged_cds.iter().map(|&(s, e)| e - s + 1).sum();
-            (clen, cmin, cmax, phase)
-        };
 
         let gene_id = tb.gene_id;
+        let chrom = tb.chrom;
         if let Some((base, _)) = gene_id.split_once('.') {
             idx.by_gene_noversion
-                .entry(base.to_owned())
+                .entry((chrom.clone(), base.to_owned()))
                 .or_insert_with(|| gene_id.clone());
         }
         idx.by_gene.entry(gene_id).or_default().push(GtfTx {
             tx_id: tb.tx_id,
+            chrom,
             is_pos: tb.is_pos,
+            biotype_rank: tb.biotype_rank,
             tag_rank: tb.tag_rank,
             exons,
             tx_start,
@@ -347,21 +439,24 @@ fn load_annotation_gtf(path: &Path) -> Result<GtfAnnotIndex> {
             cds_len,
             cds_min,
             cds_max,
+            cds_start_genomic,
             cds_start_phase,
         });
     }
 
     // Pre-sort each gene's transcripts by deterministic priority:
-    // MANE_Select -> Ensembl_canonical -> appris_principal_1 -> longest CDS -> longest exon -> lex tx_id
+    // coding -> protein_coding over NMD/NSD -> MANE_Select -> Ensembl_canonical -> appris_principal_1 -> longest CDS -> longest exon -> lex tx_id
     for list in idx.by_gene.values_mut() {
         list.sort_by(|a, b| {
             let a_coding = a.cds_len > 0;
             let b_coding = b.cds_len > 0;
             b_coding
                 .cmp(&a_coding)
+                .then_with(|| a.biotype_rank.cmp(&b.biotype_rank))
                 .then_with(|| a.tag_rank.cmp(&b.tag_rank))
                 .then_with(|| b.cds_len.cmp(&a.cds_len))
                 .then_with(|| b.exon_len.cmp(&a.exon_len))
+                .then_with(|| a.chrom.cmp(&b.chrom))
                 .then_with(|| a.tx_id.cmp(&b.tx_id))
         });
     }
@@ -418,10 +513,11 @@ fn subtract_interval(exons: &[(u32, u32)], ev: (u32, u32)) -> Vec<(u32, u32)> {
     out
 }
 
-/// Select the best reference transcript for `(gene_id, is_pos, ev_start, ev_end)`.
+/// Select the best reference transcript for `(gene_id, ev_chrom, is_pos, ev_start, ev_end)`.
 fn select_reference_tx<'a>(
     gtf: &'a GtfAnnotIndex,
     gene_id: &str,
+    ev_chrom: &str,
     is_pos: bool,
     ev_start: u32,
     ev_end: u32,
@@ -429,39 +525,55 @@ fn select_reference_tx<'a>(
     let list = gtf.by_gene.get(gene_id).or_else(|| {
         let base = gene_id.split('.').next().unwrap_or(gene_id);
         gtf.by_gene_noversion
-            .get(base)
+            .get(&(ev_chrom.to_owned(), base.to_owned()))
             .and_then(|canon| gtf.by_gene.get(canon))
     })?;
 
-    // Prefer matching strand; fall back to any strand in the gene if strand is '.'
+    // Require exact chromosome match so PAR_Y / alt-contig events never slice another contig's FASTA
+    let chrom_matches = |tx: &&GtfTx| tx.chrom == ev_chrom;
     let strand_matches = |tx: &&GtfTx| tx.is_pos == is_pos;
     let spans = |tx: &&GtfTx| tx.tx_start <= ev_start && ev_end <= tx.tx_end;
     let overlaps = |tx: &&GtfTx| tx.tx_start <= ev_end && ev_start <= tx.tx_end;
     let is_coding = |tx: &&GtfTx| tx.cds_len > 0;
 
-    // Because `list` is pre-sorted by (coding desc, tag_rank asc, cds_len desc, exon_len desc, tx_id asc),
+    // Because `list` is pre-sorted by (coding desc, biotype_rank asc, tag_rank asc, cds_len desc, exon_len desc, tx_id asc),
     // the FIRST transcript matching each tier is guaranteed to be the highest-priority deterministic pick!
-    // Tier 1: coding, same strand, strictly spans [ev_start, ev_end]
-    if let Some(tx) = list.iter().find(|t| is_coding(t) && strand_matches(t) && spans(t)) {
+    // Tier 1: coding, same chrom & strand, strictly spans [ev_start, ev_end]
+    if let Some(tx) = list
+        .iter()
+        .find(|t| chrom_matches(t) && is_coding(t) && strand_matches(t) && spans(t))
+    {
         return Some(tx);
     }
-    // Tier 2: coding, same strand, overlaps [ev_start, ev_end]
-    if let Some(tx) = list.iter().find(|t| is_coding(t) && strand_matches(t) && overlaps(t)) {
+    // Tier 2: coding, same chrom & strand, overlaps [ev_start, ev_end]
+    if let Some(tx) = list
+        .iter()
+        .find(|t| chrom_matches(t) && is_coding(t) && strand_matches(t) && overlaps(t))
+    {
         return Some(tx);
     }
-    // Tier 3: coding, same strand (e.g. upstream AF / downstream AL / TS / TE outside principal tx bounds)
-    if let Some(tx) = list.iter().find(|t| is_coding(t) && strand_matches(t)) {
+    // Tier 3: coding, same chrom & strand (e.g. upstream AF / downstream AL / TS / TE outside principal tx bounds)
+    if let Some(tx) = list
+        .iter()
+        .find(|t| chrom_matches(t) && is_coding(t) && strand_matches(t))
+    {
         return Some(tx);
     }
-    // Tier 4: non-coding, same strand, spanning or overlapping
-    if let Some(tx) = list.iter().find(|t| !is_coding(t) && strand_matches(t) && spans(t)) {
+    // Tier 4: non-coding, same chrom & strand, spanning or overlapping
+    if let Some(tx) = list
+        .iter()
+        .find(|t| chrom_matches(t) && !is_coding(t) && strand_matches(t) && spans(t))
+    {
         return Some(tx);
     }
-    if let Some(tx) = list.iter().find(|t| !is_coding(t) && strand_matches(t) && overlaps(t)) {
+    if let Some(tx) = list
+        .iter()
+        .find(|t| chrom_matches(t) && !is_coding(t) && strand_matches(t) && overlaps(t))
+    {
         return Some(tx);
     }
-    // Tier 5: any transcript in gene
-    list.first()
+    // Tier 5: any transcript in gene on the same chromosome
+    list.iter().find(|t| chrom_matches(t))
 }
 
 /// Translated ORF metrics for one spliced isoform.
@@ -496,7 +608,13 @@ fn evaluate_isoform_orf(
     ejc_dist: usize,
 ) -> Option<OrfEval> {
     if exons.is_empty() {
-        return None;
+        return Some(OrfEval {
+            start_preserved: false,
+            start_codon: None,
+            aa_len: None,
+            stop_genomic: None,
+            is_ptc: false,
+        });
     }
     let chrom_len = chrom_seq.len() as u32;
     let mut ordered: Vec<(u32, u32)> = Vec::with_capacity(exons.len());
@@ -511,7 +629,7 @@ fn evaluate_isoform_orf(
         if s < 1 || e < s || e > chrom_len {
             return None;
         }
-        total_len += (e - s + 1) as usize;
+        total_len += ((e as u64) - (s as u64) + 1) as usize;
     }
 
     let mut tx_seq: Vec<u8> = Vec::with_capacity(total_len);
@@ -531,10 +649,16 @@ fn evaluate_isoform_orf(
         }
         let slice = &chrom_seq[(s - 1) as usize..e as usize];
         if is_pos {
-            tx_seq.extend(slice.iter().map(|b| b.to_ascii_uppercase()));
+            tx_seq.extend(slice.iter().map(|b| match b.to_ascii_uppercase() {
+                b'U' => b'T',
+                other => other,
+            }));
         } else {
             let rc = revcomp(slice);
-            tx_seq.extend(rc.iter().map(|b| b.to_ascii_uppercase()));
+            tx_seq.extend(rc.iter().map(|b| match b.to_ascii_uppercase() {
+                b'U' => b'T',
+                other => other,
+            }));
         }
     }
 
@@ -693,48 +817,86 @@ fn classify_region(tx: &GtfTx, ev_start: u32, ev_end: u32) -> &'static str {
 
 type ExonList = Vec<(u32, u32)>;
 
+/// Trim an exon edge for `AA`/`AD` events (including interior tandem sub-nodes) without ever
+/// splitting one exon into two exons and fabricating a fake exon-exon junction.
+fn trim_exon_edge(exons: &[(u32, u32)], ev: (u32, u32), trim_left_genomic: bool) -> Vec<(u32, u32)> {
+    let (es, ee) = ev;
+    let mut out = Vec::with_capacity(exons.len());
+    for &(s, e) in exons {
+        if e < es || s > ee {
+            out.push((s, e));
+        } else if trim_left_genomic {
+            // Drop everything up through `ee` within this exon, keeping `(ee + 1, e)` if non-empty
+            if e > ee {
+                out.push((ee + 1, e));
+            }
+        } else {
+            // Drop everything from `es` onward within this exon, keeping `(s, es - 1)` if non-empty
+            if s < es {
+                out.push((s, es - 1));
+            }
+        }
+    }
+    out
+}
+
 /// Build included and excluded exon lists for a splicing event relative to `tx`.
 fn build_inc_exc_exons(tx: &GtfTx, ev_type: &str, ev: (u32, u32)) -> (ExonList, ExonList) {
     let (es, ee) = ev;
     match ev_type {
         "AF" => {
-            // Alternative First exon: included isoform starts at `ev` and skips upstream exons
-            let inc_raw: Vec<(u32, u32)> = if tx.is_pos {
-                let mut v = vec![ev];
-                v.extend(tx.exons.iter().copied().filter(|&(s, _)| s > ee));
-                v
+            // Alternative First exon: included isoform starts at `ev`, clipping any exon that
+            // spans across `ev` rather than dropping its downstream coding body.
+            let mut inc_raw: Vec<(u32, u32)> = vec![ev];
+            if tx.is_pos {
+                for &(s, e) in &tx.exons {
+                    if e > ee {
+                        inc_raw.push((s.max(ee.saturating_add(1)), e));
+                    }
+                }
             } else {
-                let mut v: Vec<(u32, u32)> =
-                    tx.exons.iter().copied().filter(|&(_, e)| e < es).collect();
-                v.push(ev);
-                v
-            };
+                for &(s, e) in &tx.exons {
+                    if s < es {
+                        inc_raw.push((s, e.min(es.saturating_sub(1))));
+                    }
+                }
+            }
             let inc = normalize_intervals(&inc_raw);
             let exc = subtract_interval(&tx.exons, ev);
-            let exc_final = if exc.is_empty() { tx.exons.clone() } else { exc };
-            (inc, exc_final)
+            (inc, exc)
         }
         "AL" => {
-            // Alternative Last exon: included isoform terminates at `ev` (no downstream exons)
-            let inc_raw: Vec<(u32, u32)> = if tx.is_pos {
-                let mut v: Vec<(u32, u32)> =
-                    tx.exons.iter().copied().filter(|&(_, e)| e < es).collect();
-                v.push(ev);
-                v
+            // Alternative Last exon: included isoform terminates at `ev`, clipping any composite
+            // terminal exon that contains `ev` rather than dropping its upstream coding body.
+            let mut inc_raw: Vec<(u32, u32)> = vec![ev];
+            if tx.is_pos {
+                for &(s, e) in &tx.exons {
+                    if s < es {
+                        inc_raw.push((s, e.min(es.saturating_sub(1))));
+                    }
+                }
             } else {
-                let mut v = vec![ev];
-                v.extend(tx.exons.iter().copied().filter(|&(s, _)| s > ee));
-                v
-            };
+                for &(s, e) in &tx.exons {
+                    if e > ee {
+                        inc_raw.push((s.max(ee.saturating_add(1)), e));
+                    }
+                }
+            }
             let inc = normalize_intervals(&inc_raw);
             let exc = subtract_interval(&tx.exons, ev);
-            let exc_final = if exc.is_empty() { tx.exons.clone() } else { exc };
-            (inc, exc_final)
+            (inc, exc)
         }
-        // CE (annotated OR unannotated intronic cryptic exon), AA, AD, RI, TS, TE:
+        "AA" | "AD" => {
+            // Strand-aware edge trimming/extension so tandem AA/AD sub-nodes never split an exon
+            // into two exons with a spurious internal exon-exon junction.
+            let inc = union_interval(&tx.exons, ev);
+            let trim_left_genomic = (tx.is_pos && ev_type == "AA") || (!tx.is_pos && ev_type == "AD");
+            let exc = trim_exon_edge(&tx.exons, ev, trim_left_genomic);
+            (inc, exc)
+        }
+        // CE (annotated OR unannotated intronic cryptic exon), RI, TS, TE:
         // - For unannotated intronic CE: union inserts `ev` cleanly between flanking exons; subtract keeps `tx.exons`.
         // - For annotated CE: union keeps `tx.exons`; subtract removes `ev`.
-        // - For AA / AD: union merges contiguous extension onto flanking exon; subtract trims it off.
         // - For RI: union merges flanking exons + intron into one continuous exon; subtract restores spliced exons.
         _ => {
             let inc = union_interval(&tx.exons, ev);
@@ -748,6 +910,7 @@ fn build_inc_exc_exons(tx: &GtfTx, ev_type: &str, ev: (u32, u32)) -> (ExonList, 
 fn annotate_single_event(
     gtf: &GtfAnnotIndex,
     chrom_seq: Option<&[u8]>,
+    ev_chrom: &str,
     gene_id: &str,
     ev_start: u32,
     ev_end: u32,
@@ -755,8 +918,9 @@ fn annotate_single_event(
     ev_type: &str,
     ejc_dist: usize,
 ) -> EventAnnotation {
-    let ev_len = ev_end.saturating_sub(ev_start).saturating_add(1);
-    let Some(tx) = select_reference_tx(gtf, gene_id, is_pos, ev_start, ev_end) else {
+    let ev_len_u64 = (ev_end as u64).saturating_sub(ev_start as u64).saturating_add(1);
+    let ev_len = u32::try_from(ev_len_u64).unwrap_or(u32::MAX);
+    let Some(tx) = select_reference_tx(gtf, gene_id, ev_chrom, is_pos, ev_start, ev_end) else {
         if ev_type == "BS" {
             return EventAnnotation {
                 ref_tx: "NA".to_owned(),
@@ -830,7 +994,7 @@ fn annotate_single_event(
         };
     };
 
-    let start_genomic = if tx.is_pos { tx.cds_min } else { tx.cds_max };
+    let start_genomic = tx.cds_start_genomic;
     let (inc_exons, exc_exons) = build_inc_exc_exons(tx, ev_type, (ev_start, ev_end));
 
     let ref_eval = evaluate_isoform_orf(
@@ -938,6 +1102,23 @@ fn annotate_single_event(
             consequence: "NMD_on_Exclusion",
         };
     }
+    if inc.is_ptc && exc.is_ptc {
+        let fe = if is_mod3 {
+            "In-frame_PTC"
+        } else {
+            "Frameshift"
+        };
+        return EventAnnotation {
+            ref_tx: tx.tx_id.clone(),
+            region: "CDS",
+            event_len_bp: Some(ev_len),
+            frame_effect: fe,
+            delta_aa,
+            ptc_inc: Some(true),
+            ptc_exc: Some(true),
+            consequence: "PTC_Both",
+        };
+    }
 
     // 3. Missing stop codon (nonstop / run-through) or AL truncating CDS in terminal exon
     if inc.aa_len.is_none() || exc.aa_len.is_none() || ev_type == "AL" || ev_type == "AF" {
@@ -953,7 +1134,21 @@ fn annotate_single_event(
         };
     }
 
-    // 4. Non-NMD frameshift vs. in-frame CDS vs. stop-codon alteration
+    // 4. Event downstream of an identical upstream in-frame stop (zero ORF change despite non-mod-3 length)
+    if !is_mod3 && inc.aa_len == exc.aa_len && inc.stop_genomic == exc.stop_genomic {
+        return EventAnnotation {
+            ref_tx: tx.tx_id.clone(),
+            region: "CDS",
+            event_len_bp: Some(ev_len),
+            frame_effect: "UTR_Only",
+            delta_aa: Some(0),
+            ptc_inc: Some(inc.is_ptc),
+            ptc_exc: Some(exc.is_ptc),
+            consequence: "UTR_Only",
+        };
+    }
+
+    // 5. Non-NMD frameshift vs. in-frame CDS vs. stop-codon alteration
     if !is_mod3 {
         EventAnnotation {
             ref_tx: tx.tx_id.clone(),
@@ -1059,16 +1254,31 @@ pub fn annotate_diff_file(
     cfg.validate()?;
 
     let (diff_path, manifest_path_opt) = resolve_annotate_input(input_path)?;
+    let explicit_manifest_input = {
+        let s = input_path.to_string_lossy();
+        s.ends_with(".manifest.json") || s.ends_with(".json")
+    };
 
-    // Prevent clobbering the input `.diff.gz` file in-place!
-    let norm_diff = diff_path.canonicalize().unwrap_or_else(|_| diff_path.clone());
+    // Prevent clobbering any input file (diff, manifest, GTF, or FASTA) in-place!
     let norm_out = out_path.canonicalize().unwrap_or_else(|_| out_path.to_path_buf());
-    if norm_diff == norm_out {
-        return Err(LangurError::InvalidParam(format!(
-            "output path '{}' must differ from input splicing table '{}' (do not overwrite .diff.gz in-place)",
-            out_path.display(),
-            diff_path.display()
-        )));
+    let mut protected_inputs: Vec<(&str, &Path)> = vec![
+        ("input splicing table", diff_path.as_path()),
+        ("input path", input_path),
+        ("GTF annotation", gtf_path),
+        ("genome FASTA", fasta_path),
+    ];
+    if let Some(ref mp) = manifest_path_opt {
+        protected_inputs.push(("manifest JSON", mp.as_path()));
+    }
+    for (label, p) in protected_inputs {
+        let norm_in = p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+        if norm_in == norm_out {
+            return Err(LangurError::InvalidParam(format!(
+                "output path '{}' must differ from {label} '{}' (refusing to overwrite input in-place)",
+                out_path.display(),
+                p.display()
+            )));
+        }
     }
 
     // 1. Read input `.diff(.gz)` rows preserving original lines and exact ordering
@@ -1098,6 +1308,15 @@ pub fn annotate_diff_file(
     }
 
     let hdr_cols: Vec<&str> = header_line.split('\t').collect();
+    if hdr_cols
+        .iter()
+        .any(|&c| c == "Consequence" || c == "Ref_Tx")
+    {
+        return Err(LangurError::InvalidParam(format!(
+            "input '{}' already contains langur annotate columns ('Ref_Tx' / 'Consequence'); pass the original .diff.gz instead",
+            diff_path.display()
+        )));
+    }
     let gene_ci = hdr_cols
         .iter()
         .position(|&c| c == "Gene")
@@ -1138,7 +1357,6 @@ pub fn annotate_diff_file(
 
     let mut rows: Vec<ParsedDiffRow> = Vec::new();
     let mut by_chrom: FxHashMap<String, Vec<usize>> = FxHashMap::default();
-    let mut unparseable_rows: Vec<usize> = Vec::new();
     let mut line_buf = String::new();
     loop {
         line_buf.clear();
@@ -1162,7 +1380,6 @@ pub fn annotate_diff_file(
                 is_pos: true,
                 ev_type: String::new(),
             });
-            unparseable_rows.push(row_idx);
             continue;
         }
         let gene_id = cols[gene_ci].to_owned();
@@ -1180,7 +1397,6 @@ pub fn annotate_diff_file(
                 ev_type,
             });
         } else {
-            unparseable_rows.push(row_idx);
             rows.push(ParsedDiffRow {
                 raw_line: raw.to_owned(),
                 gene_id,
@@ -1225,6 +1441,7 @@ pub fn annotate_diff_file(
                     let ann = annotate_single_event(
                         &gtf,
                         Some(&seq),
+                        chrom_name,
                         &r.gene_id,
                         r.ev_start,
                         r.ev_end,
@@ -1255,10 +1472,11 @@ pub fn annotate_diff_file(
             continue;
         }
         let r = &rows[ri];
-        if r.chrom.is_some() {
+        if let Some(ref ev_chrom) = r.chrom {
             *slot = Some(annotate_single_event(
                 &gtf,
                 None,
+                ev_chrom,
                 &r.gene_id,
                 r.ev_start,
                 r.ev_end,
@@ -1303,6 +1521,10 @@ pub fn annotate_diff_file(
                 "NMD_on_Exclusion" => {
                     sum.annotated_coding += 1;
                     sum.nmd_on_exclusion += 1;
+                }
+                "PTC_Both" => {
+                    sum.annotated_coding += 1;
+                    sum.ptc_both += 1;
                 }
                 "In-frame_CDS" => {
                     sum.annotated_coding += 1;
@@ -1349,21 +1571,30 @@ pub fn annotate_diff_file(
 
     // 5. Atomically update manifest.json if provided or present as sibling
     if let Some(mpath) = manifest_path_opt {
-        if let Ok(mut manifest) = DeltaManifest::read(&mpath) {
-            let mdir = mpath
-                .parent()
-                .filter(|d| !d.as_os_str().is_empty())
-                .unwrap_or_else(|| Path::new("."));
-            let abs_mdir = mdir.canonicalize().unwrap_or_else(|_| mdir.to_path_buf());
-            let abs_out = out_path
-                .canonicalize()
-                .unwrap_or_else(|_| out_path.to_path_buf());
-            manifest.files.annotated = Some(relative_path_string(&abs_mdir, &abs_out));
-            manifest.modalities.annotated = true;
-            manifest.summary.events_nmd_inc = summary.nmd_on_inclusion;
-            manifest.summary.events_nmd_exc = summary.nmd_on_exclusion;
-            manifest.write_atomic(&mpath)?;
-            summary.updated_manifest = Some(mpath);
+        match DeltaManifest::read(&mpath) {
+            Ok(mut manifest) => {
+                let mdir = mpath
+                    .parent()
+                    .filter(|d| !d.as_os_str().is_empty())
+                    .unwrap_or_else(|| Path::new("."));
+                let abs_mdir = mdir.canonicalize().unwrap_or_else(|_| mdir.to_path_buf());
+                let abs_out = out_path
+                    .canonicalize()
+                    .unwrap_or_else(|_| out_path.to_path_buf());
+                manifest.files.annotated = Some(relative_path_string(&abs_mdir, &abs_out));
+                manifest.modalities.annotated = true;
+                manifest.summary.events_nmd_inc = summary.nmd_on_inclusion;
+                manifest.summary.events_nmd_exc = summary.nmd_on_exclusion;
+                manifest.write_atomic(&mpath)?;
+                summary.updated_manifest = Some(mpath);
+            }
+            Err(e) if explicit_manifest_input => return Err(e),
+            Err(e) => {
+                eprintln!(
+                    "langur annotate: WARNING — could not update sibling manifest '{}': {e}",
+                    mpath.display()
+                );
+            }
         }
     }
 
@@ -1611,5 +1842,144 @@ G_NC\t1\tchr1:9001-9300\t+\tCE\t0.50\t0.20\t0.30\t1e-2\t5e-2
             ("T4_MANE", "CDS", "Frameshift", "true", "false", "NMD_on_Inclusion"));
         // Row 11: Non-coding gene -> ncRNA / Non-coding
         assert_eq!((rows[11][10], rows[11][11], rows[11][17]), ("T_NC1", "ncRNA", "Non-coding"));
+    }
+
+    #[test]
+    fn test_annotate_audit_hardening_ptc_both_chrom_stop_codon_af_al_tandem_aa_clobber() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut chr1 = coding_filler(6_000).into_bytes();
+        let mut chr2 = coding_filler(3_000).into_bytes();
+
+        // Gene A (chr1, +): 3'UTR intron > 50 nt after native stop -> BOTH inc and exc have is_ptc == true!
+        //   E1: 101..=160 (60 bp, ATG at 101..=103)
+        //   E2 (9 bp cassette): 201..=209 (in-frame)
+        //   E3: 301..=420 (120 bp, TAA at 331..=333 -> 87 nt before E3/E4 last EEJ > 50 nt!)
+        //   E4 (3'UTR exon): 601..=800
+        // Also has a longer NMD transcript vs shorter protein_coding transcript (transcript-line tags!)
+        chr1[100..103].copy_from_slice(b"ATG");
+        chr1[330..333].copy_from_slice(b"TAA");
+
+        // Gene B (chr1, +): GENCODE stop_codon separated from CDS (CDS ends at 1297, stop_codon is 1298..=1300)
+        //   E1: 1001..=1200 (ATG at 1001..=1003), E2: 1251..=1500 (CDS 1251..=1297, stop_codon 1298..=1300 TAA)
+        //   Event overlapping 1298..=1320 (AL) must classify as CDS/Start_or_Stop_Altered, NOT 3UTR/UTR_Only!
+        chr1[1000..1003].copy_from_slice(b"ATG");
+        chr1[1297..1300].copy_from_slice(b"TAA");
+
+        // Gene C (chr1, +): Composite terminal exon E2 = 2201..=2500 containing AL sub-node 2401..=2500.
+        //   E1: 2001..=2100 (ATG at 2001..=2003), E2: 2201..=2500 (TAA at 2450..=2452)
+        //   AL clipping must preserve (2201..=2400) in `inc`!
+        chr1[2000..2003].copy_from_slice(b"ATG");
+        chr1[2449..2452].copy_from_slice(b"TAA");
+
+        // Gene D (chr1, +): Single-exon coding gene (3001..=3300), AF/CE removing the whole exon
+        //   must yield empty `exc` -> Start_or_Stop_Altered (NOT exc == inc!).
+        chr1[3000..3003].copy_from_slice(b"ATG");
+        chr1[3210..3213].copy_from_slice(b"TAA");
+
+        // Gene E (chr1, +): Tandem AA interior sub-node (4210..=4221 inside E2=4201..=4500)
+        //   must trim left edge of E2 to (4222..=4500) rather than splitting E2 into two exons!
+        chr1[4000..4003].copy_from_slice(b"ATG");
+        chr1[4400..4403].copy_from_slice(b"TAA");
+
+        // Gene PAR (same transcript_id "T_PAR" on chr1 and chr2!)
+        chr1[5000..5003].copy_from_slice(b"ATG");
+        chr1[5198..5201].copy_from_slice(b"TAA"); // offset 198 = 66*3
+        chr2[100..103].copy_from_slice(b"ATG");
+        chr2[298..301].copy_from_slice(b"TAA"); // offset 198 = 66*3
+
+        // Write UTF-8 BOM-prefixed FASTA!
+        let fa_path = dir.path().join("bom_ref.fa");
+        std::fs::write(
+            &fa_path,
+            format!(
+                "\u{FEFF}>chr1\n{}\n>chr2\n{}\n",
+                String::from_utf8(chr1).unwrap(),
+                String::from_utf8(chr2).unwrap()
+            ),
+        )
+        .unwrap();
+
+        let gtf_txt = "\
+chr1\tT\ttranscript\t101\t800\t.\t+\t.\tgene_id \"GA\"; transcript_id \"TA_PC\"; transcript_biotype \"protein_coding\"; tag \"basic,MANE Select\";
+chr1\tT\texon\t101\t160\t.\t+\t.\tgene_id \"GA\"; transcript_id \"TA_PC\";
+chr1\tT\tCDS\t101\t160\t.\t+\t0\tgene_id \"GA\"; transcript_id \"TA_PC\";
+chr1\tT\texon\t201\t209\t.\t+\t.\tgene_id \"GA\"; transcript_id \"TA_PC\";
+chr1\tT\tCDS\t201\t209\t.\t+\t0\tgene_id \"GA\"; transcript_id \"TA_PC\";
+chr1\tT\texon\t301\t420\t.\t+\t.\tgene_id \"GA\"; transcript_id \"TA_PC\";
+chr1\tT\tCDS\t301\t330\t.\t+\t0\tgene_id \"GA\"; transcript_id \"TA_PC\";
+chr1\tT\texon\t601\t800\t.\t+\t.\tgene_id \"GA\"; transcript_id \"TA_PC\";
+chr1\tT\ttranscript\t101\t800\t.\t+\t.\tgene_id \"GA\"; transcript_id \"TA_NMD_LONGER\"; transcript_biotype \"nonsense_mediated_decay\";
+chr1\tT\texon\t101\t420\t.\t+\t.\tgene_id \"GA\"; transcript_id \"TA_NMD_LONGER\";
+chr1\tT\tCDS\t101\t420\t.\t+\t0\tgene_id \"GA\"; transcript_id \"TA_NMD_LONGER\";
+chr1\tT\texon\t601\t800\t.\t+\t.\tgene_id \"GA\"; transcript_id \"TA_NMD_LONGER\";
+chr1\tT\texon\t1001\t1200\t.\t+\t.\tgene_id \"GB\"; transcript_id \"TB\";
+chr1\tT\tCDS\t1001\t1200\t.\t+\t0\tgene_id \"GB\"; transcript_id \"TB\";
+chr1\tT\texon\t1251\t1500\t.\t+\t.\tgene_id \"GB\"; transcript_id \"TB\";
+chr1\tT\tCDS\t1251\t1297\t.\t+\t0\tgene_id \"GB\"; transcript_id \"TB\";
+chr1\tT\tstop_codon\t1298\t1300\t.\t+\t0\tgene_id \"GB\"; transcript_id \"TB\";
+chr1\tT\texon\t2001\t2100\t.\t+\t.\tgene_id \"GC\"; transcript_id \"TC\";
+chr1\tT\tCDS\t2001\t2100\t.\t+\t0\tgene_id \"GC\"; transcript_id \"TC\";
+chr1\tT\texon\t2201\t2500\t.\t+\t.\tgene_id \"GC\"; transcript_id \"TC\";
+chr1\tT\tCDS\t2201\t2449\t.\t+\t0\tgene_id \"GC\"; transcript_id \"TC\";
+chr1\tT\texon\t3001\t3300\t.\t+\t.\tgene_id \"GD\"; transcript_id \"TD\";
+chr1\tT\tCDS\t3001\t3210\t.\t+\t0\tgene_id \"GD\"; transcript_id \"TD\";
+chr1\tT\texon\t4001\t4100\t.\t+\t.\tgene_id \"GE\"; transcript_id \"TE\";
+chr1\tT\tCDS\t4001\t4100\t.\t+\t0\tgene_id \"GE\"; transcript_id \"TE\";
+chr1\tT\texon\t4201\t4500\t.\t+\t.\tgene_id \"GE\"; transcript_id \"TE\";
+chr1\tT\tCDS\t4201\t4400\t.\t+\t0\tgene_id \"GE\"; transcript_id \"TE\";
+chr1\tT\texon\t5001\t5300\t.\t+\t.\tgene_id \"GPAR.1\"; transcript_id \"T_PAR\";
+chr1\tT\tCDS\t5001\t5200\t.\t+\t0\tgene_id \"GPAR.1\"; transcript_id \"T_PAR\";
+chr2\tT\texon\t101\t400\t.\t+\t.\tgene_id \"GPAR.2\"; transcript_id \"T_PAR\";
+chr2\tT\tCDS\t101\t300\t.\t+\t0\tgene_id \"GPAR.2\"; transcript_id \"T_PAR\";
+";
+        let gtf_path = dir.path().join("ref.gtf");
+        std::fs::write(&gtf_path, gtf_txt).unwrap();
+
+        let diff_txt = "\
+Gene\tNode\tCoord\tStrand\tType\tPsi_A\tPsi_B\tDeltaPsi\tPvalue\tFDR
+GA\t1\tchr1:201-209\t+\tCE\t0.5\t0.5\t0.0\t0.5\t0.5
+GB\t2\tchr1:1298-1320\t+\tAL\t0.5\t0.1\t0.4\t1e-3\t1e-2
+GC\t2\tchr1:2401-2500\t+\tAL\t0.5\t0.1\t0.4\t1e-3\t1e-2
+GD\t1\tchr1:3001-3300\t+\tAF\t0.5\t0.1\t0.4\t1e-3\t1e-2
+GE\t2\tchr1:4210-4221\t+\tAA\t0.5\t0.1\t0.4\t1e-3\t1e-2
+GPAR\t1\tchr2:150-158\t+\tCE\t0.5\t0.1\t0.4\t1e-3\t1e-2
+";
+        let diff_path = dir.path().join("delta.diff");
+        std::fs::write(&diff_path, diff_txt).unwrap();
+        let out_path = dir.path().join("delta.annotated.diff.gz");
+
+        // Clobbering GTF or FASTA must be rejected upfront
+        assert!(annotate_diff_file(&gtf_path, &fa_path, &diff_path, &gtf_path, &AnnotateConfig::default()).is_err());
+        assert!(annotate_diff_file(&gtf_path, &fa_path, &diff_path, &fa_path, &AnnotateConfig::default()).is_err());
+
+        let sum = annotate_diff_file(
+            &gtf_path,
+            &fa_path,
+            &diff_path,
+            &out_path,
+            &AnnotateConfig::default(),
+        )
+        .unwrap();
+        assert_eq!(sum.ptc_both, 1);
+
+        let txt = read_gz_or_plain(&out_path);
+        let rows: Vec<Vec<&str>> = txt.lines().skip(1).map(|l| l.split('\t').collect()).collect();
+        // Row 0: GA selects TA_PC (protein_coding + transcript-line MANE Select) over longer NMD transcript, and classifies both-PTC as PTC_Both
+        assert_eq!((rows[0][10], rows[0][15], rows[0][16], rows[0][17]), ("TA_PC", "true", "true", "PTC_Both"));
+        // Row 1: GB stop_codon overlap -> CDS / Start_or_Stop_Altered (NOT 3UTR / UTR_Only)
+        assert_eq!((rows[1][11], rows[1][17]), ("CDS", "Start_or_Stop_Altered"));
+        // Row 2: GC AL clipping preserves upstream coding exon body (2201..=2400) so start & ORF stay intact
+        assert_eq!(rows[2][11], "CDS");
+        assert_eq!(rows[2][17], "Start_or_Stop_Altered");
+        // Row 3: GD single-exon AF removal yields empty exc -> Start_or_Stop_Altered (not exc == inc)
+        assert_eq!(rows[3][17], "Start_or_Stop_Altered");
+        // Row 4: GE tandem AA interior sub-node trimmed cleanly without fabricating a fake EEJ (PTC=false!)
+        assert_eq!((rows[4][15], rows[4][16]), ("false", "false"));
+        // Row 5: GPAR on chr2 resolves chr2's T_PAR independently of chr1's T_PAR -> In-frame_CDS (+3 AA)
+        assert_eq!((rows[5][10], rows[5][11], rows[5][14], rows[5][17]), ("T_PAR", "CDS", "3", "In-frame_CDS"));
+
+        // Re-annotating an already-annotated file must be rejected cleanly
+        let out2 = dir.path().join("double_annotated.diff.gz");
+        assert!(annotate_diff_file(&gtf_path, &fa_path, &out_path, &out2, &AnnotateConfig::default()).is_err());
     }
 }
