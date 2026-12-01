@@ -13,10 +13,8 @@
 
 use crate::annotation::RefSet;
 use crate::error::{LangurError, Result};
-use flate2::read::MultiGzDecoder;
 use rustc_hash::{FxHashMap, FxHashSet};
-use std::fs::File;
-use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
+use std::io::BufRead;
 use std::path::{Path, PathBuf};
 
 /// Explicit or auto-detected input format for `--sj` junction tables.
@@ -57,6 +55,9 @@ impl SjFormat {
 pub struct SjSupplementOptions {
     /// Minimum aggregated spliced read support required to add a novel splice site (default 1).
     pub min_reads: usize,
+    /// Minimum depth-invariant fraction of reads at the annotated donor/acceptor anchor
+    /// required to admit a novel junction (default `0.0` = disabled; must be in `[0.0, 1.0)`).
+    pub min_frac: f64,
     /// If `true`, allow junctions where neither donor nor acceptor is annotated (`--sj-both-novel`).
     /// Default `false` (requires at least one annotated splice site in the gene, matching `--bam`).
     pub allow_both_novel: bool,
@@ -68,6 +69,7 @@ impl Default for SjSupplementOptions {
     fn default() -> Self {
         Self {
             min_reads: 1,
+            min_frac: 0.0,
             allow_both_novel: false,
             format: SjFormat::Auto,
         }
@@ -86,20 +88,8 @@ struct ParsedJunction {
     reads: usize,
 }
 
-fn open_text_or_gz(path: &Path) -> Result<BufReader<Box<dyn Read>>> {
-    let mut f = File::open(path).map_err(|source| LangurError::IoPath {
-        path: path.to_path_buf(),
-        source,
-    })?;
-    let mut magic = [0u8; 2];
-    let n = f.read(&mut magic)?;
-    f.seek(SeekFrom::Start(0))?;
-    if n == 2 && magic == [0x1F, 0x8B] {
-        let dec = MultiGzDecoder::new(BufReader::with_capacity(256 * 1024, f));
-        Ok(BufReader::with_capacity(256 * 1024, Box::new(dec)))
-    } else {
-        Ok(BufReader::with_capacity(256 * 1024, Box::new(f)))
-    }
+fn open_text_or_gz(path: &Path) -> Result<std::io::BufReader<Box<dyn std::io::Read + Send>>> {
+    crate::annotate::open_text_or_gz_fifo_safe(path)
 }
 
 #[inline]
@@ -398,6 +388,12 @@ pub fn supplement_refset_from_sj(
     sj_paths: &[PathBuf],
     opts: &SjSupplementOptions,
 ) -> Result<(usize, usize)> {
+    if !opts.min_frac.is_finite() || opts.min_frac < 0.0 || opts.min_frac >= 1.0 {
+        return Err(LangurError::InvalidParam(format!(
+            "--sj-min-frac must be in [0.0, 1.0), got {}",
+            opts.min_frac
+        )));
+    }
     if sj_paths.is_empty() {
         return Ok((0, 0));
     }
@@ -493,6 +489,34 @@ pub fn supplement_refset_from_sj(
         let mut novel_acc_counts: FxHashMap<u32, usize> = FxHashMap::default();
 
         let start_idx = jncs.partition_point(|j| j.donor < min_s);
+
+        // When --sj-min-frac > 0, sum total read support across all strand-compatible junctions
+        // sharing each donor or acceptor anchor in this gene (both annotated and novel).
+        let (anchor_don_tot, anchor_acc_tot) = if opts.min_frac > 0.0 {
+            let mut dt: FxHashMap<u32, usize> = FxHashMap::default();
+            let mut at: FxHashMap<u32, usize> = FxHashMap::default();
+            for j in &jncs[start_idx..] {
+                if j.donor > max_e {
+                    break;
+                }
+                if j.accep > max_e {
+                    continue;
+                }
+                if let Some(j_pos) = j.strand {
+                    if j_pos != gene.strand {
+                        continue;
+                    }
+                }
+                let de = dt.entry(j.donor).or_insert(0);
+                *de = de.saturating_add(j.reads);
+                let ae = at.entry(j.accep).or_insert(0);
+                *ae = ae.saturating_add(j.reads);
+            }
+            (dt, at)
+        } else {
+            (FxHashMap::default(), FxHashMap::default())
+        };
+
         for j in &jncs[start_idx..] {
             if j.donor > max_e {
                 break;
@@ -507,8 +531,25 @@ pub fn supplement_refset_from_sj(
                     continue;
                 }
             }
-            if one_known_required && !known.contains(&j.donor) && !known.contains(&j.accep) {
+            let d_known = known.contains(&j.donor);
+            let a_known = known.contains(&j.accep);
+            if one_known_required && !d_known && !a_known {
                 continue;
+            }
+            if opts.min_frac > 0.0 {
+                let d_tot = anchor_don_tot.get(&j.donor).copied().unwrap_or(j.reads).max(1);
+                let a_tot = anchor_acc_tot.get(&j.accep).copied().unwrap_or(j.reads).max(1);
+                let frac_d = (j.reads as f64) / (d_tot as f64);
+                let frac_a = (j.reads as f64) / (a_tot as f64);
+                let pass = match (d_known, a_known) {
+                    (true, false) => frac_d >= opts.min_frac,
+                    (false, true) => frac_a >= opts.min_frac,
+                    (true, true) => frac_d.max(frac_a) >= opts.min_frac,
+                    (false, false) => true,
+                };
+                if !pass {
+                    continue;
+                }
             }
             let d_cnt = novel_don_counts.entry(j.donor).or_insert(0);
             *d_cnt = d_cnt.saturating_add(j.reads);
@@ -635,7 +676,7 @@ chr2\tsrc\texon\t701\t900\t.\t-\t.\tgene_id \"G_NEG\"; transcript_id \"T2\";\n";
         // 3. Langur .jnc.gz (1-based exon donor/acceptor: 300/451 and 550/701, plus CIRC_BS skipped)
         let jnc_path = dir.path().join("sample.jnc.gz");
         {
-            let f = File::create(&jnc_path).unwrap();
+            let f = std::fs::File::create(&jnc_path).unwrap();
             let mut enc = GzEncoder::new(f, Compression::fast());
             enc.write_all(
                 b"CHROM\tDONOR_COORD\tACCEPTOR_COORD\tGENEID:NODES:TYPE\tREADCOUNT\tSTRAND\tDistinct_Pos\tMax_Stack\n\
@@ -677,6 +718,7 @@ chr2\tsrc\texon\t701\t900\t.\t-\t.\tgene_id \"G_NEG\"; transcript_id \"T2\";\n";
             min_reads: 5,
             allow_both_novel: false,
             format: SjFormat::Auto,
+            ..Default::default()
         };
 
         for path in [&star_path, &bed12_path, &jnc_path, &bed6_path, &tsv_path] {
@@ -711,6 +753,7 @@ chr2\tsrc\texon\t701\t900\t.\t-\t.\tgene_id \"G_NEG\"; transcript_id \"T2\";\n";
             min_reads: 6,
             allow_both_novel: false,
             format: SjFormat::Auto,
+            ..Default::default()
         };
 
         let mut rs_single = load_gtf_file(&gtf_path, &GtfOptions::default()).unwrap();
@@ -744,6 +787,7 @@ chr2\tsrc\texon\t701\t900\t.\t-\t.\tgene_id \"G_NEG\"; transcript_id \"T2\";\n";
             min_reads: 5,
             allow_both_novel: false,
             format: SjFormat::Auto,
+            ..Default::default()
         };
         let mut rs = load_gtf_file(&gtf_path, &GtfOptions::default()).unwrap();
         let (added, _) =
@@ -783,5 +827,76 @@ chr2\tsrc\texon\t701\t900\t.\t-\t.\tgene_id \"G_NEG\"; transcript_id \"T2\";\n";
             supplement_refset_from_sj(&mut rs3, std::slice::from_ref(&edge_tsv), &opts).unwrap();
         assert_eq!(added3, 1);
         assert_eq!(rs3.genes[0].novel_acc, vec![451]);
+    }
+
+    #[test]
+    fn test_sj_min_frac_filters_high_depth_noise_while_retaining_cryptic_exon() {
+        use crate::annotation::{load_gtf_file, GtfOptions};
+
+        let dir = tempfile::tempdir().unwrap();
+        let gtf_path = dir.path().join("g.gtf");
+        std::fs::write(
+            &gtf_path,
+            "chr1\tt\texon\t101\t300\t.\t+\t.\tgene_id \"G1\"; transcript_id \"T1\";\n\
+             chr1\tt\texon\t901\t1100\t.\t+\t.\tgene_id \"G1\"; transcript_id \"T1\";\n",
+        )
+        .unwrap();
+
+        // STAR SJ.out.tab with:
+        // - Annotated canonical intron 301..900 (1000 reads, col6 = 1)
+        // - Real cryptic exon intron 301..450 (50 reads -> frac at donor 300 = 50 / 1055 = 0.0474 >= 0.02)
+        // - Low-fraction noise intron 301..650 (5 reads -> frac at donor 300 = 5 / 1055 = 0.0047 < 0.02)
+        let sj_path = dir.path().join("SJ.out.tab");
+        std::fs::write(
+            &sj_path,
+            "chr1\t301\t900\t1\t1\t1\t1000\t0\t40\n\
+             chr1\t301\t450\t1\t1\t0\t50\t0\t35\n\
+             chr1\t301\t650\t1\t1\t0\t5\t0\t30\n",
+        )
+        .unwrap();
+
+        // Default min_frac = 0.0 admits both novel acceptors (451 and 651)
+        let mut rs_all = load_gtf_file(&gtf_path, &GtfOptions::default()).unwrap();
+        let (added_all, _) = supplement_refset_from_sj(
+            &mut rs_all,
+            std::slice::from_ref(&sj_path),
+            &SjSupplementOptions {
+                min_reads: 3,
+                min_frac: 0.0,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(added_all, 2);
+        assert_eq!(rs_all.genes[0].novel_acc, vec![451, 651]);
+
+        // min_frac = 0.02 retains real cryptic acceptor 451 and filters noise acceptor 651
+        let mut rs_filt = load_gtf_file(&gtf_path, &GtfOptions::default()).unwrap();
+        let (added_filt, _) = supplement_refset_from_sj(
+            &mut rs_filt,
+            std::slice::from_ref(&sj_path),
+            &SjSupplementOptions {
+                min_reads: 3,
+                min_frac: 0.02,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(added_filt, 1);
+        assert_eq!(rs_filt.genes[0].novel_acc, vec![451]);
+
+        // Invalid min_frac rejected cleanly
+        for bad in [-0.1, 1.0, f64::NAN] {
+            let mut rs_bad = load_gtf_file(&gtf_path, &GtfOptions::default()).unwrap();
+            let err = supplement_refset_from_sj(
+                &mut rs_bad,
+                std::slice::from_ref(&sj_path),
+                &SjSupplementOptions {
+                    min_frac: bad,
+                    ..Default::default()
+                },
+            );
+            assert!(err.is_err());
+        }
     }
 }

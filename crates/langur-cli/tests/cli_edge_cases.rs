@@ -392,6 +392,8 @@ fn test_cli_flag_validation_and_conflict_rejection() {
         vec!["delta", "-a", "a", "-b", "b", "--dge-only", "--fixed-dispersion", "0.05"],
         vec!["quant", "-x", "dummy.lidx", "--stranded", "badmode", "r1.fq"],
         vec!["discover", "-x", "dummy.lidx", "--fasta", "g.fa", "--min-clip", "25", "r1.fq"],
+        vec!["discover", "-x", "dummy.lidx", "--fasta", "g.fa", "--min-frac", "1.0", "r1.fq"],
+        vec!["discover", "-x", "dummy.lidx", "--fasta", "g.fa", "--min-frac=-0.1", "r1.fq"],
     ] {
         let out = Command::new(langur_bin())
             .args(&args)

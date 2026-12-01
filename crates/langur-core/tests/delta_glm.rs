@@ -1027,3 +1027,204 @@ fn test_eb_posterior_bit_parity_stratification_continuous_and_omnibus() {
         assert_eq!(&c[18..23], &["NA", "NA", "NA", "NA", "NA"]);
     }
 }
+
+#[test]
+fn test_four_archetype_interaction_bb_qlf_and_nb_qlf_and_canonical_test_order() {
+    use langur_core::delta::{process_dge_files_glm, DgeOptions};
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut rng = SimpleRng(2026_1400);
+
+    let psi_hdr = "Gene\tNode\tCoord\tStrand\tType\tPsi\tCI_Width\tCI_Lo,Hi\tTotal_Reads\tComplexity\tEntropy\tInc_Paths\tExc_Paths\tEdges\tInf_Var\n";
+
+    // ------------------------------------------------------------------
+    // Part A: 2x2 factorial design (`~ genotype * treatment`, 3 reps/cell = 12 samples)
+    //   Archetype 1 (events/genes 0..40): Pure null (zero main effects, zero interaction)
+    //   Archetype 2 (events/genes 40..80): Strong additive main effects on link scale, ZERO interaction
+    //   Archetype 3 (events/genes 80..95): True 1-df interaction (treatment effect ONLY in mut genotype)
+    // ------------------------------------------------------------------
+    let mut design_2x2 = String::from("sample,psi_file,genotype,treatment\n");
+    let cells = [("wt", "ctrl"), ("wt", "drug"), ("mut", "ctrl"), ("mut", "drug")];
+    let n_genes_2x2 = 95usize;
+
+    for &(geno, trt) in &cells {
+        for rep in 0..3usize {
+            let sname = format!("s_{geno}_{trt}_{rep}");
+            let psi_name = format!("{sname}.psi.gz");
+            let tpm_name = format!("{sname}.gene.tpm.gz");
+            design_2x2.push_str(&format!("{sname},{psi_name},{geno},{trt}\n"));
+
+            let mut psi_buf = String::from(psi_hdr);
+            let mut tpm_buf = String::from("Gene\tTpM\tRead_Counts\n");
+            let g_ind: f64 = if geno == "mut" { 1.0 } else { 0.0 };
+            let t_ind: f64 = if trt == "drug" { 1.0 } else { 0.0 };
+
+            for g in 0..n_genes_2x2 {
+                let sgn = if g % 2 == 0 { 1.0 } else { -1.0 };
+                let (eta_bb, log_mu_nb): (f64, f64) = if g < 40 {
+                    (0.0, 5.5)
+                } else if g < 80 {
+                    // Balanced +/- strong additive main effects on link scale, ZERO interaction
+                    (
+                        sgn * (-1.2 + 1.2 * g_ind + 1.2 * t_ind),
+                        5.5 + sgn * (-0.8 + 0.9 * g_ind + 0.9 * t_ind),
+                    )
+                } else {
+                    // Balanced +/- true 1-df interaction (only mut+drug shifts strongly!)
+                    (
+                        sgn * (-1.5 + 3.0 * (g_ind * t_ind)),
+                        5.5 + sgn * (-0.4 + 2.0 * (g_ind * t_ind)),
+                    )
+                };
+
+                let mu_psi = 1.0 / (1.0 + (-eta_bb).exp());
+                let psi = rng.beta_binomial_psi(120, mu_psi, 80.0);
+                psi_buf.push_str(&format!(
+                    "G{g:03}\t2\tchr1:{}-{}\t+\tCE\t{psi:.4}\t0.05\t0.0,1.0\t120.0\tK1\t0.5\t1-2:0.5\t1-3:0.5\t1-2:60.0\t5.0e-4\n",
+                    100 + g * 1000,
+                    200 + g * 1000
+                ));
+
+                let noise = (0.08 * rng.normal()).exp();
+                let cnt = (log_mu_nb.exp() * noise).max(1.0);
+                let tpm = cnt * 0.2;
+                tpm_buf.push_str(&format!("G{g:03}\t{tpm:.4}\t{cnt:.2}\n"));
+            }
+            write_gz(&dir.path().join(&psi_name), &psi_buf);
+            write_gz(&dir.path().join(&tpm_name), &tpm_buf);
+        }
+    }
+    let d2_path = dir.path().join("design_2x2.csv");
+    std::fs::write(&d2_path, &design_2x2).unwrap();
+
+    // Canonical order-independent interaction matching:
+    // `--test "treatment:genotype"` MUST match `--formula "~ genotype * treatment"` bit-identically!
+    let d_fwd = build_design_from_table(
+        &d2_path,
+        "~ genotype * treatment",
+        "genotype:treatment",
+        dir.path(),
+        "psi_file",
+    )
+    .unwrap();
+    let d_rev = build_design_from_table(
+        &d2_path,
+        "~ genotype * treatment",
+        "treatment:genotype",
+        dir.path(),
+        "psi_file",
+    )
+    .unwrap();
+    assert_eq!(d_fwd.test_cols, d_rev.test_cols);
+    assert_eq!(d_fwd.test_cols.len(), 1);
+
+    // 1. BB-QLF 2x2 interaction check (fwd vs rev bit-identical + archetype recovery)
+    let opts_bb = GlmOptions::default();
+    let out_fwd = dir.path().join("bb_fwd.diff.gz");
+    let out_rev = dir.path().join("bb_rev.diff.gz");
+    let (_, res_fwd, fdr_fwd, _) = process_psi_files_glm(&out_fwd, &d_fwd, &opts_bb).unwrap();
+    let (_, res_rev, fdr_rev, _) = process_psi_files_glm(&out_rev, &d_rev, &opts_bb).unwrap();
+    for i in 0..res_fwd.len() {
+        assert_eq!(res_fwd[i].pvalue.to_bits(), res_rev[i].pvalue.to_bits());
+        assert_eq!(fdr_fwd[i].to_bits(), fdr_rev[i].to_bits());
+    }
+    let bb_null_fp = (0..40).filter(|&i| fdr_fwd[i] <= 0.05).count();
+    let bb_add_fp = (40..80).filter(|&i| fdr_fwd[i] <= 0.05).count();
+    let bb_int_tp = (80..95).filter(|&i| fdr_fwd[i] <= 0.01).count();
+    assert!(bb_null_fp <= 3, "BB-QLF pure null FP too high: {bb_null_fp}/40");
+    assert!(bb_add_fp <= 3, "BB-QLF additive-only FP too high: {bb_add_fp}/40");
+    assert!(bb_int_tp >= 13, "BB-QLF true 1-df interaction recall too low: {bb_int_tp}/15");
+
+    // 2. NB-QLF 2x2 interaction check (fwd vs rev bit-identical + archetype recovery)
+    let dge_opts = DgeOptions::default();
+    let (dge_fwd, _, _) =
+        process_dge_files_glm(&dir.path().join("nb_fwd.dge.diff.gz"), &d_fwd, &dge_opts).unwrap();
+    let (dge_rev, _, _) =
+        process_dge_files_glm(&dir.path().join("nb_rev.dge.diff.gz"), &d_rev, &dge_opts).unwrap();
+    for i in 0..dge_fwd.len() {
+        assert_eq!(dge_fwd[i].pvalue.to_bits(), dge_rev[i].pvalue.to_bits());
+        assert_eq!(dge_fwd[i].fdr.to_bits(), dge_rev[i].fdr.to_bits());
+    }
+    let nb_null_fp = (0..40).filter(|&i| dge_fwd[i].fdr <= 0.05).count();
+    let nb_add_fp = (40..80).filter(|&i| dge_fwd[i].fdr <= 0.05).count();
+    let nb_int_tp = (80..95).filter(|&i| dge_fwd[i].fdr <= 0.01).count();
+    assert!(nb_null_fp <= 3, "NB-QLF pure null FP too high: {nb_null_fp}/40");
+    assert!(nb_add_fp <= 3, "NB-QLF additive-only FP too high: {nb_add_fp}/40");
+    assert!(nb_int_tp >= 13, "NB-QLF true 1-df interaction recall too low: {nb_int_tp}/15");
+
+    // ------------------------------------------------------------------
+    // Part B: Archetype 4 — 3x2 multi-df omnibus interaction (`~ time * trt`, df = 2)
+    //   18 samples (3 timepoints x 2 treatments x 3 reps), 50 genes (40 null/additive, 10 true 2-df interaction)
+    // ------------------------------------------------------------------
+    let mut design_3x2 = String::from("sample,psi_file,time,trt\n");
+    let times = ["t0", "t1", "t2"];
+    let trts = ["ctrl", "drug"];
+    let n_genes_3x2 = 50usize;
+    for &tm in &times {
+        for &tr in &trts {
+            for rep in 0..3usize {
+                let sname = format!("m_{tm}_{tr}_{rep}");
+                let psi_name = format!("{sname}.psi.gz");
+                let tpm_name = format!("{sname}.gene.tpm.gz");
+                design_3x2.push_str(&format!("{sname},{psi_name},{tm},{tr}\n"));
+
+                let mut psi_buf = String::from(psi_hdr);
+                let mut tpm_buf = String::from("Gene\tTpM\tRead_Counts\n");
+                let t1: f64 = if tm == "t1" { 1.0 } else { 0.0 };
+                let t2: f64 = if tm == "t2" { 1.0 } else { 0.0 };
+                let dr: f64 = if tr == "drug" { 1.0 } else { 0.0 };
+
+                for g in 0..n_genes_3x2 {
+                    let sgn = if g % 2 == 0 { 1.0 } else { -1.0 };
+                    let (eta_bb, log_mu_nb): (f64, f64) = if g < 40 {
+                        (
+                            sgn * (-0.5 + 0.5 * t1 + 0.8 * t2 + 0.6 * dr),
+                            5.5 + sgn * (-0.4 + 0.4 * t1 + 0.6 * t2 + 0.5 * dr),
+                        )
+                    } else {
+                        (
+                            sgn * (-1.0 + 2.4 * t1 * dr - 1.8 * t2 * dr),
+                            5.5 + sgn * (1.8 * t1 * dr - 1.5 * t2 * dr),
+                        )
+                    };
+                    let mu_psi = 1.0 / (1.0 + (-eta_bb).exp());
+                    let psi = rng.beta_binomial_psi(120, mu_psi, 80.0);
+                    psi_buf.push_str(&format!(
+                        "M{g:03}\t2\tchr2:{}-{}\t+\tCE\t{psi:.4}\t0.05\t0.0,1.0\t120.0\tK1\t0.5\t1-2:0.5\t1-3:0.5\t1-2:60.0\t5.0e-4\n",
+                        100 + g * 1000,
+                        200 + g * 1000
+                    ));
+                    let noise = (0.08 * rng.normal()).exp();
+                    let cnt = (log_mu_nb.exp() * noise).max(1.0);
+                    tpm_buf.push_str(&format!("M{g:03}\t{:.4}\t{cnt:.2}\n", cnt * 0.2));
+                }
+                write_gz(&dir.path().join(&psi_name), &psi_buf);
+                write_gz(&dir.path().join(&tpm_name), &tpm_buf);
+            }
+        }
+    }
+    let d3_path = dir.path().join("design_3x2.csv");
+    std::fs::write(&d3_path, &design_3x2).unwrap();
+    let d_3x2 =
+        build_design_from_table(&d3_path, "~ time * trt", "trt:time", dir.path(), "psi_file")
+            .unwrap();
+    assert_eq!(d_3x2.test_cols.len(), 2, "3x2 interaction must be 2-df omnibus");
+
+    let (_, bb_3x2, fdr_bb_3x2, _) =
+        process_psi_files_glm(&dir.path().join("bb_3x2.diff.gz"), &d_3x2, &opts_bb).unwrap();
+    let bb3_fp = (0..40).filter(|&i| fdr_bb_3x2[i] <= 0.05).count();
+    let bb3_tp = (40..50).filter(|&i| fdr_bb_3x2[i] <= 0.01).count();
+    assert!(bb3_fp <= 3, "BB-QLF 3x2 omnibus FP too high: {bb3_fp}/40");
+    assert!(bb3_tp >= 9, "BB-QLF 3x2 omnibus recall too low: {bb3_tp}/10");
+    assert_eq!(bb_3x2[40].df, 2);
+    assert!(bb_3x2[40].delta_psi.is_nan(), "2-df omnibus DeltaPsi must be NaN/NA");
+
+    let (nb_3x2, _, _) =
+        process_dge_files_glm(&dir.path().join("nb_3x2.dge.diff.gz"), &d_3x2, &dge_opts).unwrap();
+    let nb3_fp = (0..40).filter(|&i| nb_3x2[i].fdr <= 0.05).count();
+    let nb3_tp = (40..50).filter(|&i| nb_3x2[i].fdr <= 0.01).count();
+    assert!(nb3_fp <= 3, "NB-QLF 3x2 omnibus FP too high: {nb3_fp}/40");
+    assert!(nb3_tp >= 9, "NB-QLF 3x2 omnibus recall too low: {nb3_tp}/10");
+    assert_eq!(nb_3x2[40].df, 2);
+    assert!(nb_3x2[40].log2_fc.is_nan(), "2-df omnibus Log2FC must be NaN/NA");
+}

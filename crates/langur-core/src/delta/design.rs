@@ -595,6 +595,18 @@ pub fn build_design_from_table(
     let mut all_cols: Vec<Vec<f64>> = vec![vec![1.0; ns]];
     let mut col_names: Vec<String> = vec!["(Intercept)".into()];
     let mut term_col_map: FxHashMap<String, Vec<usize>> = FxHashMap::default();
+    let mut canon_term_map: FxHashMap<String, (String, Vec<usize>)> = FxHashMap::default();
+
+    let canonicalize_term = |raw: &str| -> String {
+        let mut parts: Vec<&str> = raw
+            .split(':')
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .collect();
+        parts.sort_unstable();
+        parts.dedup();
+        parts.join(":")
+    };
 
     for term in &terms {
         let tname = term.join(":");
@@ -626,17 +638,25 @@ pub fn build_design_from_table(
         let ncols = term_cols.len();
         all_cols.extend(term_cols);
         col_names.extend(term_cnames);
-        term_col_map.insert(tname, (start_col..(start_col + ncols)).collect());
+        let col_range: Vec<usize> = (start_col..(start_col + ncols)).collect();
+        let canon = canonicalize_term(&tname);
+        canon_term_map.insert(canon, (tname.clone(), col_range.clone()));
+        term_col_map.insert(tname, col_range);
     }
 
     let x = Matrix::from_cols(ns, &all_cols);
 
-    let mut test_cols = term_col_map.get(&test_var).cloned().ok_or_else(|| {
-        LangurError::InvalidParam(format!(
+    let (resolved_term_name, mut test_cols) = if let Some(cols) = term_col_map.get(&test_var) {
+        (test_var.clone(), cols.clone())
+    } else if let Some((orig_name, cols)) = canon_term_map.get(&canonicalize_term(&test_var)) {
+        (orig_name.clone(), cols.clone())
+    } else {
+        return Err(LangurError::InvalidParam(format!(
             "test term '{test_var}' not found in formula terms: {:?}",
             term_col_map.keys().collect::<Vec<_>>()
-        ))
-    })?;
+        )));
+    };
+    let test_var = resolved_term_name;
 
     let mut is_two_group = false;
     let mut mask_a = vec![false; ns];

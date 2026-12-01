@@ -29,6 +29,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Instant;
 
 const MAX_CLIP_PACKED_LEN: usize = 24;
@@ -42,6 +43,11 @@ const AUTO_STRAND_PROBE_LIMIT: usize = 50_000;
 pub struct DiscoverConfig {
     /// Minimum aggregated supporting soft-clipped reads to emit a novel splice junction (default `3`).
     pub min_reads: u32,
+    /// Minimum depth-invariant anchor junction fraction `novel / (annotated_anchor + novel_anchor)`
+    /// required in at least one sample (default `0.0` = disabled; must be in `[0.0, 1.0)`).
+    pub min_frac: f64,
+    /// Minimum supporting reads required in at least one individual sample (default `0` = disabled).
+    pub min_sample_reads: u32,
     /// Minimum soft-clip overhang length (bp) at a splice boundary (default `12`, must be `>= 10`).
     pub min_clip: u32,
     /// Minimum aligned anchor length (bp) on the annotated exon side (default `20`).
@@ -66,6 +72,8 @@ impl Default for DiscoverConfig {
     fn default() -> Self {
         Self {
             min_reads: 3,
+            min_frac: 0.0,
+            min_sample_reads: 0,
             min_clip: 12,
             min_anchor: 20,
             min_intron: 20,
@@ -83,6 +91,12 @@ impl DiscoverConfig {
     pub fn validate(&self) -> Result<()> {
         if self.min_reads == 0 {
             return Err(LangurError::InvalidParam("--min-reads must be >= 1".into()));
+        }
+        if !self.min_frac.is_finite() || self.min_frac < 0.0 || self.min_frac >= 1.0 {
+            return Err(LangurError::InvalidParam(format!(
+                "--min-frac must be in [0.0, 1.0), got {}",
+                self.min_frac
+            )));
         }
         if (self.min_clip as usize) < SEED_K || (self.min_clip as usize) > MAX_CLIP_PACKED_LEN {
             return Err(LangurError::InvalidParam(format!(
@@ -158,7 +172,78 @@ struct ClipKey {
     seq_packed: u64,
 }
 
+#[derive(Clone, Debug, Default)]
+struct ClipSupport {
+    total: u32,
+    per_sample: Vec<(u16, u32)>,
+}
+
 type GeneClipMap = FxHashMap<u32, FxHashMap<ClipKey, u32>>;
+type GlobalGeneClipMap = FxHashMap<u32, FxHashMap<ClipKey, ClipSupport>>;
+/// Maps `(gene_id, anchor_node_id, is_donor_side)` -> non-zero `(sample_idx, annotated_spliced_reads)`.
+type AnchorAnnoMap = FxHashMap<(u32, u16, bool), Vec<(u16, u32)>>;
+
+/// Lock-free per-sample flat annotated splice-anchor read counters (`O(1)` per spliced read).
+struct AnchorCounters {
+    donor: Vec<AtomicU32>,
+    accep: Vec<AtomicU32>,
+}
+
+impl AnchorCounters {
+    fn new(num_nodes: usize) -> Self {
+        let mut donor = Vec::with_capacity(num_nodes);
+        let mut accep = Vec::with_capacity(num_nodes);
+        for _ in 0..num_nodes {
+            donor.push(AtomicU32::new(0));
+            accep.push(AtomicU32::new(0));
+        }
+        Self { donor, accep }
+    }
+
+    fn reset(&mut self) {
+        for a in &mut self.donor {
+            *a.get_mut() = 0;
+        }
+        for a in &mut self.accep {
+            *a.get_mut() = 0;
+        }
+    }
+
+    #[inline]
+    fn record_spliced_alignment(&self, idx: &MmapIndex, aln: &ReadAlignment) {
+        if aln.segs.len() < 2 {
+            return;
+        }
+        let gene = &idx.genes()[aln.gene_id as usize];
+        let is_pos = gene.is_pos_strand();
+        let nodes = idx.gene_nodes(aln.gene_id);
+        let base = gene.node_offset as usize;
+        for w in aln.segs.windows(2) {
+            let a = w[0].node_id as usize;
+            let b = w[1].node_id as usize;
+            let contiguous = if is_pos {
+                nodes[a].genomic_coord + nodes[a].len == nodes[b].genomic_coord
+            } else {
+                nodes[b].genomic_coord + nodes[b].len == nodes[a].genomic_coord
+            };
+            if !contiguous {
+                self.donor[base + a].fetch_add(1, Ordering::Relaxed);
+                self.accep[base + b].fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    #[inline]
+    fn get(&self, idx: &MmapIndex, gene_id: u32, node_id: u16, is_donor: bool) -> u32 {
+        let base = idx.genes()[gene_id as usize].node_offset as usize;
+        let slot = base + (node_id as usize);
+        if is_donor {
+            self.donor[slot].load(Ordering::Relaxed)
+        } else {
+            self.accep[slot].load(Ordering::Relaxed)
+        }
+    }
+}
 
 #[inline]
 fn is_low_complexity_clip(bases: &[u8]) -> bool {
@@ -395,6 +480,7 @@ fn extract_boundary_clips(
     added
 }
 
+#[allow(clippy::too_many_arguments)]
 fn process_chunk_for_clips(
     idx: &MmapIndex,
     chunk: &FastqChunk,
@@ -403,6 +489,7 @@ fn process_chunk_for_clips(
     scratch: &mut AlignScratch,
     orient_buf: &mut Vec<u8>,
     local: &mut GeneClipMap,
+    anchor_anno: Option<&AnchorCounters>,
 ) -> (u64, u64) {
     let mut clips = 0u64;
     let n = chunk.len();
@@ -428,6 +515,9 @@ fn process_chunk_for_clips(
             })
         {
             continue;
+        }
+        if let Some(counters) = anchor_anno {
+            counters.record_spliced_alignment(idx, best);
         }
         if best.soft_left < cfg.min_clip && best.soft_right < cfg.min_clip {
             continue;
@@ -507,7 +597,8 @@ fn scan_fastq_file(
     path: &Path,
     mut strand_mode: StrandMode,
     cfg: &DiscoverConfig,
-    global_clips: &mut GeneClipMap,
+    sample_clips: &mut GeneClipMap,
+    anchor_anno: Option<&AnchorCounters>,
 ) -> Result<(u64, u64, StrandMode)> {
     let mut reader = FastqBatchReader::open(path, cfg.force_gz, false)?;
     let mut total_reads = 0u64;
@@ -561,6 +652,7 @@ fn scan_fastq_file(
                         &mut scratch,
                         &mut orient_buf,
                         &mut local,
+                        anchor_anno,
                     );
                     nr += r;
                     nc += cl;
@@ -575,7 +667,7 @@ fn scan_fastq_file(
                     (m1, r1 + r2, c1 + c2)
                 },
             );
-        merge_clip_maps(global_clips, wave_map);
+        merge_clip_maps(sample_clips, wave_map);
         total_reads += wave_reads;
         total_clips += wave_clips;
     }
@@ -588,8 +680,10 @@ fn open_fasta_reader(path: &Path) -> Result<Box<dyn FastxReader>> {
         path: path.to_path_buf(),
         source,
     })?;
-    let mut magic = [0u8; 2];
-    let n = f.read(&mut magic)?;
+    let (magic, n) = crate::annotate::read_magic_2(&mut f).map_err(|source| LangurError::IoPath {
+        path: path.to_path_buf(),
+        source,
+    })?;
     // FIFO-safe header peek via Cursor::chain (zero seek required for process substitution / pipes)
     let chained = io::Cursor::new(magic[..n].to_vec()).chain(f);
     let stream: Box<dyn Read + Send> = if n == 2 && magic == [0x1F, 0x8B] {
@@ -695,12 +789,13 @@ fn count_mismatches_limited(a: &[u8], b: &[u8], limit: u32) -> Option<u32> {
 }
 
 /// Resolve all collapsed clips for a single candidate gene against its 5'->3' transcript-oriented
-/// genomic sequence, returning newly discovered canonical junctions `(t_don, t_acc, motif, reads)`.
+/// genomic sequence, returning newly discovered canonical junctions `(intron_start, intron_end, motif, reads)`.
 fn discover_gene_junctions(
     idx: &MmapIndex,
     gene_id: u32,
     chrom_seq: &[u8],
-    clips: &FxHashMap<ClipKey, u32>,
+    clips: &FxHashMap<ClipKey, ClipSupport>,
+    anchor_anno: &AnchorAnnoMap,
     cfg: &DiscoverConfig,
 ) -> Vec<(u32, u32, &'static str, u32)> {
     let gene = &idx.genes()[gene_id as usize];
@@ -714,9 +809,9 @@ fn discover_gene_junctions(
 
     // Quick per-anchor support prefilter: skip if no anchor even reaches min_reads
     let mut anchor_totals: FxHashMap<(u16, bool), u32> = FxHashMap::default();
-    for (k, &cnt) in clips {
+    for (k, sup) in clips {
         let e = anchor_totals.entry((k.node_id, k.is_donor_side)).or_insert(0);
-        *e = e.saturating_add(cnt);
+        *e = e.saturating_add(sup.total);
     }
     if anchor_totals.values().all(|&tot| tot < cfg.min_reads) {
         return Vec::new();
@@ -791,11 +886,20 @@ fn discover_gene_junctions(
     }
 
     let kmer_idx = LocalKmerIndex::build(&gene_tx_seq, win_lo, win_hi);
-    let mut novel_counts: FxHashMap<(usize, usize), (&'static str, u32)> = FxHashMap::default();
+    let track_sample = cfg.min_frac > 0.0 || cfg.min_sample_reads > 0;
+    struct NovelAccum {
+        motif: &'static str,
+        total_reads: u32,
+        /// Per-`(anchor_node_id, is_donor_side, sample_idx)` resolved novel read support.
+        by_anchor_sample: FxHashMap<(u16, bool, u16), u32>,
+    }
+    let mut novel_counts: FxHashMap<(usize, usize), NovelAccum> = FxHashMap::default();
+    let mut novel_at_anchor_sample: FxHashMap<(u16, bool, u16), u32> = FxHashMap::default();
     let mut clip_buf = [0u8; MAX_CLIP_PACKED_LEN];
     let mut cand_positions: Vec<usize> = Vec::with_capacity(32);
 
-    for (key, &cnt) in clips {
+    for (key, sup) in clips {
+        let cnt = sup.total;
         if anchor_totals
             .get(&(key.node_id, key.is_donor_side))
             .copied()
@@ -908,8 +1012,21 @@ fn discover_gene_junctions(
             if !tied {
                 if let Some((_, _, ta, motif_str)) = best_hit {
                     if !anno_set.contains(&(td, ta)) {
-                        let e = novel_counts.entry((td, ta)).or_insert((motif_str, 0));
-                        e.1 = e.1.saturating_add(cnt);
+                        let e = novel_counts.entry((td, ta)).or_insert_with(|| NovelAccum {
+                            motif: motif_str,
+                            total_reads: 0,
+                            by_anchor_sample: FxHashMap::default(),
+                        });
+                        e.total_reads = e.total_reads.saturating_add(cnt);
+                        if track_sample {
+                            for &(s_idx, s_cnt) in &sup.per_sample {
+                                let k = (key.node_id, true, s_idx);
+                                let se = e.by_anchor_sample.entry(k).or_insert(0);
+                                *se = se.saturating_add(s_cnt);
+                                let na = novel_at_anchor_sample.entry(k).or_insert(0);
+                                *na = na.saturating_add(s_cnt);
+                            }
+                        }
                     }
                 }
             }
@@ -1011,8 +1128,21 @@ fn discover_gene_junctions(
             if !tied {
                 if let Some((_, _, td, motif_str)) = best_hit {
                     if !anno_set.contains(&(td, ta)) {
-                        let e = novel_counts.entry((td, ta)).or_insert((motif_str, 0));
-                        e.1 = e.1.saturating_add(cnt);
+                        let e = novel_counts.entry((td, ta)).or_insert_with(|| NovelAccum {
+                            motif: motif_str,
+                            total_reads: 0,
+                            by_anchor_sample: FxHashMap::default(),
+                        });
+                        e.total_reads = e.total_reads.saturating_add(cnt);
+                        if track_sample {
+                            for &(s_idx, s_cnt) in &sup.per_sample {
+                                let k = (key.node_id, false, s_idx);
+                                let se = e.by_anchor_sample.entry(k).or_insert(0);
+                                *se = se.saturating_add(s_cnt);
+                                let na = novel_at_anchor_sample.entry(k).or_insert(0);
+                                *na = na.saturating_add(s_cnt);
+                            }
+                        }
                     }
                 }
             }
@@ -1021,9 +1151,48 @@ fn discover_gene_junctions(
 
     // Convert surviving novel junctions back to 1-based closed genomic introns [intron_start, intron_end]
     let mut out = Vec::new();
-    for ((td, ta), (motif, reads)) in novel_counts {
+    for ((td, ta), acc) in novel_counts {
+        let reads = acc.total_reads;
         if reads < cfg.min_reads || ta <= td + 1 {
             continue;
+        }
+        if track_sample {
+            // Compute max per-sample read support and max per-sample anchor junction fraction
+            // so condition-specific cryptic exons are never diluted across control samples.
+            let mut per_sample_tot: FxHashMap<u16, u32> = FxHashMap::default();
+            let mut max_sample_frac = 0.0f64;
+            for (&(nid, is_don, s_idx), &r_as) in &acc.by_anchor_sample {
+                let st = per_sample_tot.entry(s_idx).or_insert(0);
+                *st = st.saturating_add(r_as);
+                if cfg.min_frac > 0.0 {
+                    let anno_s = anchor_anno
+                        .get(&(gene_id, nid, is_don))
+                        .and_then(|v| {
+                            v.binary_search_by_key(&s_idx, |&(si, _)| si)
+                                .ok()
+                                .map(|pos| v[pos].1)
+                        })
+                        .unwrap_or(0);
+                    let nov_s = novel_at_anchor_sample
+                        .get(&(nid, is_don, s_idx))
+                        .copied()
+                        .unwrap_or(r_as);
+                    let denom = (anno_s as f64) + (nov_s as f64);
+                    if denom > 0.0 {
+                        let frac = (r_as as f64) / denom;
+                        if frac > max_sample_frac {
+                            max_sample_frac = frac;
+                        }
+                    }
+                }
+            }
+            let max_sample_reads = per_sample_tot.values().copied().max().unwrap_or(0);
+            if max_sample_reads < cfg.min_sample_reads {
+                continue;
+            }
+            if cfg.min_frac > 0.0 && max_sample_frac < cfg.min_frac {
+                continue;
+            }
         }
         let (intron_start, intron_end) = if is_pos {
             (g_start + (td as u32) + 1, g_start + (ta as u32) - 1)
@@ -1031,7 +1200,7 @@ fn discover_gene_junctions(
             (g_end - ((ta as u32) - 1), g_end - ((td as u32) + 1))
         };
         if intron_end >= intron_start {
-            out.push((intron_start, intron_end, motif, reads));
+            out.push((intron_start, intron_end, acc.motif, reads));
         }
     }
     out
@@ -1053,21 +1222,88 @@ pub fn discover_novel_junctions(
     }
 
     // Pass 1: Parallel FASTQ stream collecting collapsed boundary soft-clips per gene
+    // and (when --min-frac > 0) lock-free per-sample annotated splice-anchor read counts.
     let t1 = Instant::now();
-    let mut global_clips: GeneClipMap = FxHashMap::default();
+    let track_sample = cfg.min_frac > 0.0 || cfg.min_sample_reads > 0;
+    let mut global_clips: GlobalGeneClipMap = FxHashMap::default();
+    let mut anchor_anno_map: AnchorAnnoMap = FxHashMap::default();
+    let mut anchor_counters = if cfg.min_frac > 0.0 {
+        Some(AnchorCounters::new(idx.nodes().len()))
+    } else {
+        None
+    };
     let mut total_mates = 0u64;
     let mut total_clips = 0u64;
 
-    for sample in samples {
-        let (n1, c1, resolved_r1) =
-            scan_fastq_file(idx, &sample.r1, cfg.strand_mode, cfg, &mut global_clips)?;
+    for (s_i, sample) in samples.iter().enumerate() {
+        let s_idx = u16::try_from(s_i).unwrap_or(u16::MAX);
+        if let Some(ref mut ac) = anchor_counters {
+            ac.reset();
+        }
+        let mut sample_clips: GeneClipMap = FxHashMap::default();
+        let (n1, c1, resolved_r1) = scan_fastq_file(
+            idx,
+            &sample.r1,
+            cfg.strand_mode,
+            cfg,
+            &mut sample_clips,
+            anchor_counters.as_ref(),
+        )?;
         total_mates += n1;
         total_clips += c1;
         if let Some(ref r2) = sample.r2 {
             let r2_mode = mate2_strand_mode(resolved_r1, cfg.pair_is_rc);
-            let (n2, c2, _) = scan_fastq_file(idx, r2, r2_mode, cfg, &mut global_clips)?;
+            let (n2, c2, _) = scan_fastq_file(
+                idx,
+                r2,
+                r2_mode,
+                cfg,
+                &mut sample_clips,
+                anchor_counters.as_ref(),
+            )?;
             total_mates += n2;
             total_clips += c2;
+        }
+
+        // Merge sample clips into global map (preserving deterministic sample_idx ordering)
+        for (gid, cmap) in sample_clips {
+            let mut touched_anchors: FxHashSet<(u16, bool)> = FxHashSet::default();
+            let g_dst = global_clips.entry(gid).or_default();
+            for (k, v) in cmap {
+                if cfg.min_frac > 0.0 {
+                    touched_anchors.insert((k.node_id, k.is_donor_side));
+                }
+                let sup = g_dst.entry(k).or_default();
+                sup.total = sup.total.saturating_add(v);
+                if track_sample {
+                    if let Some(last) = sup.per_sample.last_mut() {
+                        if last.0 == s_idx {
+                            last.1 = last.1.saturating_add(v);
+                        } else {
+                            sup.per_sample.push((s_idx, v));
+                        }
+                    } else {
+                        sup.per_sample.push((s_idx, v));
+                    }
+                }
+            }
+            if let Some(ref ac) = anchor_counters {
+                for (nid, is_don) in touched_anchors {
+                    let anno_cnt = ac.get(idx, gid, nid, is_don);
+                    if anno_cnt > 0 {
+                        let entry = anchor_anno_map.entry((gid, nid, is_don)).or_default();
+                        if let Some(last) = entry.last_mut() {
+                            if last.0 == s_idx {
+                                last.1 = last.1.saturating_add(anno_cnt);
+                            } else {
+                                entry.push((s_idx, anno_cnt));
+                            }
+                        } else {
+                            entry.push((s_idx, anno_cnt));
+                        }
+                    }
+                }
+            }
         }
     }
     let pass1_secs = t1.elapsed().as_secs_f64();
@@ -1076,7 +1312,7 @@ pub fn discover_novel_junctions(
     let mut by_chrom: FxHashMap<String, Vec<u32>> = FxHashMap::default();
     let mut cand_genes = 0usize;
     for (&gid, cmap) in &global_clips {
-        let sum: u32 = cmap.values().copied().fold(0u32, u32::saturating_add);
+        let sum: u32 = cmap.values().map(|s| s.total).fold(0u32, u32::saturating_add);
         if sum < cfg.min_reads {
             continue;
         }
@@ -1115,7 +1351,8 @@ pub fn discover_novel_junctions(
                 .par_iter()
                 .map(|&gid| {
                     let cmap = &global_clips[&gid];
-                    let hits = discover_gene_junctions(idx, gid, &seq, cmap, cfg);
+                    let hits =
+                        discover_gene_junctions(idx, gid, &seq, cmap, &anchor_anno_map, cfg);
                     if hits.is_empty() {
                         return Vec::new();
                     }
@@ -1481,6 +1718,7 @@ mod tests {
                 min_reads: 5,
                 allow_both_novel: false,
                 format: SjFormat::Auto,
+                ..Default::default()
             },
             ..Default::default()
         };
@@ -1511,6 +1749,152 @@ mod tests {
                 (psi - 0.50).abs() < 0.15,
                 "expected {gene} cryptic exon Psi ~ 0.50, got {psi} (row: {row})"
             );
+        }
+    }
+
+    #[test]
+    fn test_discover_depth_invariant_min_frac_and_min_sample_reads_no_cohort_dilution() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut seq = Vec::with_capacity(4000);
+        let mut s: u64 = 0x5555_AAAA_1234_9876;
+        const BASES: [u8; 4] = *b"ACGT";
+        for _ in 0..4000 {
+            s = s.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            seq.push(BASES[((s >> 33) & 3) as usize]);
+        }
+        // Gene 1 (G_CRYPT, + strand): E1 [101..300], E2 [1201..1400]; cryptic exon [651..750]
+        seq[300..302].copy_from_slice(b"GT");
+        seq[648..650].copy_from_slice(b"AG");
+        seq[750..752].copy_from_slice(b"GT");
+        seq[1198..1200].copy_from_slice(b"AG");
+
+        // Gene 2 (G_NOISE, + strand): E1 [2101..2300], E2 [3201..3400];
+        //   - low-frac noise acceptor at 2651 (intron 2301..2650)
+        //   - scattered 2-reads/sample artifact acceptor at 2851 (intron 2301..2850)
+        seq[2300..2302].copy_from_slice(b"GT");
+        seq[2648..2650].copy_from_slice(b"AG");
+        seq[2848..2850].copy_from_slice(b"AG");
+        seq[3198..3200].copy_from_slice(b"AG");
+
+        let seq_str = String::from_utf8(seq).unwrap();
+        let fa_path = dir.path().join("g.fa");
+        let gtf_path = dir.path().join("g.gtf");
+        std::fs::write(&fa_path, format!(">chr1\n{seq_str}\n")).unwrap();
+        std::fs::write(
+            &gtf_path,
+            "chr1\tt\texon\t101\t300\t.\t+\t.\tgene_id \"G_CRYPT\"; transcript_id \"T1\";\n\
+             chr1\tt\texon\t1201\t1400\t.\t+\t.\tgene_id \"G_CRYPT\"; transcript_id \"T1\";\n\
+             chr1\tt\texon\t2101\t2300\t.\t+\t.\tgene_id \"G_NOISE\"; transcript_id \"T2\";\n\
+             chr1\tt\texon\t3201\t3400\t.\t+\t.\tgene_id \"G_NOISE\"; transcript_id \"T2\";\n",
+        )
+        .unwrap();
+
+        let idx_path = dir.path().join("base.lidx");
+        build_index_from_files(
+            &fa_path,
+            &gtf_path,
+            &idx_path,
+            &IndexBuildConfig {
+                minimizer_k: 13,
+                minimizer_w: 5,
+                decoy_mode: DecoyMode::None,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let idx = MmapIndex::open(&idx_path).unwrap();
+
+        let q100 = "I".repeat(100);
+        let mk_read = |l_end: usize, r_start: usize, ov: usize| -> String {
+            format!("{}{}", &seq_str[l_end - ov..l_end], &seq_str[r_start..r_start + (100 - ov)])
+        };
+
+        // 4 samples: sample 0 = KD (has G_CRYPT cryptic junction 12 reads vs 18 annotated -> frac=0.40,
+        //   plus G_NOISE high-depth 400 annotated reads + 4 noise reads -> frac ~ 0.01 < 0.02);
+        // samples 1..=3 = Ctrl (0 G_CRYPT novel reads, 400 annotated G_CRYPT reads each to test
+        //   anti-dilution!, plus 2 scattered reads each for G_NOISE artifact -> total=8, max_sample=2).
+        let mut samples = Vec::new();
+        for si in 0..4usize {
+            let mut fq = String::new();
+            let mut rid = 0usize;
+            if si == 0 {
+                for k in 0..12usize {
+                    let ov = 50 + (k % 10) * 2;
+                    let r = mk_read(300, 650, ov);
+                    fq.push_str(&format!("@cr{rid}\n{r}\n+\n{q100}\n"));
+                    rid += 1;
+                }
+                for k in 0..18usize {
+                    let ov = 40 + (k % 10) * 2;
+                    let r = mk_read(300, 1200, ov);
+                    fq.push_str(&format!("@ca{rid}\n{r}\n+\n{q100}\n"));
+                    rid += 1;
+                }
+                // High-depth noise in G_NOISE: 400 annotated + 4 low-frac noise reads
+                for k in 0..400usize {
+                    let ov = 40 + (k % 20);
+                    let r = mk_read(2300, 3200, ov);
+                    fq.push_str(&format!("@na{rid}\n{r}\n+\n{q100}\n"));
+                    rid += 1;
+                }
+                for k in 0..4usize {
+                    let ov = 50 + k * 2;
+                    let r = mk_read(2300, 2650, ov);
+                    fq.push_str(&format!("@nl{rid}\n{r}\n+\n{q100}\n"));
+                    rid += 1;
+                }
+            } else {
+                // High-expression Ctrl samples for G_CRYPT (0 novel, 400 annotated)
+                for k in 0..400usize {
+                    let ov = 40 + (k % 20);
+                    let r = mk_read(300, 1200, ov);
+                    fq.push_str(&format!("@ca{rid}\n{r}\n+\n{q100}\n"));
+                    rid += 1;
+                }
+            }
+            // Scattered 2-reads/sample artifact across all 4 samples (total = 8, max_sample = 2)
+            for k in 0..2usize {
+                let ov = 52 + k * 2;
+                let r = mk_read(2300, 2850, ov);
+                fq.push_str(&format!("@sc{rid}\n{r}\n+\n{q100}\n"));
+                rid += 1;
+            }
+            let p = dir.path().join(format!("s{si}.fq"));
+            std::fs::write(&p, fq).unwrap();
+            samples.push(DiscoverSample { r1: p, r2: None });
+        }
+
+        // 1. Default (min_frac = 0.0, min_sample_reads = 0): emits all 3 novel junctions
+        let base_cfg = DiscoverConfig {
+            min_reads: 3,
+            strand_mode: StrandMode::ForwardFR,
+            ..Default::default()
+        };
+        let (j_all, _) = discover_novel_junctions(&idx, &fa_path, &samples, &base_cfg).unwrap();
+        assert_eq!(j_all.len(), 3, "expected all 3 junctions without frac/sample filters: {j_all:?}");
+
+        // 2. Depth-invariant --min-frac 0.02 --min-sample-reads 5:
+        //    - G_CRYPT (301..650): RETAINED despite 1200 Ctrl annotated reads (max_sample_frac = 0.40, max_sample_reads = 12)!
+        //    - G_NOISE low-frac (2301..2650): FILTERED (frac ~ 0.01 < 0.02 and sample_reads = 4 < 5)!
+        //    - G_NOISE scattered (2301..2850): FILTERED (max_sample_reads = 2 < 5)!
+        let filt_cfg = DiscoverConfig {
+            min_reads: 3,
+            min_frac: 0.02,
+            min_sample_reads: 5,
+            strand_mode: StrandMode::ForwardFR,
+            ..Default::default()
+        };
+        let (j_filt, _) = discover_novel_junctions(&idx, &fa_path, &samples, &filt_cfg).unwrap();
+        assert_eq!(j_filt.len(), 1, "expected only true cryptic junction to survive: {j_filt:?}");
+        assert_eq!((j_filt[0].intron_start, j_filt[0].intron_end), (301, 650));
+
+        // 3. Invalid --min-frac rejected cleanly
+        for bad in [-0.01, 1.0, 1.5, f64::NAN] {
+            let bad_cfg = DiscoverConfig {
+                min_frac: bad,
+                ..Default::default()
+            };
+            assert!(bad_cfg.validate().is_err());
         }
     }
 }

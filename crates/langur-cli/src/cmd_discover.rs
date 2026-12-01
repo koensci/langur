@@ -23,9 +23,17 @@ pub struct DiscoverArgs {
     #[arg(short = 'o', long = "out", default_value = "./discovered.sj.tsv")]
     pub out: PathBuf,
 
-    /// Minimum supporting soft-clipped reads required to emit a novel splice junction
+    /// Minimum aggregated supporting soft-clipped reads required to emit a novel splice junction
     #[arg(long = "min-reads", default_value_t = 3)]
     pub min_reads: u32,
+
+    /// Minimum depth-invariant anchor junction fraction novel/(annotated+novel) in >= 1 sample (0.0 = off)
+    #[arg(long = "min-frac", default_value_t = 0.0)]
+    pub min_frac: f64,
+
+    /// Minimum supporting reads required in at least one individual sample (0 = off)
+    #[arg(long = "min-sample-reads", default_value_t = 0)]
+    pub min_sample_reads: u32,
 
     /// Minimum soft-clip overhang length (bp) at an annotated splice boundary (>= 10)
     #[arg(long = "min-clip", default_value_t = 12)]
@@ -136,6 +144,8 @@ pub fn run(mut args: DiscoverArgs) -> Result<()> {
 
     let cfg = DiscoverConfig {
         min_reads: args.min_reads,
+        min_frac: args.min_frac,
+        min_sample_reads: args.min_sample_reads,
         min_clip: args.min_clip,
         min_anchor: args.min_anchor,
         min_intron: args.min_intron,

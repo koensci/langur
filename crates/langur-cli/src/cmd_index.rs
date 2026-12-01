@@ -87,6 +87,10 @@ pub struct IndexArgs {
     #[arg(long = "sj-min-reads", default_value_t = 1)]
     pub sj_min_reads: usize,
 
+    /// Minimum depth-invariant anchor junction fraction required to incorporate a novel --sj junction (0.0 = off)
+    #[arg(long = "sj-min-frac", default_value_t = 0.0)]
+    pub sj_min_frac: f64,
+
     /// Allow --sj splice junctions where neither donor nor acceptor is annotated
     #[arg(long = "sj-both-novel")]
     pub sj_both_novel: bool,
@@ -135,6 +139,7 @@ pub fn run(args: IndexArgs) -> Result<()> {
         sj_paths: args.sj.clone(),
         sj_opts: SjSupplementOptions {
             min_reads: args.sj_min_reads,
+            min_frac: args.sj_min_frac,
             allow_both_novel: args.sj_both_novel,
             format: sj_format,
         },
