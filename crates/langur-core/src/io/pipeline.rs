@@ -742,8 +742,11 @@ pub fn quantify_sample(idx: &MmapIndex, cfg: &QuantConfig) -> Result<QuantSummar
         active_cfg.align.strand_mode,
         &sample_counts.stats,
         strand_probe_counts,
-        fld.as_ref(),
-        sample_counts.fld.count,
+        if is_paired {
+            Some(&sample_counts.fld)
+        } else {
+            None
+        },
         &sample_counts.decay_quartiles,
         &vbem_final,
         &events,
@@ -781,7 +784,7 @@ pub fn quantify_sample(idx: &MmapIndex, cfg: &QuantConfig) -> Result<QuantSummar
         multimap_reads: sample_counts.stats.multimap_reads,
         decoy_filtered_reads: sample_counts.stats.decoy_filtered_reads,
         mean_read_len,
-        mean_frag_len: fld.map(|f| f.mean),
+        mean_frag_len: qc.fld_mean,
         num_events: events.len(),
         num_vbem_components: vbem_final.num_components,
         vbem_pass1_iters: pass1_iters,
@@ -1279,13 +1282,19 @@ pub fn quantify_batch_manifest_with_qc(
         }
     }
     // Verify qc_path is writable upfront so read-only manifest directories fail immediately
-    if qc_path.is_dir() {
+    let qc_raw_str = qc_path.to_string_lossy();
+    if qc_path.is_dir()
+        || qc_raw_str
+            .chars()
+            .last()
+            .is_some_and(std::path::is_separator)
+    {
         return Err(LangurError::InvalidParam(format!(
             "cohort QC output path '{}' is a directory",
             qc_path.display()
         )));
     }
-    if qc_path.exists() {
+    if qc_path.symlink_metadata().is_ok() {
         std::fs::OpenOptions::new()
             .append(true)
             .open(&qc_path)

@@ -1177,19 +1177,25 @@ fn test_cli_delta_all_index_gene_names_manifest_and_marimo_report() {
     assert!(out_dir.join("dge_rel.dge.diff.gz").is_file());
 
     // Verify `langur index --sj-min-frac` rejects invalid bounds upfront even without `--sj`
-    for bad in ["1.5", "-0.1", "NaN"] {
+    for bad in ["1.5", "1.0", "-0.1", "NaN"] {
         let st_bad = Command::new(langur_bin())
             .args(["index", "--fasta"])
             .arg(&fa)
             .args(["--gtf"])
             .arg(&gtf)
-            .args(["--sj-min-frac", bad, "-x"])
+            .arg(format!("--sj-min-frac={bad}"))
+            .args(["-x"])
             .arg(dir.join("bad_idx"))
             .output()
             .expect("run langur index with invalid --sj-min-frac");
         assert!(
             !st_bad.status.success(),
-            "expected index --sj-min-frac {bad} to fail upfront"
+            "expected index --sj-min-frac={bad} to fail upfront"
+        );
+        let stderr = String::from_utf8_lossy(&st_bad.stderr);
+        assert!(
+            stderr.contains("--sj-min-frac"),
+            "expected --sj-min-frac validation error for {bad}, got: {stderr}"
         );
     }
 

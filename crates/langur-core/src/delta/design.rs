@@ -408,8 +408,7 @@ pub fn build_design_from_table_for_mode(
         (terms.last().unwrap().join(":"), None, None)
     } else if canonicalize_term(ts_trimmed).is_some_and(|c| formula_canon_terms.contains(&c)) {
         (ts_trimmed.to_owned(), None, None)
-    } else if ts_trimmed.contains("_vs_") && ts_trimmed.contains(':') {
-        let (v, rhs) = ts_trimmed.split_once(':').unwrap();
+    } else if let Some((v, rhs)) = ts_trimmed.split_once(':').filter(|&(_, rhs)| rhs.contains("_vs_")) {
         let parts: Vec<&str> = rhs.split("_vs_").collect();
         if parts.len() != 2 {
             return Err(LangurError::InvalidParam(format!(
@@ -479,6 +478,7 @@ pub fn build_design_from_table_for_mode(
                 return Some(base);
             }
             // Support bare Langur Out_Prefix entries (e.g. `cohort_qc.tsv` `--file-col Out_Prefix`)
+            // using `OsString::push` to remain lossless on non-UTF-8 paths.
             let s = base.to_string_lossy();
             if !s.ends_with(".psi.gz")
                 && !s.ends_with(".psi")
@@ -491,7 +491,9 @@ pub fn build_design_from_table_for_mode(
                     &[".psi.gz", ".psi"]
                 };
                 for ext in exts {
-                    let cand = PathBuf::from(format!("{s}{ext}"));
+                    let mut os = base.as_os_str().to_os_string();
+                    os.push(ext);
+                    let cand = PathBuf::from(os);
                     if cand.is_file() {
                         return Some(cand);
                     }

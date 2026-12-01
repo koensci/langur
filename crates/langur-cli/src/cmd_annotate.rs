@@ -22,7 +22,7 @@ pub struct AnnotateArgs {
     #[arg(short = 'o', long = "out")]
     pub out: PathBuf,
 
-    /// Minimum distance (nt) upstream of the last exon-exon junction for EJC NMD/PTC prediction
+    /// Distance threshold (nt) upstream of the last exon-exon junction (dist > ejc_dist triggers NMD/PTC)
     #[arg(long = "ejc-dist", default_value_t = 50)]
     pub ejc_dist: usize,
 }
@@ -43,10 +43,11 @@ pub fn run(args: AnnotateArgs) -> Result<()> {
         args.out.display()
     );
     eprintln!(
-        "  CDS: {} (NMD_on_Inclusion={}, NMD_on_Exclusion={}, In-frame_CDS={}, Frameshift_NoNMD={}, Start_or_Stop_Altered={}) | UTR_Only={} | Non-coding={} | Circular_RNA={} | NA={}",
+        "  CDS: {} (NMD_on_Inclusion={}, NMD_on_Exclusion={}, PTC_Both={}, In-frame_CDS={}, Frameshift_NoNMD={}, Start_or_Stop_Altered={}) | UTR_Only={} | Non-coding={} | Circular_RNA={} | NA={}",
         sum.annotated_coding,
         sum.nmd_on_inclusion,
         sum.nmd_on_exclusion,
+        sum.ptc_both,
         sum.in_frame_cds,
         sum.frameshift_no_nmd,
         sum.start_or_stop_altered,

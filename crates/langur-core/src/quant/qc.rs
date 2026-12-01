@@ -6,7 +6,7 @@ use crate::align::StrandMode;
 use crate::error::{LangurError, Result};
 use crate::events::EventRecord;
 use crate::index::MmapIndex;
-use crate::quant::fld::FragLenDist;
+use crate::quant::fld::FragLenAccum;
 use crate::quant::shard::SampleMapStats;
 use crate::quant::vbem::VbemResult;
 use rustc_hash::FxHashMap;
@@ -133,6 +133,30 @@ pub fn classify_inferred_sex(xist_tpm: Option<f64>, chry_tpm: Option<f64>) -> &'
     }
 }
 
+/// Compute exact empirical fragment-length mean and unbiased sample SD from `FragLenAccum`:
+/// - `count == 0` -> `(None, None)`
+/// - `count == 1` -> `(Some(mean), None)`
+/// - `count >= 2` -> `(Some(mean), Some(unbiased_sd))`
+fn empirical_fld_mean_sd(acc: &FragLenAccum) -> (Option<f64>, Option<f64>) {
+    if acc.count == 0 {
+        return (None, None);
+    }
+    let n = acc.count as f64;
+    let mean = (acc.sum as f64) / n;
+    if acc.count == 1 {
+        return (Some(mean), None);
+    }
+    let mut ss = 0.0f64;
+    for (d, &cnt) in acc.hist.iter().enumerate() {
+        if cnt > 0 {
+            let diff = (d as f64) - mean;
+            ss += (cnt as f64) * diff * diff;
+        }
+    }
+    let sd = (ss / (n - 1.0)).max(0.0).sqrt();
+    (Some(mean), Some(sd))
+}
+
 /// Deterministically compute all sample-level QC diagnostics after Stage 1 VBEM and Stage 2 PSI.
 #[allow(clippy::too_many_arguments)]
 pub fn compute_sample_qc(
@@ -140,16 +164,16 @@ pub fn compute_sample_qc(
     resolved_strand: StrandMode,
     stats: &SampleMapStats,
     strand_probe_counts: Option<(u64, u64)>,
-    fld: Option<&FragLenDist>,
-    fld_obs_count: u64,
+    fld_accum: Option<&FragLenAccum>,
     decay_quartiles: &FxHashMap<u32, (u32, u32)>,
     vbem: &VbemResult,
     events: &[EventRecord],
 ) -> SampleQcMetrics {
-    // Prefer unstranded Wave-0 probe counts when `--stranded auto` was used so Strand_Sense_Pct
-    // reports the library's true strand bias rather than tautological post-filter 100%/0%.
+    // Prefer unstranded Wave-0 probe counts when `--stranded auto` resolved to a stranded
+    // protocol (FR/RF) so Strand_Sense_Pct reflects true library bias rather than post-filter
+    // 100%/0%; when resolved to Unstranded, full-sample unstranded `stats` covers all reads.
     let (sense_n, anti_n) = match strand_probe_counts {
-        Some((ns, na)) if ns + na > 0 => (ns, na),
+        Some((ns, na)) if resolved_strand != StrandMode::Unstranded && ns + na > 0 => (ns, na),
         _ => (stats.unique_r1_sense, stats.unique_r1_anti),
     };
     let strand_tot = sense_n + anti_n;
@@ -239,12 +263,15 @@ pub fn compute_sample_qc(
     let chry_tpm = if has_chry { Some(chry_sum) } else { None };
     let inferred_sex = classify_inferred_sex(xist_tpm, chry_tpm);
 
-    let has_fld_obs = fld_obs_count > 0;
+    let (fld_mean, fld_sd) = match fld_accum {
+        Some(acc) => empirical_fld_mean_sd(acc),
+        None => (None, None),
+    };
     SampleQcMetrics {
         resolved_strand,
         strand_sense_pct,
-        fld_mean: if has_fld_obs { fld.map(|f| f.mean) } else { None },
-        fld_sd: if has_fld_obs { fld.map(|f| f.sd) } else { None },
+        fld_mean,
+        fld_sd,
         decay_3p_5p,
         median_ri_psi,
         xist_tpm,
@@ -370,5 +397,18 @@ mod tests {
     fn test_sanitize_tsv_cell_replaces_tabs_and_newlines() {
         assert_eq!(sanitize_tsv_cell("clean_val"), "clean_val");
         assert_eq!(sanitize_tsv_cell("a\tb\nc\rd"), "a b c d");
+    }
+
+    #[test]
+    fn test_empirical_fld_mean_sd_handles_zero_one_and_small_counts() {
+        let mut acc = FragLenAccum::default();
+        assert_eq!(empirical_fld_mean_sd(&acc), (None, None));
+        acc.record(200);
+        assert_eq!(empirical_fld_mean_sd(&acc), (Some(200.0), None));
+        acc.record(220);
+        let (m, sd) = empirical_fld_mean_sd(&acc);
+        assert!((m.unwrap() - 210.0).abs() < 1e-9);
+        // Unbiased sample SD of [200, 220] is sqrt(((10^2 + 10^2) / 1)) = sqrt(200) ~ 14.1421
+        assert!((sd.unwrap() - 200.0f64.sqrt()).abs() < 1e-9);
     }
 }

@@ -106,7 +106,6 @@ app = marimo.App(width="full", app_title=__LANGUR_TITLE__)
 @app.cell
 def _():
     import json
-    import math
     from pathlib import Path
 
     import altair as alt
@@ -125,7 +124,6 @@ def _():
         REPORT_TITLE,
         alt,
         json,
-        math,
         mo,
         pl,
     )
@@ -182,7 +180,7 @@ def _(NULL_VALUES, Path, json, manifest_path_ui, mo, pl):
         "Top_Post_DeltaPsi", "Post_SD", "Top_Post_SD", "LogOddsRatio",
         "Log2FC", "Post_Log2FC", "BaseMean", "Pvalue", "FDR",
         "Gene_Pvalue", "Gene_FDR", "Top_FDR", "LFSR", "Min_LFSR",
-        "Svalue", "Min_Svalue", "Prob_Dpsi", "Max_Prob_Dpsi", "Prob_Lfc",
+        "Svalue", "Min_Svalue", "Prob_Dpsi", "Max_Prob_Dpsi", "Prob_LFC",
         "Mapped_Pct", "Decoy_Filtered_Pct", "Strand_Sense_Pct",
         "FLD_Mean", "FLD_SD", "Decay_3p_5p", "Median_RI_Psi",
         "Delta_AA", "Event_Len_bp", "Num_Tested", "Num_Sig_Events",
@@ -575,13 +573,18 @@ def _(alt, df_qc, has_qc, manifest, mo, pl):
     summary_info = manifest.get("summary", {})
     mods_info = manifest.get("modalities", {})
 
+    _nmd_val = (
+        f"{summary_info.get('events_nmd_inc', 0)} / {summary_info.get('events_nmd_exc', 0)}"
+        if mods_info.get("annotated")
+        else "N/A"
+    )
     kpi_row = mo.hstack(
         [
             mo.stat(label="Samples", value=str(design_info.get("n_samples", 0))),
             mo.stat(label="Events Tested", value=f"{summary_info.get('events_tested', 0):,}"),
             mo.stat(label="Events FDR <= 0.05", value=f"{summary_info.get('events_fdr_05', 0):,}"),
             mo.stat(label="DGE FDR <= 0.05", value=f"{summary_info.get('genes_dge_fdr_05', 0):,}"),
-            mo.stat(label="NMD (Inc / Exc)", value=f"{summary_info.get('events_nmd_inc', 0)} / {summary_info.get('events_nmd_exc', 0)}"),
+            mo.stat(label="Annotated NMD (Inc / Exc)", value=_nmd_val),
         ],
         widths="equal",
     )
@@ -714,6 +717,8 @@ def _(
         if has_annot and consequence_ms.value:
             sub = sub.filter(pl.col("Consequence").fill_null("NA").is_in(list(consequence_ms.value)))
 
+        if d_eff_col == "Post_DeltaPsi" and (d_eff_col not in sub.columns or sub[d_eff_col].is_not_null().sum() == 0):
+            d_eff_col = "DeltaPsi"
         if d_sig_col == "Svalue" and (d_sig_col not in sub.columns or sub[d_sig_col].is_not_null().sum() == 0):
             d_sig_col = "FDR"
         d_eff_ok = d_eff_col in sub.columns and sub[d_eff_col].is_not_null().sum() > 0
@@ -763,6 +768,8 @@ def _(
     if has_dge:
         g_eff_col = "Post_Log2FC" if (use_eb and has_eb_dge) else "Log2FC"
         g_sig_col = "Svalue" if (use_eb and has_eb_dge and "Svalue" in df_dge.columns) else "FDR"
+        if g_eff_col == "Post_Log2FC" and (g_eff_col not in df_dge.columns or df_dge[g_eff_col].is_not_null().sum() == 0):
+            g_eff_col = "Log2FC"
         if g_sig_col == "Svalue" and (g_sig_col not in df_dge.columns or df_dge[g_sig_col].is_not_null().sum() == 0):
             g_sig_col = "FDR"
         g_eff_ok = g_eff_col in df_dge.columns and df_dge[g_eff_col].is_not_null().sum() > 0
@@ -915,25 +922,27 @@ def _(df_coupled, filtered_dge, filtered_diff, mo, pl):
         )
     if df_coupled is not None and df_coupled.height > 0:
         sig_genes = df_coupled.filter(pl.col("Mechanism_Tag") != "Background")
-        downloads.append(
-            mo.download(
-                data=sig_genes.write_csv().encode("utf-8"),
-                filename="langur_coupled_genes.csv",
-                mimetype="text/csv",
-                label=f"Download Coupled Genes CSV ({sig_genes.height:,} genes)",
+        if sig_genes.height > 0:
+            downloads.append(
+                mo.download(
+                    data=sig_genes.write_csv().encode("utf-8"),
+                    filename="langur_coupled_genes.csv",
+                    mimetype="text/csv",
+                    label=f"Download Coupled Genes CSV ({sig_genes.height:,} genes)",
+                )
             )
-        )
-        top_syms = "\n".join(
-            sig_genes["Gene_Name"].drop_nulls().unique(maintain_order=True).to_list()
-        )
-        downloads.append(
-            mo.download(
-                data=top_syms.encode("utf-8"),
-                filename="langur_significant_gene_symbols.txt",
-                mimetype="text/plain",
-                label="Download Significant Gene Symbols (.txt)",
+            top_syms = "\n".join(
+                sig_genes["Gene_Name"].drop_nulls().unique(maintain_order=True).to_list()
             )
-        )
+            if top_syms:
+                downloads.append(
+                    mo.download(
+                        data=top_syms.encode("utf-8"),
+                        filename="langur_significant_gene_symbols.txt",
+                        mimetype="text/plain",
+                        label="Download Significant Gene Symbols (.txt)",
+                    )
+                )
     if filtered_dge is not None and filtered_dge.height > 0:
         downloads.append(
             mo.download(

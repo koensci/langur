@@ -110,7 +110,7 @@ struct TxBuilder {
     chrom: String,
     gene_id: String,
     is_pos: bool,
-    biotype_rank: u8,
+    biotype_rank: Option<u8>,
     tag_rank: u8,
     exons: Vec<(u32, u32)>,
     cds_segments: Vec<(u32, u32, u8)>,
@@ -198,12 +198,12 @@ fn open_fasta_reader_fifo_safe(path: &Path) -> Result<Box<dyn FastxReader>> {
     parse_fastx_reader(reader).map_err(|e| LangurError::Fasta(format!("{}: {e}", path.display())))
 }
 
-/// Extract `gene_id`, `transcript_id`, canonical `tag` priority rank, and `transcript_biotype` rank.
-fn parse_gtf_attrs(attrs: &str) -> (Option<&str>, Option<&str>, u8, u8) {
+/// Extract `gene_id`, `transcript_id`, canonical `tag` priority rank, and optional `transcript_biotype` rank.
+fn parse_gtf_attrs(attrs: &str) -> (Option<&str>, Option<&str>, u8, Option<u8>) {
     let mut gene_id: Option<&str> = None;
     let mut tx_id: Option<&str> = None;
     let mut tag_rank: u8 = 3;
-    let mut biotype_rank: u8 = 1;
+    let mut biotype_rank: Option<u8> = None;
 
     for raw_part in attrs.split(';') {
         let part = raw_part.trim();
@@ -229,9 +229,10 @@ fn parse_gtf_attrs(attrs: &str) -> (Option<&str>, Option<&str>, u8, u8) {
                 } else {
                     1
                 };
-                if biotype_rank == 1 || r < biotype_rank {
-                    biotype_rank = r;
-                }
+                biotype_rank = Some(match biotype_rank {
+                    Some(prev) => prev.min(r),
+                    None => r,
+                });
             }
             "tag" => {
                 for tok in val.split(',') {
@@ -342,8 +343,11 @@ fn load_annotation_gtf(path: &Path) -> Result<GtfAnnotIndex> {
         if rank < entry.tag_rank {
             entry.tag_rank = rank;
         }
-        if (entry.biotype_rank == 1 && bt_rank != 1) || bt_rank < entry.biotype_rank {
-            entry.biotype_rank = bt_rank;
+        if let Some(r) = bt_rank {
+            entry.biotype_rank = Some(match entry.biotype_rank {
+                Some(prev) => prev.min(r),
+                None => r,
+            });
         }
         match feature {
             "exon" => entry.exons.push((start, end)),
@@ -430,7 +434,7 @@ fn load_annotation_gtf(path: &Path) -> Result<GtfAnnotIndex> {
             tx_id: tb.tx_id,
             chrom,
             is_pos: tb.is_pos,
-            biotype_rank: tb.biotype_rank,
+            biotype_rank: tb.biotype_rank.unwrap_or(1),
             tag_rank: tb.tag_rank,
             exons,
             tx_start,
@@ -522,12 +526,16 @@ fn select_reference_tx<'a>(
     ev_start: u32,
     ev_end: u32,
 ) -> Option<&'a GtfTx> {
-    let list = gtf.by_gene.get(gene_id).or_else(|| {
-        let base = gene_id.split('.').next().unwrap_or(gene_id);
-        gtf.by_gene_noversion
-            .get(&(ev_chrom.to_owned(), base.to_owned()))
-            .and_then(|canon| gtf.by_gene.get(canon))
-    })?;
+    let list = gtf
+        .by_gene
+        .get(gene_id)
+        .filter(|l| l.iter().any(|t| t.chrom == ev_chrom))
+        .or_else(|| {
+            let base = gene_id.split('.').next().unwrap_or(gene_id);
+            gtf.by_gene_noversion
+                .get(&(ev_chrom.to_owned(), base.to_owned()))
+                .and_then(|canon| gtf.by_gene.get(canon))
+        })?;
 
     // Require exact chromosome match so PAR_Y / alt-contig events never slice another contig's FASTA
     let chrom_matches = |tx: &&GtfTx| tx.chrom == ev_chrom;
@@ -693,7 +701,7 @@ fn evaluate_isoform_orf(
     let tx_to_genomic = |tpos: usize| -> Option<u32> {
         let mut cursor = 0usize;
         for &(s, e) in &ordered {
-            let len = (e - s + 1) as usize;
+            let len = ((e as u64) - (s as u64) + 1) as usize;
             if tpos < cursor + len {
                 let d = (tpos - cursor) as u32;
                 return Some(if is_pos { s + d } else { e - d });
@@ -862,7 +870,7 @@ fn build_inc_exc_exons(tx: &GtfTx, ev_type: &str, ev: (u32, u32)) -> (ExonList, 
                 }
             }
             let inc = normalize_intervals(&inc_raw);
-            let exc = subtract_interval(&tx.exons, ev);
+            let exc = trim_exon_edge(&tx.exons, ev, tx.is_pos);
             (inc, exc)
         }
         "AL" => {
@@ -883,7 +891,7 @@ fn build_inc_exc_exons(tx: &GtfTx, ev_type: &str, ev: (u32, u32)) -> (ExonList, 
                 }
             }
             let inc = normalize_intervals(&inc_raw);
-            let exc = subtract_interval(&tx.exons, ev);
+            let exc = trim_exon_edge(&tx.exons, ev, !tx.is_pos);
             (inc, exc)
         }
         "AA" | "AD" => {
@@ -1063,7 +1071,15 @@ fn annotate_single_event(
         };
     }
 
-    let is_mod3 = ev_len.is_multiple_of(3);
+    let inc_len: u64 = inc_exons
+        .iter()
+        .map(|&(s, e)| (e as u64) - (s as u64) + 1)
+        .sum();
+    let exc_len: u64 = exc_exons
+        .iter()
+        .map(|&(s, e)| (e as u64) - (s as u64) + 1)
+        .sum();
+    let is_mod3 = inc_len.abs_diff(exc_len).is_multiple_of(3);
 
     // 2. Differential NMD-PTC (50-nt EJC rule)
     if inc.is_ptc && !exc.is_ptc {
@@ -1981,5 +1997,24 @@ GPAR\t1\tchr2:150-158\t+\tCE\t0.5\t0.1\t0.4\t1e-3\t1e-2
         // Re-annotating an already-annotated file must be rejected cleanly
         let out2 = dir.path().join("double_annotated.diff.gz");
         assert!(annotate_diff_file(&gtf_path, &fa_path, &out_path, &out2, &AnnotateConfig::default()).is_err());
+
+        // Regression test for High #1: transcript_biotype="nonsense_mediated_decay" on a `transcript`
+        // line must NOT be overwritten back to `1` by subsequent `exon`/`CDS` lines omitting biotype!
+        let gtf_bt = dir.path().join("biotype_sticky.gtf");
+        std::fs::write(
+            &gtf_bt,
+            "chr1\tT\ttranscript\t101\t420\t.\t+\t.\tgene_id \"GBIO\"; transcript_id \"T_NMD_LONG\"; transcript_biotype \"nonsense_mediated_decay\";\n\
+             chr1\tT\texon\t101\t420\t.\t+\t.\tgene_id \"GBIO\"; transcript_id \"T_NMD_LONG\";\n\
+             chr1\tT\tCDS\t101\t420\t.\t+\t0\tgene_id \"GBIO\"; transcript_id \"T_NMD_LONG\";\n\
+             chr1\tT\texon\t101\t300\t.\t+\t.\tgene_id \"GBIO\"; transcript_id \"T_UNTAGGED_SHORT\";\n\
+             chr1\tT\tCDS\t101\t220\t.\t+\t0\tgene_id \"GBIO\"; transcript_id \"T_UNTAGGED_SHORT\";\n",
+        )
+        .unwrap();
+        let idx_bt = load_annotation_gtf(&gtf_bt).unwrap();
+        let txs = &idx_bt.by_gene["GBIO"];
+        assert_eq!(txs[0].tx_id, "T_UNTAGGED_SHORT");
+        assert_eq!(txs[0].biotype_rank, 1);
+        assert_eq!(txs[1].tx_id, "T_NMD_LONG");
+        assert_eq!(txs[1].biotype_rank, 2);
     }
 }

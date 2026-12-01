@@ -324,9 +324,23 @@ pub fn write_map_gz(
     let _ = writeln!(s, "Mapped_Index\t{index_name}");
     let _ = writeln!(s, "Read_Length\t{:.1}", stats.mean_read_len());
     let _ = writeln!(s, "Total_Reads\t{}", stats.total_reads);
-    if let Some(f) = fld {
-        let _ = writeln!(s, "Mean_Frag_Len\t{:.2}", f.mean);
-        let _ = writeln!(s, "SD_Frag_Len\t{:.2}", f.sd);
+    if fld.is_some() {
+        match qc.fld_mean {
+            Some(m) if m.is_finite() => {
+                let _ = writeln!(s, "Mean_Frag_Len\t{m:.2}");
+            }
+            _ => {
+                let _ = writeln!(s, "Mean_Frag_Len\tNA");
+            }
+        }
+        match qc.fld_sd {
+            Some(sd) if sd.is_finite() => {
+                let _ = writeln!(s, "SD_Frag_Len\t{sd:.2}");
+            }
+            _ => {
+                let _ = writeln!(s, "SD_Frag_Len\tNA");
+            }
+        }
     }
     let _ = writeln!(s, "# -------- Mapping Stats ---------");
     let _ = writeln!(s, "Mapped_Reads\t{mapped}");

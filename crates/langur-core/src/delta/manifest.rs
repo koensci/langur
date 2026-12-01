@@ -784,6 +784,11 @@ impl<'a> JsonParser<'a> {
                         ));
                     }
                 }
+            } else if b < 0x20 {
+                return Err(format!(
+                    "unescaped control character 0x{b:02X} in JSON string at byte {}",
+                    self.pos
+                ));
             } else {
                 let ch = self.s[self.pos..]
                     .chars()
@@ -928,5 +933,7 @@ mod tests {
         let sur_json = j1.replace("1.4.0", r"\uD800\u0041");
         let parsed_sur = DeltaManifest::parse_json(&sur_json).unwrap();
         assert_eq!(parsed_sur.langur_version, "\u{FFFD}A");
+        // Raw unescaped control byte (< 0x20) inside JSON string must be rejected (RFC 8259 §7)
+        assert!(DeltaManifest::parse_json("{\"schema_version\":1,\"langur_version\":\"bad\nstr\"}").is_err());
     }
 }
