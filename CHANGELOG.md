@@ -1,5 +1,27 @@
 # Changelog
 
+## v1.4.0
+
+Adds sample-level library QC and automatic `--batch` `cohort_qc.tsv` generation (`langur quant`), fast ORF / frameshift / 50-nt EJC NMD-PTC biological consequence annotation (`langur annotate`), deterministic `<out>.manifest.json` run manifests (`langur delta --all`, `-x <index.lidx>`), interactive reactive Marimo notebook generation (`langur report`), and depth-invariant novel junction filtering (`langur discover --min-frac` / `--min-sample-reads`, `langur index --sj-min-frac`) plus canonical order-independent interaction `--test` matching. Maintains full `.lidx`, `.psi.gz`, `.gene.tpm.gz`, `.isoform.tpm.gz`, `.jnc.gz`, and `.diff.gz` backward compatibility with `v1.1.0`–`v1.3.1`.
+
+> **Schema note (`Gene_Name`):** `.dge.diff.gz` and `.gene.diff.gz` now include a `Gene_Name` column immediately after `Gene` (resolved from `.lidx` when `-x <index.lidx>` is passed to `langur delta`, falling back to `Gene` when omitted) to support clean cross-modality joins and reporting. Core `.diff.gz`, `.psi.gz`, `.gene.tpm.gz`, `.isoform.tpm.gz`, and `.jnc.gz` schemas remain 100% column-invariant.
+
+### Sample-Level QC & Cohort QC (`langur quant`)
+* **Per-sample diagnostics (`.map.gz` & `cohort_qc.tsv`):** Computes deterministic 3'/5' coverage-decay index (`Decay_3p_5p`, prioritizing compact/single-isoform long genes), retained-intron median PSI (`Median_RI_Psi`), case-insensitive human/mouse sex inference (`Inferred_Sex` with `>= 1.0` TPM floor and `5×` ratio guard), Wave-0 unstranded `Strand_Sense_Pct` under `--stranded auto`, and empirical `FLD_Mean`/`FLD_SD` (`NA` when 0 pairs map).
+* **Automatic `--batch` `cohort_qc.tsv` (`--qc-out`):** Carries extra user metadata columns through cleanly (with reserved/duplicate header validation and TSV sanitization) and plugs directly into `langur delta --design cohort_qc.tsv --file-col Out_Prefix` (mode-aware resolution for splicing vs. `--dge-only`).
+
+### Biological Consequence & NMD-PTC Annotation (`langur annotate`)
+* **ORF, frameshift & 50-nt EJC NMD classification (`crates/langur-core/src/annotate.rs`):** Streams genome FASTA chromosome-by-chromosome (`< 500 MB` RAM) with `(chrom, transcript_id)` PAR/alt-contig isolation, `protein_coding` over NMD/NSD biotype ranking, `MANE_Select` / `Ensembl_canonical` / `appris_principal_1` transcript priority (including `transcript`-feature lines and GFF3 comma-separated tags), GENCODE `stop_codon` ORF extension, strand-aware `AF`/`AL` exon clipping and tandem `AA`/`AD` edge trimming, unannotated intronic cryptic exon splicing, `BS` (`Circular_RNA`), and explicit `PTC_Both` handling. Atomically updates `<out>.manifest.json`.
+
+### Run Manifest (`<out>.manifest.json`) & Interactive Marimo Report (`langur report`)
+* **Unified multi-modal reporting (`crates/langur-core/src/delta/manifest.rs`, `crates/langur-cli/src/cmd_report.rs`):** `langur delta` writes a deterministic, relative-path `<out>.manifest.json` (`--all` shorthand for `--dge --eb-posterior --gene-summary`, `-x <index.lidx>` for `Gene_Name` symbols, `--qc <cohort_qc.tsv>`). `langur report <out.manifest.json> -o report.py` emits a zero-setup PEP 723 Marimo reactive notebook with Polars `schema_overrides`, server-side point capping for Altair volcanos, omnibus/interaction GLM fallback, EB toggle propagation, cross-layer `Mechanism_Tag` coupling, stable Gene Inspector, and CSV exports.
+
+### Discovery Depth-Scaling & Design Formula Polish (`discover`, `index`, `delta`)
+* **Depth-invariant novel junction filtering (`--min-frac`, `--min-sample-reads`, `--sj-min-frac`):** Tracks per-node annotated splice support in `langur discover` and evaluates `(sample_reads, sample_max_frac)` jointly per sample so trace noise is filtered without diluting condition-specific cryptic exons; `langur index --sj-min-frac` evaluates per-file `max_file_frac` across multi-file STAR `SJ.out.tab` cohorts.
+* **Canonical interaction `--test` matching:** Matches reversed interaction factor order (`--test "treatment:genotype"` vs. `--formula "~ genotype * treatment"`), prioritizes formula terms over `_vs_` contrast splitting, rejects duplicate/empty tokens, and adds 4-archetype `BB-QLF`/`NB-QLF` interaction regression tests.
+
+---
+
 ## v1.3.1
 
 Surgical post-audit alignment & documentation patch (`100/100` workspace tests, `0` Clippy warnings). Maintains full `.lidx` binary index and `.psi.gz` schema compatibility with `v1.1.0`–`v1.3.0`.

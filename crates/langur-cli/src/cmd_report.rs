@@ -57,7 +57,7 @@ pub fn render_marimo_notebook(
              # dependencies = [\n\
              #     \"marimo>=0.11.0\",\n\
              #     \"polars>=1.0.0\",\n\
-             #     \"altair>=5.4.0\",\n\
+             #     \"altair>=5.5.0\",\n\
              # ]\n\
              # ///\n\n",
         );
@@ -66,10 +66,34 @@ pub fn render_marimo_notebook(
     let title_lit = py_str_literal(title);
     let manifest_lit = py_str_literal(rel_manifest);
 
-    let body = MARIMO_TEMPLATE
-        .replace("__LANGUR_TITLE__", &title_lit)
-        .replace("__LANGUR_MANIFEST__", &manifest_lit);
-    out.push_str(&body);
+    // Single-pass template substitution so `--title` containing `__LANGUR_MANIFEST__` cannot
+    // inject tokens into the generated Python notebook.
+    let mut rest = MARIMO_TEMPLATE;
+    while !rest.is_empty() {
+        let i_title = rest.find("__LANGUR_TITLE__");
+        let i_man = rest.find("__LANGUR_MANIFEST__");
+        match (i_title, i_man) {
+            (Some(a), Some(b)) if a <= b => {
+                out.push_str(&rest[..a]);
+                out.push_str(&title_lit);
+                rest = &rest[a + "__LANGUR_TITLE__".len()..];
+            }
+            (Some(_), Some(b)) | (None, Some(b)) => {
+                out.push_str(&rest[..b]);
+                out.push_str(&manifest_lit);
+                rest = &rest[b + "__LANGUR_MANIFEST__".len()..];
+            }
+            (Some(a), None) => {
+                out.push_str(&rest[..a]);
+                out.push_str(&title_lit);
+                rest = &rest[a + "__LANGUR_TITLE__".len()..];
+            }
+            (None, None) => {
+                out.push_str(rest);
+                break;
+            }
+        }
+    }
     out
 }
 
@@ -139,28 +163,60 @@ def _(NULL_VALUES, Path, json, manifest_path_ui, mo, pl):
     manifest = json.loads(manifest_file.read_text(encoding="utf-8-sig"))
     base_dir = manifest_file.parent
 
-    def _resolve_file(key):
+    def _resolve_existing_file(key):
         rel = manifest.get("files", {}).get(key)
         if not rel:
             return None
         p = Path(rel)
-        return p if p.is_absolute() else (base_dir / p)
+        cand = p if p.is_absolute() else (base_dir / p)
+        return cand if cand.is_file() else None
+
+    _STR_COLS = {
+        "Gene", "Gene_Name", "Node", "Top_Node", "Coord", "Top_Coord",
+        "Strand", "Top_Strand", "Type", "Top_Type", "Ref_Tx", "Region",
+        "Frame_Effect", "Consequence", "Sample", "Resolved_Strand",
+        "Inferred_Sex", "Out_Prefix", "Complexity", "PTC_Inc", "PTC_Exc",
+    }
+    _FLOAT_COLS = {
+        "Psi_A", "Psi_B", "DeltaPsi", "Top_DeltaPsi", "Post_DeltaPsi",
+        "Top_Post_DeltaPsi", "Post_SD", "Top_Post_SD", "LogOddsRatio",
+        "Log2FC", "Post_Log2FC", "BaseMean", "Pvalue", "FDR",
+        "Gene_Pvalue", "Gene_FDR", "Top_FDR", "LFSR", "Min_LFSR",
+        "Svalue", "Min_Svalue", "Prob_Dpsi", "Max_Prob_Dpsi", "Prob_Lfc",
+        "Mapped_Pct", "Decoy_Filtered_Pct", "Strand_Sense_Pct",
+        "FLD_Mean", "FLD_SD", "Decay_3p_5p", "Median_RI_Psi",
+        "Delta_AA", "Event_Len_bp", "Num_Tested", "Num_Sig_Events",
+        "Total_Reads", "XIST_TPM", "ChrY_TPM",
+    }
 
     def _read_tsv(path):
         if path is None or not path.is_file():
             return None
+        hdr = pl.read_csv(
+            path,
+            separator="\t",
+            n_rows=0,
+            null_values=NULL_VALUES,
+        ).columns
+        overrides = {}
+        for col in hdr:
+            if col in _STR_COLS:
+                overrides[col] = pl.Utf8
+            elif col in _FLOAT_COLS:
+                overrides[col] = pl.Float64
         return pl.read_csv(
             path,
             separator="\t",
             null_values=NULL_VALUES,
-            infer_schema_length=10000,
+            infer_schema_length=None,
+            schema_overrides=overrides,
             ignore_errors=False,
         )
 
-    diff_path = _resolve_file("annotated") or _resolve_file("diff")
-    gene_path = _resolve_file("gene")
-    dge_path = _resolve_file("dge")
-    qc_path = _resolve_file("qc")
+    diff_path = _resolve_existing_file("annotated") or _resolve_existing_file("diff")
+    gene_path = _resolve_existing_file("gene")
+    dge_path = _resolve_existing_file("dge")
+    qc_path = _resolve_existing_file("qc")
 
     df_diff = _read_tsv(diff_path)
     df_gene = _read_tsv(gene_path)
@@ -243,7 +299,7 @@ def _(df_diff, has_annot, has_diff, has_eb_dge, has_eb_diff, mo):
     )
 
     _cons = (
-        sorted(df_diff["Consequence"].drop_nulls().unique().to_list())
+        sorted(df_diff["Consequence"].fill_null("NA").unique().to_list())
         if has_annot
         else []
     )
@@ -281,17 +337,34 @@ def _(
     has_annot,
     has_dge,
     has_diff,
+    has_eb_dge,
+    has_eb_diff,
     has_gene,
     lfc_slider,
     pl,
+    use_eb_toggle,
 ):
     def _build_coupled_table():
         if not has_gene and not has_dge:
             return None
 
         if has_gene and has_dge:
-            g_cols = [c for c in ["Gene", "Gene_Name", "Num_Tested", "Num_Sig_Events", "Top_Node", "Top_Coord", "Top_Strand", "Top_Type", "Top_DeltaPsi", "Top_FDR", "Gene_Pvalue", "Gene_FDR"] if c in df_gene.columns]
-            d_cols = [c for c in ["Gene", "Gene_Name", "BaseMean", "Log2FC", "Pvalue", "FDR", "Post_Log2FC", "Svalue"] if c in df_dge.columns]
+            g_cols = [
+                c for c in [
+                    "Gene", "Gene_Name", "Num_Tested", "Num_Sig_Events",
+                    "Top_Node", "Top_Coord", "Top_Strand", "Top_Type",
+                    "Top_DeltaPsi", "Top_Post_DeltaPsi", "Top_FDR",
+                    "Gene_Pvalue", "Gene_FDR", "Min_Svalue",
+                ]
+                if c in df_gene.columns
+            ]
+            d_cols = [
+                c for c in [
+                    "Gene", "Gene_Name", "BaseMean", "Log2FC", "Pvalue",
+                    "FDR", "Post_Log2FC", "Svalue",
+                ]
+                if c in df_dge.columns
+            ]
             g_sub = df_gene.select(g_cols)
             d_sub = df_dge.select(d_cols).rename(
                 {
@@ -358,40 +431,77 @@ def _(
         else:
             coupled = coupled.with_columns(pl.lit("NA").alias("Consequence"))
 
+        use_eb = bool(use_eb_toggle.value)
+        sp_eff_col = (
+            "Top_Post_DeltaPsi"
+            if (use_eb and has_eb_diff and "Top_Post_DeltaPsi" in coupled.columns and coupled["Top_Post_DeltaPsi"].is_not_null().sum() > 0)
+            else "Top_DeltaPsi"
+        )
+        sp_sig_col = (
+            "Min_Svalue"
+            if (use_eb and has_eb_diff and "Min_Svalue" in coupled.columns and coupled["Min_Svalue"].is_not_null().sum() > 0)
+            else "Gene_FDR"
+        )
+        dge_eff_col = (
+            "DGE_Post_Log2FC"
+            if (use_eb and has_eb_dge and "DGE_Post_Log2FC" in coupled.columns and coupled["DGE_Post_Log2FC"].is_not_null().sum() > 0)
+            else "DGE_Log2FC"
+        )
+        dge_sig_col = (
+            "DGE_Svalue"
+            if (use_eb and has_eb_dge and "DGE_Svalue" in coupled.columns and coupled["DGE_Svalue"].is_not_null().sum() > 0)
+            else "DGE_FDR"
+        )
+
         fdr_cut = float(fdr_slider.value)
         dpsi_cut = float(dpsi_slider.value)
         lfc_cut = float(lfc_slider.value)
 
+        sp_has_eff = sp_eff_col in coupled.columns and coupled[sp_eff_col].is_not_null().sum() > 0
+        dge_has_eff = dge_eff_col in coupled.columns and coupled[dge_eff_col].is_not_null().sum() > 0
+
         sig_sp = (
-            pl.col("Gene_FDR").is_not_null()
-            & (pl.col("Gene_FDR") <= fdr_cut)
-            & pl.col("Top_DeltaPsi").is_not_null()
-            & (pl.col("Top_DeltaPsi").abs() >= dpsi_cut)
+            (pl.col(sp_sig_col).is_not_null() & (pl.col(sp_sig_col) <= fdr_cut))
+            if sp_sig_col in coupled.columns
+            else pl.lit(False)
         )
+        if sp_has_eff:
+            sig_sp = sig_sp & pl.col(sp_eff_col).is_not_null() & (pl.col(sp_eff_col).abs() >= dpsi_cut)
+
         sig_dge = (
-            pl.col("DGE_FDR").is_not_null()
-            & (pl.col("DGE_FDR") <= fdr_cut)
-            & pl.col("DGE_Log2FC").is_not_null()
-            & (pl.col("DGE_Log2FC").abs() >= lfc_cut)
+            (pl.col(dge_sig_col).is_not_null() & (pl.col(dge_sig_col) <= fdr_cut))
+            if dge_sig_col in coupled.columns
+            else pl.lit(False)
         )
+        if dge_has_eff:
+            sig_dge = sig_dge & pl.col(dge_eff_col).is_not_null() & (pl.col(dge_eff_col).abs() >= lfc_cut)
+
         cons = pl.col("Consequence").fill_null("NA")
+        coupled = coupled.with_columns(
+            (pl.col(sp_eff_col) if sp_eff_col in coupled.columns else pl.lit(None, dtype=pl.Float64)).alias("Plot_DeltaPsi"),
+            (pl.col(dge_eff_col) if dge_eff_col in coupled.columns else pl.lit(None, dtype=pl.Float64)).alias("Plot_Log2FC"),
+        )
 
         tag_expr = (
             pl.when(
                 sig_sp
                 & sig_dge
+                & pl.col("Plot_DeltaPsi").is_not_null()
+                & pl.col("Plot_Log2FC").is_not_null()
                 & (
-                    ((cons == "NMD_on_Inclusion") & (pl.col("Top_DeltaPsi") > 0) & (pl.col("DGE_Log2FC") < 0))
-                    | ((cons == "NMD_on_Exclusion") & (pl.col("Top_DeltaPsi") < 0) & (pl.col("DGE_Log2FC") < 0))
+                    ((cons == "NMD_on_Inclusion") & (pl.col("Plot_DeltaPsi") > 0) & (pl.col("Plot_Log2FC") < 0))
+                    | ((cons == "NMD_on_Exclusion") & (pl.col("Plot_DeltaPsi") < 0) & (pl.col("Plot_Log2FC") < 0))
                 )
             )
             .then(pl.lit("Poison_Exon_NMD_Down"))
             .when(
                 sig_sp
                 & sig_dge
+                & pl.col("Plot_DeltaPsi").is_not_null()
+                & pl.col("Plot_Log2FC").is_not_null()
                 & (
-                    ((cons == "NMD_on_Inclusion") & (pl.col("Top_DeltaPsi") < 0) & (pl.col("DGE_Log2FC") > 0))
-                    | ((cons == "NMD_on_Exclusion") & (pl.col("Top_DeltaPsi") > 0) & (pl.col("DGE_Log2FC") > 0))
+                    ((cons == "NMD_on_Inclusion") & (pl.col("Plot_DeltaPsi") < 0) & (pl.col("Plot_Log2FC") > 0))
+                    | ((cons == "NMD_on_Exclusion") & (pl.col("Plot_DeltaPsi") > 0) & (pl.col("Plot_Log2FC") > 0))
                 )
             )
             .then(pl.lit("NMD_Rescue_Up"))
@@ -413,18 +523,38 @@ def _(
 
 
 @app.cell
-def _(df_coupled, df_diff, has_diff, mo):
+def _(df_dge, df_diff, df_gene, has_dge, has_diff, has_gene, mo):
+    # Build inspector dropdown directly from base tables so dragging sliders never resets selection
     _choices = {}
-    if df_coupled is not None and df_coupled.height > 0:
-        _ranked = df_coupled.sort(
-            by=[c for c in ["Gene_FDR", "DGE_FDR", "Gene"] if c in df_coupled.columns],
+    if has_gene:
+        _ranked = df_gene.sort(
+            by=[c for c in ["Gene_FDR", "Gene"] if c in df_gene.columns],
             nulls_last=True,
         ).head(2000)
-        for _row in _ranked.select(["Gene", "Gene_Name"]).iter_rows():
-            _gid, _gname = _row
-            _label = f"{_gname} ({_gid})" if _gname and _gname != _gid else str(_gid)
-            _choices[_label] = str(_gid)
-    elif has_diff:
+        _has_gn = "Gene_Name" in _ranked.columns
+        for _row in _ranked.select(["Gene", "Gene_Name"] if _has_gn else ["Gene"]).iter_rows():
+            _gid = str(_row[0])
+            _gname = str(_row[1]) if _has_gn and _row[1] is not None else _gid
+            _label = f"{_gname} ({_gid})" if _gname and _gname != _gid else _gid
+            _choices[_label] = _gid
+    if has_dge and len(_choices) < 2000:
+        _seen_gids = set(_choices.values())
+        _ranked_d = df_dge.sort(
+            by=[c for c in ["FDR", "Gene"] if c in df_dge.columns],
+            nulls_last=True,
+        ).head(2000)
+        _has_gn = "Gene_Name" in _ranked_d.columns
+        for _row in _ranked_d.select(["Gene", "Gene_Name"] if _has_gn else ["Gene"]).iter_rows():
+            _gid = str(_row[0])
+            if _gid in _seen_gids:
+                continue
+            _seen_gids.add(_gid)
+            _gname = str(_row[1]) if _has_gn and _row[1] is not None else _gid
+            _label = f"{_gname} ({_gid})" if _gname and _gname != _gid else _gid
+            _choices[_label] = _gid
+            if len(_choices) >= 2000:
+                break
+    if not _choices and has_diff:
         _ranked = df_diff.sort(by=["FDR", "Gene"], nulls_last=True).select("Gene").unique(maintain_order=True).head(2000)
         for (_gid,) in _ranked.iter_rows():
             _choices[str(_gid)] = str(_gid)
@@ -481,7 +611,10 @@ def _(alt, df_qc, has_qc, manifest, mo, pl):
             )
         if flag_parts:
             df_qc_flagged = df_qc.with_columns(
-                pl.concat_str(flag_parts, separator=";").str.strip_chars(";").alias("QC_Flags")
+                pl.concat_str(flag_parts, separator=";")
+                .str.replace_all(r";+", ";")
+                .str.strip_chars(";")
+                .alias("QC_Flags")
             )
         else:
             df_qc_flagged = df_qc.with_columns(pl.lit("").alias("QC_Flags"))
@@ -581,7 +714,12 @@ def _(
         if has_annot and consequence_ms.value:
             sub = sub.filter(pl.col("Consequence").fill_null("NA").is_in(list(consequence_ms.value)))
 
-        if d_eff_col in sub.columns and d_sig_col in sub.columns:
+        if d_sig_col == "Svalue" and (d_sig_col not in sub.columns or sub[d_sig_col].is_not_null().sum() == 0):
+            d_sig_col = "FDR"
+        d_eff_ok = d_eff_col in sub.columns and sub[d_eff_col].is_not_null().sum() > 0
+        d_sig_ok = d_sig_col in sub.columns and sub[d_sig_col].is_not_null().sum() > 0
+
+        if d_eff_ok and d_sig_ok:
             sub_plot = sub.filter(pl.col(d_eff_col).is_not_null() & pl.col(d_sig_col).is_not_null()).with_columns(
                 (-pl.col(d_sig_col).clip(lower_bound=1e-300).log10()).alias("neg_log10_sig"),
                 ((pl.col(d_sig_col) <= fdr_cut) & (pl.col(d_eff_col).abs() >= dpsi_cut)).alias("is_sig"),
@@ -614,14 +752,23 @@ def _(
             discovery_blocks.append(mo.ui.altair_chart(sp_chart))
             discovery_blocks.append(mo.ui.table(filtered_diff.head(2000), selection=None))
         else:
-            filtered_diff = sub
-            discovery_blocks.append(mo.md("### Differential Splicing (Omnibus / Multi-df Table)"))
-            discovery_blocks.append(mo.ui.table(sub.sort("FDR", nulls_last=True).head(2000), selection=None))
+            filtered_diff = (
+                sub.filter(pl.col("FDR").is_not_null() & (pl.col("FDR") <= fdr_cut)).sort("FDR", nulls_last=True)
+                if "FDR" in sub.columns
+                else sub
+            )
+            discovery_blocks.append(mo.md(f"### Differential Splicing (Omnibus / Multi-df Table — {filtered_diff.height:,} sig at FDR <= {fdr_cut})"))
+            discovery_blocks.append(mo.ui.table(sub.sort("FDR", nulls_last=True).head(2000) if "FDR" in sub.columns else sub.head(2000), selection=None))
 
     if has_dge:
         g_eff_col = "Post_Log2FC" if (use_eb and has_eb_dge) else "Log2FC"
         g_sig_col = "Svalue" if (use_eb and has_eb_dge and "Svalue" in df_dge.columns) else "FDR"
-        if g_eff_col in df_dge.columns and g_sig_col in df_dge.columns:
+        if g_sig_col == "Svalue" and (g_sig_col not in df_dge.columns or df_dge[g_sig_col].is_not_null().sum() == 0):
+            g_sig_col = "FDR"
+        g_eff_ok = g_eff_col in df_dge.columns and df_dge[g_eff_col].is_not_null().sum() > 0
+        g_sig_ok = g_sig_col in df_dge.columns and df_dge[g_sig_col].is_not_null().sum() > 0
+
+        if g_eff_ok and g_sig_ok:
             dge_plot = df_dge.filter(pl.col(g_eff_col).is_not_null() & pl.col(g_sig_col).is_not_null()).with_columns(
                 (-pl.col(g_sig_col).clip(lower_bound=1e-300).log10()).alias("neg_log10_sig"),
                 ((pl.col(g_sig_col) <= fdr_cut) & (pl.col(g_eff_col).abs() >= lfc_cut)).alias("is_sig"),
@@ -649,9 +796,13 @@ def _(
             discovery_blocks.append(mo.ui.altair_chart(dge_chart))
             discovery_blocks.append(mo.ui.table(filtered_dge.head(2000), selection=None))
         else:
-            filtered_dge = df_dge
-            discovery_blocks.append(mo.md("### Differential Gene Expression (Omnibus Table)"))
-            discovery_blocks.append(mo.ui.table(df_dge.sort("FDR", nulls_last=True).head(2000), selection=None))
+            filtered_dge = (
+                df_dge.filter(pl.col("FDR").is_not_null() & (pl.col("FDR") <= fdr_cut)).sort("FDR", nulls_last=True)
+                if "FDR" in df_dge.columns
+                else df_dge
+            )
+            discovery_blocks.append(mo.md(f"### Differential Gene Expression (Omnibus Table — {filtered_dge.height:,} sig at FDR <= {fdr_cut})"))
+            discovery_blocks.append(mo.ui.table(df_dge.sort("FDR", nulls_last=True).head(2000) if "FDR" in df_dge.columns else df_dge.head(2000), selection=None))
 
     tab_discovery = mo.vstack(discovery_blocks)
     return filtered_dge, filtered_diff, tab_discovery
@@ -674,41 +825,53 @@ def _(
 
     if df_coupled is not None and has_gene and has_dge:
         both = df_coupled.filter(
-            pl.col("Top_DeltaPsi").is_not_null() & pl.col("DGE_Log2FC").is_not_null()
+            pl.col("Plot_DeltaPsi").is_not_null() & pl.col("Plot_Log2FC").is_not_null()
         )
-        sig_both = both.filter(pl.col("Mechanism_Tag") != "Background")
-        bg_both = both.filter(pl.col("Mechanism_Tag") == "Background")
-        if bg_both.height > int(max_bg_slider.value):
-            bg_both = bg_both.sample(n=int(max_bg_slider.value), seed=42)
-        plot_df = pl.concat([sig_both, bg_both], how="vertical")
-
         tag_counts = (
             df_coupled.group_by("Mechanism_Tag")
             .len()
             .sort("len", descending=True)
         )
-        coup_chart = (
-            alt.Chart(plot_df)
-            .mark_circle(size=55, opacity=0.8)
-            .encode(
-                x=alt.X("Top_DeltaPsi:Q", title="Top Splicing Event DeltaPsi"),
-                y=alt.Y("DGE_Log2FC:Q", title="Gene Expression Log2FC"),
-                color=alt.Color("Mechanism_Tag:N"),
-                tooltip=[c for c in ["Gene", "Gene_Name", "Mechanism_Tag", "Top_Type", "Top_DeltaPsi", "Gene_FDR", "DGE_Log2FC", "DGE_FDR", "Consequence"] if c in plot_df.columns],
+        if both.height > 0:
+            sig_both = both.filter(pl.col("Mechanism_Tag") != "Background")
+            bg_both = both.filter(pl.col("Mechanism_Tag") == "Background")
+            if bg_both.height > int(max_bg_slider.value):
+                bg_both = bg_both.sample(n=int(max_bg_slider.value), seed=42)
+            plot_df = pl.concat([sig_both, bg_both], how="vertical")
+
+            coup_chart = (
+                alt.Chart(plot_df)
+                .mark_circle(size=55, opacity=0.8)
+                .encode(
+                    x=alt.X("Plot_DeltaPsi:Q", title="Top Splicing Event DeltaPsi"),
+                    y=alt.Y("Plot_Log2FC:Q", title="Gene Expression Log2FC"),
+                    color=alt.Color("Mechanism_Tag:N"),
+                    tooltip=[c for c in ["Gene", "Gene_Name", "Mechanism_Tag", "Top_Type", "Plot_DeltaPsi", "Gene_FDR", "Plot_Log2FC", "DGE_FDR", "Consequence"] if c in plot_df.columns],
+                )
+                .properties(
+                    title="Cross-Layer Splicing-to-Expression Coupling (DeltaPsi vs. Log2FC)",
+                    width=580,
+                    height=380,
+                )
+                .interactive()
             )
-            .properties(
-                title="Cross-Layer Splicing-to-Expression Coupling (DeltaPsi vs. Log2FC)",
-                width=580,
-                height=380,
+            coupling_blocks.extend(
+                [
+                    mo.md("### Splicing-DGE Mechanistic Coupling"),
+                    mo.hstack([mo.ui.altair_chart(coup_chart), mo.ui.table(tag_counts, selection=None)]),
+                ]
             )
-            .interactive()
-        )
-        coupling_blocks.extend(
-            [
-                mo.md("### Splicing-DGE Mechanistic Coupling"),
-                mo.hstack([mo.ui.altair_chart(coup_chart), mo.ui.table(tag_counts, selection=None)]),
-            ]
-        )
+        else:
+            coupling_blocks.extend(
+                [
+                    mo.md("### Splicing-DGE Mechanistic Coupling (Omnibus / Multi-df)"),
+                    mo.callout(
+                        mo.md("Directional `DeltaPsi` / `Log2FC` quadrant scatter is not applicable to multi-df omnibus or interaction contrasts; Mechanism Tag counts are shown below."),
+                        kind="info",
+                    ),
+                    mo.ui.table(tag_counts, selection=None),
+                ]
+            )
     else:
         coupling_blocks.append(
             mo.callout(
@@ -771,7 +934,7 @@ def _(df_coupled, filtered_dge, filtered_diff, mo, pl):
                 label="Download Significant Gene Symbols (.txt)",
             )
         )
-    elif filtered_dge is not None and filtered_dge.height > 0:
+    if filtered_dge is not None and filtered_dge.height > 0:
         downloads.append(
             mo.download(
                 data=filtered_dge.write_csv().encode("utf-8"),

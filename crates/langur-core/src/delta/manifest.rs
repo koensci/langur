@@ -114,6 +114,15 @@ pub fn relative_path_string(base_dir: &Path, target: &Path) -> String {
         common += 1;
     }
 
+    // If a relative `base_dir` still has unmatched leading `..` components, we cannot
+    // reconstruct the traversed directory names without touching the filesystem.
+    if b[common..]
+        .iter()
+        .any(|c| matches!(c, Component::ParentDir))
+    {
+        return target.to_string_lossy().replace('\\', "/");
+    }
+
     let mut rel = PathBuf::new();
     for _ in common..b.len() {
         rel.push("..");
@@ -286,24 +295,32 @@ impl DeltaManifest {
                 })?;
             }
         }
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let fname = path
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("manifest.json");
-        let tmp_name = format!(".{fname}.tmp.{}", std::process::id());
+        let tmp_name = format!(".{fname}.tmp.{}.{seq}", std::process::id());
         let tmp_path = match path.parent() {
             Some(p) if !p.as_os_str().is_empty() => p.join(tmp_name),
             _ => PathBuf::from(tmp_name),
         };
         let payload = self.to_json_pretty();
-        {
-            let file = File::create(&tmp_path).map_err(|source| LangurError::IoPath {
-                path: tmp_path.clone(),
-                source,
-            })?;
+        let write_res: std::io::Result<()> = (|| {
+            let file = File::create(&tmp_path)?;
             let mut bw = BufWriter::new(file);
             bw.write_all(payload.as_bytes())?;
             bw.flush()?;
+            Ok(())
+        })();
+        if let Err(source) = write_res {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(LangurError::IoPath {
+                path: tmp_path,
+                source,
+            });
         }
         fs::rename(&tmp_path, path).map_err(|source| {
             let _ = fs::remove_file(&tmp_path);
@@ -341,10 +358,13 @@ impl DeltaManifest {
             .as_object()
             .ok_or_else(|| "root JSON value must be an object".to_owned())?;
 
-        let schema_version = obj
+        let schema_version_u64 = obj
             .get("schema_version")
             .and_then(JsonVal::as_u64)
-            .ok_or_else(|| "missing integer 'schema_version'".to_owned())? as u32;
+            .ok_or_else(|| "missing non-negative integer 'schema_version'".to_owned())?;
+        let schema_version = u32::try_from(schema_version_u64).map_err(|_| {
+            format!("schema_version {schema_version_u64} out of u32 range")
+        })?;
         if schema_version != MANIFEST_SCHEMA_VERSION {
             return Err(format!(
                 "unsupported manifest schema_version {schema_version} (expected {MANIFEST_SCHEMA_VERSION})"
@@ -517,10 +537,13 @@ impl DeltaManifest {
 // Minimal RFC 8259 JSON parser (zero external crate dependencies)
 // ---------------------------------------------------------------------------
 
+const MAX_JSON_DEPTH: usize = 64;
+
 enum JsonVal {
     Null,
     Bool(bool),
-    Num(u64),
+    UInt(u64),
+    Float,
     Str(String),
     Arr(Vec<JsonVal>),
     Obj(BTreeMap<String, JsonVal>),
@@ -560,7 +583,8 @@ impl JsonVal {
     }
     fn as_u64(&self) -> Option<u64> {
         match self {
-            JsonVal::Num(n) => Some(*n),
+            JsonVal::UInt(n) => Some(*n),
+            JsonVal::Float => None,
             _ => None,
         }
     }
@@ -570,6 +594,7 @@ struct JsonParser<'a> {
     s: &'a str,
     bytes: &'a [u8],
     pos: usize,
+    depth: usize,
 }
 
 impl<'a> JsonParser<'a> {
@@ -578,6 +603,7 @@ impl<'a> JsonParser<'a> {
             s,
             bytes: s.as_bytes(),
             pos: 0,
+            depth: 0,
         }
     }
 
@@ -630,11 +656,16 @@ impl<'a> JsonParser<'a> {
     }
 
     fn parse_object(&mut self) -> std::result::Result<JsonVal, String> {
+        if self.depth >= MAX_JSON_DEPTH {
+            return Err(format!("JSON nesting depth exceeded {MAX_JSON_DEPTH}"));
+        }
+        self.depth += 1;
         self.pos += 1; // '{'
         let mut map = BTreeMap::new();
         self.skip_ws();
         if self.peek() == Some(b'}') {
             self.pos += 1;
+            self.depth -= 1;
             return Ok(JsonVal::Obj(map));
         }
         loop {
@@ -655,6 +686,7 @@ impl<'a> JsonParser<'a> {
                 Some(b',') => self.pos += 1,
                 Some(b'}') => {
                     self.pos += 1;
+                    self.depth -= 1;
                     return Ok(JsonVal::Obj(map));
                 }
                 _ => return Err(format!("expected ',' or '}}' at byte {}", self.pos)),
@@ -663,11 +695,16 @@ impl<'a> JsonParser<'a> {
     }
 
     fn parse_array(&mut self) -> std::result::Result<JsonVal, String> {
+        if self.depth >= MAX_JSON_DEPTH {
+            return Err(format!("JSON nesting depth exceeded {MAX_JSON_DEPTH}"));
+        }
+        self.depth += 1;
         self.pos += 1; // '['
         let mut arr = Vec::new();
         self.skip_ws();
         if self.peek() == Some(b']') {
             self.pos += 1;
+            self.depth -= 1;
             return Ok(JsonVal::Arr(arr));
         }
         loop {
@@ -678,6 +715,7 @@ impl<'a> JsonParser<'a> {
                 Some(b',') => self.pos += 1,
                 Some(b']') => {
                     self.pos += 1;
+                    self.depth -= 1;
                     return Ok(JsonVal::Arr(arr));
                 }
                 _ => return Err(format!("expected ',' or ']' at byte {}", self.pos)),
@@ -713,7 +751,8 @@ impl<'a> JsonParser<'a> {
                     b'u' => {
                         let code = self.parse_hex4()?;
                         if (0xD800..=0xDBFF).contains(&code) {
-                            if self.s[self.pos..].starts_with("\\u") {
+                            let saved_pos = self.pos;
+                            if self.bytes.get(self.pos..self.pos + 2) == Some(b"\\u") {
                                 self.pos += 2;
                                 let low = self.parse_hex4()?;
                                 if (0xDC00..=0xDFFF).contains(&low) {
@@ -723,8 +762,17 @@ impl<'a> JsonParser<'a> {
                                     if let Some(ch) = char::from_u32(cp) {
                                         out.push(ch);
                                     }
+                                } else {
+                                    // Unpaired high surrogate: emit replacement char and rewind so
+                                    // the next `\uXXXX` escape is parsed normally instead of dropped.
+                                    out.push(char::REPLACEMENT_CHARACTER);
+                                    self.pos = saved_pos;
                                 }
+                            } else {
+                                out.push(char::REPLACEMENT_CHARACTER);
                             }
+                        } else if (0xDC00..=0xDFFF).contains(&code) {
+                            out.push(char::REPLACEMENT_CHARACTER);
                         } else if let Some(ch) = char::from_u32(code as u32) {
                             out.push(ch);
                         }
@@ -752,6 +800,10 @@ impl<'a> JsonParser<'a> {
         if self.pos + 4 > self.bytes.len() {
             return Err("truncated \\uXXXX escape".into());
         }
+        let raw = &self.bytes[self.pos..self.pos + 4];
+        if !raw.iter().all(u8::is_ascii_hexdigit) {
+            return Err(format!("invalid hex escape at byte {}", self.pos));
+        }
         let hex = &self.s[self.pos..self.pos + 4];
         self.pos += 4;
         u16::from_str_radix(hex, 16).map_err(|_| format!("invalid hex escape '{hex}'"))
@@ -770,10 +822,16 @@ impl<'a> JsonParser<'a> {
             }
         }
         let tok = &self.s[start..self.pos];
-        if let Ok(u) = tok.parse::<u64>() {
-            Ok(JsonVal::Num(u))
+        if tok.bytes().all(|b| b.is_ascii_digit()) && !tok.is_empty() {
+            tok.parse::<u64>()
+                .map(JsonVal::UInt)
+                .map_err(|_| format!("integer overflow in JSON number '{tok}'"))
         } else if let Ok(f) = tok.parse::<f64>() {
-            Ok(JsonVal::Num(f.max(0.0) as u64))
+            if f.is_finite() {
+                Ok(JsonVal::Float)
+            } else {
+                Err(format!("non-finite JSON number '{tok}'"))
+            }
         } else {
             Err(format!("invalid JSON number '{tok}'"))
         }
@@ -849,5 +907,26 @@ mod tests {
             relative_path_string(Path::new("/a/b/out"), Path::new("/a/qc/cohort_qc.tsv")),
             "../../qc/cohort_qc.tsv"
         );
+        // Relative base_dir with unmatched leading `..` must not emit bogus path
+        assert_eq!(
+            relative_path_string(Path::new("../a"), Path::new("b/out.diff.gz")),
+            "b/out.diff.gz"
+        );
+
+        // Critical #1 regression: non-ASCII UTF-8 inside \uXXXX must return Err (never panic!)
+        assert!(DeltaManifest::parse_json(r#"{"schema_version":1,"langur_version":"\u123é"}"#).is_err());
+        // Illegal `+` inside \uXXXX must be rejected
+        assert!(DeltaManifest::parse_json(r#"{"schema_version":1,"langur_version":"\u+041"}"#).is_err());
+        // Float, negative, and overflowing u32 schema_version must be rejected
+        assert!(DeltaManifest::parse_json(r#"{"schema_version":1.9,"design":{},"files":{},"modalities":{},"summary":{}}"#).is_err());
+        assert!(DeltaManifest::parse_json(r#"{"schema_version":-5,"design":{},"files":{},"modalities":{},"summary":{}}"#).is_err());
+        assert!(DeltaManifest::parse_json(r#"{"schema_version":4294967297,"design":{},"files":{},"modalities":{},"summary":{}}"#).is_err());
+        // Excessive nesting depth must return Err cleanly (never stack-overflow)
+        let deep = format!("{}{}", "[".repeat(100), "]".repeat(100));
+        assert!(DeltaManifest::parse_json(&deep).is_err());
+        // Unpaired high surrogate followed by valid \u0041 ('A') must preserve 'A'
+        let sur_json = j1.replace("1.4.0", r"\uD800\u0041");
+        let parsed_sur = DeltaManifest::parse_json(&sur_json).unwrap();
+        assert_eq!(parsed_sur.langur_version, "\u{FFFD}A");
     }
 }

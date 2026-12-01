@@ -1112,5 +1112,86 @@ fn test_cli_delta_all_index_gene_names_manifest_and_marimo_report() {
         );
     }
 
+    // Verify single-pass template substitution prevents token injection when `--title` contains `__LANGUR_MANIFEST__`
+    let rep_inj = out_dir.join("report_inj.py");
+    let st_inj = Command::new(langur_bin())
+        .arg("report")
+        .arg(&manifest_path)
+        .args(["-o"])
+        .arg(&rep_inj)
+        .args(["--title", "Study __LANGUR_MANIFEST__ Test"])
+        .output()
+        .expect("run langur report with template token in title");
+    assert!(st_inj.status.success());
+    let inj_txt = fs::read_to_string(&rep_inj).unwrap();
+    assert!(inj_txt.contains("REPORT_TITLE = \"Study __LANGUR_MANIFEST__ Test\""));
+    if let Ok(st_py) = Command::new("python3")
+        .args(["-m", "py_compile"])
+        .arg(&rep_inj)
+        .output()
+    {
+        assert!(st_py.status.success(), "injected-title report failed py_compile");
+    }
+
+    // Verify `langur delta --dge-only` resolves bare relative `Out_Prefix` from `cohort_qc.tsv`
+    // cleanly even when `.psi.gz` is absent (mode-aware resolution)
+    let qc_rel = dir.join("rel_cohort_qc.tsv");
+    let mut qc_rel_lines = Vec::new();
+    for (i, line) in fs::read_to_string(&cohort_qc).unwrap().lines().enumerate() {
+        if i == 0 {
+            qc_rel_lines.push(line.to_owned());
+        } else {
+            let mut cols: Vec<String> = line.split('\t').map(str::to_owned).collect();
+            let abs_p = std::path::Path::new(&cols[11]);
+            let fname = abs_p.file_name().unwrap().to_string_lossy();
+            cols[11] = format!("q/{fname}");
+            qc_rel_lines.push(cols.join("\t"));
+        }
+    }
+    fs::write(&qc_rel, qc_rel_lines.join("\n") + "\n").unwrap();
+    // Delete `.psi.gz` files to prove `--dge-only` resolves `.gene.tpm.gz` directly
+    for s in ["kd1", "kd2", "c1", "c2"] {
+        let _ = fs::remove_file(dir.join(format!("q/{s}.psi.gz")));
+    }
+    let st_dge_rel = Command::new(langur_bin())
+        .args(["delta", "--design"])
+        .arg(&qc_rel)
+        .args([
+            "--file-col",
+            "Out_Prefix",
+            "--formula",
+            "~ condition",
+            "--dge-only",
+            "--dge-min-count",
+            "0",
+            "-o",
+        ])
+        .arg(out_dir.join("dge_rel"))
+        .output()
+        .expect("run delta --dge-only with relative Out_Prefix");
+    assert!(
+        st_dge_rel.status.success(),
+        "delta --dge-only with relative Out_Prefix failed: {}",
+        String::from_utf8_lossy(&st_dge_rel.stderr)
+    );
+    assert!(out_dir.join("dge_rel.dge.diff.gz").is_file());
+
+    // Verify `langur index --sj-min-frac` rejects invalid bounds upfront even without `--sj`
+    for bad in ["1.5", "-0.1", "NaN"] {
+        let st_bad = Command::new(langur_bin())
+            .args(["index", "--fasta"])
+            .arg(&fa)
+            .args(["--gtf"])
+            .arg(&gtf)
+            .args(["--sj-min-frac", bad, "-x"])
+            .arg(dir.join("bad_idx"))
+            .output()
+            .expect("run langur index with invalid --sj-min-frac");
+        assert!(
+            !st_bad.status.success(),
+            "expected index --sj-min-frac {bad} to fail upfront"
+        );
+    }
+
     let _ = fs::remove_dir_all(&dir);
 }

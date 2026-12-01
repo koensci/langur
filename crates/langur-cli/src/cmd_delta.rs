@@ -1,6 +1,6 @@
 use clap::Args;
 use langur_core::delta::{
-    build_design_from_table, build_two_group_design, process_dge_files_glm_with_names,
+    build_design_from_table_for_mode, build_two_group_design, process_dge_files_glm_with_names,
     process_psi_files_glm_full, relative_path_string, resolve_glob_or_list,
     resolve_glob_or_list_with_suffix, strip_delta_output_suffix, CohortReadOptions, DeltaManifest,
     DesignSpec, DgeOptions, GlmOptions, ManifestDesign, ManifestFiles, ManifestModalities,
@@ -152,11 +152,16 @@ fn build_manifest_design(
     let is_omnibus = design.test_cols.len() > 1;
     let samples: Vec<ManifestSample> = (0..design.files.len())
         .map(|i| {
-            let group = if design.is_two_group && i < design.group_a_mask.len() {
+            let group = if design.is_two_group
+                && i < design.group_a_mask.len()
+                && i < design.group_b_mask.len()
+            {
                 if design.group_a_mask[i] {
                     design.group_a_label.clone()
-                } else {
+                } else if design.group_b_mask[i] {
                     design.group_b_label.clone()
+                } else {
+                    "other".to_owned()
                 }
             } else {
                 "all".to_owned()
@@ -199,9 +204,9 @@ pub fn run(args: DeltaArgs) -> Result<()> {
     let enable_dge = args.dge || args.all || args.dge_only;
 
     if let Some(ref qc_p) = args.qc {
-        if !qc_p.exists() {
+        if !qc_p.is_file() {
             return Err(LangurError::InvalidParam(format!(
-                "--qc file not found: '{}'",
+                "--qc file not found or not a regular file: '{}'",
                 qc_p.display()
             )));
         }
@@ -227,12 +232,13 @@ pub fn run(args: DeltaArgs) -> Result<()> {
                 "--formula is required with --design (e.g. --formula '~ batch + condition')".into(),
             )
         })?;
-        let d = build_design_from_table(
+        let d = build_design_from_table_for_mode(
             design_path,
             formula,
             &args.test,
             &args.directory,
             &args.file_col,
+            args.dge_only,
         )?;
         let tcols: Vec<&str> = d.test_cols.iter().map(|&c| d.col_names[c].as_str()).collect();
         eprintln!(
