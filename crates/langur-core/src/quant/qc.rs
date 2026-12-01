@@ -80,6 +80,36 @@ fn is_chry_symbol(name: &str) -> bool {
         || name.eq_ignore_ascii_case("EIF2S3Y")
 }
 
+/// Reserved column names emitted by `write_cohort_qc_tsv`; extra user metadata columns
+/// from `--batch` manifests must not collide with these (case-insensitively).
+pub const RESERVED_QC_HEADERS: &[&str] = &[
+    "Sample",
+    "Total_Reads",
+    "Mapped_Pct",
+    "Decoy_Filtered_Pct",
+    "Resolved_Strand",
+    "Strand_Sense_Pct",
+    "FLD_Mean",
+    "FLD_SD",
+    "Decay_3p_5p",
+    "Median_RI_Psi",
+    "Inferred_Sex",
+    "Out_Prefix",
+];
+
+/// Sanitize a single TSV field so embedded tabs or line breaks never corrupt column layout.
+pub fn sanitize_tsv_cell(raw: &str) -> String {
+    if !raw.bytes().any(|b| matches!(b, b'\t' | b'\r' | b'\n')) {
+        return raw.to_owned();
+    }
+    raw.chars()
+        .map(|c| match c {
+            '\t' | '\r' | '\n' => ' ',
+            other => other,
+        })
+        .collect()
+}
+
 /// Classify biological sex from `XIST` TPM and chrY marker TPM sum with explicit
 /// expression floor (`>= 1.0` TPM) and `5x` disambiguation band.
 pub fn classify_inferred_sex(xist_tpm: Option<f64>, chry_tpm: Option<f64>) -> &'static str {
@@ -88,14 +118,14 @@ pub fn classify_inferred_sex(xist_tpm: Option<f64>, chry_tpm: Option<f64>) -> &'
     }
     let x = xist_tpm.unwrap_or(0.0);
     let y = chry_tpm.unwrap_or(0.0);
-    if !x.is_finite() || !y.is_finite() {
+    if !x.is_finite() || !y.is_finite() || x < 0.0 || y < 0.0 {
         return "NA";
     }
     const MIN_TPM: f64 = 1.0;
     const AMBIG_RATIO: f64 = 5.0;
 
-    let f_call = x >= MIN_TPM && (y < MIN_TPM || x >= AMBIG_RATIO * y);
-    let m_call = y >= MIN_TPM && (x < MIN_TPM || y >= AMBIG_RATIO * x);
+    let f_call = x >= MIN_TPM && x >= AMBIG_RATIO * y;
+    let m_call = y >= MIN_TPM && y >= AMBIG_RATIO * x;
     match (f_call, m_call) {
         (true, false) => "F",
         (false, true) => "M",
@@ -104,26 +134,40 @@ pub fn classify_inferred_sex(xist_tpm: Option<f64>, chry_tpm: Option<f64>) -> &'
 }
 
 /// Deterministically compute all sample-level QC diagnostics after Stage 1 VBEM and Stage 2 PSI.
+#[allow(clippy::too_many_arguments)]
 pub fn compute_sample_qc(
     idx: &MmapIndex,
     resolved_strand: StrandMode,
     stats: &SampleMapStats,
+    strand_probe_counts: Option<(u64, u64)>,
     fld: Option<&FragLenDist>,
+    fld_obs_count: u64,
     decay_quartiles: &FxHashMap<u32, (u32, u32)>,
     vbem: &VbemResult,
     events: &[EventRecord],
 ) -> SampleQcMetrics {
-    let strand_tot = stats.unique_r1_sense + stats.unique_r1_anti;
+    // Prefer unstranded Wave-0 probe counts when `--stranded auto` was used so Strand_Sense_Pct
+    // reports the library's true strand bias rather than tautological post-filter 100%/0%.
+    let (sense_n, anti_n) = match strand_probe_counts {
+        Some((ns, na)) if ns + na > 0 => (ns, na),
+        _ => (stats.unique_r1_sense, stats.unique_r1_anti),
+    };
+    let strand_tot = sense_n + anti_n;
     let strand_sense_pct = if strand_tot > 0 {
-        Some((stats.unique_r1_sense as f64 / strand_tot as f64) * 100.0)
+        Some((sense_n as f64 / strand_tot as f64) * 100.0)
     } else {
         None
     };
 
     // 1. 3'/5' coverage-decay index across expressed long (>= 1000 bp) genes.
+    //    Prefer single-isoform / compact genes (`num_tx == 1` or `seq_len <= 1.25 * mean_tx_len`)
+    //    so unexpressed alternative promoters/distal UTRs do not distort quartiles, falling back
+    //    to all long genes only when too few compact genes are expressed.
     //    Iterate in deterministic gene order (0..G) rather than HashMap iteration order.
-    let mut decay_ratios_strict: Vec<f64> = Vec::new();
-    let mut decay_ratios_relaxed: Vec<f64> = Vec::new();
+    let mut compact_strict: Vec<f64> = Vec::new();
+    let mut compact_relaxed: Vec<f64> = Vec::new();
+    let mut all_strict: Vec<f64> = Vec::new();
+    let mut all_relaxed: Vec<f64> = Vec::new();
     for (gidx, gene) in idx.genes().iter().enumerate() {
         if gene.seq_len < 1000 || gene.mean_tx_len < 1000.0 {
             continue;
@@ -136,15 +180,27 @@ pub fn compute_sample_qc(
             continue;
         }
         let ratio = (q3 as f64 + 0.5) / (q5 as f64 + 0.5);
-        if vbem.gene_counts[gidx] >= 10.0 && q_tot >= 8 {
-            decay_ratios_strict.push(ratio);
+        let is_compact = gene.num_tx <= 1 || (gene.seq_len as f64) <= 1.25 * (gene.mean_tx_len as f64);
+        let is_strict = vbem.gene_counts[gidx] >= 10.0 && q_tot >= 8;
+        if is_compact {
+            if is_strict {
+                compact_strict.push(ratio);
+            }
+            compact_relaxed.push(ratio);
         }
-        decay_ratios_relaxed.push(ratio);
+        if is_strict {
+            all_strict.push(ratio);
+        }
+        all_relaxed.push(ratio);
     }
-    let decay_3p_5p = if !decay_ratios_strict.is_empty() {
-        exact_median(decay_ratios_strict)
+    let decay_3p_5p = if compact_strict.len() >= 5 || (!compact_strict.is_empty() && all_strict.len() < 5) {
+        exact_median(compact_strict)
+    } else if !all_strict.is_empty() {
+        exact_median(all_strict)
+    } else if !compact_relaxed.is_empty() {
+        exact_median(compact_relaxed)
     } else {
-        exact_median(decay_ratios_relaxed)
+        exact_median(all_relaxed)
     };
 
     // 2. Median RI PSI across quantified (>= 10 total reads) RI events
@@ -155,20 +211,26 @@ pub fn compute_sample_qc(
         .collect();
     let median_ri_psi = exact_median(ri_psis);
 
-    // 3. Sex-marker TPM sum in deterministic gene order (case-insensitive human + mouse symbols)
+    // 3. Sex-marker TPM sum in deterministic gene order (case-insensitive human + mouse symbols;
+    //    falls back to `gene_id` when `gene_name` is absent or `"_"`).
     let mut has_xist = false;
     let mut has_chry = false;
     let mut xist_sum = 0.0f64;
     let mut chry_sum = 0.0f64;
     for (gidx, gene) in idx.genes().iter().enumerate() {
         let gname = idx.get_str(gene.gene_name);
-        if gname.is_empty() || gname == "_" {
+        let sym = if !gname.is_empty() && gname != "_" {
+            gname
+        } else {
+            idx.get_str(gene.gene_id)
+        };
+        if sym.is_empty() || sym == "_" {
             continue;
         }
-        if is_xist_symbol(gname) {
+        if is_xist_symbol(sym) {
             has_xist = true;
             xist_sum += vbem.gene_tpm[gidx];
-        } else if is_chry_symbol(gname) {
+        } else if is_chry_symbol(sym) {
             has_chry = true;
             chry_sum += vbem.gene_tpm[gidx];
         }
@@ -177,11 +239,12 @@ pub fn compute_sample_qc(
     let chry_tpm = if has_chry { Some(chry_sum) } else { None };
     let inferred_sex = classify_inferred_sex(xist_tpm, chry_tpm);
 
+    let has_fld_obs = fld_obs_count > 0;
     SampleQcMetrics {
         resolved_strand,
         strand_sense_pct,
-        fld_mean: fld.map(|f| f.mean),
-        fld_sd: fld.map(|f| f.sd),
+        fld_mean: if has_fld_obs { fld.map(|f| f.mean) } else { None },
+        fld_sd: if has_fld_obs { fld.map(|f| f.sd) } else { None },
         decay_3p_5p,
         median_ri_psi,
         xist_tpm,
@@ -235,7 +298,7 @@ pub fn write_cohort_qc_tsv(
     );
     for eh in extra_headers {
         hdr.push('\t');
-        hdr.push_str(eh);
+        hdr.push_str(&sanitize_tsv_cell(eh));
     }
     hdr.push('\n');
     bw.write_all(hdr.as_bytes())?;
@@ -246,10 +309,12 @@ pub fn write_cohort_qc_tsv(
         let denom = row.total_reads.max(1) as f64;
         let mapped_pct = (row.mapped_reads as f64 / denom) * 100.0;
         let decoy_pct = (row.decoy_filtered_reads as f64 / denom) * 100.0;
+        let sample_clean = sanitize_tsv_cell(&row.sample);
+        let prefix_clean = sanitize_tsv_cell(&row.out_prefix.to_string_lossy());
         let _ = write!(
             line,
             "{}\t{}\t{:.2}\t{:.2}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
-            row.sample,
+            sample_clean,
             row.total_reads,
             mapped_pct,
             decoy_pct,
@@ -260,11 +325,11 @@ pub fn write_cohort_qc_tsv(
             fmt_opt_f64(row.qc.decay_3p_5p, 4),
             fmt_opt_f64(row.qc.median_ri_psi, 4),
             row.qc.inferred_sex,
-            row.out_prefix.display(),
+            prefix_clean,
         );
         for val in &row.extra_cols {
             line.push('\t');
-            line.push_str(val);
+            line.push_str(&sanitize_tsv_cell(val));
         }
         line.push('\n');
         bw.write_all(line.as_bytes())?;
@@ -287,12 +352,23 @@ mod tests {
         // Silenced / lost markers (e.g. K562, HeLa)
         assert_eq!(classify_inferred_sex(Some(0.2), Some(0.1)), "NA");
         assert_eq!(classify_inferred_sex(Some(0.0), Some(0.0)), "NA");
-        // Ambiguous / mixed
+        // Ambiguous / mixed (including weaker marker < 1.0 TPM failing 5x ratio guard!)
         assert_eq!(classify_inferred_sex(Some(12.0), Some(8.0)), "NA");
         assert_eq!(classify_inferred_sex(Some(4.0), Some(1.0)), "NA"); // 4x < 5x ambiguity band
+        assert_eq!(classify_inferred_sex(Some(1.05), Some(0.99)), "NA");
+        assert_eq!(classify_inferred_sex(Some(0.99), Some(1.05)), "NA");
+        // Negative / non-finite guard
+        assert_eq!(classify_inferred_sex(Some(-5.0), Some(10.0)), "NA");
+        assert_eq!(classify_inferred_sex(Some(f64::NAN), Some(10.0)), "NA");
         // Single-sided presence in annotation
         assert_eq!(classify_inferred_sex(Some(10.0), None), "F");
         assert_eq!(classify_inferred_sex(None, Some(10.0)), "M");
         assert_eq!(classify_inferred_sex(Some(0.5), None), "NA");
+    }
+
+    #[test]
+    fn test_sanitize_tsv_cell_replaces_tabs_and_newlines() {
+        assert_eq!(sanitize_tsv_cell("clean_val"), "clean_val");
+        assert_eq!(sanitize_tsv_cell("a\tb\nc\rd"), "a b c d");
     }
 }

@@ -11,7 +11,8 @@ pub mod vbem;
 pub use bias::{BiasAccum, BiasModel, FeatureBias};
 pub use fld::{FragLenAccum, FragLenDist};
 pub use qc::{
-    classify_inferred_sex, compute_sample_qc, write_cohort_qc_tsv, CohortQcRow, SampleQcMetrics,
+    classify_inferred_sex, compute_sample_qc, sanitize_tsv_cell, write_cohort_qc_tsv, CohortQcRow,
+    SampleQcMetrics, RESERVED_QC_HEADERS,
 };
 pub use shard::{
     JunctionStats, MultiAlignCandidate, MultiGroupKey, QuantShard, SampleCounts, SampleMapStats,

@@ -17,8 +17,9 @@ use crate::quant::bias::BiasModel;
 use crate::quant::fld::single_end_effective_length;
 use crate::quant::shard::ReadBiasObs;
 use crate::quant::{
-    compute_sample_qc, route_multimappers_to_stage2, solve_cc_vbem, write_cohort_qc_tsv,
-    CohortQcRow, QuantShard, SampleCounts, SampleQcMetrics, VbemConfig,
+    compute_sample_qc, route_multimappers_to_stage2, sanitize_tsv_cell, solve_cc_vbem,
+    write_cohort_qc_tsv, CohortQcRow, QuantShard, SampleCounts, SampleQcMetrics, VbemConfig,
+    RESERVED_QC_HEADERS,
 };
 use rayon::prelude::*;
 use smallvec::SmallVec;
@@ -238,6 +239,7 @@ pub fn quantify_sample(idx: &MmapIndex, cfg: &QuantConfig) -> Result<QuantSummar
     let is_paired = cfg.r2.is_some();
     let mut active_cfg = cfg.clone();
     let mut strand_resolved = cfg.align.strand_mode != StrandMode::Auto;
+    let mut strand_probe_counts: Option<(u64, u64)> = None;
     let sample_counts;
     let mut locked_primer: Option<Vec<f64>> = None;
     let mut init_sc = SampleCounts::with_index_capacity(idx);
@@ -411,6 +413,7 @@ pub fn quantify_sample(idx: &MmapIndex, cfg: &QuantConfig) -> Result<QuantSummar
                     na = na_full;
                 }
                 let tot = ns + na;
+                strand_probe_counts = Some((ns, na));
                 // Always lock strand mode on Wave 0 so Wave 0 and Waves 1..N never mix strand protocols
                 active_cfg.align.strand_mode = if tot >= 20 {
                     detected
@@ -549,6 +552,7 @@ pub fn quantify_sample(idx: &MmapIndex, cfg: &QuantConfig) -> Result<QuantSummar
                     na = na_full;
                 }
                 let tot = ns + na;
+                strand_probe_counts = Some((ns, na));
                 active_cfg.align.strand_mode = if tot >= 20 {
                     detected
                 } else {
@@ -737,7 +741,9 @@ pub fn quantify_sample(idx: &MmapIndex, cfg: &QuantConfig) -> Result<QuantSummar
         idx,
         active_cfg.align.strand_mode,
         &sample_counts.stats,
+        strand_probe_counts,
         fld.as_ref(),
+        sample_counts.fld.count,
         &sample_counts.decay_quartiles,
         &vbem_final,
         &events,
@@ -1080,10 +1086,11 @@ pub fn quantify_batch_manifest_with_qc(
     let mut parsed_rows: Vec<BatchRow> = Vec::new();
     let mut seen_prefixes: rustc_hash::FxHashMap<PathBuf, usize> =
         rustc_hash::FxHashMap::default();
+    let mut seen_samples: rustc_hash::FxHashMap<String, usize> =
+        rustc_hash::FxHashMap::default();
     let mut saw_first_content = false;
     let mut delim: Option<char> = None;
     let mut header_has_r2: Option<bool> = None;
-    let mut core_col_count: Option<usize> = None;
     let mut extra_headers: Vec<String> = Vec::new();
     let mut extra_col_indices: Vec<usize> = Vec::new();
 
@@ -1094,12 +1101,13 @@ pub fn quantify_batch_manifest_with_qc(
                 line = stripped.to_owned();
             }
         }
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
+        // Strip only trailing line endings so leading/trailing TSV tab delimiters are preserved
+        let raw_line = line.trim_end_matches(['\r', '\n']);
+        if raw_line.trim().is_empty() || raw_line.trim_start().starts_with('#') {
             continue;
         }
-        let d = *delim.get_or_insert_with(|| if trimmed.contains('\t') { '\t' } else { ',' });
-        let cols = split_manifest_line(trimmed, d);
+        let d = *delim.get_or_insert_with(|| if raw_line.contains('\t') { '\t' } else { ',' });
+        let cols = split_manifest_line(raw_line, d);
 
         if !saw_first_content {
             saw_first_content = true;
@@ -1110,17 +1118,43 @@ pub fn quantify_batch_manifest_with_qc(
                 let col2_lc = cols.get(2).map(|s| s.to_ascii_lowercase());
                 let has_r2 = matches!(
                     col2_lc.as_deref(),
-                    Some("r2" | "fastq_2" | "read2" | "mate2" | "fq2")
+                    Some(
+                        "r2" | "fastq_2"
+                            | "fastq2"
+                            | "read2"
+                            | "read_2"
+                            | "mate2"
+                            | "mate_2"
+                            | "fq2"
+                            | "fq_2"
+                    )
                 );
                 let core_n = if has_r2 { 4usize } else { 3usize };
                 header_has_r2 = Some(has_r2);
-                core_col_count = Some(core_n);
                 if cols.len() > core_n {
+                    let mut seen_extra_lc: rustc_hash::FxHashSet<String> =
+                        rustc_hash::FxHashSet::default();
                     for (ci, h) in cols.iter().enumerate().skip(core_n) {
-                        if !h.is_empty() {
-                            extra_headers.push(h.clone());
-                            extra_col_indices.push(ci);
+                        let clean_h = sanitize_tsv_cell(h.trim());
+                        if clean_h.is_empty() {
+                            continue;
                         }
+                        let h_lc = clean_h.to_ascii_lowercase();
+                        if RESERVED_QC_HEADERS
+                            .iter()
+                            .any(|&r| r.eq_ignore_ascii_case(&clean_h))
+                        {
+                            return Err(LangurError::InvalidParam(format!(
+                                "batch manifest extra metadata column '{clean_h}' collides with reserved cohort_qc.tsv column"
+                            )));
+                        }
+                        if !seen_extra_lc.insert(h_lc) {
+                            return Err(LangurError::InvalidParam(format!(
+                                "duplicate extra metadata column '{clean_h}' in batch manifest header"
+                            )));
+                        }
+                        extra_headers.push(clean_h);
+                        extra_col_indices.push(ci);
                     }
                 }
                 continue;
@@ -1134,12 +1168,18 @@ pub fn quantify_batch_manifest_with_qc(
             )));
         }
 
-        let sample_name = cols[0].clone();
+        let sample_name = sanitize_tsv_cell(&cols[0]);
         if sample_name.is_empty() {
             return Err(LangurError::InvalidParam(format!(
                 "manifest line {row_no} has empty sample name"
             )));
         }
+        if let Some(&prev_row) = seen_samples.get(&sample_name) {
+            return Err(LangurError::InvalidParam(format!(
+                "duplicate sample name '{sample_name}' in batch manifest (lines {prev_row} and {row_no})"
+            )));
+        }
+        seen_samples.insert(sample_name.clone(), row_no);
 
         let mut scfg = base_cfg.clone();
         scfg.r1 = PathBuf::from(&cols[1]);
@@ -1163,24 +1203,13 @@ pub fn quantify_batch_manifest_with_qc(
         }
 
         let mut row_extra: Vec<String> = Vec::with_capacity(extra_col_indices.len());
-        if !extra_col_indices.is_empty() {
-            let expected = core_col_count.unwrap_or(4);
-            if cols.len() < expected + extra_col_indices.len() {
-                // Fill missing trailing extra metadata columns cleanly with "NA"
-                for &ci in &extra_col_indices {
-                    let val = cols
-                        .get(ci)
-                        .filter(|s| !s.is_empty())
-                        .cloned()
-                        .unwrap_or_else(|| "NA".to_owned());
-                    row_extra.push(val);
-                }
-            } else {
-                for &ci in &extra_col_indices {
-                    let val = cols[ci].clone();
-                    row_extra.push(if val.is_empty() { "NA".to_owned() } else { val });
-                }
-            }
+        for &ci in &extra_col_indices {
+            let val = cols
+                .get(ci)
+                .map(|s| sanitize_tsv_cell(s))
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "NA".to_owned());
+            row_extra.push(val);
         }
 
         if scfg.out_prefix.as_os_str().is_empty() {
@@ -1248,6 +1277,36 @@ pub fn quantify_batch_manifest_with_qc(
                 source,
             })?;
         }
+    }
+    // Verify qc_path is writable upfront so read-only manifest directories fail immediately
+    if qc_path.is_dir() {
+        return Err(LangurError::InvalidParam(format!(
+            "cohort QC output path '{}' is a directory",
+            qc_path.display()
+        )));
+    }
+    if qc_path.exists() {
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&qc_path)
+            .map_err(|source| LangurError::IoPath {
+                path: qc_path.clone(),
+                source,
+            })?;
+    } else {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static PROBE_SEQ: AtomicU64 = AtomicU64::new(0);
+        let seq = PROBE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let probe = qc_path.with_extension(format!("qc_probe_{}_{}.tmp", std::process::id(), seq));
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&probe)
+            .map_err(|source| LangurError::IoPath {
+                path: qc_path.clone(),
+                source,
+            })?;
+        let _ = std::fs::remove_file(&probe);
     }
 
     let mut results = Vec::with_capacity(parsed_rows.len());
@@ -1361,5 +1420,148 @@ mod tests {
             );
             assert_eq!(sum.mapped_reads, 40);
         }
+    }
+
+    #[test]
+    fn test_batch_manifest_hardening_empty_header_collisions_tabs_and_zero_fld() {
+        let dir = tempfile::tempdir().unwrap();
+        let fa = dir.path().join("g.fa");
+        let gtf = dir.path().join("g.gtf");
+        let idx_p = dir.path().join("g.lidx");
+
+        let mut seq = String::with_capacity(2000);
+        let bases = ['A', 'C', 'G', 'T'];
+        let mut x = 0xDEAD_BEEF_1122_3344u64;
+        for _ in 0..2000 {
+            x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            seq.push(bases[((x >> 32) & 3) as usize]);
+        }
+        std::fs::write(&fa, format!(">chr1\n{seq}\n")).unwrap();
+        std::fs::write(
+            &gtf,
+            "chr1\tt\texon\t101\t400\t.\t+\t.\tgene_id \"G1\"; transcript_id \"T1\";\n\
+             chr1\tt\texon\t701\t1000\t.\t+\t.\tgene_id \"G1\"; transcript_id \"T1\";\n",
+        )
+        .unwrap();
+        let icfg = IndexBuildConfig {
+            minimizer_k: 13,
+            minimizer_w: 5,
+            decoy_mode: DecoyMode::None,
+            ..Default::default()
+        };
+        build_index_from_files(&fa, &gtf, &idx_p, &icfg).unwrap();
+        let idx = MmapIndex::open(&idx_p).unwrap();
+
+        let fq_empty = dir.path().join("empty.fq");
+        std::fs::write(&fq_empty, "").unwrap();
+        let fq_empty2 = dir.path().join("empty2.fq");
+        std::fs::write(&fq_empty2, "").unwrap();
+
+        // 1. Empty header column before non-empty extra column + short 4-col row must NOT panic!
+        //    Also test embedded tab inside quoted CSV metadata cell is sanitized.
+        let m1 = dir.path().join("m_empty_hdr.csv");
+        let out1 = dir.path().join("s1");
+        let out2 = dir.path().join("s2");
+        std::fs::write(
+            &m1,
+            format!(
+                "sample,r1,out_prefix,,condition\n\
+                 S1,{},{},ignored\n\
+                 S2,{},{},ignored,\"ctrl\twith_tab\"\n",
+                fq_empty.display(),
+                out1.display(),
+                fq_empty.display(),
+                out2.display()
+            ),
+        )
+        .unwrap();
+        let base_cfg = QuantConfig::default();
+        let (res, qc_path) = quantify_batch_manifest_with_qc(&idx, &m1, &base_cfg, None).unwrap();
+        assert_eq!(res.len(), 2);
+        let qc_txt = std::fs::read_to_string(&qc_path).unwrap();
+        let lines: Vec<&str> = qc_txt.lines().collect();
+        assert_eq!(lines.len(), 3);
+        let r1_cols: Vec<&str> = lines[1].split('\t').collect();
+        let r2_cols: Vec<&str> = lines[2].split('\t').collect();
+        assert_eq!(r1_cols.len(), 13);
+        assert_eq!(r1_cols[12], "NA");
+        assert_eq!(r2_cols.len(), 13);
+        assert_eq!(r2_cols[12], "ctrl with_tab");
+
+        // 2. Reserved QC column collision must be rejected upfront
+        let m_res = dir.path().join("m_reserved.csv");
+        std::fs::write(
+            &m_res,
+            format!(
+                "sample,r1,out_prefix,Decay_3p_5p\nS1,{},{},1.0\n",
+                fq_empty.display(),
+                dir.path().join("r1").display()
+            ),
+        )
+        .unwrap();
+        assert!(quantify_batch_manifest_with_qc(&idx, &m_res, &base_cfg, None).is_err());
+
+        // 3. Duplicate sample name must be rejected upfront
+        let m_dup = dir.path().join("m_dup.csv");
+        std::fs::write(
+            &m_dup,
+            format!(
+                "sample,r1,out_prefix\nS1,{},{}\nS1,{},{}\n",
+                fq_empty.display(),
+                dir.path().join("d1").display(),
+                fq_empty.display(),
+                dir.path().join("d2").display()
+            ),
+        )
+        .unwrap();
+        assert!(quantify_batch_manifest_with_qc(&idx, &m_dup, &base_cfg, None).is_err());
+
+        // 4. 0-pair mapped paired-end library must report FLD_Mean = None, FLD_SD = None (NA)
+        let qcfg_pe = QuantConfig {
+            r1: fq_empty.clone(),
+            r2: Some(fq_empty2.clone()),
+            out_prefix: dir.path().join("zero_pe"),
+            ..Default::default()
+        };
+        let sum_zero = quantify_sample(&idx, &qcfg_pe).unwrap();
+        assert!(sum_zero.qc.fld_mean.is_none());
+        assert!(sum_zero.qc.fld_sd.is_none());
+
+        // 5. `--stranded auto` on 95% FR / 5% antisense library preserves Wave-0 ~95% Strand_Sense_Pct
+        let tx = format!("{}{}", &seq[100..400], &seq[700..1000]);
+        let q80 = "I".repeat(80);
+        let mut r1_mix = String::new();
+        let mut r2_mix = String::new();
+        for i in 0..40usize {
+            let s = i * 5;
+            let mate5 = &tx[s..s + 80];
+            let mate3_rc =
+                String::from_utf8(revcomp(&tx.as_bytes()[s + 140..s + 220])).unwrap();
+            if i < 38 {
+                r1_mix.push_str(&format!("@m{i}\n{mate5}\n+\n{q80}\n"));
+                r2_mix.push_str(&format!("@m{i}\n{mate3_rc}\n+\n{q80}\n"));
+            } else {
+                r1_mix.push_str(&format!("@m{i}\n{mate3_rc}\n+\n{q80}\n"));
+                r2_mix.push_str(&format!("@m{i}\n{mate5}\n+\n{q80}\n"));
+            }
+        }
+        let pm1 = dir.path().join("mix_1.fq");
+        let pm2 = dir.path().join("mix_2.fq");
+        std::fs::write(&pm1, r1_mix).unwrap();
+        std::fs::write(&pm2, r2_mix).unwrap();
+        let mut qcfg_mix = QuantConfig {
+            r1: pm1,
+            r2: Some(pm2),
+            out_prefix: dir.path().join("out_mix"),
+            ..Default::default()
+        };
+        qcfg_mix.align.strand_mode = StrandMode::Auto;
+        let sum_mix = quantify_sample(&idx, &qcfg_mix).unwrap();
+        assert_eq!(sum_mix.resolved_strand_mode, StrandMode::ForwardFR);
+        let spct = sum_mix.qc.strand_sense_pct.unwrap();
+        assert!(
+            (spct - 95.0).abs() < 1.0,
+            "expected ~95.0% Wave-0 Strand_Sense_Pct under --stranded auto, got {spct:.2}%"
+        );
     }
 }
