@@ -517,7 +517,9 @@ fn process_chunk_for_clips(
             continue;
         }
         if let Some(counters) = anchor_anno {
-            counters.record_spliced_alignment(idx, best);
+            if best.score >= (cfg.min_anchor as i32) * 2 {
+                counters.record_spliced_alignment(idx, best);
+            }
         }
         if best.soft_left < cfg.min_clip && best.soft_right < cfg.min_clip {
             continue;
@@ -1157,13 +1159,13 @@ fn discover_gene_junctions(
             continue;
         }
         if track_sample {
-            // Compute max per-sample read support and max per-sample anchor junction fraction
-            // so condition-specific cryptic exons are never diluted across control samples.
-            let mut per_sample_tot: FxHashMap<u16, u32> = FxHashMap::default();
-            let mut max_sample_frac = 0.0f64;
+            // Evaluate `(sample_reads, sample_max_frac)` JOINTLY per individual sample `s_idx` so
+            // at least one sample must simultaneously satisfy `--min-sample-reads` AND `--min-frac`
+            // (preventing a noisy deep sample + a 1/1 unexpressed sample from jointly passing).
+            let mut per_sample: FxHashMap<u16, (u32, f64)> = FxHashMap::default();
             for (&(nid, is_don, s_idx), &r_as) in &acc.by_anchor_sample {
-                let st = per_sample_tot.entry(s_idx).or_insert(0);
-                *st = st.saturating_add(r_as);
+                let entry = per_sample.entry(s_idx).or_insert((0, 0.0));
+                entry.0 = entry.0.saturating_add(r_as);
                 if cfg.min_frac > 0.0 {
                     let anno_s = anchor_anno
                         .get(&(gene_id, nid, is_don))
@@ -1180,17 +1182,16 @@ fn discover_gene_junctions(
                     let denom = (anno_s as f64) + (nov_s as f64);
                     if denom > 0.0 {
                         let frac = (r_as as f64) / denom;
-                        if frac > max_sample_frac {
-                            max_sample_frac = frac;
+                        if frac > entry.1 {
+                            entry.1 = frac;
                         }
                     }
                 }
             }
-            let max_sample_reads = per_sample_tot.values().copied().max().unwrap_or(0);
-            if max_sample_reads < cfg.min_sample_reads {
-                continue;
-            }
-            if cfg.min_frac > 0.0 && max_sample_frac < cfg.min_frac {
+            let passes_any_sample = per_sample.values().any(|&(s_reads, s_frac)| {
+                s_reads >= cfg.min_sample_reads && (cfg.min_frac <= 0.0 || s_frac >= cfg.min_frac)
+            });
+            if !passes_any_sample {
                 continue;
             }
         }
@@ -1307,6 +1308,8 @@ pub fn discover_novel_junctions(
         }
     }
     let pass1_secs = t1.elapsed().as_secs_f64();
+    // Free per-node anchor scratch buffer before Pass 2 streams genome FASTA
+    drop(anchor_counters);
 
     // Filter candidate genes with at least `min_reads` total clips and group by chromosome
     let mut by_chrom: FxHashMap<String, Vec<u32>> = FxHashMap::default();
@@ -1830,14 +1833,14 @@ mod tests {
                     fq.push_str(&format!("@ca{rid}\n{r}\n+\n{q100}\n"));
                     rid += 1;
                 }
-                // High-depth noise in G_NOISE: 400 annotated + 4 low-frac noise reads
+                // High-depth noise in G_NOISE: 400 annotated + 6 low-frac noise reads (6/406 = 1.48% < 2%, reads >= 5)
                 for k in 0..400usize {
                     let ov = 40 + (k % 20);
                     let r = mk_read(2300, 3200, ov);
                     fq.push_str(&format!("@na{rid}\n{r}\n+\n{q100}\n"));
                     rid += 1;
                 }
-                for k in 0..4usize {
+                for k in 0..6usize {
                     let ov = 50 + k * 2;
                     let r = mk_read(2300, 2650, ov);
                     fq.push_str(&format!("@nl{rid}\n{r}\n+\n{q100}\n"));
@@ -1849,6 +1852,13 @@ mod tests {
                     let ov = 40 + (k % 20);
                     let r = mk_read(300, 1200, ov);
                     fq.push_str(&format!("@ca{rid}\n{r}\n+\n{q100}\n"));
+                    rid += 1;
+                }
+                // In sample 1, add 1 stray read of the same G_NOISE junction (2301..2650) with 0 annotated reads
+                // (frac = 100% >= 2%, reads = 1 < 5): joint per-sample filtering MUST STILL REJECT it!
+                if si == 1 {
+                    let r = mk_read(2300, 2650, 54);
+                    fq.push_str(&format!("@ns{rid}\n{r}\n+\n{q100}\n"));
                     rid += 1;
                 }
             }

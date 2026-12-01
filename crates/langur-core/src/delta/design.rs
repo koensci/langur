@@ -296,6 +296,20 @@ pub fn build_design_from_table(
     dir: &Path,
     file_col: &str,
 ) -> Result<DesignSpec> {
+    build_design_from_table_for_mode(design_path, formula, test_spec, dir, file_col, false)
+}
+
+/// Same as `build_design_from_table`, with explicit `prefer_dge` mode so bare `Out_Prefix`
+/// entries (e.g. from `cohort_qc.tsv`) resolve `.gene.tpm.gz`/`.gene.tpm` under `--dge-only`
+/// and `.psi.gz`/`.psi` under splicing modes cleanly without cross-modality fallback accidents.
+pub fn build_design_from_table_for_mode(
+    design_path: &Path,
+    formula: &str,
+    test_spec: &str,
+    dir: &Path,
+    file_col: &str,
+    prefer_dge: bool,
+) -> Result<DesignSpec> {
     let f = File::open(design_path).map_err(|source| LangurError::IoPath {
         path: design_path.to_path_buf(),
         source,
@@ -367,10 +381,33 @@ pub fn build_design_from_table(
         }
     }
 
-    // Parse test_spec: "", "var", "varA:varB", or "var:levelA_vs_levelB"
+    // Strict canonicalizer for interaction terms: rejects empty segments (":cond:", "a::b")
+    // and duplicate factors ("cond:cond") rather than silently collapsing them.
+    let canonicalize_term = |raw: &str| -> Option<String> {
+        let mut parts: Vec<&str> = raw.split(':').map(str::trim).collect();
+        if parts.is_empty() || parts.iter().any(|p| p.is_empty()) {
+            return None;
+        }
+        parts.sort_unstable();
+        if parts.windows(2).any(|w| w[0] == w[1]) {
+            return None;
+        }
+        Some(parts.join(":"))
+    };
+
+    let formula_canon_terms: FxHashSet<String> = terms
+        .iter()
+        .filter_map(|t| canonicalize_term(&t.join(":")))
+        .collect();
+
+    // Parse test_spec: "", "var", "varA:varB", or "var:levelA_vs_levelB".
+    // Check formula term membership FIRST so columns named `*_vs_*` in an interaction
+    // (e.g. `--formula "~ a_vs_b * cond" --test "a_vs_b:cond"`) are not misparsed as contrasts!
     let ts_trimmed = test_spec.trim();
     let (test_var, contrast_num, contrast_den) = if ts_trimmed.is_empty() {
         (terms.last().unwrap().join(":"), None, None)
+    } else if canonicalize_term(ts_trimmed).is_some_and(|c| formula_canon_terms.contains(&c)) {
+        (ts_trimmed.to_owned(), None, None)
     } else if ts_trimmed.contains("_vs_") && ts_trimmed.contains(':') {
         let (v, rhs) = ts_trimmed.split_once(':').unwrap();
         let parts: Vec<&str> = rhs.split("_vs_").collect();
@@ -448,7 +485,12 @@ pub fn build_design_from_table(
                 && !s.ends_with(".gene.tpm.gz")
                 && !s.ends_with(".gene.tpm")
             {
-                for ext in [".psi.gz", ".psi", ".gene.tpm.gz", ".gene.tpm"] {
+                let exts: &[&str] = if prefer_dge {
+                    &[".gene.tpm.gz", ".gene.tpm", ".psi.gz", ".psi"]
+                } else {
+                    &[".psi.gz", ".psi"]
+                };
+                for ext in exts {
                     let cand = PathBuf::from(format!("{s}{ext}"));
                     if cand.is_file() {
                         return Some(cand);
@@ -597,17 +639,6 @@ pub fn build_design_from_table(
     let mut term_col_map: FxHashMap<String, Vec<usize>> = FxHashMap::default();
     let mut canon_term_map: FxHashMap<String, (String, Vec<usize>)> = FxHashMap::default();
 
-    let canonicalize_term = |raw: &str| -> String {
-        let mut parts: Vec<&str> = raw
-            .split(':')
-            .map(str::trim)
-            .filter(|p| !p.is_empty())
-            .collect();
-        parts.sort_unstable();
-        parts.dedup();
-        parts.join(":")
-    };
-
     for term in &terms {
         let tname = term.join(":");
         let (term_cols, term_cnames) = if term.len() == 1 {
@@ -639,8 +670,9 @@ pub fn build_design_from_table(
         all_cols.extend(term_cols);
         col_names.extend(term_cnames);
         let col_range: Vec<usize> = (start_col..(start_col + ncols)).collect();
-        let canon = canonicalize_term(&tname);
-        canon_term_map.insert(canon, (tname.clone(), col_range.clone()));
+        if let Some(canon) = canonicalize_term(&tname) {
+            canon_term_map.insert(canon, (tname.clone(), col_range.clone()));
+        }
         term_col_map.insert(tname, col_range);
     }
 
@@ -648,7 +680,9 @@ pub fn build_design_from_table(
 
     let (resolved_term_name, mut test_cols) = if let Some(cols) = term_col_map.get(&test_var) {
         (test_var.clone(), cols.clone())
-    } else if let Some((orig_name, cols)) = canon_term_map.get(&canonicalize_term(&test_var)) {
+    } else if let Some((orig_name, cols)) = canonicalize_term(&test_var)
+        .and_then(|c| canon_term_map.get(&c))
+    {
         (orig_name.clone(), cols.clone())
     } else {
         return Err(LangurError::InvalidParam(format!(

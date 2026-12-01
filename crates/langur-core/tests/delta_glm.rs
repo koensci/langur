@@ -1130,10 +1130,26 @@ fn test_four_archetype_interaction_bb_qlf_and_nb_qlf_and_canonical_test_order() 
     }
     let bb_null_fp = (0..40).filter(|&i| fdr_fwd[i] <= 0.05).count();
     let bb_add_fp = (40..80).filter(|&i| fdr_fwd[i] <= 0.05).count();
+    let bb_null_p05 = (0..80).filter(|&i| res_fwd[i].pvalue < 0.05).count();
     let bb_int_tp = (80..95).filter(|&i| fdr_fwd[i] <= 0.01).count();
     assert!(bb_null_fp <= 3, "BB-QLF pure null FP too high: {bb_null_fp}/40");
     assert!(bb_add_fp <= 3, "BB-QLF additive-only FP too high: {bb_add_fp}/40");
+    assert!(
+        bb_null_p05 <= 12,
+        "BB-QLF raw p<0.05 calibration inflated on null+additive: {bb_null_p05}/80"
+    );
     assert!(bb_int_tp >= 13, "BB-QLF true 1-df interaction recall too low: {bb_int_tp}/15");
+    // Verify 1-df interaction effect-size sign matches exact contrast coding for every true hit:
+    // alphabetically `"mut" < "wt"` and `"ctrl" < "drug"`, so the coded dummy is `genotype:wt:treatment:drug`
+    // (`(1 - g_ind) * t_ind`), which carries the exact opposite sign `-sgn` of `+sgn * 3.0 * (g_ind * t_ind)`!
+    for (g, item) in res_fwd.iter().enumerate().take(95).skip(80) {
+        let expected_sign = if g % 2 == 0 { -1.0 } else { 1.0 };
+        assert!(
+            item.log_odds * expected_sign > 1.5,
+            "BB-QLF interaction sign/magnitude mismatch on event {g}: got {}",
+            item.log_odds
+        );
+    }
 
     // 2. NB-QLF 2x2 interaction check (fwd vs rev bit-identical + archetype recovery)
     let dge_opts = DgeOptions::default();
@@ -1147,10 +1163,57 @@ fn test_four_archetype_interaction_bb_qlf_and_nb_qlf_and_canonical_test_order() 
     }
     let nb_null_fp = (0..40).filter(|&i| dge_fwd[i].fdr <= 0.05).count();
     let nb_add_fp = (40..80).filter(|&i| dge_fwd[i].fdr <= 0.05).count();
+    let nb_null_p05 = (0..80).filter(|&i| dge_fwd[i].pvalue < 0.05).count();
     let nb_int_tp = (80..95).filter(|&i| dge_fwd[i].fdr <= 0.01).count();
     assert!(nb_null_fp <= 3, "NB-QLF pure null FP too high: {nb_null_fp}/40");
     assert!(nb_add_fp <= 3, "NB-QLF additive-only FP too high: {nb_add_fp}/40");
+    assert!(
+        nb_null_p05 <= 12,
+        "NB-QLF raw p<0.05 calibration inflated on null+additive: {nb_null_p05}/80"
+    );
     assert!(nb_int_tp >= 13, "NB-QLF true 1-df interaction recall too low: {nb_int_tp}/15");
+    for (g, item) in dge_fwd.iter().enumerate().take(95).skip(80) {
+        let expected_sign = if g % 2 == 0 { -1.0 } else { 1.0 };
+        assert!(
+            item.log2_fc * expected_sign > 1.5,
+            "NB-QLF interaction sign/magnitude mismatch on gene {g}: got {}",
+            item.log2_fc
+        );
+    }
+
+    // Also verify strict interaction canonicalization rejects duplicate/empty tokens
+    // and resolves columns containing `_vs_` as interaction terms cleanly!
+    assert!(build_design_from_table(
+        &d2_path,
+        "~ genotype * treatment",
+        "genotype:genotype",
+        dir.path(),
+        "psi_file",
+    )
+    .is_err());
+    assert!(build_design_from_table(
+        &d2_path,
+        "~ genotype * treatment",
+        ":genotype:",
+        dir.path(),
+        "psi_file",
+    )
+    .is_err());
+    let d_vs_path = dir.path().join("design_vs_col.csv");
+    std::fs::write(
+        &d_vs_path,
+        design_2x2.replace("sample,psi_file,genotype,treatment", "sample,psi_file,wt_vs_ko,treatment"),
+    )
+    .unwrap();
+    let d_vs = build_design_from_table(
+        &d_vs_path,
+        "~ wt_vs_ko * treatment",
+        "treatment:wt_vs_ko",
+        dir.path(),
+        "psi_file",
+    )
+    .unwrap();
+    assert_eq!(d_vs.test_cols.len(), 1);
 
     // ------------------------------------------------------------------
     // Part B: Archetype 4 — 3x2 multi-df omnibus interaction (`~ time * trt`, df = 2)

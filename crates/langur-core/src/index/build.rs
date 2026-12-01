@@ -151,6 +151,15 @@ impl IndexBuildConfig {
                 self.max_decoy_occ
             )));
         }
+        if !self.sj_opts.min_frac.is_finite()
+            || self.sj_opts.min_frac < 0.0
+            || self.sj_opts.min_frac >= 1.0
+        {
+            return Err(LangurError::InvalidParam(format!(
+                "--sj-min-frac must be finite and in [0.0, 1.0), got {}",
+                self.sj_opts.min_frac
+            )));
+        }
         Ok(())
     }
 }

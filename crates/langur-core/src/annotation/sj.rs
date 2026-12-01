@@ -398,15 +398,27 @@ pub fn supplement_refset_from_sj(
         return Ok((0, 0));
     }
 
-    // Aggregate read counts across all input files by (chrom, donor, accep, strand_code)
+    // Aggregate read counts across all input files by (chrom, donor, accep, strand_code).
+    // When `opts.min_frac > 0.0`, also track per-file maximum anchor fractions (`max_don_frac_pos`,
+    // `max_don_frac_neg`, `max_acc_frac_pos`, `max_acc_frac_neg`) so multi-file cohorts never
+    // dilute condition-specific cryptic exons across control samples.
     // strand_code: 0 = unstranded, 1 = '+', 2 = '-'
-    let mut agg: FxHashMap<(String, u32, u32, u8), usize> = FxHashMap::default();
+    #[derive(Default)]
+    struct AggJnc {
+        reads: usize,
+        max_don_frac_pos: f64,
+        max_don_frac_neg: f64,
+        max_acc_frac_pos: f64,
+        max_acc_frac_neg: f64,
+    }
+    let mut agg: FxHashMap<(String, u32, u32, u8), AggJnc> = FxHashMap::default();
 
     for path in sj_paths {
         let reader = open_text_or_gz(path)?;
         let mut resolved_fmt = opts.format;
         let mut saw_jnc_header = false;
         let mut saw_first_data = false;
+        let mut file_jncs: FxHashMap<(String, u32, u32, u8), usize> = FxHashMap::default();
 
         for (idx, line_res) in reader.lines().enumerate() {
             let line_no = idx + 1;
@@ -441,8 +453,44 @@ pub fn supplement_refset_from_sj(
                     Some(false) => 2,
                     None => 0,
                 };
-                let entry = agg.entry((chrom, jnc.donor, jnc.accep, sc)).or_insert(0);
+                let entry = file_jncs
+                    .entry((chrom, jnc.donor, jnc.accep, sc))
+                    .or_insert(0);
                 *entry = entry.saturating_add(jnc.reads);
+            }
+        }
+
+        if opts.min_frac > 0.0 && !file_jncs.is_empty() {
+            // Compute per-file strand-aware donor and acceptor totals: [unstranded, +, -]
+            let mut file_don_tot: FxHashMap<(&str, u32), [usize; 3]> = FxHashMap::default();
+            let mut file_acc_tot: FxHashMap<(&str, u32), [usize; 3]> = FxHashMap::default();
+            for ((chrom, don, acc, sc), &r) in &file_jncs {
+                let slot = (*sc as usize).min(2);
+                let dt = file_don_tot.entry((chrom.as_str(), *don)).or_insert([0; 3]);
+                dt[slot] = dt[slot].saturating_add(r);
+                let at = file_acc_tot.entry((chrom.as_str(), *acc)).or_insert([0; 3]);
+                at[slot] = at[slot].saturating_add(r);
+            }
+            for ((chrom, don, acc, sc), &r) in &file_jncs {
+                let dt = file_don_tot[&(chrom.as_str(), *don)];
+                let at = file_acc_tot[&(chrom.as_str(), *acc)];
+                let d_pos = (dt[1].saturating_add(dt[0])).max(1) as f64;
+                let d_neg = (dt[2].saturating_add(dt[0])).max(1) as f64;
+                let a_pos = (at[1].saturating_add(at[0])).max(1) as f64;
+                let a_neg = (at[2].saturating_add(at[0])).max(1) as f64;
+                let e = agg
+                    .entry((chrom.clone(), *don, *acc, *sc))
+                    .or_default();
+                e.reads = e.reads.saturating_add(r);
+                e.max_don_frac_pos = e.max_don_frac_pos.max((r as f64) / d_pos);
+                e.max_don_frac_neg = e.max_don_frac_neg.max((r as f64) / d_neg);
+                e.max_acc_frac_pos = e.max_acc_frac_pos.max((r as f64) / a_pos);
+                e.max_acc_frac_neg = e.max_acc_frac_neg.max((r as f64) / a_neg);
+            }
+        } else {
+            for ((chrom, don, acc, sc), r) in file_jncs {
+                let e = agg.entry((chrom, don, acc, sc)).or_default();
+                e.reads = e.reads.saturating_add(r);
             }
         }
     }
@@ -452,19 +500,34 @@ pub fn supplement_refset_from_sj(
         return Ok((0, 0));
     }
 
+    struct IndexedJunction {
+        donor: u32,
+        accep: u32,
+        strand: Option<bool>,
+        reads: usize,
+        max_don_frac_pos: f64,
+        max_don_frac_neg: f64,
+        max_acc_frac_pos: f64,
+        max_acc_frac_neg: f64,
+    }
+
     // Group aggregated junctions by chromosome and sort by donor coordinate for O(log J) gene queries
-    let mut by_chrom: FxHashMap<String, Vec<ParsedJunction>> = FxHashMap::default();
-    for ((chrom, donor, accep, sc), reads) in agg {
+    let mut by_chrom: FxHashMap<String, Vec<IndexedJunction>> = FxHashMap::default();
+    for ((chrom, donor, accep, sc), a) in agg {
         let strand = match sc {
             1 => Some(true),
             2 => Some(false),
             _ => None,
         };
-        by_chrom.entry(chrom).or_default().push(ParsedJunction {
+        by_chrom.entry(chrom).or_default().push(IndexedJunction {
             donor,
             accep,
             strand,
-            reads,
+            reads: a.reads,
+            max_don_frac_pos: a.max_don_frac_pos,
+            max_don_frac_neg: a.max_don_frac_neg,
+            max_acc_frac_pos: a.max_acc_frac_pos,
+            max_acc_frac_neg: a.max_acc_frac_neg,
         });
     }
     for list in by_chrom.values_mut() {
@@ -473,6 +536,7 @@ pub fn supplement_refset_from_sj(
 
     let one_known_required = !opts.allow_both_novel;
     let mut total_novel_ss = 0usize;
+    let mut saw_annotated_intron = false;
 
     for gene in &mut refset.genes {
         let Some(jncs) = by_chrom.get(&gene.chrom) else {
@@ -485,37 +549,22 @@ pub fn supplement_refset_from_sj(
 
         // Keep `known` immutable during accumulation (prevents low-count noise chaining)
         let known: FxHashSet<u32> = gene.acc.iter().chain(gene.don.iter()).copied().collect();
+        let anno_introns: FxHashSet<(u32, u32)> = if opts.min_frac > 0.0 && !saw_annotated_intron {
+            let mut s = FxHashSet::default();
+            for tx in &gene.reftx {
+                let n_ex = tx.don.len().min(tx.acc.len());
+                for k in 0..n_ex.saturating_sub(1) {
+                    s.insert((tx.don[k], tx.acc[k + 1]));
+                }
+            }
+            s
+        } else {
+            FxHashSet::default()
+        };
         let mut novel_don_counts: FxHashMap<u32, usize> = FxHashMap::default();
         let mut novel_acc_counts: FxHashMap<u32, usize> = FxHashMap::default();
 
         let start_idx = jncs.partition_point(|j| j.donor < min_s);
-
-        // When --sj-min-frac > 0, sum total read support across all strand-compatible junctions
-        // sharing each donor or acceptor anchor in this gene (both annotated and novel).
-        let (anchor_don_tot, anchor_acc_tot) = if opts.min_frac > 0.0 {
-            let mut dt: FxHashMap<u32, usize> = FxHashMap::default();
-            let mut at: FxHashMap<u32, usize> = FxHashMap::default();
-            for j in &jncs[start_idx..] {
-                if j.donor > max_e {
-                    break;
-                }
-                if j.accep > max_e {
-                    continue;
-                }
-                if let Some(j_pos) = j.strand {
-                    if j_pos != gene.strand {
-                        continue;
-                    }
-                }
-                let de = dt.entry(j.donor).or_insert(0);
-                *de = de.saturating_add(j.reads);
-                let ae = at.entry(j.accep).or_insert(0);
-                *ae = ae.saturating_add(j.reads);
-            }
-            (dt, at)
-        } else {
-            (FxHashMap::default(), FxHashMap::default())
-        };
 
         for j in &jncs[start_idx..] {
             if j.donor > max_e {
@@ -531,16 +580,25 @@ pub fn supplement_refset_from_sj(
                     continue;
                 }
             }
+            if opts.min_frac > 0.0 && !saw_annotated_intron && anno_introns.contains(&(j.donor, j.accep)) {
+                saw_annotated_intron = true;
+            }
             let d_known = known.contains(&j.donor);
             let a_known = known.contains(&j.accep);
             if one_known_required && !d_known && !a_known {
                 continue;
             }
             if opts.min_frac > 0.0 {
-                let d_tot = anchor_don_tot.get(&j.donor).copied().unwrap_or(j.reads).max(1);
-                let a_tot = anchor_acc_tot.get(&j.accep).copied().unwrap_or(j.reads).max(1);
-                let frac_d = (j.reads as f64) / (d_tot as f64);
-                let frac_a = (j.reads as f64) / (a_tot as f64);
+                let frac_d = if gene.strand {
+                    j.max_don_frac_pos
+                } else {
+                    j.max_don_frac_neg
+                };
+                let frac_a = if gene.strand {
+                    j.max_acc_frac_pos
+                } else {
+                    j.max_acc_frac_neg
+                };
                 let pass = match (d_known, a_known) {
                     (true, false) => frac_d >= opts.min_frac,
                     (false, true) => frac_a >= opts.min_frac,
@@ -616,6 +674,14 @@ pub fn supplement_refset_from_sj(
         gene.novel_acc.dedup();
 
         total_novel_ss += (gene.don.len() - prev_don_len) + (gene.acc.len() - prev_acc_len);
+    }
+
+    if opts.min_frac > 0.0 && !saw_annotated_intron {
+        eprintln!(
+            "langur index: WARNING — --sj-min-frac {:.4} saw 0 annotated junctions across --sj inputs \
+             (novel-only tables such as `langur discover` output lack annotated anchor counts; filter with `langur discover --min-frac` instead).",
+            opts.min_frac
+        );
     }
 
     Ok((total_novel_ss, total_jncs))
@@ -898,5 +964,64 @@ chr2\tsrc\texon\t701\t900\t.\t-\t.\tgene_id \"G_NEG\"; transcript_id \"T2\";\n";
             );
             assert!(err.is_err());
         }
+
+        // Multi-file heterogeneous cohort (1 KD + 9 Ctrl) must NOT dilute a condition-specific cryptic exon!
+        // KD has 100 anno + 30 cryptic (frac = 30/130 = 23.1% >= 5%); 9 Ctrl files each have 1000 anno + 0 cryptic
+        // (pooled frac would be 30/9130 = 0.33% < 5%, but per-file max_file_frac preserves it!)
+        let kd_sj = dir.path().join("kd.SJ.out.tab");
+        std::fs::write(
+            &kd_sj,
+            "chr1\t301\t900\t1\t1\t1\t100\t0\t40\n\
+             chr1\t301\t450\t1\t1\t0\t30\t0\t35\n",
+        )
+        .unwrap();
+        let ctrl_sj = dir.path().join("ctrl.SJ.out.tab");
+        std::fs::write(&ctrl_sj, "chr1\t301\t900\t1\t1\t1\t9000\t0\t40\n").unwrap();
+        let mut rs_cohort = load_gtf_file(&gtf_path, &GtfOptions::default()).unwrap();
+        let (added_cohort, _) = supplement_refset_from_sj(
+            &mut rs_cohort,
+            &[kd_sj, ctrl_sj],
+            &SjSupplementOptions {
+                min_reads: 5,
+                min_frac: 0.05,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(added_cohort, 1);
+        assert_eq!(rs_cohort.genes[0].novel_acc, vec![451]);
+
+        // Minus-strand acceptor-anchored cryptic junction test:
+        // Exon 1 (high coord): 1901..2100, Exon 2 (low coord): 1101..1300 -> annotated intron 1301..1900 (strand=2='-')
+        // Novel junction anchored on annotated acceptor 1300 (col3=1900 is donor on '-', col2=1301 is acc+1 -> wait:
+        // STAR intron 1301..1650 has donor=1300 [known on '-'!], accep=1651 [novel]).
+        let gtf_neg = dir.path().join("neg.gtf");
+        std::fs::write(
+            &gtf_neg,
+            "chr1\tt\texon\t1101\t1300\t.\t-\t.\tgene_id \"GNEG\"; transcript_id \"TN1\";\n\
+             chr1\tt\texon\t1901\t2100\t.\t-\t.\tgene_id \"GNEG\"; transcript_id \"TN1\";\n",
+        )
+        .unwrap();
+        let sj_neg = dir.path().join("neg.SJ.out.tab");
+        std::fs::write(
+            &sj_neg,
+            "chr1\t1301\t1900\t2\t2\t1\t1000\t0\t40\n\
+             chr1\t1301\t1650\t2\t2\t0\t40\t0\t35\n\
+             chr1\t1301\t1550\t2\t2\t0\t4\t0\t30\n",
+        )
+        .unwrap();
+        let mut rs_neg = load_gtf_file(&gtf_neg, &GtfOptions::default()).unwrap();
+        let (added_neg, _) = supplement_refset_from_sj(
+            &mut rs_neg,
+            std::slice::from_ref(&sj_neg),
+            &SjSupplementOptions {
+                min_reads: 3,
+                min_frac: 0.02,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(added_neg, 1);
+        assert_eq!(rs_neg.genes[0].novel_acc, vec![1651]);
     }
 }

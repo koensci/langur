@@ -15,8 +15,8 @@ pub mod math;
 
 pub use cohort::{read_psi_cohort, CohortReadOptions, GlmEventData};
 pub use design::{
-    build_design_from_table, build_two_group_design, parse_formula_terms, resolve_glob_or_list,
-    resolve_glob_or_list_with_suffix, DesignSpec,
+    build_design_from_table, build_design_from_table_for_mode, build_two_group_design,
+    parse_formula_terms, resolve_glob_or_list, resolve_glob_or_list_with_suffix, DesignSpec,
 };
 pub use dge::{
     fit_dge_cohort, process_dge_files_glm, process_dge_files_glm_with_names,
