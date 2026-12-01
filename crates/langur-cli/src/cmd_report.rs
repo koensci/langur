@@ -57,7 +57,7 @@ pub fn render_marimo_notebook(
              # dependencies = [\n\
              #     \"marimo>=0.11.0\",\n\
              #     \"polars>=1.0.0\",\n\
-             #     \"altair>=5.0.0\",\n\
+             #     \"altair>=5.4.0\",\n\
              # ]\n\
              # ///\n\n",
         );
@@ -489,7 +489,7 @@ def _(alt, df_qc, has_qc, manifest, mo, pl):
         qc_charts = []
         if "Decay_3p_5p" in df_qc.columns and "Median_RI_Psi" in df_qc.columns:
             _c1 = (
-                alt.Chart(df_qc_flagged.to_pandas())
+                alt.Chart(df_qc_flagged)
                 .mark_circle(size=90)
                 .encode(
                     x=alt.X("Decay_3p_5p:Q", title="3'/5' Coverage Decay Ratio"),
@@ -503,7 +503,7 @@ def _(alt, df_qc, has_qc, manifest, mo, pl):
             qc_charts.append(mo.ui.altair_chart(_c1))
         if "Mapped_Pct" in df_qc.columns:
             _c2 = (
-                alt.Chart(df_qc_flagged.to_pandas())
+                alt.Chart(df_qc_flagged)
                 .mark_bar()
                 .encode(
                     x=alt.X("Sample:N", sort=None),
@@ -595,7 +595,7 @@ def _(
             )
             tip_cols = [c for c in ["Gene", "Node", "Coord", "Type", d_eff_col, d_sig_col, "Consequence", "Delta_AA"] if c in capped.columns]
             sp_chart = (
-                alt.Chart(capped.to_pandas())
+                alt.Chart(capped)
                 .mark_circle(size=45, opacity=0.75)
                 .encode(
                     x=alt.X(f"{d_eff_col}:Q", title=d_eff_col),
@@ -630,7 +630,7 @@ def _(
             capped_dge = _cap_points(dge_plot, "is_sig", max_bg)
             tip_dge = [c for c in ["Gene", "Gene_Name", "BaseMean", g_eff_col, g_sig_col] if c in capped_dge.columns]
             dge_chart = (
-                alt.Chart(capped_dge.to_pandas())
+                alt.Chart(capped_dge)
                 .mark_circle(size=45, opacity=0.75)
                 .encode(
                     x=alt.X(f"{g_eff_col}:Q", title=g_eff_col),
@@ -688,7 +688,7 @@ def _(
             .sort("len", descending=True)
         )
         coup_chart = (
-            alt.Chart(plot_df.to_pandas())
+            alt.Chart(plot_df)
             .mark_circle(size=55, opacity=0.8)
             .encode(
                 x=alt.X("Top_DeltaPsi:Q", title="Top Splicing Event DeltaPsi"),
