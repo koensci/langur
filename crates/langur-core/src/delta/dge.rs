@@ -5,8 +5,8 @@
 //! - Derives `tximport`-exact abundance-weighted gene effective-length offsets directly from
 //!   existing `.gene.tpm.gz` files (`Read_Counts / TpM = (R_j / 1e6) * L_eff(g, j)`), eliminating
 //!   isoform-length-switching artifacts retroactively without changing `.gene.tpm.gz` format.
-//! - Uses DESeq2/edgeR geometric median-of-ratios size factors (with TMM/library-size fallback)
-//!   on length-adjusted counts.
+//! - Uses DESeq2 geometric median-of-ratios size factors (with `poscounts` and library-size
+//!   fallbacks) on length-adjusted counts.
 //! - Runs a 3-pass Cox-Reid Adjusted Profile Likelihood + mean-expression-trended Empirical Bayes
 //!   dispersion shrinkage + Lun-Smyth zero-boundary `d_eff = n_active - rank(X_active)` + Smyth
 //!   `d_0` quasi-likelihood F-test (`NB-QLF`), sharing `DesignSpec` verbatim with `langur delta`.

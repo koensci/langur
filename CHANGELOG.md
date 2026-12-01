@@ -1,5 +1,15 @@
 # Changelog
 
+## v1.3.1
+
+Surgical post-audit alignment & documentation patch (`100/100` workspace tests, `0` Clippy warnings). Maintains full `.lidx` binary index and `.psi.gz` schema compatibility with `v1.1.0`–`v1.3.0`.
+
+* **Exact pigeonhole spacing in paired-end inline fast-path (`crates/langur-core/src/align/paired.rs`):** Restored `min_spacing = k + 2*(w - 1)` in `try_fast_inline_pair` so adjacent counted unique-CSG minimizers have strictly disjoint minimizer windows `[pos_a, pos_a + k + w - 2]` and `[pos_b - (w - 1), pos_b + k - 1]`, preserving exact 1-SNP pigeonhole equivalence for `>= 80 bp` read pairs.
+* **Contained trimmed `mate_3p` & symmetric novel dovetail guard (`crates/langur-core/src/align/paired.rs`):** Fixed `compute_pair_fragment_length` to accept strictly contained quality-trimmed `mate_3p` pairs (`left_over == 0`) with exact fragment span `pos_3p_end.max(pos_5p_end) - pos_5p` on both annotated and novel paths, while enforcing the symmetric `right_over <= max_dovetail_right` guard on genuine left-overhanging dovetails (`left_over > 0`) across both paths, with regression unit tests.
+* **Documentation & comment precision (`dge.rs`, `fld.rs`, `CHANGELOG.md`):** Documented the Salmon-exact `cdf[L] == 1e-3` transition in `FragLenDist::effective_length`, corrected `dge.rs` / `CHANGELOG.md` normalization wording from `TMM` to **DESeq2 geometric median-of-ratios** (with `poscounts` and library-size fallbacks), clarified `52/73 [71.2%]` overall vs. `52/72 [72.2%]` shared `chrX`/`chrY` denominators and `6.92 s 16T / 46.52 s 1T DESeq2`, and removed the unreachable `75 bp fast-path` claim from the `v1.3.0` notes.
+
+---
+
 ## v1.3.0
 
 Introduces self-contained zero-STAR cryptic-exon discovery (`langur discover`), automatic library-strandedness detection (`--stranded auto`), integrated `tximport`-style length-offset Negative-Binomial Quasi-Likelihood differential gene expression (`langur delta --dge` / `--dge-only`), paired-end mate rescue with dovetail pairing and conditional FLD effective lengths, and strand-exact circular RNA back-splice (`--circ`) quantification validated across a 4-way benchmark. Audited across all subsystems (`100/100` workspace tests, `0` Clippy warnings). Maintains full `.lidx` binary index and `.psi.gz` schema compatibility with `v1.1.0` and `v1.2.0`.
@@ -11,13 +21,13 @@ Introduces self-contained zero-STAR cryptic-exon discovery (`langur discover`), 
 
 ### Integrated Differential Gene Expression (`langur delta --dge` / `--dge-only`)
 * **Length-offset `NB-QLF` DGE (`crates/langur-core/src/delta/dge.rs`):**
-  * Runs `tximport`-style effective-length-offset Negative-Binomial Quasi-Likelihood $F$-testing (TMM normalization, Cox–Reid APL trended NB dispersion, Lun–Smyth zero-boundary $d_{\text{eff}}$, Phipson–Smyth robust QL moderation, and optional `--eb-posterior` Student-$t_2$ shrinkage) directly on Langur `.gene.tpm.gz` tables in the same `delta` command.
-  * Matches Bioconductor `edgeR::glmQLFTest` (+offsets) across four real human cohorts (`Log2FC` $r = 0.9999$ on ENCODE `PTBP1`, `0.9987` on SH-SY5Y `TDP-43` [`71/71`], `0.9831` on Geuvadis 14 [`16/16`], and `0.9480` / $\rho = 0.9524$ on Geuvadis 100 [`72/73` shared at $r = 0.9975$, `71.2%` `chrX`/`chrY` vs. `93.5%` autosomal in `edgeR`-only calls, `100%` sign concordance]), completing 100-donor multivariable DGE in `3.29 s` at 16T (vs. `6.92 s` 16T `DESeq2` and `19.76 s` 1T `edgeR`).
+  * Runs `tximport`-style effective-length-offset Negative-Binomial Quasi-Likelihood $F$-testing (DESeq2 geometric median-of-ratios size factors with `poscounts` and library-size fallbacks, Cox–Reid APL trended NB dispersion, Lun–Smyth zero-boundary $d_{\text{eff}}$, Phipson–Smyth robust QL moderation, and optional `--eb-posterior` Student-$t_2$ shrinkage) directly on Langur `.gene.tpm.gz` tables in the same `delta` command.
+  * Matches Bioconductor `edgeR::glmQLFTest` (+offsets) across four real human cohorts (`Log2FC` $r = 0.9999$ on ENCODE `PTBP1`, `0.9987` on SH-SY5Y `TDP-43` [`71/71`], `0.9831` on Geuvadis 14 [`16/16`], and `0.9480` / $\rho = 0.9524$ on Geuvadis 100 [`72/73` shared at $r = 0.9975$, `52/73` (`71.2%`) of Langur DEGs and `52/72` (`72.2%`) of shared DEGs on `chrX`/`chrY` vs. `101/108` (`93.5%`) autosomal in `edgeR`-only calls, `100%` sign concordance]), completing 100-donor multivariable DGE in `3.29 s` at 16T (`34.90 s` 1T, vs. `6.92 s` 16T / `46.52 s` 1T `DESeq2` and `19.76 s` 1T `edgeR`).
   * Appends `tximport`-compatible `Length` and `EffectiveLength` columns to `.isoform.tpm.gz`.
 
 ### Quantification, Alignment & Circular RNA (`langur quant`)
 * **Automatic strandness detection (`--stranded auto`):** Probes initial read waves to classify `IU`, `FR`, or `RF` per library automatically with 100% bit-identical output vs. explicit flags (verified across unstranded WTC11, RF ENCODE `PTBP1`, and mixed RF/unstranded HeLa circRNA libraries).
-* **Paired-end mate rescue, conditional FLD, and 75 bp fast-path (`align/paired.rs`, `quant/fld.rs`):** Restored Salmon-style conditional fragment-length effective lengths, dovetail pairing, and an inline 75 bp fast-path, bringing WTC11 M4 Max runtime down to `66.1 s` at `1.29 GB` footprint (`17.2 s` GRCh38 index) and 100-donor Geuvadis (`5.21B` reads) to `2.05 h` at `1.44–1.48 GiB` flat `RssAnon`.
+* **Paired-end mate rescue, dovetail pairing, and conditional FLD (`align/paired.rs`, `quant/fld.rs`):** Added local `k=9` partner mate rescue, read-through dovetail pairing, and Salmon-style conditional fragment-length effective lengths, bringing WTC11 M4 Max runtime down to `66.1 s` at `1.29 GB` footprint (`17.2 s` GRCh38 index) and 100-donor Geuvadis (`5.21B` reads) to `2.05 h` at `1.44–1.48 GiB` flat `RssAnon`.
 * **4-way circular RNA validation (`--circ`, `delta --include-circ`):** On HeLa RiboMinus $\pm$ RNase R (`PRJNA266072`), Langur quantifies all 4 libraries in `7.8 min` at `1.08 GiB` `RssAnon`, matching `CIRCexplorer2` symmetrically on `+`/`-` strands (`88.2%` / `88.6%`; `99.8%` of Top-500) and `CIRI2` ($r = 0.930$, $\rho = 0.840$), with `langur delta --include-circ` calling `142/142` (`100%`) significant `BS` events enriched in RNase R⁺ in `1.0 s`.
 
 ---

@@ -139,9 +139,10 @@ fn try_fast_inline_pair(
         }
     };
 
-    // Probe non-overlapping minimizers spaced >= k + w - 1 bp apart (so 75 bp reads can
-    // still fit >= 2 non-overlapping unique-CSG anchors per mate while keeping k-mers disjoint).
-    let min_spacing = (k + w.saturating_sub(1)) as u32;
+    // Probe well-spaced non-overlapping minimizers spaced >= k + 2*(w - 1) bp apart so adjacent
+    // counted anchors have strictly disjoint minimizer windows [pos_a, pos_a + k + w - 2] and
+    // [pos_b - (w - 1), pos_b + k - 1], preserving exact 1-SNP pigeonhole equivalence.
+    let min_spacing = (k + 2 * w.saturating_sub(1)) as u32;
     let target_per_mate = need_1mm.div_ceil(2).max(2);
     let mut target_gene: Option<(u32, bool)> = None;
     let mut r1_anchors: SmallVec<[GeneAnchor; 8]> = SmallVec::new();
@@ -1017,10 +1018,20 @@ pub fn compute_pair_fragment_length(
             if pos_3p_end > pos_5p {
                 let left_over = pos_5p.saturating_sub(pos_3p_start);
                 let right_over = pos_5p_end.saturating_sub(pos_3p_end);
-                let orient_ok = (left_over == 0 && right_over == 0)
-                    || (left_over <= max_dovetail_left && right_over <= max_dovetail_right);
+                // Accept standard inward pairs (`left_over == 0 && right_over == 0`), strictly
+                // contained shorter/trimmed `mate_3p` (`left_over == 0`), and genuine read-through
+                // dovetails (`left_over > 0`) bounded symmetrically by soft-clip tolerances.
+                let orient_ok = if left_over == 0 {
+                    true
+                } else {
+                    left_over <= max_dovetail_left && right_over <= max_dovetail_right
+                };
                 if orient_ok {
-                    let flen = pos_3p_end - pos_5p;
+                    let flen = if left_over == 0 {
+                        pos_3p_end.max(pos_5p_end) - pos_5p
+                    } else {
+                        pos_3p_end - pos_5p
+                    };
                     if flen <= max_frag_len {
                         compat_txs.push(tid as u32);
                         sum += flen as u64;
@@ -1120,7 +1131,7 @@ pub fn compute_pair_fragment_length(
                 (start_3p_abs as i64) - (end_5p_abs as i64)
             })
         };
-        (len_5p as i64) + (len_3p as i64) + inner_gap
+        ((len_5p as i64) + (len_3p as i64) + inner_gap).max(len_5p as i64)
     } else {
         // Overlapping mates across a novel junction: verify splice-path consistency!
         // `n3_first` MUST appear in `mate_5p.segs` AND every overlapping node between `mate_5p`
@@ -1145,7 +1156,15 @@ pub fn compute_pair_fragment_length(
             if pos5 != 0 || dov > max_dovetail_left {
                 return None;
             }
-            (len_3p as i64) - (dov as i64)
+            let pos_3p_end = (len_3p as i64) - (dov as i64);
+            if pos_3p_end <= 0 {
+                return None;
+            }
+            let right_over = (len_5p as i64 - pos_3p_end).max(0) as u32;
+            if right_over > max_dovetail_right {
+                return None;
+            }
+            pos_3p_end
         } else {
             lead += (start_off_3p - ov_seg5.node_offset).min(ov_seg5.ref_len);
             (len_5p as i64).max((lead as i64) + (len_3p as i64))
@@ -1871,6 +1890,43 @@ mod tests {
             compute_pair_fragment_length(&idx, 0, &m5_inv, &m3_inv, 2000).is_none(),
             "unclipped outward-facing inverted pair must be rejected"
         );
+
+        // 6. Strictly contained quality-trimmed shorter `mate_3p` (`left_over == 0`, `right_over = 30 > 15`)
+        // must be accepted on both annotated and novel paths with exact `flen = len(mate_5p)`,
+        // while an unclipped left-overhanging pair with excessive `right_over` must be rejected on both!
+        let m5_ann_long = mk_aln(smallvec![seg(0, 10, 90), seg(1, 0, 10)], false); // [10, 110)
+        let m3_ann_trim = mk_aln(smallvec![seg(0, 20, 60)], false); // [20, 80), contained inside mate_5p
+        let (trim_fl, trim_compat) =
+            compute_pair_fragment_length(&idx, 0, &m5_ann_long, &m3_ann_trim, 2000).unwrap();
+        assert_eq!(trim_fl, 100);
+        assert_eq!(trim_compat.as_slice(), &[0]);
+
+        let m3_ann_asym_dov = mk_aln(smallvec![seg(0, 8, 52)], false); // [8, 60): left_over=2, right_over=50
+        assert!(
+            compute_pair_fragment_length(&idx, 0, &m5_ann_long, &m3_ann_asym_dov, 2000).is_none(),
+            "annotated left-overhanging pair with excessive right_over must be rejected"
+        );
+
+        let m5_nov_long = mk_aln(smallvec![seg(0, 10, 90), seg(2, 0, 50)], false); // len 140 across novel skip 0->2
+        let m3_nov_trim = mk_aln(smallvec![seg(0, 20, 60)], false); // contained in node 0
+        let (nov_trim_fl, nov_trim_compat) =
+            compute_pair_fragment_length(&idx, 0, &m5_nov_long, &m3_nov_trim, 2000).unwrap();
+        assert_eq!(nov_trim_fl, 140);
+        assert!(nov_trim_compat.is_empty());
+
+        let m3_nov_asym_dov = mk_aln(smallvec![seg(0, 8, 72)], false); // dov=2, pos_3p_end=70, right_over=70 > 15
+        assert!(
+            compute_pair_fragment_length(&idx, 0, &m5_nov_long, &m3_nov_asym_dov, 2000).is_none(),
+            "novel left-overhanging pair with excessive right_over must be rejected symmetrically"
+        );
+
+        let mut m5_nov_dov = mk_aln(smallvec![seg(0, 10, 90), seg(2, 0, 40)], false); // len 130
+        m5_nov_dov.soft_right = 15;
+        let mut m3_nov_dov = mk_aln(smallvec![seg(0, 8, 92), seg(2, 0, 38)], false); // len 130, dov=2, pos_3p_end=128
+        m3_nov_dov.soft_left = 13;
+        let (nov_dov_fl, _) =
+            compute_pair_fragment_length(&idx, 0, &m5_nov_dov, &m3_nov_dov, 2000).unwrap();
+        assert_eq!(nov_dov_fl, 128);
     }
 
     #[test]

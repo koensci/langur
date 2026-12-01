@@ -139,6 +139,9 @@ impl FragLenDist {
     /// - When `cdf[L] < 1e-3` (transcript shorter than essentially all observed fragments,
     ///   e.g. 60–90 bp snoRNAs/tRNAs), returns `tx_len` (floored at `1.0`) so VBEM never
     ///   inflates short transcripts by `1 / 1.0` relative to overlapping longer isoforms.
+    ///   Note: matching Salmon's `1e-3` threshold intentionally introduces a step transition at
+    ///   `cdf[L] == 1e-3`; effective length is monotone non-decreasing across the FLD support
+    ///   (`cdf[L] >= 1e-3`).
     #[inline]
     pub fn effective_length(&self, tx_len: u32) -> f64 {
         let l = tx_len as usize;
