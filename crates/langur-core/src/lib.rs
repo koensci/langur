@@ -5,6 +5,7 @@
 #![deny(unsafe_code)]
 
 pub mod align;
+pub mod annotate;
 pub mod annotation;
 pub mod delta;
 pub mod discover;

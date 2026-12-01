@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+mod cmd_annotate;
 mod cmd_delta;
 mod cmd_discover;
 mod cmd_index;
@@ -40,6 +41,9 @@ enum Commands {
 
     /// Differential splicing (and optional NB-QLF differential gene expression) analysis
     Delta(cmd_delta::DeltaArgs),
+
+    /// Biological consequence annotation (ORF, frameshift, 50-nt EJC NMD-PTC) for differential splicing events
+    Annotate(cmd_annotate::AnnotateArgs),
 }
 
 fn main() -> ExitCode {
@@ -60,6 +64,7 @@ fn main() -> ExitCode {
         Commands::Quant(args) => cmd_quant::run(args),
         Commands::Discover(args) => cmd_discover::run(args),
         Commands::Delta(args) => cmd_delta::run(args),
+        Commands::Annotate(args) => cmd_annotate::run(args),
     };
 
     match res {

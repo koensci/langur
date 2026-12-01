@@ -10,6 +10,7 @@ pub mod dge;
 pub mod eb_posterior;
 pub mod gene_summary;
 pub mod glm;
+pub mod manifest;
 pub mod math;
 
 pub use cohort::{read_psi_cohort, CohortReadOptions, GlmEventData};

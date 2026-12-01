@@ -774,3 +774,151 @@ fn test_cli_quant_batch_cohort_qc_to_delta_out_prefix() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_cli_annotate_manifest_update_determinism_and_clobber_guard() {
+    use flate2::read::MultiGzDecoder;
+    use std::io::Read;
+
+    let dir = std::env::temp_dir().join(format!("langur_cli_annot_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    // Stop-free coding repeat sequence (Ala-Ala-Ala)
+    let mut seq = "GCCGCTGCA".repeat(400).into_bytes();
+    seq[150..153].copy_from_slice(b"ATG"); // E1 CDS start at 151
+    seq[465..468].copy_from_slice(b"TAA"); // Cryptic exon 451..510 stop -> NMD_on_Inclusion
+    seq[1599..1602].copy_from_slice(b"TAA"); // Native stop in E3 (1501..1800) at offset 99 (E1=150, E2=300, E3+99 -> 549 = 0 mod 3)
+
+    let fa = dir.join("ref.fa");
+    fs::write(&fa, format!(">chr1\n{}\n", String::from_utf8(seq).unwrap())).unwrap();
+
+    let gtf = dir.join("ref.gtf");
+    fs::write(
+        &gtf,
+        "chr1\tT\texon\t101\t300\t.\t+\t.\tgene_id \"G1\"; transcript_id \"T1\"; tag \"MANE_Select\";\n\
+         chr1\tT\tCDS\t151\t300\t.\t+\t0\tgene_id \"G1\"; transcript_id \"T1\"; tag \"MANE_Select\";\n\
+         chr1\tT\texon\t801\t1100\t.\t+\t.\tgene_id \"G1\"; transcript_id \"T1\"; tag \"MANE_Select\";\n\
+         chr1\tT\tCDS\t801\t1100\t.\t+\t0\tgene_id \"G1\"; transcript_id \"T1\"; tag \"MANE_Select\";\n\
+         chr1\tT\texon\t1501\t1800\t.\t+\t.\tgene_id \"G1\"; transcript_id \"T1\"; tag \"MANE_Select\";\n\
+         chr1\tT\tCDS\t1501\t1599\t.\t+\t0\tgene_id \"G1\"; transcript_id \"T1\"; tag \"MANE_Select\";\n",
+    )
+    .unwrap();
+
+    let diff_p = dir.join("cohort.diff");
+    fs::write(
+        &diff_p,
+        "Gene\tNode\tCoord\tStrand\tType\tPsi_A\tPsi_B\tDeltaPsi\tPvalue\tFDR\n\
+         G1\t2\tchr1:451-510\t+\tCE\t0.85\t0.01\t0.84\t1e-8\t1e-7\n\
+         G1\t3\tchr1:801-1100\t+\tCE\t0.50\t0.50\t0.00\t0.9\t0.9\n",
+    )
+    .unwrap();
+
+    let manifest_p = dir.join("cohort.manifest.json");
+    fs::write(
+        &manifest_p,
+        r#"{
+  "schema_version": 1,
+  "langur_version": "1.4.0",
+  "design": {
+    "mode": "two_group",
+    "formula": null,
+    "test_label": "A_vs_B",
+    "is_omnibus": false,
+    "n_samples": 2,
+    "samples": []
+  },
+  "files": {
+    "diff": "cohort.diff",
+    "gene": null,
+    "dge": null,
+    "annotated": null,
+    "qc": null,
+    "apa": null
+  },
+  "modalities": {
+    "splicing": true,
+    "eb_posterior": false,
+    "gene_summary": false,
+    "dge": false,
+    "annotated": false,
+    "qc": false,
+    "apa": false
+  },
+  "summary": {
+    "events_tested": 2,
+    "events_fdr_05": 1,
+    "genes_tested_dge": 0,
+    "genes_dge_fdr_05": 0,
+    "genes_splicing_fdr_05": 0,
+    "events_nmd_inc": 0,
+    "events_nmd_exc": 0
+  }
+}
+"#,
+    )
+    .unwrap();
+
+    // 1. In-place overwrite of input diff must fail cleanly
+    let bad = Command::new(langur_bin())
+        .args(["annotate", "-g"])
+        .arg(&gtf)
+        .args(["-f"])
+        .arg(&fa)
+        .args(["-i"])
+        .arg(&diff_p)
+        .args(["-o"])
+        .arg(&diff_p)
+        .output()
+        .expect("run langur annotate in-place");
+    assert!(!bad.status.success(), "in-place overwrite must fail");
+
+    // 2. Run via `-i cohort.manifest.json` at `-t 1` and `-t 4` and verify bit-identical output + atomic manifest update
+    let out1 = dir.join("cohort.annotated.diff.gz");
+    let out4 = dir.join("cohort_t4.annotated.diff.gz");
+    let st1 = Command::new(langur_bin())
+        .args(["-t", "1", "annotate", "-g"])
+        .arg(&gtf)
+        .args(["-f"])
+        .arg(&fa)
+        .args(["-i"])
+        .arg(&manifest_p)
+        .args(["-o"])
+        .arg(&out1)
+        .output()
+        .expect("run langur annotate -t 1");
+    assert!(st1.status.success(), "annotate -t 1 failed: {}", String::from_utf8_lossy(&st1.stderr));
+
+    let st4 = Command::new(langur_bin())
+        .args(["-t", "4", "annotate", "-g"])
+        .arg(&gtf)
+        .args(["-f"])
+        .arg(&fa)
+        .args(["-i"])
+        .arg(&diff_p)
+        .args(["-o"])
+        .arg(&out4)
+        .output()
+        .expect("run langur annotate -t 4");
+    assert!(st4.status.success(), "annotate -t 4 failed: {}", String::from_utf8_lossy(&st4.stderr));
+
+    let mut txt1 = String::new();
+    MultiGzDecoder::new(fs::File::open(&out1).unwrap())
+        .read_to_string(&mut txt1)
+        .unwrap();
+    let mut txt4 = String::new();
+    MultiGzDecoder::new(fs::File::open(&out4).unwrap())
+        .read_to_string(&mut txt4)
+        .unwrap();
+    assert_eq!(txt1, txt4, "annotate output must be bit-identical between -t 1 and -t 4");
+    assert!(txt1.contains("NMD_on_Inclusion"), "missing NMD_on_Inclusion:\n{txt1}");
+    assert!(txt1.contains("In-frame_CDS"), "missing In-frame_CDS:\n{txt1}");
+
+    // Manifest should be atomically updated with annotated filename, modality flag, and NMD counts
+    let mtxt = fs::read_to_string(&manifest_p).unwrap();
+    assert!(mtxt.contains("\"annotated\": \"cohort_t4.annotated.diff.gz\""));
+    assert!(mtxt.contains("\"annotated\": true"));
+    assert!(mtxt.contains("\"events_nmd_inc\": 1"));
+
+    let _ = fs::remove_dir_all(&dir);
+}
