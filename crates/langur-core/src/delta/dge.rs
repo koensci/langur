@@ -1309,6 +1309,18 @@ pub fn write_dge_diff_gz(
     is_two_group: bool,
     posteriors: Option<&[EbPosteriorResult]>,
 ) -> Result<()> {
+    write_dge_diff_gz_with_names(outfile, results, is_two_group, posteriors, None)
+}
+
+/// Write differential gene expression results to `<out>.dge.diff.gz` with `Gene_Name`
+/// resolved from an optional `.lidx` `gene_id -> gene_name` map (falling back to `Gene`).
+pub fn write_dge_diff_gz_with_names(
+    outfile: &Path,
+    results: &[DgeResult],
+    is_two_group: bool,
+    posteriors: Option<&[EbPosteriorResult]>,
+    gene_names: Option<&FxHashMap<String, String>>,
+) -> Result<()> {
     let file = File::create(outfile).map_err(|source| LangurError::IoPath {
         path: outfile.to_path_buf(),
         source,
@@ -1317,10 +1329,10 @@ pub fn write_dge_diff_gz(
     let mut enc = GzEncoder::new(bw, Compression::fast());
 
     let header: &[u8] = match (is_two_group, posteriors.is_some()) {
-        (true, false) => b"Gene\tBaseMean\tMean_TPM_A\tMean_TPM_B\tLog2FC\tSE\tNB_Disp\tQL_Disp\tF_Stat\tDF\tPvalue\tFDR\n",
-        (true, true) => b"Gene\tBaseMean\tMean_TPM_A\tMean_TPM_B\tLog2FC\tSE\tNB_Disp\tQL_Disp\tF_Stat\tDF\tPvalue\tFDR\tPost_Log2FC\tPost_SD\tLFSR\tSvalue\tProb_LFC\n",
-        (false, false) => b"Gene\tBaseMean\tMean_TPM\tLog2FC\tSE\tNB_Disp\tQL_Disp\tF_Stat\tDF\tPvalue\tFDR\n",
-        (false, true) => b"Gene\tBaseMean\tMean_TPM\tLog2FC\tSE\tNB_Disp\tQL_Disp\tF_Stat\tDF\tPvalue\tFDR\tPost_Log2FC\tPost_SD\tLFSR\tSvalue\tProb_LFC\n",
+        (true, false) => b"Gene\tGene_Name\tBaseMean\tMean_TPM_A\tMean_TPM_B\tLog2FC\tSE\tNB_Disp\tQL_Disp\tF_Stat\tDF\tPvalue\tFDR\n",
+        (true, true) => b"Gene\tGene_Name\tBaseMean\tMean_TPM_A\tMean_TPM_B\tLog2FC\tSE\tNB_Disp\tQL_Disp\tF_Stat\tDF\tPvalue\tFDR\tPost_Log2FC\tPost_SD\tLFSR\tSvalue\tProb_LFC\n",
+        (false, false) => b"Gene\tGene_Name\tBaseMean\tMean_TPM\tLog2FC\tSE\tNB_Disp\tQL_Disp\tF_Stat\tDF\tPvalue\tFDR\n",
+        (false, true) => b"Gene\tGene_Name\tBaseMean\tMean_TPM\tLog2FC\tSE\tNB_Disp\tQL_Disp\tF_Stat\tDF\tPvalue\tFDR\tPost_Log2FC\tPost_SD\tLFSR\tSvalue\tProb_LFC\n",
     };
     enc.write_all(header)?;
 
@@ -1330,11 +1342,17 @@ pub fn write_dge_diff_gz(
             continue;
         }
         line.clear();
+        let gsym = gene_names
+            .and_then(|m| m.get(r.gene.as_str()))
+            .filter(|s| !s.is_empty() && *s != "_")
+            .map(String::as_str)
+            .unwrap_or(r.gene.as_str());
         if is_two_group {
             let _ = write!(
                 line,
-                "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
                 r.gene,
+                gsym,
                 fmt_num(r.base_mean, 3),
                 fmt_num(r.mean_tpm_a, 4),
                 fmt_num(r.mean_tpm_b, 4),
@@ -1350,8 +1368,9 @@ pub fn write_dge_diff_gz(
         } else {
             let _ = write!(
                 line,
-                "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
                 r.gene,
+                gsym,
                 fmt_num(r.base_mean, 3),
                 fmt_num(r.mean_tpm_a, 4),
                 fmt_num(r.log2_fc, 5),
@@ -1391,14 +1410,25 @@ pub fn process_dge_files_glm(
     design: &DesignSpec,
     opts: &DgeOptions,
 ) -> Result<DgeFitOutput> {
+    process_dge_files_glm_with_names(outfile, design, opts, None)
+}
+
+/// Same as `process_dge_files_glm`, resolving `Gene_Name` from an optional `.lidx` map.
+pub fn process_dge_files_glm_with_names(
+    outfile: &Path,
+    design: &DesignSpec,
+    opts: &DgeOptions,
+    gene_names: Option<&FxHashMap<String, String>>,
+) -> Result<DgeFitOutput> {
     let tpm_paths = resolve_gene_tpm_paths(&design.files)?;
     let cohort = read_gene_tpm_cohort(&tpm_paths)?;
     let (results, summary, eb_out) = fit_dge_cohort(&cohort, design, opts)?;
-    write_dge_diff_gz(
+    write_dge_diff_gz_with_names(
         outfile,
         &results,
         design.is_two_group,
         eb_out.as_ref().map(|(p, _)| p.as_slice()),
+        gene_names,
     )?;
     Ok((results, summary, eb_out))
 }

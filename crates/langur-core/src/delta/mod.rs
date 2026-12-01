@@ -19,19 +19,27 @@ pub use design::{
     resolve_glob_or_list_with_suffix, DesignSpec,
 };
 pub use dge::{
-    fit_dge_cohort, process_dge_files_glm, read_gene_tpm_cohort, resolve_gene_tpm_paths,
-    write_dge_diff_gz, DgeCohortData, DgeOptions, DgePriorSummary, DgeResult, NbDispersionTrend,
+    fit_dge_cohort, process_dge_files_glm, process_dge_files_glm_with_names,
+    read_gene_tpm_cohort, resolve_gene_tpm_paths, write_dge_diff_gz,
+    write_dge_diff_gz_with_names, DgeCohortData, DgeOptions, DgePriorSummary, DgeResult,
+    NbDispersionTrend,
 };
 pub use eb_posterior::{
     compute_eb_posteriors, compute_eb_posteriors_unbounded, EbEffectPrior, EbPosteriorResult,
 };
 pub use gene_summary::{
-    compute_gene_summaries, simes_pvalue, write_gene_summary_gz, write_gene_summary_gz_with_dge,
-    GeneDiffSummary,
+    compute_gene_summaries, simes_pvalue, write_gene_summary_gz, write_gene_summary_gz_full,
+    write_gene_summary_gz_with_dge, GeneDiffSummary,
 };
 pub use glm::{
     fit_glm_cohort, output_diff_glm, output_diff_glm_with_posteriors, process_psi_files_glm,
-    process_psi_files_glm_with_dge, EbPriorSummary, GlmOptions, GlmResult,
+    process_psi_files_glm_full, process_psi_files_glm_with_dge, EbPriorSummary, GlmOptions,
+    GlmResult,
+};
+pub use manifest::{
+    relative_path_string, resolve_manifest_member, strip_delta_output_suffix, DeltaManifest,
+    ManifestDesign, ManifestFiles, ManifestModalities, ManifestSample, ManifestSummary,
+    MANIFEST_SCHEMA_VERSION,
 };
 pub use math::{
     bb_cox_reid_apl, bb_loglik, bh_fdr, fit_bb_beta, logistic, logit, trigamma, Matrix,

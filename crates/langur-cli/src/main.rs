@@ -6,6 +6,7 @@ mod cmd_discover;
 mod cmd_index;
 mod cmd_inspect;
 mod cmd_quant;
+mod cmd_report;
 
 use clap::{Parser, Subcommand};
 use std::process::ExitCode;
@@ -44,6 +45,9 @@ enum Commands {
 
     /// Biological consequence annotation (ORF, frameshift, 50-nt EJC NMD-PTC) for differential splicing events
     Annotate(cmd_annotate::AnnotateArgs),
+
+    /// Generate a self-contained PEP 723 Marimo reactive multi-modal report (.py) from <out>.manifest.json
+    Report(cmd_report::ReportArgs),
 }
 
 fn main() -> ExitCode {
@@ -65,6 +69,7 @@ fn main() -> ExitCode {
         Commands::Discover(args) => cmd_discover::run(args),
         Commands::Delta(args) => cmd_delta::run(args),
         Commands::Annotate(args) => cmd_annotate::run(args),
+        Commands::Report(args) => cmd_report::run(args),
     };
 
     match res {

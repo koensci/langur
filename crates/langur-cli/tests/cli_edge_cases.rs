@@ -387,6 +387,7 @@ fn test_cli_flag_validation_and_conflict_rejection() {
         vec!["index", "--fasta", "g.fa", "--gtf", "g.gtf", "--no-decoys", "--decoys", "d.fa"],
         vec!["delta", "-a", "a", "-b", "b", "--no-shrink", "--fixed-dispersion", "0.05"],
         vec!["delta", "-a", "a", "-b", "b", "--dge", "--dge-only"],
+        vec!["delta", "-a", "a", "-b", "b", "--all", "--dge-only"],
         vec!["delta", "-a", "a", "-b", "b", "--dge-only", "--gene-summary"],
         vec!["delta", "-a", "a", "-b", "b", "--dge-only", "--fixed-dispersion", "0.05"],
         vec!["quant", "-x", "dummy.lidx", "--stranded", "badmode", "r1.fq"],
@@ -491,8 +492,8 @@ fn test_delta_dge_coupled_and_dge_only_cli() {
     assert!(dge_hdr.contains("Post_Log2FC\tPost_SD\tLFSR\tSvalue\tProb_LFC"));
     let g0_dge = dge_txt.lines().find(|l| l.starts_with("G000\t")).unwrap();
     let g0_cols: Vec<&str> = g0_dge.split('\t').collect();
-    let lfc: f64 = g0_cols[4].parse().unwrap();
-    let fdr: f64 = g0_cols[11].parse().unwrap();
+    let lfc: f64 = g0_cols[5].parse().unwrap();
+    let fdr: f64 = g0_cols[12].parse().unwrap();
     assert!(lfc < -1.5 && fdr < 0.01, "G000 DGE row unexpected: {g0_dge}");
 
     let mut gene_txt = String::new();
@@ -919,6 +920,195 @@ fn test_cli_annotate_manifest_update_determinism_and_clobber_guard() {
     assert!(mtxt.contains("\"annotated\": \"cohort_t4.annotated.diff.gz\""));
     assert!(mtxt.contains("\"annotated\": true"));
     assert!(mtxt.contains("\"events_nmd_inc\": 1"));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_cli_delta_all_index_gene_names_manifest_and_marimo_report() {
+    use flate2::read::MultiGzDecoder;
+    use std::io::Read;
+
+    let dir = std::env::temp_dir().join(format!("langur_cli_report_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    // Stop-free coding sequence for G1 (symbol = STMN2_SYN)
+    let mut seq = "GCCGCTGCA".repeat(300).into_bytes();
+    seq[150..153].copy_from_slice(b"ATG");
+    seq[515..518].copy_from_slice(b"TAA"); // poison CE in 501..560
+    seq[899..902].copy_from_slice(b"TAA"); // native stop in E3 801..1000
+    let seq_str = String::from_utf8(seq).unwrap();
+
+    let fa = dir.join("g.fa");
+    let gtf = dir.join("g.gtf");
+    let idx = dir.join("g.lidx");
+    fs::write(&fa, format!(">chr1\n{seq_str}\n")).unwrap();
+    fs::write(
+        &gtf,
+        "chr1\tt\texon\t101\t300\t.\t+\t.\tgene_id \"ENSG_SYN1\"; gene_name \"STMN2_SYN\"; transcript_id \"T1\"; tag \"MANE_Select\";\n\
+         chr1\tt\tCDS\t151\t300\t.\t+\t0\tgene_id \"ENSG_SYN1\"; gene_name \"STMN2_SYN\"; transcript_id \"T1\"; tag \"MANE_Select\";\n\
+         chr1\tt\texon\t501\t560\t.\t+\t.\tgene_id \"ENSG_SYN1\"; gene_name \"STMN2_SYN\"; transcript_id \"T2\";\n\
+         chr1\tt\texon\t101\t300\t.\t+\t.\tgene_id \"ENSG_SYN1\"; gene_name \"STMN2_SYN\"; transcript_id \"T2\";\n\
+         chr1\tt\texon\t801\t1000\t.\t+\t.\tgene_id \"ENSG_SYN1\"; gene_name \"STMN2_SYN\"; transcript_id \"T2\";\n\
+         chr1\tt\texon\t801\t1000\t.\t+\t.\tgene_id \"ENSG_SYN1\"; gene_name \"STMN2_SYN\"; transcript_id \"T1\"; tag \"MANE_Select\";\n\
+         chr1\tt\tCDS\t801\t899\t.\t+\t0\tgene_id \"ENSG_SYN1\"; gene_name \"STMN2_SYN\"; transcript_id \"T1\"; tag \"MANE_Select\";\n",
+    )
+    .unwrap();
+
+    let st_i = Command::new(langur_bin())
+        .args(["index", "--fasta"])
+        .arg(&fa)
+        .args(["--gtf"])
+        .arg(&gtf)
+        .args(["-x"])
+        .arg(&idx)
+        .args(["-k", "13", "-w", "5", "--no-decoys"])
+        .output()
+        .expect("run langur index");
+    assert!(st_i.status.success(), "index failed: {}", String::from_utf8_lossy(&st_i.stderr));
+
+    let q100 = "I".repeat(100);
+    let r_inc = format!("{}{}", &seq_str[250..300], &seq_str[500..550]);
+    let r_exc = format!("{}{}", &seq_str[250..300], &seq_str[800..850]);
+    let mut fq_a_txt = String::new();
+    let mut fq_b_txt = String::new();
+    for i in 0..16 {
+        fq_a_txt.push_str(&format!("@a{i}\n{r_inc}\n+\n{q100}\n"));
+        fq_b_txt.push_str(&format!("@b{i}\n{r_exc}\n+\n{q100}\n"));
+    }
+    let fq_a = dir.join("kd.fq");
+    let fq_b = dir.join("ctrl.fq");
+    fs::write(&fq_a, &fq_a_txt).unwrap();
+    fs::write(&fq_b, &fq_b_txt).unwrap();
+
+    let batch_csv = dir.join("samples.csv");
+    fs::write(
+        &batch_csv,
+        format!(
+            "sample,r1,out_prefix,condition\n\
+             KD1,{},{},kd\n\
+             KD2,{},{},kd\n\
+             C1,{},{},ctrl\n\
+             C2,{},{},ctrl\n",
+            fq_a.display(),
+            dir.join("q/kd1").display(),
+            fq_a.display(),
+            dir.join("q/kd2").display(),
+            fq_b.display(),
+            dir.join("q/c1").display(),
+            fq_b.display(),
+            dir.join("q/c2").display(),
+        ),
+    )
+    .unwrap();
+
+    let st_q = Command::new(langur_bin())
+        .args(["quant", "-x"])
+        .arg(&idx)
+        .args(["--batch"])
+        .arg(&batch_csv)
+        .output()
+        .expect("run langur quant --batch");
+    assert!(st_q.status.success(), "quant --batch failed: {}", String::from_utf8_lossy(&st_q.stderr));
+    let cohort_qc = dir.join("cohort_qc.tsv");
+    assert!(cohort_qc.is_file());
+
+    // Run `langur delta --all -x g.lidx` using cohort_qc.tsv directly as --design (tests auto-QC link + Gene_Name + suffix clobber protection)
+    let out_dir = dir.join("results");
+    let st_d = Command::new(langur_bin())
+        .args(["delta", "--design"])
+        .arg(&cohort_qc)
+        .args(["--file-col", "Out_Prefix", "--formula", "~ condition", "--all", "-x"])
+        .arg(&idx)
+        .args(["-s", "1", "--dge-min-count", "0", "-o"])
+        .arg(out_dir.join("study.gene.diff.gz"))
+        .output()
+        .expect("run langur delta --all -x");
+    assert!(st_d.status.success(), "delta --all failed: {}", String::from_utf8_lossy(&st_d.stderr));
+
+    let manifest_path = out_dir.join("study.manifest.json");
+    assert!(out_dir.join("study.diff.gz").is_file());
+    assert!(out_dir.join("study.gene.diff.gz").is_file());
+    assert!(out_dir.join("study.dge.diff.gz").is_file());
+    assert!(manifest_path.is_file());
+
+    // Verify Gene_Name resolved to "STMN2_SYN" in both .gene.diff.gz and .dge.diff.gz
+    let mut gene_txt = String::new();
+    MultiGzDecoder::new(fs::File::open(out_dir.join("study.gene.diff.gz")).unwrap())
+        .read_to_string(&mut gene_txt)
+        .unwrap();
+    assert!(gene_txt.contains("ENSG_SYN1\tSTMN2_SYN\t"), "missing Gene_Name in .gene.diff.gz:\n{gene_txt}");
+
+    let mut dge_txt = String::new();
+    MultiGzDecoder::new(fs::File::open(out_dir.join("study.dge.diff.gz")).unwrap())
+        .read_to_string(&mut dge_txt)
+        .unwrap();
+    assert!(dge_txt.contains("ENSG_SYN1\tSTMN2_SYN\t"), "missing Gene_Name in .dge.diff.gz:\n{dge_txt}");
+
+    // Verify manifest links relative paths and auto-detected cohort_qc.tsv
+    let m_before = fs::read_to_string(&manifest_path).unwrap();
+    assert!(m_before.contains("\"schema_version\": 1"));
+    assert!(m_before.contains("\"diff\": \"study.diff.gz\""));
+    assert!(m_before.contains("\"qc\": \"../cohort_qc.tsv\""));
+    assert!(m_before.contains("\"apa\": null"));
+
+    // Run `langur annotate -i study.manifest.json` -> atomically updates manifest
+    let annot_out = out_dir.join("study.annotated.diff.gz");
+    let st_a = Command::new(langur_bin())
+        .args(["annotate", "-g"])
+        .arg(&gtf)
+        .args(["-f"])
+        .arg(&fa)
+        .args(["-i"])
+        .arg(&manifest_path)
+        .args(["-o"])
+        .arg(&annot_out)
+        .output()
+        .expect("run langur annotate via manifest");
+    assert!(st_a.status.success(), "annotate failed: {}", String::from_utf8_lossy(&st_a.stderr));
+    let m_after = fs::read_to_string(&manifest_path).unwrap();
+    assert!(m_after.contains("\"annotated\": \"study.annotated.diff.gz\""));
+    assert!(m_after.contains("\"annotated\": true"));
+
+    // Generate Marimo report twice (PEP 723 + determinism check) and once with --no-pep723
+    let rep1 = out_dir.join("report1.py");
+    let rep2 = out_dir.join("report2.py");
+    let rep_no_pep = out_dir.join("report_nopep.py");
+    for (dst, extra) in [(&rep1, vec![]), (&rep2, vec![]), (&rep_no_pep, vec!["--no-pep723"])] {
+        let mut cmd = Command::new(langur_bin());
+        cmd.arg("report")
+            .arg(&manifest_path)
+            .args(["-o"])
+            .arg(dst)
+            .args(["--title", "Synthetic \"TDP-43\" Study"])
+            .args(&extra);
+        let st_r = cmd.output().expect("run langur report");
+        assert!(st_r.status.success(), "report failed: {}", String::from_utf8_lossy(&st_r.stderr));
+    }
+
+    let r1_txt = fs::read_to_string(&rep1).unwrap();
+    let r2_txt = fs::read_to_string(&rep2).unwrap();
+    let rnp_txt = fs::read_to_string(&rep_no_pep).unwrap();
+    assert_eq!(r1_txt, r2_txt, "langur report output must be bit-for-bit deterministic");
+    assert!(r1_txt.starts_with("# /// script\n"), "missing PEP 723 block");
+    assert!(!rnp_txt.starts_with("# /// script\n"), "--no-pep723 must omit PEP 723 block");
+    assert!(r1_txt.contains("DEFAULT_MANIFEST_REL = \"study.manifest.json\""));
+    assert!(r1_txt.contains("Poison_Exon_NMD_Down"));
+
+    // Validate generated Python syntax via `python3 -m py_compile` if python3 is present
+    if let Ok(st_py) = Command::new("python3")
+        .args(["-m", "py_compile"])
+        .arg(&rep1)
+        .arg(&rep_no_pep)
+        .output()
+    {
+        assert!(
+            st_py.status.success(),
+            "generated Marimo report failed py_compile: {}",
+            String::from_utf8_lossy(&st_py.stderr)
+        );
+    }
 
     let _ = fs::remove_dir_all(&dir);
 }

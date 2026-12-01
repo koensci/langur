@@ -6,7 +6,7 @@ use crate::delta::cohort::{read_psi_cohort, CohortReadOptions, GlmEventData};
 use crate::delta::design::{build_event_matrices_scaled, DesignSpec};
 use crate::delta::dge::DgeResult;
 use crate::delta::eb_posterior::{compute_eb_posteriors, EbPosteriorResult};
-use crate::delta::gene_summary::{compute_gene_summaries, write_gene_summary_gz_with_dge};
+use crate::delta::gene_summary::{compute_gene_summaries, write_gene_summary_gz_full};
 use crate::delta::math::{
     bb_loglik, bb_saturated_loglik, bh_fdr, cholesky_decompose, cholesky_solve,
     estimate_raw_theta, fit_bb_beta, fit_binomial_beta, fit_depth_dispersion_trend,
@@ -1070,6 +1070,19 @@ pub fn process_psi_files_glm_with_dge(
     opts: &GlmOptions,
     dge_results: Option<&[DgeResult]>,
 ) -> Result<CohortGlmOutput> {
+    let (out, _) = process_psi_files_glm_full(outfile, design, opts, dge_results, None)?;
+    Ok(out)
+}
+
+/// High-level entry point called by `langur delta`, supporting coupled DGE columns and
+/// optional `.lidx` `Gene_Name` resolution on `<out>.gene.diff.gz`. Returns `(CohortGlmOutput, n_sig_genes)`.
+pub fn process_psi_files_glm_full(
+    outfile: &Path,
+    design: &DesignSpec,
+    opts: &GlmOptions,
+    dge_results: Option<&[DgeResult]>,
+    gene_names: Option<&rustc_hash::FxHashMap<String, String>>,
+) -> Result<(CohortGlmOutput, usize)> {
     let events = read_psi_cohort(design, &opts.cohort)?;
     let (results, fdr, prior) = fit_glm_cohort(&events, design, opts);
     let is_poly_opt: Option<Vec<bool>> = if opts.eb_posterior || opts.gene_summary {
@@ -1122,6 +1135,7 @@ pub fn process_psi_files_glm_with_dge(
         design,
         posteriors.as_deref(),
     )?;
+    let mut n_sig_genes = 0usize;
     if opts.gene_summary {
         let is_poly = is_poly_opt.as_deref().expect("is_poly computed");
         let gene_rows = compute_gene_summaries(
@@ -1138,9 +1152,15 @@ pub fn process_psi_files_glm_with_dge(
         } else {
             std::path::PathBuf::from(format!("{out_str}.gene.diff.gz"))
         };
-        write_gene_summary_gz_with_dge(&gene_path, &gene_rows, posteriors.is_some(), dge_results)?;
+        write_gene_summary_gz_full(
+            &gene_path,
+            &gene_rows,
+            posteriors.is_some(),
+            dge_results,
+            gene_names,
+        )?;
         let n_poly_genes = gene_rows.iter().filter(|g| g.num_poly > 0).count();
-        let n_sig_genes = gene_rows
+        n_sig_genes = gene_rows
             .iter()
             .filter(|g| g.num_poly > 0 && g.gene_fdr.is_finite() && g.gene_fdr <= 0.05)
             .count();
@@ -1152,7 +1172,7 @@ pub fn process_psi_files_glm_with_dge(
             gene_path.display()
         );
     }
-    Ok((events, results, fdr, prior))
+    Ok(((events, results, fdr, prior), n_sig_genes))
 }
 
 #[cfg(test)]

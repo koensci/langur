@@ -959,19 +959,19 @@ fn test_eb_posterior_bit_parity_stratification_continuous_and_omnibus() {
         }
     }
 
-    // Verify companion <out>.gene.diff.gz (18 cols with EB) and exact canonical parity vs --include-utr
+    // Verify companion <out>.gene.diff.gz (19 cols with Gene_Name + EB) and exact canonical parity vs --include-utr
     let gene_eb_lines = read_gz(&dir.path().join("eb.gene.diff.gz"));
     let gene_utr_lines = read_gz(&dir.path().join("eb_utr.gene.diff.gz"));
     assert_eq!(gene_eb_lines.len(), n_ce + 1);
     assert_eq!(gene_utr_lines.len(), n_ce + n_utr + 1);
-    assert_eq!(gene_eb_lines[0].split('\t').count(), 18);
+    assert_eq!(gene_eb_lines[0].split('\t').count(), 19);
     let gene_utr_map: std::collections::HashMap<&str, &str> = gene_utr_lines[1..]
         .iter()
         .map(|l| (l.split('\t').next().unwrap(), l.as_str()))
         .collect();
     for line in &gene_eb_lines[1..] {
         let c: Vec<&str> = line.split('\t').collect();
-        assert_eq!(c.len(), 18);
+        assert_eq!(c.len(), 19);
         assert_eq!(
             gene_utr_map.get(c[0]).copied(),
             Some(line.as_str()),

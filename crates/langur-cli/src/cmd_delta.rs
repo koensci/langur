@@ -1,11 +1,16 @@
 use clap::Args;
 use langur_core::delta::{
-    build_design_from_table, build_two_group_design, process_dge_files_glm,
-    process_psi_files_glm_with_dge, resolve_glob_or_list, resolve_glob_or_list_with_suffix,
-    CohortReadOptions, DgeOptions, GlmOptions,
+    build_design_from_table, build_two_group_design, process_dge_files_glm_with_names,
+    process_psi_files_glm_full, relative_path_string, resolve_glob_or_list,
+    resolve_glob_or_list_with_suffix, strip_delta_output_suffix, CohortReadOptions, DeltaManifest,
+    DesignSpec, DgeOptions, GlmOptions, ManifestDesign, ManifestFiles, ManifestModalities,
+    ManifestSample, ManifestSummary, MANIFEST_SCHEMA_VERSION,
 };
+use langur_core::index::MmapIndex;
 use langur_core::{LangurError, Result};
-use std::path::PathBuf;
+use std::fs::File;
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 #[derive(Args)]
@@ -22,7 +27,7 @@ pub struct DeltaArgs {
     #[arg(long = "design")]
     pub design: Option<PathBuf>,
 
-    /// Column name in --design containing paths to .psi/.psi.gz files
+    /// Column name in --design containing paths to .psi/.psi.gz files or Langur Out_Prefix stems
     #[arg(long = "file-col", default_value = "file")]
     pub file_col: String,
 
@@ -34,7 +39,19 @@ pub struct DeltaArgs {
     #[arg(long = "test", default_value = "")]
     pub test: String,
 
-    /// Output file prefix (writes <out>.diff.gz)
+    /// Optional .lidx splice-graph index (< 1 ms mmap) used to resolve human-readable Gene_Name symbols in .gene.diff.gz and .dge.diff.gz
+    #[arg(short = 'x', long = "index")]
+    pub index: Option<PathBuf>,
+
+    /// Optional cohort_qc.tsv path to link in <out>.manifest.json for `langur report`
+    #[arg(long = "qc")]
+    pub qc: Option<PathBuf>,
+
+    /// Enable the complete multi-modal suite (--dge --eb-posterior --gene-summary)
+    #[arg(long = "all", conflicts_with = "dge_only")]
+    pub all: bool,
+
+    /// Output file prefix (writes <out>.diff.gz and <out>.manifest.json)
     #[arg(short = 'o', long = "out", default_value = "./output")]
     pub out: PathBuf,
 
@@ -91,7 +108,7 @@ pub struct DeltaArgs {
     pub dge: bool,
 
     /// Run NB-QLF differential gene expression only (skip splicing .diff.gz; writes <out>.dge.diff.gz)
-    #[arg(long = "dge-only", conflicts_with_all = ["dge", "fixed_dispersion"])]
+    #[arg(long = "dge-only", conflicts_with_all = ["dge", "fixed_dispersion", "all"])]
     pub dge_only: bool,
 
     /// Minimum normalized count in >= min-samples for a gene to be tested in --dge / --dge-only
@@ -101,6 +118,64 @@ pub struct DeltaArgs {
     /// Effect-size threshold |Log2FC| >= thresh for Prob_LFC when combining --dge with --eb-posterior
     #[arg(long = "lfc-thresh", default_value_t = 0.5)]
     pub lfc_thresh: f64,
+}
+
+fn file_looks_like_cohort_qc(path: &Path) -> bool {
+    let Ok(f) = File::open(path) else {
+        return false;
+    };
+    let mut r = BufReader::new(f);
+    let mut first = String::new();
+    if r.read_line(&mut first).is_err() {
+        return false;
+    }
+    let h = first.strip_prefix('\u{FEFF}').unwrap_or(&first);
+    h.contains("Decay_3p_5p") && h.contains("Median_RI_Psi") && h.contains("Mapped_Pct")
+}
+
+fn rel_to_manifest_dir(manifest_dir: &Path, target: &Path) -> String {
+    let abs_dir = manifest_dir
+        .canonicalize()
+        .unwrap_or_else(|_| manifest_dir.to_path_buf());
+    let abs_target = target
+        .canonicalize()
+        .unwrap_or_else(|_| target.to_path_buf());
+    relative_path_string(&abs_dir, &abs_target)
+}
+
+fn build_manifest_design(
+    design: &DesignSpec,
+    formula: Option<&str>,
+    manifest_dir: &Path,
+) -> ManifestDesign {
+    let mode = if formula.is_some() { "glm" } else { "two_group" }.to_owned();
+    let is_omnibus = design.test_cols.len() > 1;
+    let samples: Vec<ManifestSample> = (0..design.files.len())
+        .map(|i| {
+            let group = if design.is_two_group && i < design.group_a_mask.len() {
+                if design.group_a_mask[i] {
+                    design.group_a_label.clone()
+                } else {
+                    design.group_b_label.clone()
+                }
+            } else {
+                "all".to_owned()
+            };
+            ManifestSample {
+                sample: design.sample_names[i].clone(),
+                group,
+                psi_file: rel_to_manifest_dir(manifest_dir, &design.files[i]),
+            }
+        })
+        .collect();
+    ManifestDesign {
+        mode,
+        formula: formula.map(str::to_owned),
+        test_label: design.test_label.clone(),
+        is_omnibus,
+        n_samples: design.files.len(),
+        samples,
+    }
 }
 
 pub fn run(args: DeltaArgs) -> Result<()> {
@@ -118,6 +193,33 @@ pub fn run(args: DeltaArgs) -> Result<()> {
             "must specify either -a and -b (2-group mode) OR --design and --formula (covariate GLM)".into(),
         ));
     }
+
+    let enable_eb = args.eb_posterior || args.all;
+    let enable_gene_summary = args.gene_summary || args.all;
+    let enable_dge = args.dge || args.all || args.dge_only;
+
+    if let Some(ref qc_p) = args.qc {
+        if !qc_p.exists() {
+            return Err(LangurError::InvalidParam(format!(
+                "--qc file not found: '{}'",
+                qc_p.display()
+            )));
+        }
+    }
+
+    // Optional `< 1 ms` mmap load of `.lidx` for real `Gene_Name` symbols
+    let gene_names = if let Some(ref idx_p) = args.index {
+        let idx = MmapIndex::open(idx_p)?;
+        let map = idx.gene_name_map();
+        eprintln!(
+            "langur delta: loaded {} gene symbols from '{}'",
+            map.len(),
+            idx_p.display()
+        );
+        Some(map)
+    } else {
+        None
+    };
 
     let design = if let Some(ref design_path) = args.design {
         let formula = args.formula.as_deref().ok_or_else(|| {
@@ -183,23 +285,30 @@ pub fn run(args: DeltaArgs) -> Result<()> {
         build_two_group_design(list_a, list_b, "A", "B")?
     };
 
-    let out_str = args.out.to_string_lossy();
-    let base_prefix = out_str
-        .strip_suffix(".dge.diff.gz")
-        .or_else(|| out_str.strip_suffix(".diff.gz"))
-        .unwrap_or(&out_str);
+    // Strip any differential output suffix upfront to prevent clobbering across companion outputs
+    let base_prefix = strip_delta_output_suffix(&args.out);
     let outfile = PathBuf::from(format!("{base_prefix}.diff.gz"));
+    let gene_outfile = PathBuf::from(format!("{base_prefix}.gene.diff.gz"));
     let dge_outfile = PathBuf::from(format!("{base_prefix}.dge.diff.gz"));
+    let manifest_outfile = PathBuf::from(format!("{base_prefix}.manifest.json"));
 
-    let run_dge = args.dge || args.dge_only;
-    if run_dge {
+    if let Some(parent) = outfile.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|source| LangurError::IoPath {
+                path: parent.to_path_buf(),
+                source,
+            })?;
+        }
+    }
+
+    if enable_dge {
         if !args.dge_min_count.is_finite() || args.dge_min_count < 0.0 {
             return Err(LangurError::InvalidParam(format!(
                 "--dge-min-count must be finite and >= 0, got {}",
                 args.dge_min_count
             )));
         }
-        if args.eb_posterior && (!args.lfc_thresh.is_finite() || args.lfc_thresh <= 0.0) {
+        if enable_eb && (!args.lfc_thresh.is_finite() || args.lfc_thresh <= 0.0) {
             return Err(LangurError::InvalidParam(format!(
                 "--lfc-thresh must be strictly positive and finite, got {}",
                 args.lfc_thresh
@@ -215,7 +324,7 @@ pub fn run(args: DeltaArgs) -> Result<()> {
         }
     }
 
-    if !args.dge_only && args.eb_posterior {
+    if !args.dge_only && enable_eb {
         let invalid_thresh = !args.delta_thresh.is_finite()
             || args.delta_thresh <= 0.0
             || (design.is_two_group && args.delta_thresh >= 1.0);
@@ -232,7 +341,22 @@ pub fn run(args: DeltaArgs) -> Result<()> {
         }
     }
 
-    let dge_results = if run_dge {
+    // Resolve optional cohort_qc.tsv link (explicit --qc, or auto-detect when --design IS cohort_qc.tsv)
+    let resolved_qc_path: Option<PathBuf> = args.qc.clone().or_else(|| {
+        args.design
+            .as_ref()
+            .filter(|p| file_looks_like_cohort_qc(p))
+            .cloned()
+    });
+
+    let manifest_dir = manifest_outfile
+        .parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+
+    let mut summary = ManifestSummary::default();
+
+    let dge_results = if enable_dge {
         let t_dge = Instant::now();
         let dge_min_samples = if args.min_samples > 1 {
             args.min_samples
@@ -249,10 +373,17 @@ pub fn run(args: DeltaArgs) -> Result<()> {
             min_samples: dge_min_samples,
             shrink_dispersion: !args.no_shrink,
             ridge: 1e-4,
-            eb_posterior: args.eb_posterior,
+            eb_posterior: enable_eb,
             lfc_thresh: args.lfc_thresh,
         };
-        let (dge_res, dge_sum, dge_eb) = process_dge_files_glm(&dge_outfile, &design, &dge_opts)?;
+        let (dge_res, dge_sum, dge_eb) = process_dge_files_glm_with_names(
+            &dge_outfile,
+            &design,
+            &dge_opts,
+            gene_names.as_ref(),
+        )?;
+        summary.genes_tested_dge = dge_sum.n_tested;
+        summary.genes_dge_fdr_05 = dge_sum.n_sig;
         eprintln!(
             "  NB-QLF DGE ({} genes tested, {} significant at FDR <= 0.05): median NB disp = {:.4}, QL d0 = {:.2} -> {} ({:.2}s)",
             dge_sum.n_tested,
@@ -286,9 +417,36 @@ pub fn run(args: DeltaArgs) -> Result<()> {
     };
 
     if args.dge_only {
+        let manifest = DeltaManifest {
+            schema_version: MANIFEST_SCHEMA_VERSION,
+            langur_version: env!("CARGO_PKG_VERSION").to_owned(),
+            design: build_manifest_design(&design, args.formula.as_deref(), manifest_dir),
+            files: ManifestFiles {
+                diff: None,
+                gene: None,
+                dge: Some(rel_to_manifest_dir(manifest_dir, &dge_outfile)),
+                annotated: None,
+                qc: resolved_qc_path
+                    .as_ref()
+                    .map(|p| rel_to_manifest_dir(manifest_dir, p)),
+                apa: None,
+            },
+            modalities: ManifestModalities {
+                splicing: false,
+                eb_posterior: enable_eb,
+                gene_summary: false,
+                dge: true,
+                annotated: false,
+                qc: resolved_qc_path.is_some(),
+                apa: false,
+            },
+            summary,
+        };
+        manifest.write_atomic(&manifest_outfile)?;
         eprintln!(
-            "langur delta (--dge-only): completed in {:.2}s.",
-            t0.elapsed().as_secs_f64()
+            "langur delta (--dge-only): completed in {:.2}s (manifest -> {}).",
+            t0.elapsed().as_secs_f64(),
+            manifest_outfile.display()
         );
         return Ok(());
     }
@@ -305,19 +463,63 @@ pub fn run(args: DeltaArgs) -> Result<()> {
         stratify_eb: !args.no_stratify_eb,
         fixed_phi: args.fixed_dispersion,
         ridge: 1e-4,
-        eb_posterior: args.eb_posterior,
+        eb_posterior: enable_eb,
         delta_thresh: args.delta_thresh,
-        gene_summary: args.gene_summary,
+        gene_summary: enable_gene_summary,
     };
 
-    let (events, results, fdr, prior) =
-        process_psi_files_glm_with_dge(&outfile, &design, &opts, dge_results.as_deref())?;
+    let ((events, results, fdr, prior), n_sig_genes) = process_psi_files_glm_full(
+        &outfile,
+        &design,
+        &opts,
+        dge_results.as_deref(),
+        gene_names.as_ref(),
+    )?;
     let n_tested = results.iter().filter(|r| r.tested).count();
     let n_sig = results
         .iter()
         .zip(fdr.iter())
         .filter(|(r, &q)| r.tested && q.is_finite() && q <= 0.05)
         .count();
+
+    summary.events_tested = n_tested;
+    summary.events_fdr_05 = n_sig;
+    summary.genes_splicing_fdr_05 = n_sig_genes;
+
+    let manifest = DeltaManifest {
+        schema_version: MANIFEST_SCHEMA_VERSION,
+        langur_version: env!("CARGO_PKG_VERSION").to_owned(),
+        design: build_manifest_design(&design, args.formula.as_deref(), manifest_dir),
+        files: ManifestFiles {
+            diff: Some(rel_to_manifest_dir(manifest_dir, &outfile)),
+            gene: if enable_gene_summary {
+                Some(rel_to_manifest_dir(manifest_dir, &gene_outfile))
+            } else {
+                None
+            },
+            dge: if enable_dge {
+                Some(rel_to_manifest_dir(manifest_dir, &dge_outfile))
+            } else {
+                None
+            },
+            annotated: None,
+            qc: resolved_qc_path
+                .as_ref()
+                .map(|p| rel_to_manifest_dir(manifest_dir, p)),
+            apa: None,
+        },
+        modalities: ManifestModalities {
+            splicing: true,
+            eb_posterior: enable_eb,
+            gene_summary: enable_gene_summary,
+            dge: enable_dge,
+            annotated: false,
+            qc: resolved_qc_path.is_some(),
+            apa: false,
+        },
+        summary,
+    };
+    manifest.write_atomic(&manifest_outfile)?;
 
     if prior.prior_mu.is_finite() && prior.n_prior_events > 0 {
         let prior_phi = 1.0 / (1.0 + prior.prior_mu.exp());
@@ -348,12 +550,13 @@ pub fn run(args: DeltaArgs) -> Result<()> {
         }
     }
     eprintln!(
-        "langur delta: wrote {} in {:.2}s — {} loaded, {} tested, {} significant (FDR <= 0.05).",
+        "langur delta: wrote {} in {:.2}s — {} loaded, {} tested, {} significant (FDR <= 0.05); manifest -> {}.",
         outfile.display(),
         t0.elapsed().as_secs_f64(),
         events.len(),
         n_tested,
-        n_sig
+        n_sig,
+        manifest_outfile.display()
     );
     Ok(())
 }

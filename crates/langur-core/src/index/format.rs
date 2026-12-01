@@ -1006,6 +1006,21 @@ impl MmapIndex {
         std::str::from_utf8(&pool[start..end]).unwrap_or("")
     }
 
+    /// Build a `gene_id -> gene_name` lookup table from `GeneRecord` in `< 1 ms` via mmap.
+    pub fn gene_name_map(&self) -> rustc_hash::FxHashMap<String, String> {
+        let genes = self.genes();
+        let mut map =
+            rustc_hash::FxHashMap::with_capacity_and_hasher(genes.len(), Default::default());
+        for g in genes {
+            let gid = self.get_str(g.gene_id);
+            let gname = self.get_str(g.gene_name);
+            if !gid.is_empty() && !gname.is_empty() && gname != "_" {
+                map.insert(gid.to_owned(), gname.to_owned());
+            }
+        }
+        map
+    }
+
     #[inline]
     pub fn chroms(&self) -> &[ChromRecord] {
         self.slice(SectionTag::Chroms)

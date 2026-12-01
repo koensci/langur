@@ -317,6 +317,18 @@ pub fn write_gene_summary_gz_with_dge(
     has_eb: bool,
     dge_results: Option<&[DgeResult]>,
 ) -> Result<()> {
+    write_gene_summary_gz_full(outfile, summaries, has_eb, dge_results, None)
+}
+
+/// Write per-gene differential splicing summaries to `<out>.gene.diff.gz` with `Gene_Name`
+/// resolved from an optional `.lidx` `gene_id -> gene_name` map (falling back to `Gene`).
+pub fn write_gene_summary_gz_full(
+    outfile: &Path,
+    summaries: &[GeneDiffSummary],
+    has_eb: bool,
+    dge_results: Option<&[DgeResult]>,
+    gene_names: Option<&FxHashMap<String, String>>,
+) -> Result<()> {
     let file = File::create(outfile).map_err(|source| LangurError::IoPath {
         path: outfile.to_path_buf(),
         source,
@@ -334,26 +346,32 @@ pub fn write_gene_summary_gz_with_dge(
 
     match (has_eb, dge_map.is_some()) {
         (false, false) => enc.write_all(
-            b"Gene\tNum_Tested\tNum_Poly\tNum_Sig_Events\tTop_Node\tTop_Coord\tTop_Strand\tTop_Type\tTop_DeltaPsi\tTop_Pvalue\tTop_FDR\tGene_Pvalue\tGene_FDR\n",
+            b"Gene\tGene_Name\tNum_Tested\tNum_Poly\tNum_Sig_Events\tTop_Node\tTop_Coord\tTop_Strand\tTop_Type\tTop_DeltaPsi\tTop_Pvalue\tTop_FDR\tGene_Pvalue\tGene_FDR\n",
         )?,
         (true, false) => enc.write_all(
-            b"Gene\tNum_Tested\tNum_Poly\tNum_Sig_Events\tTop_Node\tTop_Coord\tTop_Strand\tTop_Type\tTop_DeltaPsi\tTop_Pvalue\tTop_FDR\tGene_Pvalue\tGene_FDR\tTop_Post_DeltaPsi\tTop_Post_SD\tMin_LFSR\tMin_Svalue\tMax_Prob_Dpsi\n",
+            b"Gene\tGene_Name\tNum_Tested\tNum_Poly\tNum_Sig_Events\tTop_Node\tTop_Coord\tTop_Strand\tTop_Type\tTop_DeltaPsi\tTop_Pvalue\tTop_FDR\tGene_Pvalue\tGene_FDR\tTop_Post_DeltaPsi\tTop_Post_SD\tMin_LFSR\tMin_Svalue\tMax_Prob_Dpsi\n",
         )?,
         (false, true) => enc.write_all(
-            b"Gene\tNum_Tested\tNum_Poly\tNum_Sig_Events\tTop_Node\tTop_Coord\tTop_Strand\tTop_Type\tTop_DeltaPsi\tTop_Pvalue\tTop_FDR\tGene_Pvalue\tGene_FDR\tGene_BaseMean\tGene_Log2FC\tGene_DGE_Pvalue\tGene_DGE_FDR\n",
+            b"Gene\tGene_Name\tNum_Tested\tNum_Poly\tNum_Sig_Events\tTop_Node\tTop_Coord\tTop_Strand\tTop_Type\tTop_DeltaPsi\tTop_Pvalue\tTop_FDR\tGene_Pvalue\tGene_FDR\tGene_BaseMean\tGene_Log2FC\tGene_DGE_Pvalue\tGene_DGE_FDR\n",
         )?,
         (true, true) => enc.write_all(
-            b"Gene\tNum_Tested\tNum_Poly\tNum_Sig_Events\tTop_Node\tTop_Coord\tTop_Strand\tTop_Type\tTop_DeltaPsi\tTop_Pvalue\tTop_FDR\tGene_Pvalue\tGene_FDR\tTop_Post_DeltaPsi\tTop_Post_SD\tMin_LFSR\tMin_Svalue\tMax_Prob_Dpsi\tGene_BaseMean\tGene_Log2FC\tGene_DGE_Pvalue\tGene_DGE_FDR\n",
+            b"Gene\tGene_Name\tNum_Tested\tNum_Poly\tNum_Sig_Events\tTop_Node\tTop_Coord\tTop_Strand\tTop_Type\tTop_DeltaPsi\tTop_Pvalue\tTop_FDR\tGene_Pvalue\tGene_FDR\tTop_Post_DeltaPsi\tTop_Post_SD\tMin_LFSR\tMin_Svalue\tMax_Prob_Dpsi\tGene_BaseMean\tGene_Log2FC\tGene_DGE_Pvalue\tGene_DGE_FDR\n",
         )?,
     }
 
     let mut line = String::with_capacity(320);
     for g in summaries {
         line.clear();
+        let gsym = gene_names
+            .and_then(|m| m.get(g.gene.as_str()))
+            .filter(|s| !s.is_empty() && *s != "_")
+            .map(String::as_str)
+            .unwrap_or(g.gene.as_str());
         let _ = write!(
             line,
-            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
             g.gene,
+            gsym,
             g.num_tested,
             g.num_poly,
             g.num_sig_events,
@@ -498,9 +516,9 @@ mod tests {
         gz.read_to_string(&mut txt).unwrap();
         let lines: Vec<&str> = txt.lines().collect();
         assert_eq!(lines.len(), 3);
-        assert!(lines[0].starts_with("Gene\tNum_Tested\tNum_Poly\tNum_Sig_Events\tTop_Node\t"));
-        assert!(lines[1].starts_with("G_CANON\t1\t1\t1\t2\t"));
-        assert!(lines[2].starts_with("G_UTR_HIT\t1\t1\t1\t4\t"));
+        assert!(lines[0].starts_with("Gene\tGene_Name\tNum_Tested\tNum_Poly\tNum_Sig_Events\tTop_Node\t"));
+        assert!(lines[1].starts_with("G_CANON\tG_CANON\t1\t1\t1\t2\t"));
+        assert!(lines[2].starts_with("G_UTR_HIT\tG_UTR_HIT\t1\t1\t1\t4\t"));
 
         // Omnibus (df >= 2) constitutive-only gene must preserve NaN EB fields rather than 0/1 defaults
         let omni_posts = vec![EbPosteriorResult::nan()];
