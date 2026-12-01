@@ -1060,3 +1060,216 @@ chr1\tSIM\texon\t1101\t1300\t.\t+\t.\tgene_id \"G168385\"; transcript_id \"T_EXC
         "26 bp CE flanked by tiny contiguous TS/TE nodes should have PSI > 0.92, got {psi:.4}"
     );
 }
+
+#[test]
+fn test_sample_qc_decay_ri_sex_and_cohort_qc_tsv_determinism() {
+    // Build a multi-gene synthetic chromosome with:
+    //  1) LONG_PLUS (+ strand, 1600 bp exon) for 3'/5' coverage decay
+    //  2) LONG_MINUS (- strand, 1600 bp exon) for reverse-strand 3'/5' coverage decay
+    //  3) RI_GENE (+ strand, exons [4101..4300], [4501..4700] + retained intron isoform [4101..4700])
+    //  4) XIST (+ strand, 400 bp) female marker
+    //  5) UTY (+ strand, 400 bp) & Eif2s3y (- strand, 400 bp) male markers
+    let mut chr = pseudo_dna(778899, 8000);
+    // Canonical GT-AG intron for RI_GENE: [4301..4500] (0-based 4300..4500)
+    chr[4300..4302].copy_from_slice(b"GT");
+    chr[4498..4500].copy_from_slice(b"AG");
+
+    let gtf = "\
+chr1\tT\texon\t101\t1700\t.\t+\t.\tgene_id \"G_PLUS\"; gene_name \"LONG_PLUS\"; transcript_id \"T_P1\";
+chr1\tT\texon\t2001\t3600\t.\t-\t.\tgene_id \"G_MINUS\"; gene_name \"LONG_MINUS\"; transcript_id \"T_M1\";
+chr1\tT\texon\t4101\t4300\t.\t+\t.\tgene_id \"G_RI\"; gene_name \"RI_GENE\"; transcript_id \"T_RI_SPL\";
+chr1\tT\texon\t4501\t4700\t.\t+\t.\tgene_id \"G_RI\"; gene_name \"RI_GENE\"; transcript_id \"T_RI_SPL\";
+chr1\tT\texon\t4101\t4700\t.\t+\t.\tgene_id \"G_RI\"; gene_name \"RI_GENE\"; transcript_id \"T_RI_RET\";
+chr1\tT\texon\t5101\t5500\t.\t+\t.\tgene_id \"G_XIST\"; gene_name \"XIST\"; transcript_id \"T_XIST\";
+chr1\tT\texon\t6101\t6500\t.\t+\t.\tgene_id \"G_UTY\"; gene_name \"UTY\"; transcript_id \"T_UTY\";
+chr1\tT\texon\t7101\t7500\t.\t-\t.\tgene_id \"G_EIF\"; gene_name \"Eif2s3y\"; transcript_id \"T_EIF\";
+";
+    let refset = load_gtf_reader(BufReader::new(Cursor::new(gtf)), &GtfOptions::default()).unwrap();
+    let dir = tempdir().unwrap();
+    let idx_path = dir.path().join("qc.lidx");
+    let icfg = IndexBuildConfig {
+        minimizer_k: 13,
+        minimizer_w: 5,
+        decoy_mode: DecoyMode::None,
+        ..Default::default()
+    };
+    build_index_from_memory(&[("chr1", &chr)], &refset, &idx_path, &icfg).unwrap();
+    let idx = MmapIndex::open(&idx_path).unwrap();
+
+    let rc = |s: &[u8]| -> Vec<u8> {
+        s.iter()
+            .rev()
+            .map(|&b| match b {
+                b'A' => b'T',
+                b'C' => b'G',
+                b'G' => b'C',
+                b'T' => b'A',
+                _ => b'N',
+            })
+            .collect()
+    };
+
+    let q80 = "I".repeat(80);
+    let push_read = |buf: &mut String, id: &str, seq: &[u8]| {
+        let s = std::str::from_utf8(seq).unwrap();
+        buf.push_str(&format!("@{id}\n{s}\n+\n{q80}\n"));
+    };
+
+    // Sample 1 ("female_uniform_lowRI"): uniform coverage on LONG_PLUS & LONG_MINUS,
+    // low RI (mostly spliced), strong XIST expression -> Decay ~ 1.0, Median_RI_Psi < 0.25, Inferred_Sex = F
+    let mut fq_f = String::new();
+    for i in 0..20usize {
+        // Uniform reads in 5' quartile and 3' quartile of LONG_PLUS ([100..1700], sense = genomic +)
+        let off5 = 100 + i * 10;
+        let off3 = 1350 + i * 10;
+        push_read(&mut fq_f, &format!("pu5_{i}"), &chr[off5..off5 + 80]);
+        push_read(&mut fq_f, &format!("pu3_{i}"), &chr[off3..off3 + 80]);
+        // Uniform reads in 5' and 3' quartiles of LONG_MINUS ([2000..3600], sense = genomic -)
+        // For - strand: 5' end is high genomic coord [3200..3600], 3' end is low genomic coord [2000..2400]
+        let m_off5 = 3250 + i * 10;
+        let m_off3 = 2050 + i * 10;
+        push_read(&mut fq_f, &format!("mu5_{i}"), &rc(&chr[m_off5..m_off5 + 80]));
+        push_read(&mut fq_f, &format!("mu3_{i}"), &rc(&chr[m_off3..m_off3 + 80]));
+        // Mostly spliced reads on RI_GENE (E1 [4100..4300] -> E2 [4500..4700])
+        let mut spl = Vec::with_capacity(80);
+        let left = 25 + (i % 15) * 2;
+        spl.extend_from_slice(&chr[4300 - left..4300]);
+        spl.extend_from_slice(&chr[4500..4500 + (80 - left)]);
+        push_read(&mut fq_f, &format!("ris_{i}"), &spl);
+        // Strong XIST
+        let xoff = 5100 + (i % 10) * 25;
+        push_read(&mut fq_f, &format!("xist_{i}"), &chr[xoff..xoff + 80]);
+    }
+    let fq_f_path = dir.path().join("female.fq");
+    std::fs::write(&fq_f_path, &fq_f).unwrap();
+
+    // Sample 2 ("male_degraded_highRI"): strong 3' bias on BOTH + and - strand long genes,
+    // high intron retention on RI_GENE, strong UTY + Eif2s3y -> Decay > 3.0, Median_RI_Psi > 0.65, Inferred_Sex = M
+    let mut fq_m = String::new();
+    for i in 0..4usize {
+        let off5 = 120 + i * 20;
+        push_read(&mut fq_m, &format!("pd5_{i}"), &chr[off5..off5 + 80]);
+        let m_off5 = 3300 + i * 20;
+        push_read(&mut fq_m, &format!("md5_{i}"), &rc(&chr[m_off5..m_off5 + 80]));
+    }
+    for i in 0..40usize {
+        // 3' quartile of LONG_PLUS is high genomic coord [1300..1700]
+        let off3 = 1320 + (i % 20) * 12;
+        push_read(&mut fq_m, &format!("pd3_{i}"), &chr[off3..off3 + 80]);
+        // 3' quartile of LONG_MINUS is LOW genomic coord [2000..2400]!
+        let m_off3 = 2020 + (i % 20) * 12;
+        push_read(&mut fq_m, &format!("md3_{i}"), &rc(&chr[m_off3..m_off3 + 80]));
+    }
+    for i in 0..24usize {
+        // Retained-intron junction reads spanning 4300 and 4500 continuously across intron [4300..4500]
+        let ri_off1 = 4260 + (i % 12) * 3;
+        let ri_off2 = 4460 + (i % 12) * 3;
+        push_read(&mut fq_m, &format!("rir1_{i}"), &chr[ri_off1..ri_off1 + 80]);
+        push_read(&mut fq_m, &format!("rir2_{i}"), &chr[ri_off2..ri_off2 + 80]);
+        // Strong male markers (UTY + mouse Eif2s3y)
+        let uoff = 6100 + (i % 10) * 25;
+        let eoff = 7100 + (i % 10) * 25;
+        push_read(&mut fq_m, &format!("uty_{i}"), &chr[uoff..uoff + 80]);
+        push_read(&mut fq_m, &format!("eif_{i}"), &rc(&chr[eoff..eoff + 80]));
+    }
+    // 2 spliced reads on RI_GENE so both paths exist
+    for i in 0..2usize {
+        let mut spl = Vec::with_capacity(80);
+        spl.extend_from_slice(&chr[4260 + i..4300]);
+        spl.extend_from_slice(&chr[4500..4540 + i]);
+        push_read(&mut fq_m, &format!("ris_m_{i}"), &spl);
+    }
+    let fq_m_path = dir.path().join("male.fq");
+    std::fs::write(&fq_m_path, &fq_m).unwrap();
+
+    // Run --batch manifest with extra metadata columns (condition, donor_batch) at -t 1 and -t 4
+    let run_batch = |threads: usize, tag: &str| -> (String, String, String) {
+        let manifest = dir.path().join(format!("manifest_{tag}.csv"));
+        let out_f = dir.path().join(format!("out_{tag}_f"));
+        let out_m = dir.path().join(format!("out_{tag}_m"));
+        let qc_out = dir.path().join(format!("qc_{tag}.tsv"));
+        std::fs::write(
+            &manifest,
+            format!(
+                "sample,r1,out_prefix,condition,donor_batch\n\
+                 S_F,{},{},ctrl,B1\n\
+                 S_M,{},{},trt,B2\n",
+                fq_f_path.display(),
+                out_f.display(),
+                fq_m_path.display(),
+                out_m.display(),
+            ),
+        )
+        .unwrap();
+        let base_cfg = QuantConfig {
+            chunk_size: 16,
+            ..Default::default()
+        };
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()
+            .unwrap();
+        let (res, emitted_qc) = pool.install(|| {
+            langur_core::io::quantify_batch_manifest_with_qc(
+                &idx,
+                &manifest,
+                &base_cfg,
+                Some(&qc_out),
+            )
+            .unwrap()
+        });
+        assert_eq!(emitted_qc, qc_out);
+        assert_eq!(res.len(), 2);
+
+        let qf = &res[0].1.qc;
+        let qm = &res[1].1.qc;
+        let df = qf.decay_3p_5p.expect("uniform sample must have Decay_3p_5p");
+        let dm = qm.decay_3p_5p.expect("degraded sample must have Decay_3p_5p");
+        assert!(
+            (df - 1.0).abs() < 0.25,
+            "uniform coverage should have Decay_3p_5p ~ 1.0, got {df:.4}"
+        );
+        assert!(
+            dm > 4.0,
+            "3'-biased coverage on + and - strands should have Decay_3p_5p > 4.0, got {dm:.4}"
+        );
+        let rif = qf.median_ri_psi.expect("S_F must have Median_RI_Psi");
+        let rim = qm.median_ri_psi.expect("S_M must have Median_RI_Psi");
+        assert!(rif < 0.20, "low-RI sample should have Median_RI_Psi < 0.20, got {rif:.4}");
+        assert!(rim > 0.70, "high-RI sample should have Median_RI_Psi > 0.70, got {rim:.4}");
+        assert_eq!(qf.inferred_sex, "F");
+        assert_eq!(qm.inferred_sex, "M");
+
+        let map_f = read_gz_string(&dir.path().join(format!("out_{tag}_f.map.gz")));
+        let map_m = read_gz_string(&dir.path().join(format!("out_{tag}_m.map.gz")));
+        let qc_txt = std::fs::read_to_string(&qc_out).unwrap();
+        (qc_txt, map_f, map_m)
+    };
+
+    let (qc_t1, map_f1, map_m1) = run_batch(1, "t1");
+    let (qc_t4, _map_f4, _map_m4) = run_batch(4, "t4");
+
+    // Verify .map.gz preserves canonical lines and appends the Sample QC section
+    assert!(map_f1.contains("# -------- Sample QC ---------"));
+    assert!(map_f1.contains("Decay_3p_5p\t"));
+    assert!(map_f1.contains("Median_RI_Psi\t"));
+    assert!(map_f1.contains("Inferred_Sex\tF\n"));
+    assert!(map_m1.contains("Inferred_Sex\tM\n"));
+
+    // Verify cohort_qc.tsv schema & extra metadata passthrough
+    let lines: Vec<&str> = qc_t1.lines().collect();
+    assert_eq!(lines.len(), 3);
+    assert_eq!(
+        lines[0],
+        "Sample\tTotal_Reads\tMapped_Pct\tDecoy_Filtered_Pct\tResolved_Strand\tStrand_Sense_Pct\tFLD_Mean\tFLD_SD\tDecay_3p_5p\tMedian_RI_Psi\tInferred_Sex\tOut_Prefix\tcondition\tdonor_batch"
+    );
+    assert!(lines[1].ends_with("\tctrl\tB1"), "missing metadata on row 1: {}", lines[1]);
+    assert!(lines[2].ends_with("\ttrt\tB2"), "missing metadata on row 2: {}", lines[2]);
+
+    // Verify bit-for-bit determinism across -t 1 vs -t 4 (normalizing only the out_prefix tag string)
+    assert_eq!(
+        qc_t1.replace("out_t1_", "out_XX_"),
+        qc_t4.replace("out_t4_", "out_XX_"),
+        "cohort_qc.tsv must be bit-for-bit identical between -t 1 and -t 4"
+    );
+}

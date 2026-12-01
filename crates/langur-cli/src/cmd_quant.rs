@@ -2,7 +2,7 @@ use clap::Args;
 use langur_core::align::{AlignConfig, StrandMode};
 use langur_core::events::EventConfig;
 use langur_core::index::MmapIndex;
-use langur_core::io::{quantify_batch_manifest, quantify_sample, QuantConfig};
+use langur_core::io::{quantify_batch_manifest_with_qc, quantify_sample, QuantConfig};
 use langur_core::quant::VbemConfig;
 use langur_core::{LangurError, Result};
 use std::path::PathBuf;
@@ -27,6 +27,10 @@ pub struct QuantArgs {
     /// Batch manifest CSV (columns: sample,r1,r2,out_prefix or sample,r1,out_prefix; loads index once)
     #[arg(long = "batch")]
     pub batch: Option<PathBuf>,
+
+    /// Output path for cohort-wide QC table in --batch mode (default: <manifest_dir>/cohort_qc.tsv)
+    #[arg(long = "qc-out")]
+    pub qc_out: Option<PathBuf>,
 
     /// Library strandness: omit for unstranded, `--stranded` / `--stranded fr` for FR,
     /// `--stranded rf` (or `--stranded-reverse`) for RF / TruSeq dUTP, or `--stranded auto` to auto-detect
@@ -159,6 +163,11 @@ pub fn run(mut args: QuantArgs) -> Result<()> {
                 .into(),
         ));
     }
+    if args.batch.is_none() && args.qc_out.is_some() {
+        return Err(LangurError::InvalidParam(
+            "--qc-out requires --batch <manifest.csv>".into(),
+        ));
+    }
     if args.batch.is_none() && args.r1.is_none() {
         return Err(LangurError::InvalidParam(
             "must provide input FASTQ (<R1> [R2]) or --batch <manifest.csv>".into(),
@@ -255,11 +264,13 @@ pub fn run(mut args: QuantArgs) -> Result<()> {
 
     if let Some(ref manifest) = args.batch {
         let t0 = Instant::now();
-        let results = quantify_batch_manifest(&idx, manifest, &base_cfg)?;
+        let (results, qc_path) =
+            quantify_batch_manifest_with_qc(&idx, manifest, &base_cfg, args.qc_out.as_deref())?;
         eprintln!(
-            "langur quant --batch: quantified {} samples in {:.2}s",
+            "langur quant --batch: quantified {} samples in {:.2}s (cohort QC -> {})",
             results.len(),
-            t0.elapsed().as_secs_f64()
+            t0.elapsed().as_secs_f64(),
+            qc_path.display()
         );
         for (sample, s) in results {
             eprintln!(

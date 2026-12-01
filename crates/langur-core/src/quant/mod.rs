@@ -4,11 +4,15 @@
 
 pub mod bias;
 pub mod fld;
+pub mod qc;
 pub mod shard;
 pub mod vbem;
 
 pub use bias::{BiasAccum, BiasModel, FeatureBias};
 pub use fld::{FragLenAccum, FragLenDist};
+pub use qc::{
+    classify_inferred_sex, compute_sample_qc, write_cohort_qc_tsv, CohortQcRow, SampleQcMetrics,
+};
 pub use shard::{
     JunctionStats, MultiAlignCandidate, MultiGroupKey, QuantShard, SampleCounts, SampleMapStats,
 };

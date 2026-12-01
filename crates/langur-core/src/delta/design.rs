@@ -343,7 +343,11 @@ pub fn build_design_from_table(
             headers
         ))
     })?;
-    let sample_cidx = col_idx_map.get("sample").copied();
+    let sample_cidx = col_idx_map
+        .get("sample")
+        .or_else(|| col_idx_map.get("Sample"))
+        .or_else(|| col_idx_map.get("sample_id"))
+        .copied();
 
     let terms = parse_formula_terms(formula)?;
 
@@ -433,21 +437,34 @@ pub fn build_design_from_table(
         }
 
         let raw_f = &fields[file_cidx];
-        let p = PathBuf::from(raw_f);
-        let resolved = if p.is_absolute() {
-            p
-        } else {
-            let cand1 = dir.join(&p);
-            if cand1.is_file() {
-                cand1
-            } else {
-                let cand2 = design_parent.join(&p);
-                if cand2.is_file() {
-                    cand2
-                } else {
-                    cand1
+        let resolve_candidate = |base: PathBuf| -> Option<PathBuf> {
+            if base.is_file() {
+                return Some(base);
+            }
+            // Support bare Langur Out_Prefix entries (e.g. `cohort_qc.tsv` `--file-col Out_Prefix`)
+            let s = base.to_string_lossy();
+            if !s.ends_with(".psi.gz")
+                && !s.ends_with(".psi")
+                && !s.ends_with(".gene.tpm.gz")
+                && !s.ends_with(".gene.tpm")
+            {
+                for ext in [".psi.gz", ".psi", ".gene.tpm.gz", ".gene.tpm"] {
+                    let cand = PathBuf::from(format!("{s}{ext}"));
+                    if cand.is_file() {
+                        return Some(cand);
+                    }
                 }
             }
+            None
+        };
+
+        let p = PathBuf::from(raw_f);
+        let resolved = if p.is_absolute() {
+            resolve_candidate(p.clone()).unwrap_or(p)
+        } else {
+            resolve_candidate(dir.join(&p))
+                .or_else(|| resolve_candidate(design_parent.join(&p)))
+                .unwrap_or_else(|| dir.join(&p))
         };
         if !resolved.is_file() {
             return Err(LangurError::InvalidParam(format!(

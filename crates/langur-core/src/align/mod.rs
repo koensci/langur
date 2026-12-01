@@ -41,6 +41,16 @@ impl StrandMode {
             Self::Auto => "auto",
         }
     }
+
+    /// Compact whitespace-free protocol token for `.map.gz` and `cohort_qc.tsv`.
+    pub const fn short_code(self) -> &'static str {
+        match self {
+            Self::Unstranded => "unstranded",
+            Self::ForwardFR => "FR",
+            Self::ReverseRF => "RF",
+            Self::Auto => "auto",
+        }
+    }
 }
 
 /// Alignment and scoring configuration shared identically across CSG and decoy scoring.

@@ -17,7 +17,8 @@ use crate::quant::bias::BiasModel;
 use crate::quant::fld::single_end_effective_length;
 use crate::quant::shard::ReadBiasObs;
 use crate::quant::{
-    route_multimappers_to_stage2, solve_cc_vbem, QuantShard, SampleCounts, VbemConfig,
+    compute_sample_qc, route_multimappers_to_stage2, solve_cc_vbem, write_cohort_qc_tsv,
+    CohortQcRow, QuantShard, SampleCounts, SampleQcMetrics, VbemConfig,
 };
 use rayon::prelude::*;
 use smallvec::SmallVec;
@@ -80,6 +81,7 @@ pub struct QuantSummary {
     pub events_secs: f64,
     pub write_secs: f64,
     pub resolved_strand_mode: StrandMode,
+    pub qc: SampleQcMetrics,
 }
 
 const AUTO_STRAND_MAX_PROBE_READS: usize = 50_000;
@@ -730,6 +732,17 @@ pub fn quantify_sample(idx: &MmapIndex, cfg: &QuantConfig) -> Result<QuantSummar
     let events = quantify_all_events(idx, &final_nodes, &final_edges, &ev_cfg);
     let events_secs = t_ev0.elapsed().as_secs_f64();
 
+    // 7b. Compute deterministic per-sample library QC metrics
+    let qc = compute_sample_qc(
+        idx,
+        active_cfg.align.strand_mode,
+        &sample_counts.stats,
+        fld.as_ref(),
+        &sample_counts.decay_quartiles,
+        &vbem_final,
+        &events,
+    );
+
     // 8. Write all 5 parallel-gzip output files
     let t_wr0 = Instant::now();
     let prefix = cfg.out_prefix.to_string_lossy();
@@ -752,6 +765,7 @@ pub fn quantify_sample(idx: &MmapIndex, cfg: &QuantConfig) -> Result<QuantSummar
         &final_nodes,
         &final_edges,
         idx,
+        &qc,
     )?;
     let write_secs = t_wr0.elapsed().as_secs_f64();
 
@@ -771,6 +785,7 @@ pub fn quantify_sample(idx: &MmapIndex, cfg: &QuantConfig) -> Result<QuantSummar
         events_secs,
         write_secs,
         resolved_strand_mode: active_cfg.align.strand_mode,
+        qc,
     })
 }
 
@@ -956,7 +971,7 @@ fn process_paired_chunk(
                     } else {
                         shard.stats.unique_r1_anti += 1;
                     }
-                    shard.record_paired_unique(&pairs[0], bias_obs);
+                    shard.record_paired_unique(idx, &pairs[0], bias_obs);
                 } else {
                     shard.stats.multimap_reads += 1;
                     shard.record_paired_multi(&pairs, bias_obs);
@@ -1027,18 +1042,28 @@ fn split_manifest_line(line: &str, delim: char) -> Vec<String> {
     fields
 }
 
-/// Quantify a multi-sample cohort from a CSV/TSV manifest (`sample,r1,r2,out_prefix` or `sample,r1,out_prefix`)
-/// while holding a single zero-copy `MmapIndex` open across all samples.
-///
-/// Pre-validates the full manifest upfront: strips UTF-8 BOM, supports quoted CSV/TSV fields and
-/// mixed 3-column/4-column SE+PE rows, rejects duplicate `out_prefix` collisions before running any
-/// sample, auto-creates missing output parent directories, and annotates mid-batch errors with the
-/// offending sample name and manifest line number.
+/// Quantify a multi-sample cohort from a CSV/TSV manifest (`sample,r1,r2,out_prefix[,extra...]` or
+/// `sample,r1,out_prefix[,extra...]`) while holding a single zero-copy `MmapIndex` open across all
+/// samples, emitting a deterministic cohort-wide `cohort_qc.tsv` table (at `qc_out` or defaulting
+/// to `<manifest_dir>/cohort_qc.tsv`).
 pub fn quantify_batch_manifest(
     idx: &MmapIndex,
     manifest_path: &Path,
     base_cfg: &QuantConfig,
 ) -> Result<Vec<(String, QuantSummary)>> {
+    let (results, _qc_path) =
+        quantify_batch_manifest_with_qc(idx, manifest_path, base_cfg, None)?;
+    Ok(results)
+}
+
+/// Same as [`quantify_batch_manifest`], with optional explicit `--qc-out` path and returning the
+/// written `cohort_qc.tsv` path alongside per-sample summaries.
+pub fn quantify_batch_manifest_with_qc(
+    idx: &MmapIndex,
+    manifest_path: &Path,
+    base_cfg: &QuantConfig,
+    qc_out: Option<&Path>,
+) -> Result<(Vec<(String, QuantSummary)>, PathBuf)> {
     let f = File::open(manifest_path).map_err(|source| LangurError::IoPath {
         path: manifest_path.to_path_buf(),
         source,
@@ -1049,6 +1074,7 @@ pub fn quantify_batch_manifest(
         row_no: usize,
         sample_name: String,
         cfg: QuantConfig,
+        extra_cols: Vec<String>,
     }
 
     let mut parsed_rows: Vec<BatchRow> = Vec::new();
@@ -1056,6 +1082,10 @@ pub fn quantify_batch_manifest(
         rustc_hash::FxHashMap::default();
     let mut saw_first_content = false;
     let mut delim: Option<char> = None;
+    let mut header_has_r2: Option<bool> = None;
+    let mut core_col_count: Option<usize> = None;
+    let mut extra_headers: Vec<String> = Vec::new();
+    let mut extra_col_indices: Vec<usize> = Vec::new();
 
     for (line_idx, line_res) in reader.lines().enumerate() {
         let mut line = line_res?;
@@ -1077,6 +1107,22 @@ pub fn quantify_batch_manifest(
                 cols[0].to_ascii_lowercase().as_str(),
                 "sample" | "sample_id"
             ) {
+                let col2_lc = cols.get(2).map(|s| s.to_ascii_lowercase());
+                let has_r2 = matches!(
+                    col2_lc.as_deref(),
+                    Some("r2" | "fastq_2" | "read2" | "mate2" | "fq2")
+                );
+                let core_n = if has_r2 { 4usize } else { 3usize };
+                header_has_r2 = Some(has_r2);
+                core_col_count = Some(core_n);
+                if cols.len() > core_n {
+                    for (ci, h) in cols.iter().enumerate().skip(core_n) {
+                        if !h.is_empty() {
+                            extra_headers.push(h.clone());
+                            extra_col_indices.push(ci);
+                        }
+                    }
+                }
                 continue;
             }
         }
@@ -1097,7 +1143,13 @@ pub fn quantify_batch_manifest(
 
         let mut scfg = base_cfg.clone();
         scfg.r1 = PathBuf::from(&cols[1]);
-        if cols.len() >= 4 {
+
+        let row_has_r2 = match header_has_r2 {
+            Some(true) => cols.len() >= 4,
+            Some(false) => false,
+            None => cols.len() >= 4,
+        };
+        if row_has_r2 {
             let r2s = cols[2].as_str();
             scfg.r2 = if r2s.is_empty() || r2s == "-" || r2s.eq_ignore_ascii_case("NA") {
                 None
@@ -1108,6 +1160,27 @@ pub fn quantify_batch_manifest(
         } else {
             scfg.r2 = None;
             scfg.out_prefix = PathBuf::from(&cols[2]);
+        }
+
+        let mut row_extra: Vec<String> = Vec::with_capacity(extra_col_indices.len());
+        if !extra_col_indices.is_empty() {
+            let expected = core_col_count.unwrap_or(4);
+            if cols.len() < expected + extra_col_indices.len() {
+                // Fill missing trailing extra metadata columns cleanly with "NA"
+                for &ci in &extra_col_indices {
+                    let val = cols
+                        .get(ci)
+                        .filter(|s| !s.is_empty())
+                        .cloned()
+                        .unwrap_or_else(|| "NA".to_owned());
+                    row_extra.push(val);
+                }
+            } else {
+                for &ci in &extra_col_indices {
+                    let val = cols[ci].clone();
+                    row_extra.push(if val.is_empty() { "NA".to_owned() } else { val });
+                }
+            }
         }
 
         if scfg.out_prefix.as_os_str().is_empty() {
@@ -1127,14 +1200,14 @@ pub fn quantify_batch_manifest(
         seen_prefixes.insert(norm_prefix, row_no);
 
         // Fail fast if an input FASTQ does not exist
-        if !scfg.r1.is_file() {
+        if !scfg.r1.exists() {
             return Err(LangurError::InvalidParam(format!(
                 "manifest line {row_no} (sample '{sample_name}'): R1 FASTQ not found: '{}'",
                 scfg.r1.display()
             )));
         }
         if let Some(ref r2p) = scfg.r2 {
-            if !r2p.is_file() {
+            if !r2p.exists() {
                 return Err(LangurError::InvalidParam(format!(
                     "manifest line {row_no} (sample '{sample_name}'): R2 FASTQ not found: '{}'",
                     r2p.display()
@@ -1156,10 +1229,29 @@ pub fn quantify_batch_manifest(
             row_no,
             sample_name,
             cfg: scfg,
+            extra_cols: row_extra,
         });
     }
 
+    // Resolve cohort_qc.tsv destination upfront and ensure its parent directory is creatable
+    let qc_path = match qc_out {
+        Some(p) => p.to_path_buf(),
+        None => match manifest_path.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p.join("cohort_qc.tsv"),
+            _ => PathBuf::from("cohort_qc.tsv"),
+        },
+    };
+    if let Some(parent) = qc_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|source| LangurError::IoPath {
+                path: parent.to_path_buf(),
+                source,
+            })?;
+        }
+    }
+
     let mut results = Vec::with_capacity(parsed_rows.len());
+    let mut qc_rows = Vec::with_capacity(parsed_rows.len());
     for row in parsed_rows {
         let summary = quantify_sample(idx, &row.cfg).map_err(|e| {
             LangurError::InvalidParam(format!(
@@ -1167,10 +1259,21 @@ pub fn quantify_batch_manifest(
                 row.row_no, row.sample_name
             ))
         })?;
+        qc_rows.push(CohortQcRow {
+            sample: row.sample_name.clone(),
+            total_reads: summary.total_reads,
+            mapped_reads: summary.mapped_reads,
+            decoy_filtered_reads: summary.decoy_filtered_reads,
+            qc: summary.qc.clone(),
+            out_prefix: row.cfg.out_prefix.clone(),
+            extra_cols: row.extra_cols,
+        });
         results.push((row.sample_name, summary));
     }
 
-    Ok(results)
+    write_cohort_qc_tsv(&qc_path, &qc_rows, &extra_headers)?;
+
+    Ok((results, qc_path))
 }
 
 #[cfg(test)]

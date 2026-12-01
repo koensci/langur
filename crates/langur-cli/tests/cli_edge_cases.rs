@@ -383,6 +383,7 @@ fn test_cli_flag_validation_and_conflict_rejection() {
         vec!["quant", "-x", "dummy.lidx", "r1.fq", "--max-frag-len", "0"],
         vec!["quant", "-x", "dummy.lidx", "--batch", "m.csv", "r1.fq"],
         vec!["quant", "-x", "dummy.lidx", "--batch", "m.csv", "--sam"],
+        vec!["quant", "-x", "dummy.lidx", "--qc-out", "qc.tsv", "r1.fq"],
         vec!["index", "--fasta", "g.fa", "--gtf", "g.gtf", "--no-decoys", "--decoys", "d.fa"],
         vec!["delta", "-a", "a", "-b", "b", "--no-shrink", "--fixed-dispersion", "0.05"],
         vec!["delta", "-a", "a", "-b", "b", "--dge", "--dge-only"],
@@ -664,6 +665,112 @@ fn test_cli_zero_star_discover_to_index_sj_to_quant_pipeline() {
         .unwrap_or_else(|| panic!("cryptic exon missing in psi.gz:\n{psi_txt}"));
     let psi: f64 = row.split('\t').nth(5).unwrap().parse().unwrap();
     assert!((psi - 0.50).abs() < 0.15, "unexpected cryptic exon Psi={psi}: {row}");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_cli_quant_batch_cohort_qc_to_delta_out_prefix() {
+    let dir = std::env::temp_dir().join(format!("langur_cli_qc_delta_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    let mut seq = String::with_capacity(1400);
+    let bases = ['A', 'C', 'G', 'T'];
+    let mut x = 24681357u64;
+    for _ in 0..1400 {
+        x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        seq.push(bases[((x >> 32) & 3) as usize]);
+    }
+    let fa = dir.join("g.fa");
+    let gtf = dir.join("g.gtf");
+    let idx = dir.join("g.lidx");
+    fs::write(&fa, format!(">chr1\n{seq}\n")).unwrap();
+    fs::write(
+        &gtf,
+        "chr1\tt\texon\t101\t300\t.\t+\t.\tgene_id \"G1\"; gene_name \"GENE_ONE\"; transcript_id \"T1\";\n\
+         chr1\tt\texon\t501\t600\t.\t+\t.\tgene_id \"G1\"; gene_name \"GENE_ONE\"; transcript_id \"T1\";\n\
+         chr1\tt\texon\t801\t1000\t.\t+\t.\tgene_id \"G1\"; gene_name \"GENE_ONE\"; transcript_id \"T1\";\n\
+         chr1\tt\texon\t101\t300\t.\t+\t.\tgene_id \"G1\"; gene_name \"GENE_ONE\"; transcript_id \"T2\";\n\
+         chr1\tt\texon\t801\t1000\t.\t+\t.\tgene_id \"G1\"; gene_name \"GENE_ONE\"; transcript_id \"T2\";\n",
+    )
+    .unwrap();
+
+    let st_i = Command::new(langur_bin())
+        .args(["index", "--fasta"])
+        .arg(&fa)
+        .args(["--gtf"])
+        .arg(&gtf)
+        .args(["-x"])
+        .arg(&idx)
+        .args(["-k", "13", "-w", "5", "--no-decoys"])
+        .output()
+        .expect("run langur index");
+    assert!(st_i.status.success(), "index failed: {}", String::from_utf8_lossy(&st_i.stderr));
+
+    let q100 = "I".repeat(100);
+    let r_inc = format!("{}{}", &seq[250..300], &seq[500..550]);
+    let r_exc = format!("{}{}", &seq[250..300], &seq[800..850]);
+    let mut fq_a_txt = String::new();
+    let mut fq_b_txt = String::new();
+    for i in 0..12 {
+        fq_a_txt.push_str(&format!("@a{i}\n{r_inc}\n+\n{q100}\n"));
+        fq_b_txt.push_str(&format!("@b{i}\n{r_exc}\n+\n{q100}\n"));
+    }
+    let fq_a = dir.join("a.fq");
+    let fq_b = dir.join("b.fq");
+    fs::write(&fq_a, &fq_a_txt).unwrap();
+    fs::write(&fq_b, &fq_b_txt).unwrap();
+
+    let manifest = dir.join("batch.csv");
+    fs::write(
+        &manifest,
+        format!(
+            "sample,r1,out_prefix,condition\n\
+             A1,{},{},trt\n\
+             A2,{},{},trt\n\
+             B1,{},{},ctrl\n\
+             B2,{},{},ctrl\n",
+            fq_a.display(),
+            dir.join("out/a1").display(),
+            fq_a.display(),
+            dir.join("out/a2").display(),
+            fq_b.display(),
+            dir.join("out/b1").display(),
+            fq_b.display(),
+            dir.join("out/b2").display(),
+        ),
+    )
+    .unwrap();
+
+    let qc_custom = dir.join("qc/custom_cohort_qc.tsv");
+    let st_q = Command::new(langur_bin())
+        .args(["quant", "-x"])
+        .arg(&idx)
+        .args(["--batch"])
+        .arg(&manifest)
+        .args(["--qc-out"])
+        .arg(&qc_custom)
+        .output()
+        .expect("run langur quant --batch --qc-out");
+    assert!(st_q.status.success(), "quant --batch failed: {}", String::from_utf8_lossy(&st_q.stderr));
+    assert!(qc_custom.is_file(), "expected custom cohort_qc.tsv");
+
+    // Feed cohort_qc.tsv directly into `langur delta --design ... --file-col Out_Prefix --dge`!
+    let st_d = Command::new(langur_bin())
+        .args(["delta", "--design"])
+        .arg(&qc_custom)
+        .args(["--file-col", "Out_Prefix", "--formula", "~ condition", "--dge", "-s", "1", "-o"])
+        .arg(dir.join("delta_from_qc"))
+        .output()
+        .expect("run langur delta from cohort_qc.tsv");
+    assert!(
+        st_d.status.success(),
+        "delta from cohort_qc.tsv failed: {}",
+        String::from_utf8_lossy(&st_d.stderr)
+    );
+    assert!(dir.join("delta_from_qc.diff.gz").is_file());
+    assert!(dir.join("delta_from_qc.dge.diff.gz").is_file());
 
     let _ = fs::remove_dir_all(&dir);
 }

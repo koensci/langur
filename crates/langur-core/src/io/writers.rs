@@ -5,7 +5,7 @@ use crate::align::ReadAlignment;
 use crate::error::{Result, LangurError};
 use crate::events::EventRecord;
 use crate::index::MmapIndex;
-use crate::quant::{FragLenDist, SampleMapStats, VbemResult};
+use crate::quant::{FragLenDist, SampleMapStats, SampleQcMetrics, VbemResult};
 use flate2::write::GzEncoder;
 use flate2::Compression;
 use rayon::prelude::*;
@@ -259,7 +259,7 @@ pub fn write_jnc_gz(
     write_parallel_gz(path, header, blocks)
 }
 
-/// Write `.map.gz` summary mapping statistics (Whippet2 compatible + Langur metrics).
+/// Write `.map.gz` summary mapping statistics (Whippet2 compatible + Langur QC metrics).
 #[allow(clippy::too_many_arguments)]
 pub fn write_map_gz(
     path: &Path,
@@ -270,6 +270,7 @@ pub fn write_map_gz(
     final_nodes: &FxHashMap<(u32, u16), f64>,
     final_edges: &FxHashMap<(u32, u16, u16), (f64, u32, u32)>,
     idx: &MmapIndex,
+    qc: &SampleQcMetrics,
 ) -> Result<()> {
     let total = stats.total_reads.max(1);
     let mapped = stats.mapped_reads;
@@ -346,6 +347,29 @@ pub fn write_map_gz(
     let _ = writeln!(s, "Annotated_Junc_Reads\t{:.0}", anno_junc_reads);
     let _ = writeln!(s, "Annotated_Junc_Number\t{anno_junc_num}");
     let _ = writeln!(s, "Novel_Junc_Number\t{}", junc_num.saturating_sub(anno_junc_num));
+    let _ = writeln!(s, "# -------- Sample QC ---------");
+    let _ = writeln!(s, "Resolved_Strand\t{}", qc.resolved_strand.short_code());
+    match qc.strand_sense_pct {
+        Some(v) if v.is_finite() => {
+            let _ = writeln!(s, "Strand_Sense_Pct\t{v:.2}%");
+        }
+        _ => {
+            let _ = writeln!(s, "Strand_Sense_Pct\tNA");
+        }
+    }
+    let fmt_qc = |v: Option<f64>, prec: usize| -> String {
+        match v {
+            Some(x) if x.is_finite() => format!("{x:.prec$}"),
+            _ => "NA".to_owned(),
+        }
+    };
+    let _ = writeln!(s, "FLD_Mean\t{}", fmt_qc(qc.fld_mean, 2));
+    let _ = writeln!(s, "FLD_SD\t{}", fmt_qc(qc.fld_sd, 2));
+    let _ = writeln!(s, "Decay_3p_5p\t{}", fmt_qc(qc.decay_3p_5p, 4));
+    let _ = writeln!(s, "Median_RI_Psi\t{}", fmt_qc(qc.median_ri_psi, 4));
+    let _ = writeln!(s, "XIST_TPM\t{}", fmt_qc(qc.xist_tpm, 4));
+    let _ = writeln!(s, "ChrY_TPM\t{}", fmt_qc(qc.chry_tpm, 4));
+    let _ = writeln!(s, "Inferred_Sex\t{}", qc.inferred_sex);
 
     let file = File::create(path).map_err(|source| LangurError::IoPath {
         path: path.to_path_buf(),

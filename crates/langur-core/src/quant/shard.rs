@@ -230,6 +230,8 @@ pub struct QuantShard {
     pub ec_counts: FxHashMap<SmallVec<[u32; 4]>, FeatureCount>,
     /// Multi-mapping read groups (resolved after Stage 1 VBEM and routed into Stage 2).
     pub multi_groups: FxHashMap<MultiGroupKey, FeatureCount>,
+    /// Per-gene `(5'_quartile_reads, 3'_quartile_reads)` for expressed long (`>= 1000 bp`) genes.
+    pub decay_quartiles: FxHashMap<u32, (u32, u32)>,
 }
 
 impl QuantShard {
@@ -256,6 +258,7 @@ impl QuantShard {
             edge_counts: FxHashMap::with_capacity_and_hasher(est, Default::default()),
             ec_counts: FxHashMap::with_capacity_and_hasher(est, Default::default()),
             multi_groups: FxHashMap::with_capacity_and_hasher(est / 8, Default::default()),
+            decay_quartiles: FxHashMap::with_capacity_and_hasher((est / 4).clamp(32, 4096), Default::default()),
         }
     }
 
@@ -267,6 +270,7 @@ impl QuantShard {
         self.edge_counts.clear();
         self.ec_counts.clear();
         self.multi_groups.clear();
+        self.decay_quartiles.clear();
     }
 
     /// Collapse Wave 0 exact hexamer vectors into scalar `(primer_weighted, primer_den)`
@@ -293,6 +297,7 @@ impl QuantShard {
         aln: &ReadAlignment,
         bias_obs: ReadBiasObs<'_>,
     ) {
+        record_decay_quartile(idx, aln, &mut self.decay_quartiles);
         record_single_path_into_nodes_edges(
             aln,
             1.0,
@@ -311,6 +316,7 @@ impl QuantShard {
     /// (reusing `pa.compat_txs` already computed during fragment-length validation).
     pub fn record_paired_unique(
         &mut self,
+        idx: &MmapIndex,
         pa: &PairedAlignment,
         bias_obs: ReadBiasObs<'_>,
     ) {
@@ -319,6 +325,8 @@ impl QuantShard {
                 self.fld.record(fl);
             }
         }
+        record_decay_quartile(idx, &pa.mate_5p, &mut self.decay_quartiles);
+        record_decay_quartile(idx, &pa.mate_3p, &mut self.decay_quartiles);
 
         // Record edges/nodes from both mates (avoiding double-counting an identical overlapping segment)
         record_paired_paths_into_nodes_edges(
@@ -466,6 +474,11 @@ impl QuantShard {
                 }
             }
         }
+        for (gid, (q5, q3)) in other.decay_quartiles {
+            let e = self.decay_quartiles.entry(gid).or_insert((0, 0));
+            e.0 = e.0.saturating_add(q5);
+            e.1 = e.1.saturating_add(q3);
+        }
     }
 }
 
@@ -479,6 +492,7 @@ pub struct SampleCounts {
     pub edge_counts: FxHashMap<(u32, u16, u16), JunctionStats>,
     pub ec_counts: FxHashMap<SmallVec<[u32; 4]>, FeatureCount>,
     pub multi_groups: FxHashMap<MultiGroupKey, FeatureCount>,
+    pub decay_quartiles: FxHashMap<u32, (u32, u32)>,
 }
 
 impl SampleCounts {
@@ -497,6 +511,10 @@ impl SampleCounts {
             ec_counts: FxHashMap::with_capacity_and_hasher(n_ecs, Default::default()),
             multi_groups: FxHashMap::with_capacity_and_hasher(
                 (n_nodes / 8).clamp(64, 65_536),
+                Default::default(),
+            ),
+            decay_quartiles: FxHashMap::with_capacity_and_hasher(
+                (idx.genes().len() / 4).clamp(64, 32_768),
                 Default::default(),
             ),
         }
@@ -542,6 +560,45 @@ impl SampleCounts {
                 }
             }
         }
+        for (gid, (q5, q3)) in shard.decay_quartiles {
+            let e = self.decay_quartiles.entry(gid).or_insert((0, 0));
+            e.0 = e.0.saturating_add(q5);
+            e.1 = e.1.saturating_add(q3);
+        }
+    }
+}
+
+/// Record a read's 5'-quartile vs. 3'-quartile position in 5'->3' transcript sense coordinates
+/// for long genes (`seq_len >= 1000` and `mean_tx_len >= 1000.0`) with O(1) integer math.
+#[inline]
+fn record_decay_quartile(
+    idx: &MmapIndex,
+    aln: &ReadAlignment,
+    quartiles: &mut FxHashMap<u32, (u32, u32)>,
+) {
+    if aln.segs.is_empty() || aln.has_circ {
+        return;
+    }
+    let g = &idx.genes()[aln.gene_id as usize];
+    if g.seq_len < 1000 || g.mean_tx_len < 1000.0 {
+        return;
+    }
+    let nodes = idx.gene_nodes(aln.gene_id);
+    let seg = &aln.segs[0];
+    let Some(nd) = nodes.get(seg.node_id as usize) else {
+        return;
+    };
+    let pos = nd
+        .gene_seq_offset
+        .saturating_add(seg.node_offset)
+        .saturating_add(seg.ref_len / 2);
+    let q = g.seq_len / 4;
+    if pos < q {
+        let e = quartiles.entry(aln.gene_id).or_insert((0, 0));
+        e.0 = e.0.saturating_add(1);
+    } else if pos >= g.seq_len - q {
+        let e = quartiles.entry(aln.gene_id).or_insert((0, 0));
+        e.1 = e.1.saturating_add(1);
     }
 }
 
