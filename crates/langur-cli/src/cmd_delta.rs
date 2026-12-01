@@ -1,7 +1,8 @@
 use clap::Args;
 use langur_core::delta::{
-    build_design_from_table, build_two_group_design, process_psi_files_glm, resolve_glob_or_list,
-    CohortReadOptions, GlmOptions,
+    build_design_from_table, build_two_group_design, process_dge_files_glm,
+    process_psi_files_glm_with_dge, resolve_glob_or_list, resolve_glob_or_list_with_suffix,
+    CohortReadOptions, DgeOptions, GlmOptions,
 };
 use langur_core::{LangurError, Result};
 use std::path::PathBuf;
@@ -82,8 +83,24 @@ pub struct DeltaArgs {
     pub delta_thresh: f64,
 
     /// Write companion gene-level Simes differential splicing summary (<out>.gene.diff.gz)
-    #[arg(long = "gene-summary")]
+    #[arg(long = "gene-summary", conflicts_with = "dge_only")]
     pub gene_summary: bool,
+
+    /// Run NB-QLF differential gene expression alongside splicing using sibling .gene.tpm.gz files (<out>.dge.diff.gz)
+    #[arg(long = "dge", conflicts_with = "dge_only")]
+    pub dge: bool,
+
+    /// Run NB-QLF differential gene expression only (skip splicing .diff.gz; writes <out>.dge.diff.gz)
+    #[arg(long = "dge-only", conflicts_with_all = ["dge", "fixed_dispersion"])]
+    pub dge_only: bool,
+
+    /// Minimum normalized count in >= min-samples for a gene to be tested in --dge / --dge-only
+    #[arg(long = "dge-min-count", default_value_t = 10.0)]
+    pub dge_min_count: f64,
+
+    /// Effect-size threshold |Log2FC| >= thresh for Prob_LFC when combining --dge with --eb-posterior
+    #[arg(long = "lfc-thresh", default_value_t = 0.5)]
+    pub lfc_thresh: f64,
 }
 
 pub fn run(args: DeltaArgs) -> Result<()> {
@@ -134,11 +151,25 @@ pub fn run(args: DeltaArgs) -> Result<()> {
             .b
             .as_deref()
             .ok_or_else(|| LangurError::InvalidParam("both -a and -b are required".into()))?;
-        let list_a = resolve_glob_or_list(pa, &args.directory)?;
-        let list_b = resolve_glob_or_list(pb, &args.directory)?;
+        let resolve_group = |pat: &str| -> Result<Vec<PathBuf>> {
+            if args.dge_only {
+                let tpm = resolve_glob_or_list_with_suffix(pat, &args.directory, ".gene.tpm")?;
+                if !tpm.is_empty() {
+                    return Ok(tpm);
+                }
+            }
+            resolve_glob_or_list(pat, &args.directory)
+        };
+        let list_a = resolve_group(pa)?;
+        let list_b = resolve_group(pb)?;
         if list_a.is_empty() || list_b.is_empty() {
+            let kind = if args.dge_only {
+                "gene.tpm or PSI"
+            } else {
+                "PSI"
+            };
             return Err(LangurError::InvalidParam(format!(
-                "unable to match PSI files (matched {} for -a, {} for -b in {})",
+                "unable to match {kind} files (matched {} for -a, {} for -b in {})",
                 list_a.len(),
                 list_b.len(),
                 args.directory.display()
@@ -153,11 +184,28 @@ pub fn run(args: DeltaArgs) -> Result<()> {
     };
 
     let out_str = args.out.to_string_lossy();
-    let outfile = if out_str.ends_with(".diff.gz") {
-        args.out.clone()
-    } else {
-        PathBuf::from(format!("{out_str}.diff.gz"))
-    };
+    let base_prefix = out_str
+        .strip_suffix(".dge.diff.gz")
+        .or_else(|| out_str.strip_suffix(".diff.gz"))
+        .unwrap_or(&out_str);
+    let outfile = PathBuf::from(format!("{base_prefix}.diff.gz"));
+    let dge_outfile = PathBuf::from(format!("{base_prefix}.dge.diff.gz"));
+
+    let run_dge = args.dge || args.dge_only;
+    if run_dge {
+        if !args.dge_min_count.is_finite() || args.dge_min_count < 0.0 {
+            return Err(LangurError::InvalidParam(format!(
+                "--dge-min-count must be finite and >= 0, got {}",
+                args.dge_min_count
+            )));
+        }
+        if args.eb_posterior && (!args.lfc_thresh.is_finite() || args.lfc_thresh <= 0.0) {
+            return Err(LangurError::InvalidParam(format!(
+                "--lfc-thresh must be strictly positive and finite, got {}",
+                args.lfc_thresh
+            )));
+        }
+    }
 
     if let Some(phi) = args.fixed_dispersion {
         if !phi.is_finite() || phi <= 0.0 || phi >= 1.0 {
@@ -167,7 +215,7 @@ pub fn run(args: DeltaArgs) -> Result<()> {
         }
     }
 
-    if args.eb_posterior {
+    if !args.dge_only && args.eb_posterior {
         let invalid_thresh = !args.delta_thresh.is_finite()
             || args.delta_thresh <= 0.0
             || (design.is_two_group && args.delta_thresh >= 1.0);
@@ -182,6 +230,67 @@ pub fn run(args: DeltaArgs) -> Result<()> {
                 args.delta_thresh
             )));
         }
+    }
+
+    let dge_results = if run_dge {
+        let t_dge = Instant::now();
+        let dge_min_samples = if args.min_samples > 1 {
+            args.min_samples
+        } else {
+            2usize.min(design.files.len())
+        };
+        let dge_opts = DgeOptions {
+            min_count: args.dge_min_count,
+            min_total_count: if args.dge_min_count == 0.0 {
+                0.0
+            } else {
+                (args.dge_min_count * 1.5).max(15.0)
+            },
+            min_samples: dge_min_samples,
+            shrink_dispersion: !args.no_shrink,
+            ridge: 1e-4,
+            eb_posterior: args.eb_posterior,
+            lfc_thresh: args.lfc_thresh,
+        };
+        let (dge_res, dge_sum, dge_eb) = process_dge_files_glm(&dge_outfile, &design, &dge_opts)?;
+        eprintln!(
+            "  NB-QLF DGE ({} genes tested, {} significant at FDR <= 0.05): median NB disp = {:.4}, QL d0 = {:.2} -> {} ({:.2}s)",
+            dge_sum.n_tested,
+            dge_sum.n_sig,
+            dge_sum.median_nb_disp,
+            dge_sum.ql_prior.df_prior,
+            dge_outfile.display(),
+            t_dge.elapsed().as_secs_f64()
+        );
+        if let Some((ref posts, ref eff_prior)) = dge_eb {
+            let n_sval05 = posts
+                .iter()
+                .filter(|p| p.svalue.is_finite() && p.svalue <= 0.05)
+                .count();
+            let n_lfsr05 = posts
+                .iter()
+                .filter(|p| p.lfsr.is_finite() && p.lfsr <= 0.05)
+                .count();
+            let n_prob90 = posts
+                .iter()
+                .filter(|p| p.prob_dpsi.is_finite() && p.prob_dpsi >= 0.90)
+                .count();
+            eprintln!(
+                "  EB DGE posterior (n={}): pi0 = {:.3} | Svalue<=0.05: {}, LFSR<=0.05: {}, P(|Log2FC|>={:.2})>=0.90: {}",
+                eff_prior.n_events, eff_prior.pi0(), n_sval05, n_lfsr05, args.lfc_thresh, n_prob90
+            );
+        }
+        Some(dge_res)
+    } else {
+        None
+    };
+
+    if args.dge_only {
+        eprintln!(
+            "langur delta (--dge-only): completed in {:.2}s.",
+            t0.elapsed().as_secs_f64()
+        );
+        return Ok(());
     }
 
     let opts = GlmOptions {
@@ -201,7 +310,8 @@ pub fn run(args: DeltaArgs) -> Result<()> {
         gene_summary: args.gene_summary,
     };
 
-    let (events, results, fdr, prior) = process_psi_files_glm(&outfile, &design, &opts)?;
+    let (events, results, fdr, prior) =
+        process_psi_files_glm_with_dge(&outfile, &design, &opts, dge_results.as_deref())?;
     let n_tested = results.iter().filter(|r| r.tested).count();
     let n_sig = results
         .iter()

@@ -501,6 +501,24 @@ chr1\tT\texon\t701\t800\t.\t+\t.\tgene_id \"G_CE\"; transcript_id \"T_EXC\";
     assert!(saw_ce, "expected CE event in .psi.gz");
     assert!(saw_bs, "expected BS circular event in .psi.gz with --circ");
 
+    // Verify `.isoform.tpm.gz` emits tximport-compatible Length & EffectiveLength columns
+    let iso_txt = read_gz_string(&dir.path().join("run1.isoform.tpm.gz"));
+    let mut iso_lines = iso_txt.lines();
+    assert_eq!(
+        iso_lines.next().unwrap(),
+        "Isoform\tTpM\tRead_Counts\tLength\tEffectiveLength"
+    );
+    let mut saw_iso = false;
+    for l in iso_lines {
+        let cols: Vec<&str> = l.split('\t').collect();
+        assert_eq!(cols.len(), 5, "expected 5 columns in isoform.tpm.gz: {l}");
+        let raw_len: u32 = cols[3].parse().unwrap();
+        let eff_len: f64 = cols[4].parse().unwrap();
+        assert!(raw_len > 0 && eff_len.is_finite() && eff_len > 0.0 && eff_len <= raw_len as f64);
+        saw_iso = true;
+    }
+    assert!(saw_iso, "expected transcript rows in .isoform.tpm.gz");
+
     // Verify `.jnc.gz` contains Distinct_Pos & Max_Stack columns
     let jnc_txt = read_gz_string(&dir.path().join("run1.jnc.gz"));
     let j_hdr = jnc_txt.lines().next().unwrap();

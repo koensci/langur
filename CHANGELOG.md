@@ -1,5 +1,27 @@
 # Changelog
 
+## v1.3.0
+
+Introduces self-contained zero-STAR cryptic-exon discovery (`langur discover`), automatic library-strandedness detection (`--stranded auto`), integrated `tximport`-style length-offset Negative-Binomial Quasi-Likelihood differential gene expression (`langur delta --dge` / `--dge-only`), paired-end mate rescue with dovetail pairing and conditional FLD effective lengths, and strand-exact circular RNA back-splice (`--circ`) quantification validated across a 4-way benchmark. Audited across all subsystems (`100/100` workspace tests, `0` Clippy warnings). Maintains full `.lidx` binary index and `.psi.gz` schema compatibility with `v1.1.0` and `v1.2.0`.
+
+### Zero-STAR Cryptic-Exon Discovery (`langur discover`)
+* **Self-contained novel splice-junction discovery (`crates/langur-core/src/discover.rs`, `crates/langur-cli/src/cmd_discover.rs`):**
+  * Scans single-sample or `--batch` FASTQ cohorts directly against per-gene intronic genomic sequence in `~0.67–0.74 GiB` private heap (no STAR or BAMs), validating canonical splice dinucleotides (`GT-AG`, `GC-AG`, `AT-AC`), handling `AD`/`RI` boundary spillover, and emitting STAR-compatible `SJ.out.tab` tables consumed directly by `langur index --sj`.
+  * Achieves `97.0%–97.8%` exact 1-bp precision vs. STAR on neuroblastoma TDP-43 KD (`ERR5296646`, `11.3 min` at `0.67 GiB` private heap), recovering unannotated cryptic exons in *STMN2* (`+0.759`, `FDR = 1.0e-9`), *STRA6* (`+0.611`), *ELAVL3* (`+0.421`), and *PFKP* (`+0.172`) with `eCLIP OR = 7.20` (`8.82` on 6-sample cohort `--batch`, beating `STAR + MAJIQ v3` at Top-100/200/500).
+
+### Integrated Differential Gene Expression (`langur delta --dge` / `--dge-only`)
+* **Length-offset `NB-QLF` DGE (`crates/langur-core/src/delta/dge.rs`):**
+  * Runs `tximport`-style effective-length-offset Negative-Binomial Quasi-Likelihood $F$-testing (TMM normalization, Cox–Reid APL trended NB dispersion, Lun–Smyth zero-boundary $d_{\text{eff}}$, Phipson–Smyth robust QL moderation, and optional `--eb-posterior` Student-$t_2$ shrinkage) directly on Langur `.gene.tpm.gz` tables in the same `delta` command.
+  * Matches Bioconductor `edgeR::glmQLFTest` (+offsets) across four real human cohorts (`Log2FC` $r = 0.9999$ on ENCODE `PTBP1`, `0.9987` on SH-SY5Y `TDP-43` [`71/71`], `0.9831` on Geuvadis 14 [`16/16`], and `0.9480` / $\rho = 0.9524$ on Geuvadis 100 [`72/73` shared at $r = 0.9975$, `71.2%` `chrX`/`chrY` vs. `93.5%` autosomal in `edgeR`-only calls, `100%` sign concordance]), completing 100-donor multivariable DGE in `3.29 s` at 16T (vs. `6.92 s` 16T `DESeq2` and `19.76 s` 1T `edgeR`).
+  * Appends `tximport`-compatible `Length` and `EffectiveLength` columns to `.isoform.tpm.gz`.
+
+### Quantification, Alignment & Circular RNA (`langur quant`)
+* **Automatic strandness detection (`--stranded auto`):** Probes initial read waves to classify `IU`, `FR`, or `RF` per library automatically with 100% bit-identical output vs. explicit flags (verified across unstranded WTC11, RF ENCODE `PTBP1`, and mixed RF/unstranded HeLa circRNA libraries).
+* **Paired-end mate rescue, conditional FLD, and 75 bp fast-path (`align/paired.rs`, `quant/fld.rs`):** Restored Salmon-style conditional fragment-length effective lengths, dovetail pairing, and an inline 75 bp fast-path, bringing WTC11 M4 Max runtime down to `66.1 s` at `1.29 GB` footprint (`17.2 s` GRCh38 index) and 100-donor Geuvadis (`5.21B` reads) to `2.05 h` at `1.44–1.48 GiB` flat `RssAnon`.
+* **4-way circular RNA validation (`--circ`, `delta --include-circ`):** On HeLa RiboMinus $\pm$ RNase R (`PRJNA266072`), Langur quantifies all 4 libraries in `7.8 min` at `1.08 GiB` `RssAnon`, matching `CIRCexplorer2` symmetrically on `+`/`-` strands (`88.2%` / `88.6%`; `99.8%` of Top-500) and `CIRI2` ($r = 0.930$, $\rho = 0.840$), with `langur delta --include-circ` calling `142/142` (`100%`) significant `BS` events enriched in RNase R⁺ in `1.0 s`.
+
+---
+
 ## v1.2.0
 
 Adds lightweight splice-junction table index augmentation (`langur index --sj`), opt-in Empirical Bayes effect-size shrinkage (`langur delta --eb-posterior`) and gene-level Simes aggregation (`langur delta --gene-summary`), a zero-copy SIMD `memchr` FASTQ block scanner, and comprehensive scientific, statistical, safety, and CLI hardening audited across the entire Rust codebase (`93/93` tests, `0` Clippy warnings). Maintains full `.lidx` binary index and `.psi.gz` schema compatibility with `v1.1.0`.

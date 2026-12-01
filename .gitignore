@@ -5,6 +5,7 @@
 /bench_ptbp1/
 /bench_microexon/
 /bench_aws_x86/
+/bench_v130_results/
 **/*.lidx
 **/*.w3idx
 **/*.fq.gz

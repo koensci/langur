@@ -93,6 +93,16 @@ pub fn build_two_group_design(
 /// Resolve a `-a` / `-b` argument string (either a comma-delimited list of file paths/basenames
 /// or a substring pattern matching `*<pattern>*.psi*` inside `dir`).
 pub fn resolve_glob_or_list(pattern: &str, dir: &Path) -> Result<Vec<PathBuf>> {
+    resolve_glob_or_list_with_suffix(pattern, dir, ".psi")
+}
+
+/// Resolve a `-a` / `-b` argument string matching `*<pattern>*<suffix_marker>*` inside `dir`
+/// (e.g. `".psi"` for splicing or `".gene.tpm"` for `--dge-only`).
+pub fn resolve_glob_or_list_with_suffix(
+    pattern: &str,
+    dir: &Path,
+    suffix_marker: &str,
+) -> Result<Vec<PathBuf>> {
     let trimmed = pattern.trim();
     if trimmed.is_empty() {
         return Ok(Vec::new());
@@ -108,7 +118,7 @@ pub fn resolve_glob_or_list(pattern: &str, dir: &Path) -> Result<Vec<PathBuf>> {
             let resolved = if p.is_absolute() { p } else { dir.join(p) };
             if !resolved.is_file() {
                 return Err(LangurError::InvalidParam(format!(
-                    "PSI file not found: {}",
+                    "input file not found: {}",
                     resolved.display()
                 )));
             }
@@ -126,7 +136,7 @@ pub fn resolve_glob_or_list(pattern: &str, dir: &Path) -> Result<Vec<PathBuf>> {
         return Ok(vec![direct]);
     }
 
-    // Otherwise scan `dir` matching Whippet2's `*<pattern>*.psi*` rule (sorted deterministically)
+    // Otherwise scan `dir` matching `*<pattern>*<suffix_marker>*` (sorted deterministically)
     let mut matches = Vec::new();
     let entries = std::fs::read_dir(dir).map_err(|source| LangurError::IoPath {
         path: dir.to_path_buf(),
@@ -141,7 +151,12 @@ pub fn resolve_glob_or_list(pattern: &str, dir: &Path) -> Result<Vec<PathBuf>> {
         let Some(fname) = path.file_name().and_then(|s| s.to_str()) else {
             continue;
         };
-        if fname.contains(trimmed) && fname.contains(".psi") {
+        let matched_ext = if suffix_marker == ".gene.tpm" {
+            fname.ends_with(".gene.tpm.gz") || fname.ends_with(".gene.tpm")
+        } else {
+            fname.contains(suffix_marker)
+        };
+        if fname.contains(trimmed) && matched_ext {
             matches.push(path);
         }
     }

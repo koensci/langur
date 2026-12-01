@@ -148,19 +148,33 @@ pub fn write_gene_tpm_gz(path: &Path, idx: &MmapIndex, vbem: &VbemResult) -> Res
     write_parallel_gz(path, header, blocks)
 }
 
-/// Write `.isoform.tpm.gz` (`Isoform\tTpM\tRead_Counts`).
+/// Write `.isoform.tpm.gz` (`Isoform\tTpM\tRead_Counts\tLength\tEffectiveLength`),
+/// preserving Whippet2 columns 1–3 while providing `Length` and `EffectiveLength` for direct
+/// `tximport` compatibility (`type = "none"`, `txIdCol = "Isoform"`, `abundanceCol = "TpM"`,
+/// `countsCol = "Read_Counts"`, `lengthCol = "EffectiveLength"`).
 pub fn write_isoform_tpm_gz(path: &Path, idx: &MmapIndex, vbem: &VbemResult) -> Result<()> {
-    let header = b"Isoform\tTpM\tRead_Counts\n";
+    let header = b"Isoform\tTpM\tRead_Counts\tLength\tEffectiveLength\n";
     let txs = idx.transcripts();
     let chunk_size = 8192usize;
     let blocks: Vec<Vec<u8>> = (0..txs.len())
         .collect::<Vec<_>>()
         .par_chunks(chunk_size)
         .map(|chunk| {
-            let mut buf = String::with_capacity(chunk.len() * 48);
+            let mut buf = String::with_capacity(chunk.len() * 64);
             for &t in chunk {
                 let tname = idx.get_str(txs[t].tx_id);
-                let _ = writeln!(buf, "{tname}\t{:.4}\t{:.2}", vbem.tx_tpm[t], vbem.tx_counts[t]);
+                let raw_len = txs[t].seq_len;
+                let eff_len = vbem
+                    .tx_eff_len
+                    .get(t)
+                    .copied()
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                    .unwrap_or_else(|| (raw_len as f64).max(1.0));
+                let _ = writeln!(
+                    buf,
+                    "{tname}\t{:.4}\t{:.2}\t{raw_len}\t{eff_len:.3}",
+                    vbem.tx_tpm[t], vbem.tx_counts[t]
+                );
             }
             buf.into_bytes()
         })

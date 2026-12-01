@@ -7,6 +7,7 @@
 pub mod align;
 pub mod annotation;
 pub mod delta;
+pub mod discover;
 pub mod error;
 pub mod events;
 pub mod graph;

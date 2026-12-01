@@ -900,7 +900,7 @@ pub fn estimate_eb_theta(
     th_map
 }
 
-fn median_in_place(vals: &mut [f64]) -> f64 {
+pub fn median_in_place(vals: &mut [f64]) -> f64 {
     if vals.is_empty() {
         return f64::NAN;
     }

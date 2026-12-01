@@ -6,6 +6,7 @@
 //! preserving bit-for-bit parity on canonical genes when `--include-utr` is enabled.
 
 use crate::delta::cohort::GlmEventData;
+use crate::delta::dge::DgeResult;
 use crate::delta::eb_posterior::EbPosteriorResult;
 use crate::delta::glm::GlmResult;
 use crate::delta::math::bh_fdr;
@@ -304,6 +305,18 @@ pub fn write_gene_summary_gz(
     summaries: &[GeneDiffSummary],
     has_eb: bool,
 ) -> Result<()> {
+    write_gene_summary_gz_with_dge(outfile, summaries, has_eb, None)
+}
+
+/// Write per-gene differential splicing summaries to `<out>.gene.diff.gz`, optionally appending
+/// coupled NB-QLF differential gene expression columns (`Gene_BaseMean`, `Gene_Log2FC`,
+/// `Gene_DGE_Pvalue`, `Gene_DGE_FDR`) when `--dge` and `--gene-summary` are both enabled.
+pub fn write_gene_summary_gz_with_dge(
+    outfile: &Path,
+    summaries: &[GeneDiffSummary],
+    has_eb: bool,
+    dge_results: Option<&[DgeResult]>,
+) -> Result<()> {
     let file = File::create(outfile).map_err(|source| LangurError::IoPath {
         path: outfile.to_path_buf(),
         source,
@@ -311,17 +324,30 @@ pub fn write_gene_summary_gz(
     let bw = BufWriter::with_capacity(512 * 1024, file);
     let mut enc = GzEncoder::new(bw, Compression::fast());
 
-    if has_eb {
-        enc.write_all(
-            b"Gene\tNum_Tested\tNum_Poly\tNum_Sig_Events\tTop_Node\tTop_Coord\tTop_Strand\tTop_Type\tTop_DeltaPsi\tTop_Pvalue\tTop_FDR\tGene_Pvalue\tGene_FDR\tTop_Post_DeltaPsi\tTop_Post_SD\tMin_LFSR\tMin_Svalue\tMax_Prob_Dpsi\n",
-        )?;
-    } else {
-        enc.write_all(
+    let dge_map: Option<FxHashMap<&str, &DgeResult>> = dge_results.map(|slice| {
+        let mut m = FxHashMap::with_capacity_and_hasher(slice.len(), Default::default());
+        for r in slice {
+            m.insert(r.gene.as_str(), r);
+        }
+        m
+    });
+
+    match (has_eb, dge_map.is_some()) {
+        (false, false) => enc.write_all(
             b"Gene\tNum_Tested\tNum_Poly\tNum_Sig_Events\tTop_Node\tTop_Coord\tTop_Strand\tTop_Type\tTop_DeltaPsi\tTop_Pvalue\tTop_FDR\tGene_Pvalue\tGene_FDR\n",
-        )?;
+        )?,
+        (true, false) => enc.write_all(
+            b"Gene\tNum_Tested\tNum_Poly\tNum_Sig_Events\tTop_Node\tTop_Coord\tTop_Strand\tTop_Type\tTop_DeltaPsi\tTop_Pvalue\tTop_FDR\tGene_Pvalue\tGene_FDR\tTop_Post_DeltaPsi\tTop_Post_SD\tMin_LFSR\tMin_Svalue\tMax_Prob_Dpsi\n",
+        )?,
+        (false, true) => enc.write_all(
+            b"Gene\tNum_Tested\tNum_Poly\tNum_Sig_Events\tTop_Node\tTop_Coord\tTop_Strand\tTop_Type\tTop_DeltaPsi\tTop_Pvalue\tTop_FDR\tGene_Pvalue\tGene_FDR\tGene_BaseMean\tGene_Log2FC\tGene_DGE_Pvalue\tGene_DGE_FDR\n",
+        )?,
+        (true, true) => enc.write_all(
+            b"Gene\tNum_Tested\tNum_Poly\tNum_Sig_Events\tTop_Node\tTop_Coord\tTop_Strand\tTop_Type\tTop_DeltaPsi\tTop_Pvalue\tTop_FDR\tGene_Pvalue\tGene_FDR\tTop_Post_DeltaPsi\tTop_Post_SD\tMin_LFSR\tMin_Svalue\tMax_Prob_Dpsi\tGene_BaseMean\tGene_Log2FC\tGene_DGE_Pvalue\tGene_DGE_FDR\n",
+        )?,
     }
 
-    let mut line = String::with_capacity(256);
+    let mut line = String::with_capacity(320);
     for g in summaries {
         line.clear();
         let _ = write!(
@@ -351,6 +377,20 @@ pub fn write_gene_summary_gz(
                 fmt_pval(g.min_svalue),
                 fmt_num(g.max_prob_dpsi, 5),
             );
+        }
+        if let Some(ref map) = dge_map {
+            if let Some(d) = map.get(g.gene.as_str()).filter(|d| d.tested) {
+                let _ = write!(
+                    line,
+                    "\t{}\t{}\t{}\t{}",
+                    fmt_num(d.base_mean, 3),
+                    fmt_num(d.log2_fc, 5),
+                    fmt_pval(d.pvalue),
+                    fmt_pval(d.fdr),
+                );
+            } else {
+                line.push_str("\tNA\tNA\tNA\tNA");
+            }
         }
         line.push('\n');
         enc.write_all(line.as_bytes())?;

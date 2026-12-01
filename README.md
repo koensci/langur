@@ -6,12 +6,13 @@
 
 **Fast, statistically calibrated Contiguous Splice Graph (CSG) quantification and differential splicing for bulk short-read RNA-seq in Rust.**
 
-`langur` (`index`, `inspect`, `quant`, `delta`) profiles both binary ($K_1$) and complex ($K_n \ge 2$) alternative splicing—alongside gene and isoform expression—directly from raw FASTQ files in ~1.4 GB of memory, with zero BAM files and 100% bit-for-bit determinism.
+`langur` (`discover`, `index`, `inspect`, `quant`, `delta`) profiles binary ($K_1$) and complex ($K_n \ge 2$) alternative splicing, circular RNA back-splicing (`--circ`), and gene/isoform expression + differential gene expression (`--dge`) directly from raw FASTQ files in ~1.1–1.9 GiB of private memory, with zero BAM files and 100% bit-for-bit determinism.
 
-- **Instant memory-mapped index (`.lidx`, `< 1 ms` load):** Combines canonical minimizers, annotated junction-bridge seeds, selective genomic decoys, and optional `--bam` or lightweight `--sj` splice-junction table augmentation (`STAR SJ.out.tab`, `regtools` BED12, `.jnc.gz`, BED6, TSV) into a compact 1.06 GB GRCh38 index.
-- **Gapped, strand-aware spliced alignment:** Pairs fast ungapped matching with banded Gotoh indel recovery, 1-SNP splice-boundary tolerance, strict-inequality pseudogene filtering, and native unstranded / FR / RF (`--stranded-reverse`) library support.
+- **Optional zero-STAR cryptic-exon discovery (`langur discover`):** Discovers unannotated canonical splice junctions (`GT-AG`, `GC-AG`, `AT-AC`) directly from single or `--batch` FASTQs in `~0.7 GiB` private heap (`97.0%–97.8%` exact 1-bp precision vs. STAR), writing STAR-compatible `SJ.out.tab` tables for `langur index --sj`.
+- **Instant memory-mapped index (`.lidx`, `< 1 ms` load):** Combines canonical minimizers, annotated junction-bridge seeds, selective genomic decoys, and optional `--sj` (`langur discover`, `STAR SJ.out.tab`, `regtools` BED12, `.jnc.gz`, BED6, TSV) or `--bam` augmentation into a compact `1.11 GB` GRCh38 index (`17.2 s` build on M4 Max).
+- **Gapped, strand-aware spliced & circular alignment:** Pairs fast ungapped matching with banded Gotoh indel recovery, paired-end mate rescue, 1-SNP splice-boundary tolerance, strict-inequality pseudogene filtering, automatic strandness detection (`--stranded auto` for IU/FR/RF), and strand-exact circular RNA back-splicing (`--circ`).
 - **Joint expression and local splicing quantification (`quant`):** Uses connected-component variational Bayes EM with 5'-hexamer and GC bias correction (`--biascorrect`), unbiased 3–27 bp microexon scoring, and two-block data-augmented Gibbs inferential variance (`Inf_Var`) at complex splice hubs.
-- **Calibrated differential splicing (`delta`):** Fits covariate-aware Beta-Binomial GLMs (two-group `-a`/`-b` or DESeq2-style `--design`/`--formula`/`--test`) with depth-trended Cox–Reid Empirical Bayes dispersion shrinkage (`BB-QLF`), condition-blind independent filtering, opt-in Student-$t_2$ Empirical Bayes effect-size shrinkage (`--eb-posterior`), gene-level Simes aggregation (`--gene-summary`), and opt-in stratified tandem UTR testing (`--include-utr`).
+- **Calibrated differential splicing & DGE (`delta`):** Fits covariate-aware Beta-Binomial GLMs (`BB-QLF` with Lun–Smyth exact zero-boundary $d_{\text{eff}}$, Phipson–Smyth robust moderation, condition-blind independent filtering, `--eb-posterior`, `--gene-summary`, `--include-circ`, and opt-in `--include-utr`) plus optional `tximport`-style length-offset Negative-Binomial QLF differential gene expression (`--dge` / `--dge-only`, matching `edgeR::glmQLFTest`).
 
 For full algorithmic details, mathematical derivations, and complete benchmark tables, see **[docs/WHITEPAPER.md](docs/WHITEPAPER.md)**.
 
@@ -24,7 +25,7 @@ Requires Rust Edition 2021 (`cargo >= 1.75`). Optional: `igzip` (Intel ISA-L) ac
 ```bash
 # Recommended: enable host-native CPU optimizations (Apple Silicon arm64 or x86_64 AVX2)
 RUSTFLAGS="-C target-cpu=native" cargo build --release
-cargo test --workspace   # 93 unit, integration & adversarial stress tests
+cargo test --workspace   # 100 unit, integration & adversarial stress tests
 ./target/release/langur --help
 ```
 
@@ -159,7 +160,19 @@ Evaluated on RF-stranded ENCODE `PTBP1` shRNA knockdown vs. control in K562 (`EN
 - **3–27 bp microexons:** Unbiased across standard microexons (`90/90` captured, `-0.0024` mean bias under boundary SNPs) and 7–33× cleaner than `Whippet2-turbo` / 3.4–5.0× cleaner than `STAR + rMATS-turbo` on adversarial competing `AD`/`AA` loci.
 - **Hybrid *de novo* BAM augmentation (`index --bam`):** Augmenting GRCh38 with WTC11 PacBio Rep 1 (`--bam-min-reads 3 --bam-both-novel`, `180 s`, `1.45 GB` index) lifted held-out PacBio Reps 2+3 *de novo* intron recovery **3.7×** (`14.9% → 55.9%`) and *de novo* anchor $\Psi$ concordance to **`r = 0.872` (`MAE = 0.074`)** alignment-free at `1.42 GB` RAM.
 - **Single-end & trimmed FASTQs:** Single-end WTC11 (`45.8M` reads) finishes in `76.8 s` at `0.97 GB` RAM (`r = 0.9234` vs. PacBio); variable-length `10–100 bp` trimmed FASTQs run with zero numerical failures.
-- **Cross-platform CI & memory safety:** Verified on Linux (`x86_64`) and macOS (`arm64`) with **`93/93` workspace tests** (including adversarial, CLI, and `5` `proptest` property suites verified at `PROPTEST_CASES=1000` across `5,000` randomized cases), zero Clippy warnings (`-D warnings`), and compiler-enforced `#![forbid(unsafe_code)]` (`langur-cli`) / `#![deny(unsafe_code)]` (`langur-core`, single read-only `Mmap::map`).
+- **Cross-platform CI & memory safety:** Verified on Linux (`x86_64`) and macOS (`arm64`) with **`100/100` workspace tests** (including adversarial, CLI, and `5` `proptest` property suites verified at `PROPTEST_CASES=1000` across `5,000` randomized cases), zero Clippy warnings (`-D warnings`), and compiler-enforced `#![forbid(unsafe_code)]` (`langur-cli`) / `#![deny(unsafe_code)]` (`langur-core`, single read-only `Mmap::map`).
+
+---
+
+## Roadmap
+
+- **`v1.4.0` (Planned — QC, Functional Annotation & Interactive Reporting):**
+  - **Sample & cohort QC (`cohort_qc.tsv`):** Automatic 3'/5' coverage decay (`Decay_3p_5p`), median retained-intron $\Psi$ (`Median_RI_Psi`), and inferred sex diagnostics emitted during `langur quant --batch` and directly usable in `langur delta --design`.
+  - **Functional consequence & ORF/NMD annotation (`langur annotate`):** Predicts coding region, reading-frame impact, $\Delta\text{AA}$, and 50-nt EJC rule NMD-triggering PTCs (`NMD_on_Inclusion` / `NMD_on_Exclusion` / `In-frame_CDS`) for both annotated events and novel cryptic exons.
+  - **Run manifest & interactive Marimo notebook (`langur report`):** Emits a deterministic `<out>.manifest.json` unifying separate splicing, DGE, circRNA, annotation, and QC tables and generates a self-contained PEP 723 Marimo notebook (`uvx marimo run --sandbox report.py`) for interactive exploration.
+  - **Depth-invariant novel junction filtering & formula polish:** `--min-frac` / `--min-sample-reads` in `langur discover` and `--sj-min-frac` in `langur index --sj` for deep multi-sample cohorts, plus factor-order-independent `--test` interaction matching.
+- **`v1.5.0` (Planned — Dedicated Alternative Polyadenylation):**
+  - **PAS-anchored APA (`--pas`, `.apa.gz`, `delta --apa`):** Curated PolyASite 2.0 / GTF PAS clustering (collapsing `< 100 bp` 3'-UTR slivers with internal-priming poly-A masking), decoupled terminal-3'-UTR segment EM (`Psi_Distal`, `PAU`), and covariate-aware `BB-QLF` differential APA.
 
 ---
 
@@ -182,5 +195,5 @@ ln -s "$(pwd)/.agents/skills/langur" ~/.gemini/config/skills/langur
 
 - **Credit & Lineage:** Independent Rust re-architecture building on the Contiguous Splice Graph representation and event taxonomy pioneered by **Tim Sterne-Weiler** and colleagues in **Whippet** (*Molecular Cell*, 2018), alongside independent implementations of published statistical methods from Salmon, edgeR, DESeq2, and MAJIQ. For a modernized Julia 1.9 Whippet2 implementation (which requires a Julia 1.9 `.jls` index rather than legacy Whippet v1.6 `.jls` files), see **[Whippet2-turbo](https://github.com/koensci/Whippet2.jl)** ([DOI: 10.5281/zenodo.24519354](https://doi.org/10.5281/zenodo.24519354)).
 - **AI-Assisted Development:** Developed with AI-assisted design, coding, and debugging (**Google Gemini via Google Antigravity**), with software behavior validated empirically via automated unit and parity tests and orthogonal long-read, eCLIP, and real-cohort benchmarks.
-- **Archive / Citation:** *Langur* (`v1.2.0`), Zenodo: https://doi.org/10.5281/zenodo.24615835.
+- **Archive / Citation:** *Langur* (`v1.3.0`), Zenodo: https://doi.org/10.5281/zenodo.24615835.
 - **License:** MIT — see [LICENSE](LICENSE).

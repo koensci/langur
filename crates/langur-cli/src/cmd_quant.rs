@@ -28,9 +28,15 @@ pub struct QuantArgs {
     #[arg(long = "batch")]
     pub batch: Option<PathBuf>,
 
-    /// Forward-stranded library (FR: R1 sense, R2 antisense)
-    #[arg(long = "stranded", conflicts_with = "stranded_reverse")]
-    pub stranded: bool,
+    /// Library strandness: omit for unstranded, `--stranded` / `--stranded fr` for FR,
+    /// `--stranded rf` (or `--stranded-reverse`) for RF / TruSeq dUTP, or `--stranded auto` to auto-detect
+    #[arg(
+        long = "stranded",
+        num_args = 0..=1,
+        default_missing_value = "fr",
+        conflicts_with = "stranded_reverse"
+    )]
+    pub stranded: Option<String>,
 
     /// Reverse-stranded library (RF / Illumina TruSeq dUTP: R1 antisense, R2 sense)
     #[arg(long = "stranded-reverse", conflicts_with = "stranded")]
@@ -93,7 +99,55 @@ pub struct QuantArgs {
     pub score_min: f32,
 }
 
-pub fn run(args: QuantArgs) -> Result<()> {
+pub fn run(mut args: QuantArgs) -> Result<()> {
+    // Preserve backward compatibility for bare `--stranded <R1> [R2]` (and `<R1> --stranded <R2>`)
+    // while supporting `--stranded auto|fr|rf|unstranded` and rejecting unknown mode keywords.
+    let strand_mode = if args.stranded_reverse {
+        StrandMode::ReverseRF
+    } else if let Some(raw_val) = args.stranded.take() {
+        if let Some(m) = StrandMode::parse_keyword(&raw_val) {
+            m
+        } else {
+            let argv: Vec<std::ffi::OsString> = std::env::args_os().collect();
+            let used_equals = argv.iter().any(|a| {
+                a.to_str()
+                    .is_some_and(|s| s.starts_with("--stranded="))
+            });
+            let cand = PathBuf::from(&raw_val);
+            let looks_like_fastq_path = (cand.exists() && !cand.is_dir())
+                || raw_val.contains('/')
+                || raw_val.contains('\\')
+                || raw_val.ends_with(".fq")
+                || raw_val.ends_with(".fastq")
+                || raw_val.ends_with(".gz")
+                || raw_val.ends_with(".fa")
+                || raw_val.ends_with(".fasta");
+            if !used_equals && looks_like_fastq_path && args.batch.is_none() && args.r2.is_none() {
+                if let Some(existing_r1) = args.r1.take() {
+                    // Locate the standalone `--stranded` flag so an earlier `-o` never confuses order
+                    let pos_flag = argv.iter().position(|a| a == "--stranded");
+                    let pos_ex = argv.iter().rposition(|a| a == existing_r1.as_os_str());
+                    if matches!((pos_ex, pos_flag), (Some(pe), Some(pf)) if pe < pf) {
+                        args.r1 = Some(existing_r1);
+                        args.r2 = Some(cand);
+                    } else {
+                        args.r1 = Some(cand);
+                        args.r2 = Some(existing_r1);
+                    }
+                } else {
+                    args.r1 = Some(cand);
+                }
+                StrandMode::ForwardFR
+            } else {
+                return Err(LangurError::InvalidParam(format!(
+                    "unknown --stranded mode '{raw_val}' (expected auto, fr, rf, or unstranded)"
+                )));
+            }
+        }
+    } else {
+        StrandMode::Unstranded
+    };
+
     if args.batch.is_some() && (args.r1.is_some() || args.r2.is_some()) {
         return Err(LangurError::InvalidParam(
             "cannot combine --batch with positional <R1>/<R2> FASTQ arguments".into(),
@@ -159,14 +213,6 @@ pub fn run(args: QuantArgs) -> Result<()> {
         idx.header().num_transcripts,
         idx.header().num_decoys,
     );
-
-    let strand_mode = if args.stranded {
-        StrandMode::ForwardFR
-    } else if args.stranded_reverse {
-        StrandMode::ReverseRF
-    } else {
-        StrandMode::Unstranded
-    };
 
     let align_cfg = AlignConfig {
         strand_mode,

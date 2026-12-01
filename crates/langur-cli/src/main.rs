@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 mod cmd_delta;
+mod cmd_discover;
 mod cmd_index;
 mod cmd_inspect;
 mod cmd_quant;
@@ -34,7 +35,10 @@ enum Commands {
     /// Quantify single-end or paired-end FASTQ reads against a .lidx index
     Quant(cmd_quant::QuantArgs),
 
-    /// Differential splicing analysis via covariate-aware Beta-Binomial GLM
+    /// De novo cryptic-exon and novel splice-junction discovery without STAR or BAMs (writes .sj.tsv)
+    Discover(cmd_discover::DiscoverArgs),
+
+    /// Differential splicing (and optional NB-QLF differential gene expression) analysis
     Delta(cmd_delta::DeltaArgs),
 }
 
@@ -54,6 +58,7 @@ fn main() -> ExitCode {
         Commands::Index(args) => cmd_index::run(args),
         Commands::Inspect(args) => cmd_inspect::run(args),
         Commands::Quant(args) => cmd_quant::run(args),
+        Commands::Discover(args) => cmd_discover::run(args),
         Commands::Delta(args) => cmd_delta::run(args),
     };
 

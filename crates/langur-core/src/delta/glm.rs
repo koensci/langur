@@ -4,8 +4,9 @@
 
 use crate::delta::cohort::{read_psi_cohort, CohortReadOptions, GlmEventData};
 use crate::delta::design::{build_event_matrices_scaled, DesignSpec};
+use crate::delta::dge::DgeResult;
 use crate::delta::eb_posterior::{compute_eb_posteriors, EbPosteriorResult};
-use crate::delta::gene_summary::{compute_gene_summaries, write_gene_summary_gz};
+use crate::delta::gene_summary::{compute_gene_summaries, write_gene_summary_gz_with_dge};
 use crate::delta::math::{
     bb_loglik, bb_saturated_loglik, bh_fdr, cholesky_decompose, cholesky_solve,
     estimate_raw_theta, fit_bb_beta, fit_binomial_beta, fit_depth_dispersion_trend,
@@ -1058,6 +1059,17 @@ pub fn process_psi_files_glm(
     design: &DesignSpec,
     opts: &GlmOptions,
 ) -> Result<CohortGlmOutput> {
+    process_psi_files_glm_with_dge(outfile, design, opts, None)
+}
+
+/// High-level entry point called by `langur delta`, optionally coupling NB-QLF differential
+/// gene expression results onto `<out>.gene.diff.gz` when `--gene-summary` is enabled.
+pub fn process_psi_files_glm_with_dge(
+    outfile: &Path,
+    design: &DesignSpec,
+    opts: &GlmOptions,
+    dge_results: Option<&[DgeResult]>,
+) -> Result<CohortGlmOutput> {
     let events = read_psi_cohort(design, &opts.cohort)?;
     let (results, fdr, prior) = fit_glm_cohort(&events, design, opts);
     let is_poly_opt: Option<Vec<bool>> = if opts.eb_posterior || opts.gene_summary {
@@ -1126,7 +1138,7 @@ pub fn process_psi_files_glm(
         } else {
             std::path::PathBuf::from(format!("{out_str}.gene.diff.gz"))
         };
-        write_gene_summary_gz(&gene_path, &gene_rows, posteriors.is_some())?;
+        write_gene_summary_gz_with_dge(&gene_path, &gene_rows, posteriors.is_some(), dge_results)?;
         let n_poly_genes = gene_rows.iter().filter(|g| g.num_poly > 0).count();
         let n_sig_genes = gene_rows
             .iter()
