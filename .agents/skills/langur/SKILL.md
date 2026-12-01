@@ -9,12 +9,12 @@ description: >-
 
 # Langur Splice-Graph RNA-seq Workflow
 
-Langur (`v1.2.0`) is a multithreaded, deterministic Rust engine for alignment-free Contiguous Splice Graph (CSG) splicing quantification and covariate-aware differential splicing directly from bulk short-read FASTQ files (~1.4 GB RAM, zero BAMs).
+Langur (`v1.3.0`) is a multithreaded, deterministic Rust engine for alignment-free Contiguous Splice Graph (CSG) splicing, circular RNA (`--circ`), zero-STAR novel junction discovery (`langur discover`), gene/isoform expression, and covariate-aware differential splicing (`BB-QLF`) + differential gene expression (`NB-QLF` `--dge`) directly from bulk short-read FASTQ files (~1.1–1.9 GiB private heap, zero BAMs).
 
 ## Scope & Tool Selection
 
-- **Use Langur for:** Bulk paired-end or single-end Illumina RNA-seq splicing (`CE`, `AA`, `AD`, `RI`, `AF`, `AL`, `TS`, `TE`, optional `BS`), gene/isoform TPMs, and multivariable differential splicing.
-- **Hybrid novel/cryptic splicing:** Pass lightweight splice-junction tables (`STAR SJ.out.tab`, `regtools` BED12, `.jnc.gz`, BED6, or TSV) to `langur index --sj` (or a coordinate-sorted, indexed `.bai` BAM to `--bam`) to compile novel splice sites once into `.lidx`, then quantify the full cohort alignment-free. Sample-specific unannotated junctions absent from the discovery subset still require genome alignment.
+- **Use Langur for:** Bulk paired-end or single-end Illumina RNA-seq splicing (`CE`, `AA`, `AD`, `RI`, `AF`, `AL`, `TS`, `TE`, optional `BS`), zero-STAR cryptic-exon discovery (`langur discover`), gene/isoform TPMs, multivariable differential splicing (`BB-QLF`), and integrated `tximport`-style length-offset differential gene expression (`--dge` / `--dge-only`).
+- **Zero-STAR & hybrid novel/cryptic splicing:** Run `langur discover` directly on single or `--batch` FASTQs (~0.7 GiB heap, `97–98%` 1-bp precision vs. STAR) to emit STAR-compatible `SJ.out.tab` tables, or pass external `STAR SJ.out.tab` / `regtools` BED12 / `.jnc.gz` / BED6 / TSV tables to `langur index --sj` (or a coordinate-sorted `.bai` BAM to `--bam`) to compile novel splice sites once into `.lidx`, then quantify the full cohort alignment-free.
 - **Do not use for:** Single-cell RNA-seq or full-length long-read (PacBio HiFi / ONT) quantification (use Isosceles, Oarfish, or IsoQuant).
 
 ## 1. Build and Verify a `.lidx` Index
@@ -61,11 +61,12 @@ Always pass `--biascorrect` (unified 5'-hexamer + 20-bin GC bias) for real bulk 
 
 | Library Protocol | Flag |
 |---|---|
+| Auto-detect per library (recommended when unsure) | `--stranded auto` |
 | Unstranded | *(omit strand flag)* |
 | Reverse-stranded RF (Illumina TruSeq / dUTP; kallisto `--rf-stranded`; Salmon `-l ISR`; STAR/MAJIQ `REVERSE`) | `--stranded-reverse` |
 | Forward-stranded FR (kallisto `--fr-stranded`; Salmon `-l ISF`) | `--stranded` |
 
-If strandness is uncertain, test a small subset (e.g., 500k–1M pairs) with `--stranded-reverse` vs. `--stranded`; the wrong strand typically drops mapped rate >10×.
+Pass `--stranded auto` to auto-detect `IU`, `FR`, or `RF` deterministically per sample (100% bit-identical to explicit flags); add `--circ` to quantify circular RNA back-splice junctions (`BS`).
 
 ### Single Sample vs. Multi-Sample Batch Mode
 
@@ -148,8 +149,8 @@ langur delta \
 ```
 
 - `--test` accepts a factor name (`condition`), explicit contrast (`condition:treated_vs_ctrl`, where positive `DeltaPsi` = higher in `treated`), interaction (`batch:condition`), or continuous predictor (`age`). Defaults to the last term in `--formula`.
-- Add `--eb-posterior` (with optional `--delta-thresh 0.10`) to append Student-$t_2$ Empirical Bayes effect-size posteriors (`Post_DeltaPsi`, `Post_SD`, `LFSR`, `Svalue`, `Prob_Dpsi`), and `--gene-summary` to write companion `<out>.gene.diff.gz` with per-gene Simes `Gene_Pvalue` / `Gene_FDR`.
-- Writes `<out>.diff.gz` (and `<out>.gene.diff.gz` if `--gene-summary`).
+- Add `--dge` (or `--dge-only`) to run integrated `tximport`-style length-offset `NB-QLF` differential gene expression (writing `<out>.dge.diff.gz`), `--include-circ` to test circular `BS` events, `--eb-posterior` (with optional `--delta-thresh 0.10`) to append Student-$t_2$ Empirical Bayes effect-size posteriors (`Post_DeltaPsi`, `Post_SD`, `LFSR`, `Svalue`, `Prob_Dpsi`), and `--gene-summary` to write companion `<out>.gene.diff.gz` with per-gene Simes `Gene_Pvalue` / `Gene_FDR`.
+- Writes `<out>.diff.gz` (plus `<out>.dge.diff.gz` and `<out>.gene.diff.gz` when enabled).
 
 ## 4. Verification & Common Pitfalls
 
