@@ -547,8 +547,10 @@ pub fn supplement_refset_from_sj(
             continue;
         }
 
-        // Keep `known` immutable during accumulation (prevents low-count noise chaining)
-        let known: FxHashSet<u32> = gene.acc.iter().chain(gene.don.iter()).copied().collect();
+        // Keep known donor/acceptor sets separate and immutable during accumulation
+        // (prevents low-count noise chaining and cross-role donor/acceptor anchor mismatches).
+        let anno_don_set: FxHashSet<u32> = gene.don.iter().copied().collect();
+        let anno_acc_set: FxHashSet<u32> = gene.acc.iter().copied().collect();
         let anno_introns: FxHashSet<(u32, u32)> = if opts.min_frac > 0.0 && !saw_annotated_intron {
             let mut s = FxHashSet::default();
             for tx in &gene.reftx {
@@ -590,8 +592,8 @@ pub fn supplement_refset_from_sj(
             if opts.min_frac > 0.0 && !saw_annotated_intron && anno_introns.contains(&(j.donor, j.accep)) {
                 saw_annotated_intron = true;
             }
-            let d_known = known.contains(&j.donor);
-            let a_known = known.contains(&j.accep);
+            let d_known = anno_don_set.contains(&j.donor);
+            let a_known = anno_acc_set.contains(&j.accep);
             // Flanking junctions extending outside `[min_s, max_e]` MUST be anchored at a known
             // splice site on the inside end so unrelated neighboring genes' junctions are never pulled in.
             if j.donor < min_s && !a_known {
@@ -633,9 +635,6 @@ pub fn supplement_refset_from_sj(
         if novel_don_counts.is_empty() && novel_acc_counts.is_empty() {
             continue;
         }
-
-        let anno_don_set: FxHashSet<u32> = gene.don.iter().copied().collect();
-        let anno_acc_set: FxHashSet<u32> = gene.acc.iter().copied().collect();
 
         let mut new_don: Vec<u32> = novel_don_counts
             .into_iter()

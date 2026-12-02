@@ -304,15 +304,24 @@ fn is_low_complexity_clip(bases: &[u8], from_end: bool) -> bool {
 
 /// Fast Pass-1 exonic canonical donor dinucleotide check within `±MID_EXON_MICROHOMOLOGY` around
 /// `cut` inside a CSG node sequence (rejects random adapter/quality mid-exon soft-clips early).
+/// Defers to Pass 2 (`true`) if `cut + shift` lands at `nlen - 1` where base `td + 2` crosses into
+/// the next contiguous node/intron.
 #[inline]
 fn has_exonic_donor_dinuc_near(node_seq: &[u8], cut: usize) -> bool {
     let nlen = node_seq.len();
     for shift in -MID_EXON_MICROHOMOLOGY..=MID_EXON_MICROHOMOLOGY {
         let pos_is = (cut as isize) + (shift as isize);
-        if pos_is <= 0 || (pos_is as usize) + 2 > nlen {
+        if pos_is <= 0 || (pos_is as usize) >= nlen {
             continue;
         }
         let p = pos_is as usize;
+        if p + 2 > nlen {
+            // `p == nlen - 1`: first base is `node_seq[nlen - 1]`; defer 2nd base to Pass 2 if `G`/`A`
+            if node_seq[p] == b'G' || node_seq[p] == b'A' {
+                return true;
+            }
+            continue;
+        }
         let b0 = node_seq[p];
         let b1 = node_seq[p + 1];
         if (b0 == b'G' && (b1 == b'T' || b1 == b'C')) || (b0 == b'A' && b1 == b'T') {
@@ -323,16 +332,24 @@ fn has_exonic_donor_dinuc_near(node_seq: &[u8], cut: usize) -> bool {
 }
 
 /// Fast Pass-1 exonic canonical acceptor dinucleotide check within `±MID_EXON_MICROHOMOLOGY` around
-/// `cut` inside a CSG node sequence.
+/// `cut` inside a CSG node sequence. Defers to Pass 2 (`true`) if `cut + shift == 1` where base
+/// `ta - 2` crosses 1 bp before the node start.
 #[inline]
 fn has_exonic_acceptor_dinuc_near(node_seq: &[u8], cut: usize) -> bool {
     let nlen = node_seq.len();
     for shift in -MID_EXON_MICROHOMOLOGY..=MID_EXON_MICROHOMOLOGY {
         let pos_is = (cut as isize) + (shift as isize);
-        if pos_is < 2 || (pos_is as usize) >= nlen {
+        if pos_is <= 0 || (pos_is as usize) >= nlen {
             continue;
         }
         let p = pos_is as usize;
+        if p < 2 {
+            // `p == 1`: second base is `node_seq[0]`; defer 1st base to Pass 2 if `G`/`C`
+            if node_seq[0] == b'G' || node_seq[0] == b'C' {
+                return true;
+            }
+            continue;
+        }
         let b0 = node_seq[p - 2];
         let b1 = node_seq[p - 1];
         if b0 == b'A' && (b1 == b'G' || b1 == b'C') {
@@ -636,15 +653,22 @@ struct MateHint {
 #[inline]
 fn alignment_genomic_anchor(idx: &MmapIndex, aln: &ReadAlignment) -> Option<u32> {
     let seg = aln.segs.first()?;
+    let is_pos = idx.genes()[aln.gene_id as usize].is_pos_strand();
     let nodes = idx.gene_nodes(aln.gene_id);
     let node = nodes.get(seg.node_id as usize)?;
-    Some(node.genomic_coord.saturating_add(seg.node_offset))
+    if is_pos {
+        Some(node.genomic_coord.saturating_add(seg.node_offset))
+    } else {
+        let hi_g = node.genomic_coord.saturating_add(node.len.saturating_sub(1));
+        Some(hi_g.saturating_sub(seg.node_offset))
+    }
 }
 
 /// Select the unique best alignment for a single read, returning `(alignment, was_mate_rescued)`.
 /// When `mate_hint` is `Some(mh)` and `alns` had a cross-gene paralog tie (or sense/antisense tie
 /// on the same gene), rescue the alignment on `mh.gene_id` that matches the expected paired-end
-/// strand orientation (`pair_is_rc`), lies within genomic span bounds, and is within the top-score window.
+/// strand orientation (`pair_is_rc`), inward sense-before-antisense ordering (with 250 bp read-through
+/// slack), genomic span bounds, and top-score window.
 #[inline]
 fn select_alignment_with_mate_hint<'a>(
     idx: &MmapIndex,
@@ -662,12 +686,14 @@ fn select_alignment_with_mate_hint<'a>(
         return Some((best, false));
     }
     let mh = mate_hint?;
+    let is_pos = idx.genes()[mh.gene_id as usize].is_pos_strand();
     let expected_sense = if cfg.pair_is_rc {
         !mh.read_is_sense
     } else {
         mh.read_is_sense
     };
     let max_span = cfg.max_intron.saturating_add(50_000);
+    const READTHROUGH_SLACK: u32 = 250;
     let mut mg_best: Option<&ReadAlignment> = None;
     let mut mg_tie = false;
     for a in alns {
@@ -677,6 +703,21 @@ fn select_alignment_with_mate_hint<'a>(
         if let Some(apos) = alignment_genomic_anchor(idx, a) {
             if apos.abs_diff(mh.genomic_pos) > max_span {
                 continue;
+            }
+            if cfg.pair_is_rc {
+                let (sense_pos, anti_pos) = if a.read_is_sense {
+                    (apos, mh.genomic_pos)
+                } else {
+                    (mh.genomic_pos, apos)
+                };
+                let inward_ok = if is_pos {
+                    sense_pos <= anti_pos.saturating_add(READTHROUGH_SLACK)
+                } else {
+                    sense_pos.saturating_add(READTHROUGH_SLACK) >= anti_pos
+                };
+                if !inward_ok {
+                    continue;
+                }
             }
         }
         match mg_best {
@@ -2123,7 +2164,7 @@ fn discover_gene_junctions(
                 // Novel cryptic 3' acceptor inside an annotated exon (`t5 < ta < t3`) receiving
                 // a splice from an annotated upstream donor `td` (e.g. SF3B1/U2AF1 cryptic AA).
                 let cut = key.cut_or_off as usize;
-                if cut == 0 || t5 + cut >= t3 || clen < cfg.min_clip as usize {
+                if cut == 0 || t5 + cut > t3 || clen < cfg.min_clip as usize {
                     continue;
                 }
                 let ta_raw = t5 + cut;
@@ -3278,19 +3319,26 @@ mod tests {
         seq[1698..1700].copy_from_slice(b"AG");
 
         // Gene 2 (-): G_FLANK_NEG annotated 4001..5000 (E1=4701..5000, E2=4001..4300)
-        //   Known donor of E1 is genomic 4701 (intron ends at 4700, -strand GT -> genomic CT? No: revcomp(GT)=AC at 4699..=4700)
-        //   Flanking downstream (transcript 3') exon at 3401..3600 -> intron 3601..4700 (-strand GT..AG => genomic CT..AC)
+        //   - Flanking downstream (3' of gene, genomic < min_s): exon 3401..3600 -> intron 3601..4700
+        //     (-strand GT..AG => genomic CT at 3601..3602, AC at 4699..4700)
+        //   - Flanking upstream (5' of TSS, genomic > max_e): exon 5401..5600 -> known acceptor 4300,
+        //     intron 4301..5400 (-strand GT..AG => genomic CT at 4301..4302, AC at 5399..5400)
         seq[3600..3602].copy_from_slice(b"CT");
         seq[4698..4700].copy_from_slice(b"AC");
+        seq[4300..4302].copy_from_slice(b"CT");
+        seq[5398..5400].copy_from_slice(b"AC");
 
-        // Gene 3 (+): G_SPLIT (E1=6101..6400, E2=7201..7500), cryptic exon 6701..6800
-        //   Split-support test (M5): 2 donor-side reads + 2 acceptor-side reads across intron 6401..6700 (total 4 >= min_reads=4)
+        // Gene 3 (+): G_SPLIT (E1=6101..6400, E2=7001..7500) with a cryptic internal A3SS at 7201
+        //   (intron 6401..7200 -> GT..AG). Test M5 split-support prefilter:
+        //   2 BoundaryDonor clips at E1 (anchor_total=2 < min_reads=4) + 2 MidExonAcceptor clips
+        //   inside E2 at offset 200 (anchor_total=2 < min_reads=4) = total 4 >= min_reads=4!
         seq[6400..6402].copy_from_slice(b"GT");
-        seq[6698..6700].copy_from_slice(b"AG");
+        seq[6998..7000].copy_from_slice(b"AG");
+        seq[7198..7200].copy_from_slice(b"AG");
 
         // Gene 4 (+): G_ME_FRAC (E1=8101..8400, E2=9201..9500) with 12bp microexon 8751..8762
-        //   100 annotated E1->E2 reads, 2 microexon reads from E1 side ONLY -> far-side E2 anchor has 100 anno reads!
-        //   With min_frac = 0.05 (2/102 = 0.0196 < 0.05), BOTH flanking introns MUST be rejected (H6)!
+        //   100 annotated E1->E2 reads, 4 microexon reads from E1 side ONLY -> far-side E2 anchor has 100 anno reads!
+        //   With min_frac = 0.05 (4/104 = 0.0385 < 0.05), BOTH flanking introns MUST be rejected (H6)!
         seq[8400..8402].copy_from_slice(b"GT");
         seq[8748..8750].copy_from_slice(b"AG");
         seq[8762..8764].copy_from_slice(b"GT");
@@ -3305,7 +3353,7 @@ mod tests {
              chr1\tt\texon\t4701\t5000\t.\t-\t.\tgene_id \"G_FLANK_NEG\"; transcript_id \"TN\";\n\
              chr1\tt\texon\t4001\t4300\t.\t-\t.\tgene_id \"G_FLANK_NEG\"; transcript_id \"TN\";\n\
              chr1\tt\texon\t6101\t6400\t.\t+\t.\tgene_id \"G_SPLIT\"; transcript_id \"TS\";\n\
-             chr1\tt\texon\t7201\t7500\t.\t+\t.\tgene_id \"G_SPLIT\"; transcript_id \"TS\";\n\
+             chr1\tt\texon\t7001\t7500\t.\t+\t.\tgene_id \"G_SPLIT\"; transcript_id \"TS\";\n\
              chr1\tt\texon\t8101\t8400\t.\t+\t.\tgene_id \"G_ME_FRAC\"; transcript_id \"TM\";\n\
              chr1\tt\texon\t9201\t9500\t.\t+\t.\tgene_id \"G_ME_FRAC\"; transcript_id \"TM\";\n",
         )
@@ -3323,21 +3371,35 @@ mod tests {
         let q100 = "I".repeat(100);
         let mut fq = String::new();
         // Flanking +strand downstream (1301..2500) and upstream (551..1700): 6 reads each
+        // Flanking -strand downstream (3601..4700) and upstream-of-TSS (4301..5400): 6 reads each
         for i in 0..6 {
             let r_dn = format!("{}{}", &seq_s[1240..1300], &seq_s[2500..2540]);
             let r_up = format!("{}{}", &seq_s[510..550], &seq_s[1700..1760]);
             fq.push_str(&format!("@fp_dn_{i}\n{r_dn}\n+\n{q100}\n"));
             fq.push_str(&format!("@fp_up_{i}\n{r_up}\n+\n{q100}\n"));
-            // Flanking -strand downstream (intron 3601..4700): 5' exon 4701..4760 + 3' exon 3561..3600 (revcomp for sense)
-            let neg_s = format!(
+            // -strand downstream (intron 3601..4700): 5' exon 4701..4760 + 3' exon 3561..3600 (revcomp for sense)
+            let neg_dn = format!(
                 "{}{}",
                 String::from_utf8(revcomp(&seq[4700..4760])).unwrap(),
                 String::from_utf8(revcomp(&seq[3560..3600])).unwrap()
             );
-            fq.push_str(&format!("@fn_dn_{i}\n{neg_s}\n+\n{q100}\n"));
+            fq.push_str(&format!("@fn_dn_{i}\n{neg_dn}\n+\n{q100}\n"));
+            // -strand upstream-of-TSS (intron 4301..5400): 5' exon 5401..5440 + 3' exon 4241..4300 (revcomp for sense)
+            let neg_up = format!(
+                "{}{}",
+                String::from_utf8(revcomp(&seq[5400..5440])).unwrap(),
+                String::from_utf8(revcomp(&seq[4240..4300])).unwrap()
+            );
+            fq.push_str(&format!("@fn_up_{i}\n{neg_up}\n+\n{q100}\n"));
         }
-        // Split-support (M5): 2 donor-side reads (6400->6700) + 2 acceptor-side reads (need known acceptor -> use 6400->7200? No, E1=6101..6400, E2=7201..7500; split across E1->E2-internal or make a novel exon? Wait: split-support happens on novel skipping of annotated sites: e.g. 6400->7200 is annotated, so add 2 donor-side reads at E1=6400 into 6701 + 2 mid-exon reads? Actually two boundary anchors of the SAME novel intron happen when an exon is skipped across 2 annotated exons! Let's test 2 donor + 2 acceptor on G_SPLIT by adding E1b; or simpler: 2 reads with 60bp on E1 + 40bp on 6701, and on G_FLANK_POS test 3+3.)
-        // Actually for split-support across TWO opposite-side anchors of the SAME intron: add 2 reads from E1(6400)->E3(7200) if 6401..7200 weren't annotated; even simpler: put 2 donor-side clips + 2 acceptor-side clips on G_SPLIT using 6400->7200? Already annotated! Instead check H6 directly:
+        // M5 split-support: 2 BoundaryDonor clips at E1 (65bp E1 + 35bp internal E2@7201) +
+        // 2 MidExonAcceptor clips inside E2 (35bp E1 + 65bp internal E2@7201) = 4 >= min_reads=4!
+        for i in 0..2 {
+            let r_don = format!("{}{}", &seq_s[6335..6400], &seq_s[7200..7235]);
+            let r_acc = format!("{}{}", &seq_s[6365..6400], &seq_s[7200..7265]);
+            fq.push_str(&format!("@sp_don_{i}\n{r_don}\n+\n{q100}\n"));
+            fq.push_str(&format!("@sp_acc_{i}\n{r_acc}\n+\n{q100}\n"));
+        }
         // H6: 100 annotated reads on G_ME_FRAC (8400->9200) + 4 donor-side microexon reads (8400->8751..8762->9200)
         for i in 0..100 {
             let r_anno = format!("{}{}", &seq_s[8350..8400], &seq_s[9200..9250]);
@@ -3377,10 +3439,13 @@ mod tests {
         // H6 verification: neither junction 1 nor far-side junction 2 of microexon leaks past min_frac!
         assert!(!coords.contains(&(8401, 8750, '+')), "microexon jnc 1 bypassed min_frac: {coords:?}");
         assert!(!coords.contains(&(8763, 9200, '+')), "H6 regression: far-side microexon jnc 2 bypassed min_frac: {coords:?}");
-        // Flanking discoveries on both + and - strand
+        // M5 split-support verification (2 donor + 2 acceptor = 4 >= min_reads)
+        assert!(coords.contains(&(6401, 7200, '+')), "M5 regression: 2+2 split-support junction dropped: {coords:?}");
+        // Flanking discoveries on both + and - strands (both upstream and downstream)
         assert!(coords.contains(&(1301, 2500, '+')), "missing + downstream flank: {coords:?}");
         assert!(coords.contains(&(551, 1700, '+')), "missing + upstream flank: {coords:?}");
         assert!(coords.contains(&(3601, 4700, '-')), "missing - downstream flank: {coords:?}");
+        assert!(coords.contains(&(4301, 5400, '-')), "missing - upstream-of-TSS flank: {coords:?}");
 
         // H7 verification: write discovered.sj.tsv -> `index --sj` -> `quant` recovers flanking junctions on BOTH strands!
         let sj_p = dir.path().join("disc.sj.tsv");
@@ -3399,7 +3464,7 @@ mod tests {
             ..Default::default()
         };
         let stats = build_index_from_files(&fa_path, &gtf_path, &aug_idx_p, &aug_cfg).unwrap();
-        assert!(stats.sj_novel_ss >= 3, "H7 regression: flanking --sj sites dropped (sj_novel_ss={})", stats.sj_novel_ss);
+        assert!(stats.sj_novel_ss >= 4, "H7 regression: flanking --sj sites dropped (sj_novel_ss={})", stats.sj_novel_ss);
         let aug_idx = MmapIndex::open(&aug_idx_p).unwrap();
         let out_pref = dir.path().join("q_flank");
         let mut qcfg = QuantConfig {
@@ -3418,5 +3483,54 @@ mod tests {
         assert!(jnc_txt.contains("1300\t2501"), "missing + downstream flanking junction in jnc.gz:\n{jnc_txt}");
         assert!(jnc_txt.contains("550\t1701"), "missing + upstream flanking junction in jnc.gz:\n{jnc_txt}");
         assert!(jnc_txt.contains("3600\t4701"), "missing - downstream flanking junction in jnc.gz:\n{jnc_txt}");
+        assert!(jnc_txt.contains("4300\t5401"), "missing - upstream-of-TSS flanking junction in jnc.gz:\n{jnc_txt}");
+    }
+
+    #[test]
+    fn test_index_sj_multiple_downstream_flanks_near_chrom_end_no_fasta_panic() {
+        use crate::annotation::SjSupplementOptions;
+
+        let dir = tempfile::tempdir().unwrap();
+        let fa_path = dir.path().join("short.fa");
+        let gtf_path = dir.path().join("short.gtf");
+        let sj_path = dir.path().join("near_end.sj.tsv");
+        let idx_path = dir.path().join("near_end.lidx");
+
+        // 2000 bp chromosome with a gene ending at 1500 and TWO downstream flanking --sj acceptors
+        // within 149 bp of chrom_len (at 1901 and 1951 -> +149 would exceed 2000!).
+        let mut seq = make_deterministic_genome(2000, 0x3333_4444_5555);
+        seq[1200..1202].copy_from_slice(b"GT");
+        seq[1898..1900].copy_from_slice(b"AG");
+        seq[1948..1950].copy_from_slice(b"AG");
+        std::fs::write(&fa_path, format!(">chr1\n{}\n", std::str::from_utf8(&seq).unwrap())).unwrap();
+        std::fs::write(
+            &gtf_path,
+            "chr1\tt\texon\t1001\t1200\t.\t+\t.\tgene_id \"G_END\"; transcript_id \"T1\";\n\
+             chr1\tt\texon\t1401\t1500\t.\t+\t.\tgene_id \"G_END\"; transcript_id \"T1\";\n",
+        )
+        .unwrap();
+        // Two STAR-format SJ rows sharing annotated donor 1200 -> novel acceptors 1901 and 1951
+        std::fs::write(
+            &sj_path,
+            "chr1\t1201\t1900\t1\t1\t0\t10\t0\t25\n\
+             chr1\t1201\t1950\t1\t1\t0\t10\t0\t25\n",
+        )
+        .unwrap();
+
+        let cfg = IndexBuildConfig {
+            minimizer_k: 13,
+            minimizer_w: 5,
+            decoy_mode: DecoyMode::None,
+            sj_paths: vec![sj_path],
+            sj_opts: SjSupplementOptions {
+                min_reads: 3,
+                min_frac: 0.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let stats = build_index_from_files(&fa_path, &gtf_path, &idx_path, &cfg)
+            .expect("H3 regression: 2+ downstream flanking --sj acceptors near chrom_len must not panic/error");
+        assert!(stats.sj_novel_ss >= 2, "expected both near-end acceptors ingested: {stats:?}");
     }
 }

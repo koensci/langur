@@ -553,7 +553,7 @@ where
             {
                 local_cfg.enable_gapped = false;
             }
-            if is_perfect {
+            if std_bounds && is_perfect {
                 break;
             }
         }
@@ -1696,7 +1696,7 @@ fn banded_gapped_prefix_i32<const NEED_COUNTS: bool>(
     if best_score <= min_beat || best_i == 0 || best_j == 0 {
         return None;
     }
-    if min_branch_rem > 0 {
+    if std_bounds && min_branch_rem > 0 {
         let best_pot = if best_j == r_slice.len() {
             best_score + ((qlen - best_i) as i32) * match_sc
         } else {

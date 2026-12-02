@@ -12,6 +12,7 @@
 use crate::align::{PairedAlignment, ReadAlignment};
 use crate::error::{LangurError, Result};
 use crate::index::MmapIndex;
+use crate::quant::fld::{FragLenDist, FLD_MAX_LEN};
 use flate2::read::MultiGzDecoder;
 use flate2::write::GzEncoder;
 use flate2::Compression;
@@ -300,6 +301,7 @@ fn cluster_pas_sites(mut cands: Vec<(u32, f64)>, utr_len: u32, min_sep_bp: u32) 
     if cands.is_empty() {
         return SmallVec::new();
     }
+    let min_sep_bp = min_sep_bp.max(1);
     cands.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.total_cmp(&a.1)));
     // Merge identical coordinates first (summing scores)
     let mut dedup: Vec<(u32, f64)> = Vec::with_capacity(cands.len());
@@ -602,30 +604,65 @@ pub fn record_single_apa(
     }
 }
 
-/// Build the exact upper-triangular 3'-end segment effective-length matrix `L[m][s]` (`m >= s`)
-/// for isoforms terminating at `pas_offsets[m]` given `mean_frag_len` and `upstream_bp`.
+/// Build the exact column-invariant upper-triangular 3'-end segment effective-length matrix
+/// `L[m][s]` (`m >= s`) for isoforms terminating at `pas_offsets[m]` given `mean_frag_len`,
+/// `upstream_bp`, and optional empirical paired-end `FragLenDist`.
 ///
-/// A fragment of length `D` originating on an isoform of total length `u_up + p_m` has its 3' end
-/// uniformly distributed on `[D, u_up + p_m]`, which in terminal-exon coordinates is `[min_end, p_m]`
-/// where `min_end = (D - u_up).max(0)`. Thus:
-/// - For multi-exon genes (`u_up >= D`), `min_end == 0` and `L[m][s] = p_s - p_{s-1}` exactly.
-/// - For single-exon / short-upstream genes (`u_up < D`), `L[m][s] = (p_s - max(p_{s-1}, min_end)).max(0)`.
+/// A fragment whose 3' end lands at terminal-exon position `x in (prev, p_s]` sits at transcript
+/// coordinate `L = upstream_bp + x` and can originate from any fragment length `d <= L`.
+/// - When `fld` is `Some(f)` (paired-end), integrates `sum_{x = prev+1..=p_s} f.cdf[min(u_up + x, FLD_MAX_LEN)]`,
+///   smoothly handling single-exon genes with short proximal PAS (`u_up + p_0 <= mean_frag_len`).
+/// - When `fld` is `None` (single-end), uses `(p_s - max(prev, (mean_frag_len - u_up).max(0))).max(0)`.
+/// - Enforces strict column invariance `mat[m][s] == col_len[s].max(1e-6)` across all `m >= s` so
+///   short proximal segments never receive asymmetric diagonal-only clamps.
 pub fn build_apa_eff_len_matrix(
     pas_offsets: &[u32],
     mean_frag_len: f64,
     upstream_bp: u32,
+    fld: Option<&FragLenDist>,
 ) -> Vec<Vec<f64>> {
     let k = pas_offsets.len();
-    let min_end = (mean_frag_len - (upstream_bp as f64)).max(0.0);
-    let mut mat = vec![vec![0.0f64; k]; k];
-    for (m, row) in mat.iter_mut().enumerate() {
-        let mut prev = 0.0f64;
-        for (s, cell) in row.iter_mut().enumerate().take(m + 1) {
-            let b = pas_offsets[s] as f64;
-            let overlap = (b - prev.max(min_end)).max(0.0);
-            *cell = if s == m { overlap.max(1.0) } else { overlap };
+    let mut col_len = vec![0.0f64; k];
+    if let Some(f) = fld {
+        let cdf = &f.cdf;
+        let max_d = FLD_MAX_LEN.min(cdf.len().saturating_sub(1));
+        let u_up = upstream_bp as usize;
+        let mut prev = 0usize;
+        for (s, slot) in col_len.iter_mut().enumerate() {
+            let b = pas_offsets[s] as usize;
+            let mut acc = 0.0f64;
+            if b > prev {
+                let lo_t = u_up.saturating_add(prev + 1);
+                let hi_t = u_up.saturating_add(b);
+                if lo_t >= max_d {
+                    acc = (b - prev) as f64;
+                } else {
+                    let mid_t = hi_t.min(max_d);
+                    for &v in &cdf[lo_t..=mid_t] {
+                        acc += v;
+                    }
+                    if hi_t > max_d {
+                        acc += (hi_t - max_d) as f64;
+                    }
+                }
+            }
+            *slot = acc.max(1e-6);
             prev = b;
         }
+    } else {
+        let min_end = (mean_frag_len - (upstream_bp as f64)).max(0.0);
+        let mut prev = 0.0f64;
+        for (s, slot) in col_len.iter_mut().enumerate() {
+            let b = pas_offsets[s] as f64;
+            let overlap = (b - prev.max(min_end)).max(0.0);
+            *slot = overlap.max(1e-6);
+            prev = b;
+        }
+    }
+
+    let mut mat = vec![vec![0.0f64; k]; k];
+    for (m, row) in mat.iter_mut().enumerate() {
+        row[..=m].copy_from_slice(&col_len[..=m]);
     }
     mat
 }
@@ -679,9 +716,9 @@ pub fn solve_apa_em(
     }
     // Exact O(1) KKT global MLE for 2-PAS genes (the majority of mammalian APA loci)
     if k == 2 {
-        let l00 = eff_len[0][0].max(1.0);
+        let l00 = eff_len[0][0].max(1e-12);
         let l10 = eff_len[1][0].max(0.0);
-        let l11 = eff_len[1][1].max(1.0);
+        let l11 = eff_len[1][1].max(1e-12);
         let t1 = counts[1] / l11;
         let t0 = ((counts[0] - t1 * l10) / l00).max(0.0);
         let sum = t0 + t1;
@@ -696,7 +733,7 @@ pub fn solve_apa_em(
 
     let e_tot: Vec<f64> = eff_len
         .iter()
-        .map(|row| row.iter().sum::<f64>().max(1.0))
+        .map(|row| row.iter().sum::<f64>().max(1e-12))
         .collect();
     let em_step = |cur: &[f64], out: &mut [f64], lam: &mut [f64]| {
         for s in 0..k {
@@ -745,8 +782,8 @@ pub fn solve_apa_em(
             break;
         }
         em_step(&pi1, &mut pi2, &mut lam);
-        // SQUAREM step length alpha = -||r|| / ||v|| with non-negative simplex projection
-        // and strict monotonic profile log-likelihood safeguard (never zeros an active isoform).
+        // SQUAREM step length alpha = -||r|| / ||v|| with strictly interior backtracking
+        // (never clamps an active interior isoform to absorbing 0.0) and monotonic LL safeguard.
         let mut rr = 0.0f64;
         let mut vv = 0.0f64;
         for m in 0..k {
@@ -756,26 +793,44 @@ pub fn solve_apa_em(
             vv += v * v;
         }
         if vv > 1e-24 {
-            let alpha = -(rr / vv).sqrt().clamp(1.0, 20.0);
-            let mut psum = 0.0f64;
-            for m in 0..k {
-                let r = pi1[m] - pi[m];
-                let v = (pi2[m] - pi1[m]) - r;
-                let val = (pi[m] - 2.0 * alpha * r + alpha * alpha * v).max(0.0);
-                prop[m] = val;
-                psum += val;
+            let mut alpha = -(rr / vv).sqrt().clamp(1.0, 20.0);
+            let mut accepted = false;
+            let mut ll2_cache: Option<f64> = None;
+            for _ in 0..6 {
+                let mut psum = 0.0f64;
+                let mut all_pos = true;
+                for m in 0..k {
+                    let r = pi1[m] - pi[m];
+                    let v = (pi2[m] - pi1[m]) - r;
+                    let val = pi[m] - 2.0 * alpha * r + alpha * alpha * v;
+                    if !val.is_finite() || val <= 0.0 {
+                        all_pos = false;
+                        break;
+                    }
+                    prop[m] = val;
+                    psum += val;
+                }
+                if all_pos && psum > 0.0 {
+                    for v in &mut prop {
+                        *v /= psum;
+                    }
+                    em_step(&prop, &mut cand, &mut lam);
+                    let ll2 = *ll2_cache
+                        .get_or_insert_with(|| apa_profile_loglik(counts, eff_len, &pi2));
+                    let ll_cand = apa_profile_loglik(counts, eff_len, &cand);
+                    if ll_cand.is_finite() && ll_cand >= ll2 - 1e-12 {
+                        pi.copy_from_slice(&cand);
+                        accepted = true;
+                        break;
+                    }
+                }
+                alpha = 0.5 * (alpha - 1.0);
+                if alpha > -1.01 {
+                    break;
+                }
             }
-            if psum > 0.0 {
-                for v in &mut prop {
-                    *v /= psum;
-                }
-                em_step(&prop, &mut cand, &mut lam);
-                let ll2 = apa_profile_loglik(counts, eff_len, &pi2);
-                let ll_cand = apa_profile_loglik(counts, eff_len, &cand);
-                if ll_cand.is_finite() && ll_cand >= ll2 - 1e-12 {
-                    pi.copy_from_slice(&cand);
-                    continue;
-                }
+            if accepted {
+                continue;
             }
         }
         pi.copy_from_slice(&pi2);
@@ -897,12 +952,14 @@ fn estimate_apa_inf_var(
     var.clamp(0.0, 0.25)
 }
 
-/// Quantify all multi-PAS genes in parallel given merged `apa_counts` and empirical fragment/read length.
+/// Quantify all multi-PAS genes in parallel given merged `apa_counts`, empirical fragment/read length,
+/// and optional paired-end `FragLenDist`.
 pub fn quantify_all_apa(
     idx: &MmapIndex,
     apa: &ApaIndex,
     apa_counts: &FxHashMap<(u32, u8), f64>,
     mean_frag_len: f64,
+    fld: Option<&FragLenDist>,
     seed: u64,
 ) -> Vec<ApaQuantRow> {
     apa.genes
@@ -917,8 +974,8 @@ pub fn quantify_all_apa(
                 *slot = c;
                 total += c;
             }
-            let eff_len = build_apa_eff_len_matrix(&ag.pas_offsets, mean_frag_len, ag.upstream_bp);
-            let (paus, psi_distal) = solve_apa_em(&counts, &eff_len, &ag.pas_offsets, 400);
+            let eff_len = build_apa_eff_len_matrix(&ag.pas_offsets, mean_frag_len, ag.upstream_bp, fld);
+            let (paus, psi_distal) = solve_apa_em(&counts, &eff_len, &ag.pas_offsets, 800);
             let inf_var = if total >= 1.0 {
                 estimate_apa_inf_var(&counts, &eff_len, &ag.pas_offsets, seed, ag.gene_id)
             } else {
@@ -1063,7 +1120,7 @@ mod tests {
         // C1 regression (multi-exon gene, upstream_bp = 500 >= D = 250):
         // p = [300, 1000] -> exact 3'-end L = [[300, 0], [300, 700]] (zero shortening bias!)
         let pas_me = [300u32, 1000u32];
-        let mat_me = build_apa_eff_len_matrix(&pas_me, 250.0, 500);
+        let mat_me = build_apa_eff_len_matrix(&pas_me, 250.0, 500, None);
         assert!((mat_me[0][0] - 300.0).abs() < 1e-9);
         assert!((mat_me[1][0] - 300.0).abs() < 1e-9);
         assert!((mat_me[1][1] - 700.0).abs() < 1e-9);
@@ -1073,7 +1130,7 @@ mod tests {
 
         // C1 regression (single-exon gene, upstream_bp = 0, D = 250):
         // p = [300, 1000] -> min_end = 250 -> L = [[50, 0], [50, 700]] (zero lengthening bias!)
-        let mat_se = build_apa_eff_len_matrix(&pas_me, 250.0, 0);
+        let mat_se = build_apa_eff_len_matrix(&pas_me, 250.0, 0, None);
         assert!((mat_se[0][0] - 50.0).abs() < 1e-9);
         assert!((mat_se[1][0] - 50.0).abs() < 1e-9);
         assert!((mat_se[1][1] - 700.0).abs() < 1e-9);
@@ -1083,7 +1140,7 @@ mod tests {
 
         // C2 regression: pas_sep = 120 <= D/2 (D = 300) never collapses L[1][1] to 1.0!
         let pas_close = [500u32, 620u32];
-        let mat_close = build_apa_eff_len_matrix(&pas_close, 300.0, 500);
+        let mat_close = build_apa_eff_len_matrix(&pas_close, 300.0, 500, None);
         assert!((mat_close[1][1] - 120.0).abs() < 1e-9);
         // 95% proximal / 5% distal -> expected counts proportional to [500, 6]
         let (pi_cl, psi_cl) = solve_apa_em(&[500.0, 6.0], &mat_close, &pas_close, 400);
@@ -1095,7 +1152,7 @@ mod tests {
 
         // 3-PAS: p1=400, p2=900, p3=1400 (midway WUI weight = 0.5)
         let pas3 = [400u32, 900u32, 1400u32];
-        let mat3 = build_apa_eff_len_matrix(&pas3, 200.0, 500);
+        let mat3 = build_apa_eff_len_matrix(&pas3, 200.0, 500, None);
         // True pi = [0.2, 0.3, 0.5] -> WUI = 0.2*0 + 0.3*0.5 + 0.5*1.0 = 0.65
         let true_pi = [0.2, 0.3, 0.5];
         let mut c3 = [0.0f64; 3];
@@ -1109,6 +1166,103 @@ mod tests {
             assert!((est_pi[m] - true_pi[m]).abs() < 1e-5, "pi[{m}] mismatch: {est_pi:?}");
         }
         assert!((est_wui - 0.65).abs() < 1e-5, "WUI mismatch: {est_wui}");
+    }
+
+    #[test]
+    fn test_apa_squarem_k3_k4_interior_convergence_and_fld_short_proximal_regression() {
+        use crate::quant::fld::FragLenAccum;
+
+        // H1 regression 1: exact audit counterexample where clamping SQUAREM proposals to 0.0
+        // previously permanently zeroed isoform 0 (+0.134 WUI error).
+        let pas_ce = [1500u32, 3000u32, 3800u32];
+        let mat_ce = build_apa_eff_len_matrix(&pas_ce, 250.0, 500, None);
+        let pi_star = [0.2006f64, 0.7100, 0.0894];
+        let mut counts_ce = [0.0f64; 3];
+        for s in 0..3 {
+            for m in s..3 {
+                counts_ce[s] += pi_star[m] * mat_ce[m][s];
+            }
+        }
+        let (est_ce, wui_ce) = solve_apa_em(&counts_ce, &mat_ce, &pas_ce, 800);
+        let true_wui_ce =
+            pi_star[1] * ((3000.0 - 1500.0) / (3800.0 - 1500.0)) + pi_star[2];
+        for m in 0..3 {
+            assert!(
+                (est_ce[m] - pi_star[m]).abs() < 1e-4,
+                "H1 regression: pi[{m}] got {:.6}, expected {:.6} (est={est_ce:?})",
+                est_ce[m],
+                pi_star[m]
+            );
+        }
+        assert!(
+            (wui_ce - true_wui_ce).abs() < 1e-4,
+            "H1 regression: WUI got {wui_ce:.6}, expected {true_wui_ce:.6}"
+        );
+
+        // H1 regression 2: 500 deterministic interior trials across K=3 and K=4 (100% must converge).
+        let mut rng = ApaRng::new(0x150A_7E57_CAFE_BABE);
+        for trial in 0..500usize {
+            let k = if trial < 300 { 3 } else { 4 };
+            let mut pas = Vec::with_capacity(k);
+            let mut cur = 200u32;
+            for _ in 0..k {
+                cur += 150 + ((rng.next_u64() % 1800) as u32);
+                pas.push(cur);
+            }
+            let up = (rng.next_u64() % 600) as u32;
+            let mat = build_apa_eff_len_matrix(&pas, 250.0, up, None);
+            let mut pi_true = vec![0.0f64; k];
+            let mut sum_p = 0.0;
+            for v in &mut pi_true {
+                let u = 0.05 + 0.90 * rng.next_f64();
+                *v = u;
+                sum_p += u;
+            }
+            for v in &mut pi_true {
+                *v /= sum_p;
+            }
+            let mut counts = vec![0.0f64; k];
+            for s in 0..k {
+                for m in s..k {
+                    counts[s] += 10.0 * pi_true[m] * mat[m][s];
+                }
+            }
+            let (est, _) = solve_apa_em(&counts, &mat, &pas, 800);
+            for m in 0..k {
+                assert!(
+                    (est[m] - pi_true[m]).abs() < 1e-3,
+                    "H1 trial {trial} (K={k}, pas={pas:?}): pi[{m}] est={:.6} vs true={:.6} (all={est:?})",
+                    est[m],
+                    pi_true[m]
+                );
+            }
+        }
+
+        // H2 regression: single-exon gene (upstream_bp = 0, pas = [200, 1000]) with paired-end FLD
+        // (mean 250, sd 40). Column invariance L[1][0] == L[0][0] must hold, and 100% distal with
+        // expected short-fragment counts in seg 0 must recover Psi_Distal ~ 1.0 (not collapse to ~0.32!).
+        let fld = FragLenAccum::default().finalize(250.0, 40.0);
+        let pas_se = [200u32, 1000u32];
+        let mat_fld = build_apa_eff_len_matrix(&pas_se, 250.0, 0, Some(&fld));
+        assert!(
+            (mat_fld[0][0] - mat_fld[1][0]).abs() < 1e-12 && mat_fld[0][0] > 1.0,
+            "H2 regression: FLD column invariance broken: {mat_fld:?}"
+        );
+        let exp_c0 = 1000.0 * mat_fld[1][0] / (mat_fld[1][0] + mat_fld[1][1]);
+        let (pi_exact, psi_exact) =
+            solve_apa_em(&[exp_c0, 1000.0 - exp_c0], &mat_fld, &pas_se, 400);
+        assert!(
+            psi_exact >= 0.999 && pi_exact[1] >= 0.999,
+            "H2 regression: exact 100% distal expected counts [{exp_c0:.3}, {:.3}] gave Psi_Distal={psi_exact:.5}",
+            1000.0 - exp_c0
+        );
+        let c0_ceil = exp_c0.ceil();
+        let (pi_fld, psi_fld) =
+            solve_apa_em(&[c0_ceil, 1000.0 - c0_ceil], &mat_fld, &pas_se, 400);
+        assert!(
+            psi_fld >= 0.90 && pi_fld[1] >= 0.90,
+            "H2 regression: short-proximal single-exon 100% distal with {c0_ceil} short reads collapsed to Psi_Distal={psi_fld:.4} (pi={pi_fld:?}, L={mat_fld:?})"
+        );
     }
 
     #[test]

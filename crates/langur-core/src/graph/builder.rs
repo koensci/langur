@@ -127,6 +127,41 @@ pub fn build_splice_graph(gene: &RefGene, chrom_seq: &[u8]) -> Result<BuiltSplic
     let novel_acc_set: FxHashSet<u32> = gene.novel_acc.iter().copied().collect();
     let novel_don_set: FxHashSet<u32> = gene.novel_don.iter().copied().collect();
 
+    // Clamp synthesized downstream flanking exons (added via `--sj` past annotated `max_e`)
+    // to `chrom_len` BEFORE the 4-way merge so multiple flanking acceptors within 149 bp of
+    // `chrom_len` cleanly share the single `chrom_len` terminal end without OOB nodes.
+    let need_flank_clamp = !gene.novel_acc.is_empty()
+        && (gene.txen.last().is_some_and(|&e| e > chrom_len)
+            || gene.exons.last().is_some_and(|&(_, e)| e > chrom_len));
+    let mut clamped_txen: Vec<u32> = Vec::new();
+    let mut clamped_exons: Vec<(u32, u32)> = Vec::new();
+    let (txen_slice, exons_slice): (&[u32], &[(u32, u32)]) = if need_flank_clamp {
+        let don_set: FxHashSet<u32> = gene.don.iter().copied().collect();
+        clamped_txen.extend(
+            gene.txen
+                .iter()
+                .map(|&e| e.min(chrom_len))
+                .filter(|e| !don_set.contains(e)),
+        );
+        clamped_txen.sort_unstable();
+        clamped_txen.dedup();
+        for &(s, e) in &gene.exons {
+            if s <= chrom_len {
+                let ce = e.min(chrom_len);
+                if let Some(last) = clamped_exons.last_mut() {
+                    if s <= last.1.saturating_add(1) {
+                        last.1 = last.1.max(ce);
+                        continue;
+                    }
+                }
+                clamped_exons.push((s, ce));
+            }
+        }
+        (&clamped_txen, &clamped_exons)
+    } else {
+        (&gene.txen, &gene.exons)
+    };
+
     // 4-way merge indices: 0=txen, 1=acc, 2=don, 3=txst.
     // On exact coordinate ties (1-bp exons: txst==don, acc==don, acc==txen, txst==txen),
     // exon starts (`txst` > `acc`) MUST precede exon ends (`don` > `txen`) so 1-bp terminal
@@ -134,7 +169,7 @@ pub fn build_splice_graph(gene: &RefGene, chrom_seq: &[u8]) -> Result<BuiltSplic
     let mut idx = [0usize; 4];
     let get_min = |idx: &[usize; 4]| -> (usize, u32) {
         let vals = [
-            gene.txen.get(idx[0]).copied().unwrap_or(u32::MAX),
+            txen_slice.get(idx[0]).copied().unwrap_or(u32::MAX),
             gene.acc.get(idx[1]).copied().unwrap_or(u32::MAX),
             gene.don.get(idx[2]).copied().unwrap_or(u32::MAX),
             gene.txst.get(idx[3]).copied().unwrap_or(u32::MAX),
@@ -167,7 +202,7 @@ pub fn build_splice_graph(gene: &RefGene, chrom_seq: &[u8]) -> Result<BuiltSplic
     let mut raw_nodes: Vec<RawNode> = Vec::new();
     let mut term_edge: Option<EdgeType> = None;
 
-    while idx[0] < gene.txen.len()
+    while idx[0] < txen_slice.len()
         || idx[1] < gene.acc.len()
         || idx[2] < gene.don.len()
         || idx[3] < gene.txst.len()
@@ -181,7 +216,7 @@ pub fn build_splice_graph(gene: &RefGene, chrom_seq: &[u8]) -> Result<BuiltSplic
             break;
         }
 
-        let in_exon_or_novel = is_subinterval(&gene.exons, min_val, sec_val)
+        let in_exon_or_novel = is_subinterval(exons_slice, min_val, sec_val)
             || (min_idx == 1 && novel_acc_set.contains(&min_val))
             || (sec_idx == 2 && novel_don_set.contains(&sec_val));
         let left_adj: u32 = if (min_idx == 0 || min_idx == 2) && min_val != sec_val {
@@ -197,7 +232,7 @@ pub fn build_splice_graph(gene: &RefGene, chrom_seq: &[u8]) -> Result<BuiltSplic
         let sub_size_i64 =
             (sec_val as i64 - min_val as i64) - (left_adj as i64) - (right_adj as i64) + 1;
 
-        let (push_val, raw_node_size, edge, is_nov_acc, is_nov_don) =
+        let (push_val, node_size, edge, is_nov_acc, is_nov_don) =
             if in_exon_or_novel && sub_size_i64 > 0 {
                 let g_start = min_val.saturating_add(left_adj);
                 let size = sub_size_i64 as u32;
@@ -234,13 +269,6 @@ pub fn build_splice_graph(gene: &RefGene, chrom_seq: &[u8]) -> Result<BuiltSplic
                     thr_idx == 2 && novel_don_set.contains(&thr_val),
                 )
             };
-
-        // Clamp synthesized downstream flanking exons (novel_acc past annotated span) cleanly to chrom_len
-        let node_size = if is_nov_acc && push_val >= 1 && push_val <= chrom_len {
-            raw_node_size.min(chrom_len - push_val + 1)
-        } else {
-            raw_node_size
-        };
 
         let mut node_seq = Vec::with_capacity(node_size as usize);
         let has_ambig = extract_genomic_slice(

@@ -219,7 +219,7 @@ pub fn read_apa_cohort(
                 if nb == 0 {
                     break;
                 }
-                let trimmed = line.trim();
+                let trimmed = line.trim_end_matches(['\r', '\n']);
                 if trimmed.is_empty() {
                     continue;
                 }

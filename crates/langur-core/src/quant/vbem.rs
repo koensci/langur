@@ -846,15 +846,14 @@ impl SpinBarrier {
         self.gen.fetch_add(1, Ordering::Release);
     }
 
+    /// Wait for all workers. Returns `false` if the barrier was aborted (panic unwind).
     #[inline]
-    fn is_aborted(&self) -> bool {
-        self.aborted.load(Ordering::Acquire)
-    }
-
-    #[inline]
-    fn wait(&self) {
-        if self.n <= 1 || self.aborted.load(Ordering::Acquire) {
-            return;
+    fn wait(&self) -> bool {
+        if self.aborted.load(Ordering::Acquire) {
+            return false;
+        }
+        if self.n <= 1 {
+            return true;
         }
         let g = self.gen.load(Ordering::Acquire);
         if self.arrived.fetch_add(1, Ordering::AcqRel) + 1 == self.n {
@@ -864,7 +863,7 @@ impl SpinBarrier {
             let mut spins = 0u32;
             while self.gen.load(Ordering::Acquire) == g {
                 if self.aborted.load(Ordering::Acquire) {
-                    return;
+                    return false;
                 }
                 if spins < 4096 {
                     std::hint::spin_loop();
@@ -874,15 +873,20 @@ impl SpinBarrier {
                 }
             }
         }
+        !self.aborted.load(Ordering::Acquire)
     }
 
     /// Wait for all workers, with the last arriving worker resetting `next_cursor` to 0
     /// before releasing the barrier (happens-before guaranteed by Release/Acquire).
+    /// Returns `false` without resetting `next_cursor` if the barrier was aborted.
     #[inline]
-    fn wait_reset(&self, next_cursor: &AtomicUsize) {
-        if self.n <= 1 || self.aborted.load(Ordering::Acquire) {
+    fn wait_reset(&self, next_cursor: &AtomicUsize) -> bool {
+        if self.aborted.load(Ordering::Acquire) {
+            return false;
+        }
+        if self.n <= 1 {
             next_cursor.store(0, Ordering::Relaxed);
-            return;
+            return true;
         }
         let g = self.gen.load(Ordering::Acquire);
         if self.arrived.fetch_add(1, Ordering::AcqRel) + 1 == self.n {
@@ -893,7 +897,7 @@ impl SpinBarrier {
             let mut spins = 0u32;
             while self.gen.load(Ordering::Acquire) == g {
                 if self.aborted.load(Ordering::Acquire) {
-                    return;
+                    return false;
                 }
                 if spins < 4096 {
                     std::hint::spin_loop();
@@ -903,6 +907,7 @@ impl SpinBarrier {
                 }
             }
         }
+        !self.aborted.load(Ordering::Acquire)
     }
 }
 
@@ -947,7 +952,13 @@ fn solve_single_component_par(
     let _guard = if rayon::current_thread_index().is_none() && n_threads > 1 {
         match PERSISTENT_SOLVER_LOCK.try_lock() {
             Ok(g) => g,
-            Err(_) => {
+            Err(std::sync::TryLockError::Poisoned(p)) => {
+                // `PERSISTENT_SOLVER_LOCK` protects no shared mutable state; recover cleanly
+                // after a caught panic so future solves are not permanently serialized.
+                PERSISTENT_SOLVER_LOCK.clear_poison();
+                p.into_inner()
+            }
+            Err(std::sync::TryLockError::WouldBlock) => {
                 let mut scratch = SerialCompScratch::default();
                 let iters =
                     solve_single_component_serial(comp, tx_eff_len, cfg, warm_start, &mut scratch);
@@ -1134,16 +1145,12 @@ fn solve_single_component_par(
                 }
             }
         }
-        barrier_ref.wait_reset(ec_cursor_ref);
-        if barrier_ref.is_aborted() {
+        if !barrier_ref.wait_reset(ec_cursor_ref) {
             return;
         }
 
         let mut iters = 0usize;
         for it in 1..=cfg.max_iters {
-            if barrier_ref.is_aborted() {
-                return;
-            }
             iters = it;
 
             // --- em_step 1 (x -> x1): Phase A (EC scales) ---
@@ -1168,7 +1175,9 @@ fn solve_single_component_par(
                     store_f64(ec_scale_ref, e, sc);
                 }
             }
-            barrier_ref.wait_reset(tx_cursor_ref);
+            if !barrier_ref.wait_reset(tx_cursor_ref) {
+                return;
+            }
 
             // --- em_step 1 Phase B (CSC -> x1) FUSED with em_step 2 wbuf(x1) ---
             loop {
@@ -1202,7 +1211,9 @@ fn solve_single_component_par(
                     store_f64(wbuf_ref, t, w_next);
                 }
             }
-            barrier_ref.wait_reset(ec_cursor_ref);
+            if !barrier_ref.wait_reset(ec_cursor_ref) {
+                return;
+            }
 
             // --- em_step 2 (x1 -> x2): Phase A (EC scales) ---
             loop {
@@ -1226,7 +1237,9 @@ fn solve_single_component_par(
                     store_f64(ec_scale_ref, e, sc);
                 }
             }
-            barrier_ref.wait_reset(tx_cursor_ref);
+            if !barrier_ref.wait_reset(tx_cursor_ref) {
+                return;
+            }
 
             // --- em_step 2 Phase B (CSC -> x2) ---
             let x2_arr = &state_bufs_ref[x2_slot];
@@ -1250,7 +1263,9 @@ fn solve_single_component_par(
                     store_f64(x2_arr, t, acc);
                 }
             }
-            barrier_ref.wait();
+            if !barrier_ref.wait() {
+                return;
+            }
 
             // --- SQUAREM r_sq / v_sq / converged_inner (exact 0..m order on Worker 0) ---
             if wid == 0 {
@@ -1283,7 +1298,9 @@ fn solve_single_component_par(
                     phase_action_ref.store(ACT_TRY_CAND, Ordering::Relaxed);
                 }
             }
-            barrier_ref.wait_reset(tx_cursor_ref);
+            if !barrier_ref.wait_reset(tx_cursor_ref) {
+                return;
+            }
 
             let act = phase_action_ref.load(Ordering::Relaxed);
             if act == ACT_DONE_X2 {
@@ -1320,7 +1337,9 @@ fn solve_single_component_par(
                         }
                     }
                 }
-                barrier_ref.wait_reset(ec_cursor_ref);
+                if !barrier_ref.wait_reset(ec_cursor_ref) {
+                    return;
+                }
                 continue;
             }
 
@@ -1363,7 +1382,9 @@ fn solve_single_component_par(
                     cand_invalid_ref.store(true, Ordering::Relaxed);
                 }
             }
-            barrier_ref.wait_reset(ec_cursor_ref);
+            if !barrier_ref.wait_reset(ec_cursor_ref) {
+                return;
+            }
 
             if cand_invalid_ref.load(Ordering::Relaxed) {
                 if wid == 0 {
@@ -1378,7 +1399,9 @@ fn solve_single_component_par(
                     }
                     diff_x2_bits_ref.store(md.to_bits(), Ordering::Relaxed);
                 }
-                barrier_ref.wait_reset(tx_cursor_ref);
+                if !barrier_ref.wait_reset(tx_cursor_ref) {
+                    return;
+                }
                 let diff = f64::from_bits(diff_x2_bits_ref.load(Ordering::Relaxed));
                 std::mem::swap(&mut x_slot, &mut x2_slot);
                 if diff < rel_tol || it == cfg.max_iters {
@@ -1409,7 +1432,9 @@ fn solve_single_component_par(
                         }
                     }
                 }
-                barrier_ref.wait_reset(ec_cursor_ref);
+                if !barrier_ref.wait_reset(ec_cursor_ref) {
+                    return;
+                }
                 continue;
             }
 
@@ -1435,7 +1460,9 @@ fn solve_single_component_par(
                     store_f64(ec_scale_ref, e, sc);
                 }
             }
-            barrier_ref.wait_reset(tx_cursor_ref);
+            if !barrier_ref.wait_reset(tx_cursor_ref) {
+                return;
+            }
 
             // --- em_step 3 Phase B (CSC -> x_next) FUSED with dual objective tx pass ---
             let xnext_arr = &state_bufs_ref[xnext_slot];
@@ -1534,7 +1561,9 @@ fn solve_single_component_par(
                     }
                 }
             }
-            barrier_ref.wait_reset(ec_cursor_ref);
+            if !barrier_ref.wait_reset(ec_cursor_ref) {
+                return;
+            }
 
             // --- Dual objective EC pass (reads ec_members once for both x_next and x2) ---
             loop {
@@ -1565,7 +1594,9 @@ fn solve_single_component_par(
                     );
                 }
             }
-            barrier_ref.wait();
+            if !barrier_ref.wait() {
+                return;
+            }
 
             // --- Concurrent exact-order reductions across up to 4 workers ---
             let sum_obj = |t1: &[AtomicU64],
@@ -1655,7 +1686,9 @@ fn solve_single_component_par(
                 diff_x2_bits_ref
                     .store(rel_diff_atomic(x_arr, x2_arr).to_bits(), Ordering::Relaxed);
             }
-            barrier_ref.wait_reset(tx_cursor_ref);
+            if !barrier_ref.wait_reset(tx_cursor_ref) {
+                return;
+            }
 
             // All workers agree identically on accept/reject and convergence without another barrier!
             let obj_next = f64::from_bits(obj_next_bits_ref.load(Ordering::Relaxed));
@@ -1714,7 +1747,9 @@ fn solve_single_component_par(
                     }
                 }
             }
-            barrier_ref.wait_reset(ec_cursor_ref);
+            if !barrier_ref.wait_reset(ec_cursor_ref) {
+                return;
+            }
         }
 
         if wid == 0 {

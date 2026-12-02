@@ -1041,21 +1041,38 @@ where
             debug_assert!(wave_count > 0);
 
             if let Some((ref pm, ref pcv)) = wctx.primer {
-                let finalized = pm.lock().unwrap().seal(wave_count);
+                let finalized = pm
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .seal(wave_count);
                 if finalized {
                     pcv.notify_all();
                 }
             }
-            let actions = wctx.tree.lock().unwrap().seal(wave_count);
+            if worker_panicked_ref.load(Ordering::Acquire) {
+                break;
+            }
+            let actions = wctx
+                .tree
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .seal(wave_count);
             for action in actions {
                 match action {
                     TreeAction::WaveDone(root) => {
                         let (shard, sam_lines) = *root;
-                        let collapse_pw = wctx
-                            .primer
-                            .as_ref()
-                            .and_then(|(m, _)| m.lock().unwrap().result.clone().flatten());
-                        let wave_permit = wctx.permit.lock().unwrap().take();
+                        let collapse_pw = wctx.primer.as_ref().and_then(|(m, _)| {
+                            m.lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .result
+                                .clone()
+                                .flatten()
+                        });
+                        let wave_permit = wctx
+                            .permit
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .take();
                         if tx_merge
                             .send(MergedWaveMsg {
                                 wave_id,
@@ -1073,6 +1090,13 @@ where
                         let wctx_m = Arc::clone(&wctx);
                         let tx_m = tx_merge.clone();
                         s.spawn(move |_| {
+                            let _guard = ChunkTaskGuard {
+                                gate: gate_ref,
+                                wave_gate: wave_gate_ref,
+                                wctx: &wctx_m,
+                                panicked: worker_panicked_ref,
+                                released: true,
+                            };
                             complete_tree_action(&wctx_m, action, &tx_m, merge_closed_ref);
                         });
                     }
@@ -1486,6 +1510,7 @@ pub fn quantify_sample_with_apa(
             apa,
             &sample_counts.apa_counts,
             eff_frag_len,
+            fld.as_ref(),
             cfg.apa.seed,
         ))
     } else {
