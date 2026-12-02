@@ -1,6 +1,7 @@
 //! Minimizer seeding and candidate `(gene_id, sense)` / decoy `(decoy_id, fwd, diag_bucket)` clustering.
 
-use crate::index::{MinimizerLookup, MmapIndex, PackedSeedHit, SeedHitKind};
+use crate::index::format::{unpack_multi_slot, MinimizerTable};
+use crate::index::{MmapIndex, PackedSeedHit, SeedHitKind};
 use crate::seq::{extract_minimizers, Minimizer};
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
@@ -400,45 +401,151 @@ pub fn collect_seeds(
     );
 }
 
-/// Same as `collect_seeds`, reusing `scratch.mins` already populated by the caller.
-pub fn collect_seeds_from_mins(
-    idx: &MmapIndex,
-    read_len: u32,
+/// Three-tier repetitive minimizer screening cutoffs.
+const VERY_LOW_OCC_CUTOFF: usize = 8;
+const STRICT_CSG_CUTOFF: usize = 16;
+const LOW_OCC_CSG_CUTOFF: usize = 64;
+const LOOKUP_BATCH: usize = 64;
+
+enum CsgHitSource<'a> {
+    Inline(PackedSeedHit),
+    Slice(&'a [PackedSeedHit]),
+}
+
+struct CachedCsgLookup<'a> {
+    source: CsgHitSource<'a>,
+    pos: u32,
+    /// Lower 31 bits: `compat_csg`; bit 31: `m.is_rc`.
+    compat_and_rc: u32,
+}
+
+/// Three-stage batched minimizer lookup over `mins_a` followed by `mins_b` (`mins_a.len() + mins_b.len() <= 64`):
+/// (1) load all `(lo, hi)` bucket ranges from `min_bucket_offsets`,
+/// (2) run breadth-first branchless binary search over `min_key_lo`,
+/// (3) branchlessly load all matched `min_slots` entries into `raw_slots[..n]`.
+/// Returns a bitmask with bit `i` set iff minimizer `i` matched in the index.
+#[inline]
+fn lookup_minimizer_batch(
+    table: &MinimizerTable<'_>,
+    mins_a: &[Minimizer],
+    mins_b: &[Minimizer],
+    raw_slots: &mut [u64; LOOKUP_BATCH],
+) -> u64 {
+    let max_bucket = table.bucket_offsets.len().saturating_sub(1);
+    let na = mins_a.len();
+    let nb = mins_b.len();
+    let n = na + nb;
+    debug_assert!(n <= LOOKUP_BATCH);
+    if n == 0 || max_bucket == 0 || table.key_lo.is_empty() || table.slots.is_empty() {
+        return 0;
+    }
+
+    let mut base_arr = [0u32; LOOKUP_BATCH];
+    let mut size_arr = [0u32; LOOKUP_BATCH];
+    let mut key_arr = [0u32; LOOKUP_BATCH];
+    let mut slot_pos = [0u32; LOOKUP_BATCH];
+
+    // Pass 1: load all (lo, hi) bucket ranges to overlap min_bucket_offsets cache misses.
+    let mut non_empty_mask = 0u64;
+    let mut max_len = 1u32;
+    for (i, m) in mins_a.iter().enumerate() {
+        let h = m.hash;
+        let b = (h >> 32) as usize;
+        key_arr[i] = h as u32;
+        let (lo, hi) = if b < max_bucket {
+            (table.bucket_offsets[b], table.bucket_offsets[b + 1])
+        } else {
+            (0, 0)
+        };
+        let non_empty = lo < hi;
+        non_empty_mask |= (non_empty as u64) << i;
+        let len = if non_empty { hi - lo } else { 1 };
+        base_arr[i] = if non_empty { lo } else { 0 };
+        size_arr[i] = len;
+        max_len = max_len.max(len);
+    }
+    for (j, m) in mins_b.iter().enumerate() {
+        let i = na + j;
+        let h = m.hash;
+        let b = (h >> 32) as usize;
+        key_arr[i] = h as u32;
+        let (lo, hi) = if b < max_bucket {
+            (table.bucket_offsets[b], table.bucket_offsets[b + 1])
+        } else {
+            (0, 0)
+        };
+        let non_empty = lo < hi;
+        non_empty_mask |= (non_empty as u64) << i;
+        let len = if non_empty { hi - lo } else { 1 };
+        base_arr[i] = if non_empty { lo } else { 0 };
+        size_arr[i] = len;
+        max_len = max_len.max(len);
+    }
+
+    // Pass 2: breadth-first branchless binary search across all n buckets in lockstep.
+    // Step 1 touches all n bucket midpoints back-to-back to maximize min_key_lo MLP.
+    if max_len > 64 {
+        for i in 0..n {
+            let mut b = base_arr[i];
+            let mut s = size_arr[i];
+            let target = key_arr[i];
+            while s > 64 {
+                let half = s >> 1;
+                let mid = b + half;
+                let cmp = table.key_lo[mid as usize] <= target;
+                b = if cmp { mid } else { b };
+                s -= half;
+            }
+            base_arr[i] = b;
+            size_arr[i] = s;
+        }
+    }
+    let mut rem = max_len.min(64);
+    while rem > 1 {
+        for i in 0..n {
+            let s = size_arr[i];
+            let half = s >> 1;
+            let b = base_arr[i];
+            let mid = b + half;
+            let cmp = table.key_lo[mid as usize] <= key_arr[i];
+            base_arr[i] = if cmp { mid } else { b };
+            size_arr[i] = s - half;
+        }
+        rem -= rem >> 1;
+    }
+    let mut hit_mask = 0u64;
+    for i in 0..n {
+        let pos = base_arr[i];
+        let matched = table.key_lo[pos as usize] == key_arr[i];
+        hit_mask |= (matched as u64) << i;
+        slot_pos[i] = if matched { pos } else { 0 };
+    }
+    hit_mask &= non_empty_mask;
+
+    // Pass 3: branchlessly load all matched min_slots entries before screening postings.
+    if hit_mask != 0 {
+        for i in 0..n {
+            raw_slots[i] = table.slots[slot_pos[i] as usize];
+        }
+    }
+    hit_mask
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn screen_batch_slots<'a>(
+    postings: &'a [PackedSeedHit],
+    mins_offset: usize,
+    raw_slots: &[u64],
+    hit_mask: u64,
     allow_sense: bool,
     allow_antisense: bool,
-    max_gene_candidates: usize,
     scratch: &mut SeedScratch,
+    lookups: &mut SmallVec<[CachedCsgLookup<'a>; 64]>,
+    n_very_low_csg: &mut usize,
+    n_low_occ_csg: &mut usize,
 ) {
-    scratch.clear_gene_state();
-    if scratch.mins.is_empty() {
-        return;
-    }
-    let k = idx.header().minimizer_k as usize;
-
-    // Three-tier repetitive minimizer screening:
-    // - If >= 3 very-low-copy minimizers (<= 8 CSG postings) exist, skip > 16-copy domain/repeat
-    //   postings (avoiding table growth and large candidate sorts on unique reads while
-    //   keeping full sensitivity for paralog families, which have n_very_low < 3).
-    // - Otherwise, if >= 2 moderate-copy minimizers (<= 64 CSG postings) exist, skip > 64-copy
-    //   Alu/poly-A postings.
-    const VERY_LOW_OCC_CUTOFF: usize = 8;
-    const STRICT_CSG_CUTOFF: usize = 16;
-    const LOW_OCC_CSG_CUTOFF: usize = 64;
-
-    enum CsgHitSource<'a> {
-        Inline(PackedSeedHit),
-        Slice(&'a [PackedSeedHit]),
-    }
-    struct CachedCsgLookup<'a> {
-        source: CsgHitSource<'a>,
-        pos: u32,
-        /// Lower 31 bits: `compat_csg`; bit 31: `m.is_rc`.
-        compat_and_rc: u32,
-    }
-
-    let mut lookups: SmallVec<[CachedCsgLookup<'_>; 64]> = SmallVec::new();
-    let mut n_very_low_csg = 0usize;
-    let mut n_low_occ_csg = 0usize;
+    let both_strands = allow_sense && allow_antisense;
     let hit_strand_ok = |hit: PackedSeedHit, m_is_rc: bool| -> bool {
         let read_is_sense = m_is_rc == hit.is_rc();
         if read_is_sense {
@@ -447,54 +554,65 @@ pub fn collect_seeds_from_mins(
             allow_antisense
         }
     };
-    for i in 0..scratch.mins.len() {
-        let m = scratch.mins[i];
-        let Some(lookup) = idx.lookup_minimizer(m.hash) else {
-            continue;
-        };
-        match lookup {
-            MinimizerLookup::Inline(hit) => {
-                if hit_strand_ok(hit, m.is_rc) {
-                    n_very_low_csg += 1;
-                    n_low_occ_csg += 1;
-                    lookups.push(CachedCsgLookup {
-                        source: CsgHitSource::Inline(hit),
-                        pos: m.pos,
-                        compat_and_rc: 1 | ((m.is_rc as u32) << 31),
-                    });
-                }
+    let mut mask = hit_mask;
+    while mask != 0 {
+        let i = mask.trailing_zeros() as usize;
+        mask &= mask - 1;
+        let m = scratch.mins[mins_offset + i];
+        let slot = raw_slots[i];
+        if (slot >> 63) == 0 {
+            let hit = PackedSeedHit(slot);
+            if both_strands || hit_strand_ok(hit, m.is_rc) {
+                *n_very_low_csg += 1;
+                *n_low_occ_csg += 1;
+                lookups.push(CachedCsgLookup {
+                    source: CsgHitSource::Inline(hit),
+                    pos: m.pos,
+                    compat_and_rc: 1 | ((m.is_rc as u32) << 31),
+                });
             }
-            MinimizerLookup::Postings {
-                csg,
-                decoys,
-                decoy_offset,
-                ..
-            } => {
-                if !decoys.is_empty() {
-                    scratch.has_any_decoy_posting = true;
-                    scratch.decoy_ranges.push((m, decoy_offset, decoys.len()));
+        } else {
+            let (off, csg_cnt, decoy_cnt, _, _) = unpack_multi_slot(slot);
+            let csg = &postings[off..off + csg_cnt];
+            if decoy_cnt > 0 {
+                scratch.has_any_decoy_posting = true;
+                scratch.decoy_ranges.push((m, off + csg_cnt, decoy_cnt));
+            }
+            let n_ok = if both_strands {
+                csg.len()
+            } else {
+                csg.iter().filter(|&&h| hit_strand_ok(h, m.is_rc)).count()
+            };
+            if n_ok > 0 {
+                if n_ok <= VERY_LOW_OCC_CUTOFF {
+                    *n_very_low_csg += 1;
                 }
-                let n_ok = if allow_sense && allow_antisense {
-                    csg.len()
-                } else {
-                    csg.iter().filter(|&&h| hit_strand_ok(h, m.is_rc)).count()
-                };
-                if n_ok > 0 {
-                    if n_ok <= VERY_LOW_OCC_CUTOFF {
-                        n_very_low_csg += 1;
-                    }
-                    if n_ok <= LOW_OCC_CSG_CUTOFF {
-                        n_low_occ_csg += 1;
-                    }
-                    lookups.push(CachedCsgLookup {
-                        source: CsgHitSource::Slice(csg),
-                        pos: m.pos,
-                        compat_and_rc: (n_ok as u32) | ((m.is_rc as u32) << 31),
-                    });
+                if n_ok <= LOW_OCC_CSG_CUTOFF {
+                    *n_low_occ_csg += 1;
                 }
+                lookups.push(CachedCsgLookup {
+                    source: CsgHitSource::Slice(csg),
+                    pos: m.pos,
+                    compat_and_rc: (n_ok as u32) | ((m.is_rc as u32) << 31),
+                });
             }
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn finish_gene_candidates(
+    lookups: SmallVec<[CachedCsgLookup<'_>; 64]>,
+    n_very_low_csg: usize,
+    n_low_occ_csg: usize,
+    k: usize,
+    read_len: u32,
+    allow_sense: bool,
+    allow_antisense: bool,
+    max_gene_candidates: usize,
+    scratch: &mut SeedScratch,
+) {
     let max_csg_occ = if n_very_low_csg >= 3 {
         STRICT_CSG_CUTOFF
     } else if n_low_occ_csg >= 2 {
@@ -572,6 +690,172 @@ pub fn collect_seeds_from_mins(
                 .gene_candidates
                 .sort_unstable_by_key(|c| c.sort_key);
         }
+    }
+}
+
+/// Same as `collect_seeds`, reusing `scratch.mins` already populated by the caller.
+pub fn collect_seeds_from_mins(
+    idx: &MmapIndex,
+    read_len: u32,
+    allow_sense: bool,
+    allow_antisense: bool,
+    max_gene_candidates: usize,
+    scratch: &mut SeedScratch,
+) {
+    scratch.clear_gene_state();
+    let total_mins = scratch.mins.len();
+    if total_mins == 0 {
+        return;
+    }
+    let k = idx.header().minimizer_k as usize;
+    let table = idx.minimizer_table();
+    let mut lookups: SmallVec<[CachedCsgLookup<'_>; 64]> = SmallVec::new();
+    let mut n_very_low_csg = 0usize;
+    let mut n_low_occ_csg = 0usize;
+    let mut raw_slots = [0u64; LOOKUP_BATCH];
+
+    let mut chunk_start = 0usize;
+    while chunk_start < total_mins {
+        let n = (total_mins - chunk_start).min(LOOKUP_BATCH);
+        let hit_mask = lookup_minimizer_batch(
+            &table,
+            &scratch.mins[chunk_start..chunk_start + n],
+            &[],
+            &mut raw_slots,
+        );
+        if hit_mask != 0 {
+            screen_batch_slots(
+                table.postings,
+                chunk_start,
+                &raw_slots[..n],
+                hit_mask,
+                allow_sense,
+                allow_antisense,
+                scratch,
+                &mut lookups,
+                &mut n_very_low_csg,
+                &mut n_low_occ_csg,
+            );
+        }
+        chunk_start += n;
+    }
+
+    finish_gene_candidates(
+        lookups,
+        n_very_low_csg,
+        n_low_occ_csg,
+        k,
+        read_len,
+        allow_sense,
+        allow_antisense,
+        max_gene_candidates,
+        scratch,
+    );
+}
+
+/// Batched pair-level variant of `collect_seeds_from_mins`: overlaps index cache misses
+/// across all minimizers of R1 and R2 together when their combined count fits in one batch.
+#[allow(clippy::too_many_arguments)]
+pub fn collect_seeds_from_mins_pair(
+    idx: &MmapIndex,
+    r1_len: u32,
+    r1_allow_sense: bool,
+    r1_allow_antisense: bool,
+    r2_len: u32,
+    r2_allow_sense: bool,
+    r2_allow_antisense: bool,
+    max_gene_candidates: usize,
+    scratch1: &mut SeedScratch,
+    scratch2: &mut SeedScratch,
+) {
+    let n1 = scratch1.mins.len();
+    let n2 = scratch2.mins.len();
+    if n1 == 0 || n2 == 0 || n1 + n2 > LOOKUP_BATCH {
+        collect_seeds_from_mins(
+            idx,
+            r1_len,
+            r1_allow_sense,
+            r1_allow_antisense,
+            max_gene_candidates,
+            scratch1,
+        );
+        collect_seeds_from_mins(
+            idx,
+            r2_len,
+            r2_allow_sense,
+            r2_allow_antisense,
+            max_gene_candidates,
+            scratch2,
+        );
+        return;
+    }
+
+    scratch1.clear_gene_state();
+    scratch2.clear_gene_state();
+    let k = idx.header().minimizer_k as usize;
+    let table = idx.minimizer_table();
+    let mut raw_slots = [0u64; LOOKUP_BATCH];
+    let hit_mask = lookup_minimizer_batch(&table, &scratch1.mins, &scratch2.mins, &mut raw_slots);
+
+    let mask1 = hit_mask & ((1u64 << n1) - 1);
+    let mask2 = hit_mask >> n1;
+
+    if mask1 != 0 {
+        let mut lookups1: SmallVec<[CachedCsgLookup<'_>; 64]> = SmallVec::new();
+        let mut n_very_low1 = 0usize;
+        let mut n_low1 = 0usize;
+        screen_batch_slots(
+            table.postings,
+            0,
+            &raw_slots[..n1],
+            mask1,
+            r1_allow_sense,
+            r1_allow_antisense,
+            scratch1,
+            &mut lookups1,
+            &mut n_very_low1,
+            &mut n_low1,
+        );
+        finish_gene_candidates(
+            lookups1,
+            n_very_low1,
+            n_low1,
+            k,
+            r1_len,
+            r1_allow_sense,
+            r1_allow_antisense,
+            max_gene_candidates,
+            scratch1,
+        );
+    }
+
+    if mask2 != 0 {
+        let mut lookups2: SmallVec<[CachedCsgLookup<'_>; 64]> = SmallVec::new();
+        let mut n_very_low2 = 0usize;
+        let mut n_low2 = 0usize;
+        screen_batch_slots(
+            table.postings,
+            0,
+            &raw_slots[n1..n1 + n2],
+            mask2,
+            r2_allow_sense,
+            r2_allow_antisense,
+            scratch2,
+            &mut lookups2,
+            &mut n_very_low2,
+            &mut n_low2,
+        );
+        finish_gene_candidates(
+            lookups2,
+            n_very_low2,
+            n_low2,
+            k,
+            r2_len,
+            r2_allow_sense,
+            r2_allow_antisense,
+            max_gene_candidates,
+            scratch2,
+        );
     }
 }
 

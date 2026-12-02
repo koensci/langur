@@ -437,6 +437,94 @@ pub enum MinimizerLookup<'a> {
     },
 }
 
+/// Pre-sliced zero-copy view of the minimizer index sections for hoisted lookups.
+#[derive(Copy, Clone)]
+pub struct MinimizerTable<'a> {
+    pub bucket_offsets: &'a [u32],
+    pub key_lo: &'a [u32],
+    pub slots: &'a [u64],
+    pub postings: &'a [PackedSeedHit],
+}
+
+#[inline]
+fn bsearch_step(slice: &[u32], idx: usize, target: u32) -> (&[u32], usize) {
+    let len = slice.len();
+    let half = len >> 1;
+    let new_len = len - half;
+    let cmp = slice[half] <= target;
+    let next_slice = if cmp {
+        &slice[half..]
+    } else {
+        &slice[..new_len]
+    };
+    let next_idx = if cmp { idx + half } else { idx };
+    (next_slice, next_idx)
+}
+
+/// Branchless lower-bound search on a non-empty sorted slice of `key_lo` entries.
+/// Returns `(rel_idx, matched)`. Uses 6 idempotent halving steps for all buckets `<= 64`
+/// (zero data-dependent branches) after reducing any larger bucket to `<= 64`.
+#[inline]
+pub(crate) fn find_key_nonempty(keys: &[u32], target: u32) -> (usize, bool) {
+    let mut slice = keys;
+    let mut idx = 0usize;
+    while slice.len() > 64 {
+        (slice, idx) = bsearch_step(slice, idx, target);
+    }
+    (slice, idx) = bsearch_step(slice, idx, target);
+    (slice, idx) = bsearch_step(slice, idx, target);
+    (slice, idx) = bsearch_step(slice, idx, target);
+    (slice, idx) = bsearch_step(slice, idx, target);
+    (slice, idx) = bsearch_step(slice, idx, target);
+    (slice, idx) = bsearch_step(slice, idx, target);
+    (idx, slice[0] == target)
+}
+
+/// Branchless lower-bound search on a sorted bucket of `key_lo` entries.
+#[inline]
+pub(crate) fn find_key_in_bucket(keys: &[u32], target: u32) -> Option<usize> {
+    if keys.is_empty() {
+        return None;
+    }
+    let (idx, matched) = find_key_nonempty(keys, target);
+    if matched {
+        Some(idx)
+    } else {
+        None
+    }
+}
+
+impl<'a> MinimizerTable<'a> {
+    #[inline]
+    pub fn decode_slot(&self, slot: u64) -> MinimizerLookup<'a> {
+        if (slot >> 63) == 0 {
+            MinimizerLookup::Inline(PackedSeedHit(slot))
+        } else {
+            let (off, csg_cnt, decoy_cnt, csg_trunc, decoy_trunc) = unpack_multi_slot(slot);
+            MinimizerLookup::Postings {
+                csg: &self.postings[off..off + csg_cnt],
+                decoys: &self.postings[off + csg_cnt..off + csg_cnt + decoy_cnt],
+                decoy_offset: off + csg_cnt,
+                csg_truncated: csg_trunc,
+                decoy_truncated: decoy_trunc,
+            }
+        }
+    }
+
+    #[inline]
+    pub fn lookup(&self, hash: u64) -> Option<MinimizerLookup<'a>> {
+        let bucket = (hash >> 32) as usize;
+        let key_lo = hash as u32;
+        if bucket + 1 >= self.bucket_offsets.len() {
+            return None;
+        }
+        let lo = self.bucket_offsets[bucket] as usize;
+        let hi = self.bucket_offsets[bucket + 1] as usize;
+        let rel = find_key_in_bucket(&self.key_lo[lo..hi], key_lo)?;
+        Some(self.decode_slot(self.slots[lo + rel]))
+    }
+}
+
 /// Complete owned section buffers before serializing to `.w3idx`.
 pub struct IndexBuffers {
     pub header: IndexHeader,
@@ -1166,7 +1254,18 @@ impl MmapIndex {
         unpack_2bit(self.decoy_seq_2bit(), base_start, clamped_len, dst);
     }
 
-    /// O(1) bucket + tiny binary-search minimizer lookup returning inline or posting slices.
+    /// Hoist all four minimizer-table section slices once for batched or repeated lookups.
+    #[inline]
+    pub fn minimizer_table(&self) -> MinimizerTable<'_> {
+        MinimizerTable {
+            bucket_offsets: self.min_bucket_offsets(),
+            key_lo: self.min_key_lo(),
+            slots: self.min_slots(),
+            postings: self.min_postings(),
+        }
+    }
+
+    /// O(1) bucket + branchless minimizer lookup returning inline or posting slices.
     #[inline]
     pub fn lookup_minimizer(&self, hash: u64) -> Option<MinimizerLookup<'_>> {
         let bucket = (hash >> 32) as usize;
@@ -1177,28 +1276,7 @@ impl MmapIndex {
         }
         let lo = offsets[bucket] as usize;
         let hi = offsets[bucket + 1] as usize;
-        if lo == hi {
-            return None;
-        }
-        let keys = &self.min_key_lo()[lo..hi];
-        let rel = if keys.len() <= 16 {
-            let mut found = usize::MAX;
-            for (i, &k) in keys.iter().enumerate() {
-                if k == key_lo {
-                    found = i;
-                    break;
-                }
-                if k > key_lo {
-                    return None;
-                }
-            }
-            if found == usize::MAX {
-                return None;
-            }
-            found
-        } else {
-            keys.binary_search(&key_lo).ok()?
-        };
+        let rel = find_key_in_bucket(&self.min_key_lo()[lo..hi], key_lo)?;
         let slot = self.min_slots()[lo + rel];
         if (slot >> 63) == 0 {
             Some(MinimizerLookup::Inline(PackedSeedHit(slot)))

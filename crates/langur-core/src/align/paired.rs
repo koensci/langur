@@ -7,7 +7,7 @@ use crate::align::extend::{
     extend_gene_candidate, min_valid_score, score_single_decoy, score_tolerance, AlignScratch,
 };
 use crate::align::seed::{
-    collect_decoy_seeds, collect_seeds, collect_seeds_from_mins, GeneAnchor,
+    collect_decoy_seeds, collect_seeds, collect_seeds_from_mins_pair, GeneAnchor,
 };
 use crate::align::{
     AlignConfig, PairedAlignOutcome, PairedAlignment, ReadAlignment, StrandMode,
@@ -123,10 +123,11 @@ fn try_fast_inline_pair(
         }
     };
 
-    // Helper to extract a unique (csg.len() == 1, non-truncated) CSG hit from `lookup_minimizer`,
+    // Helper to extract a unique (csg.len() == 1, non-truncated) CSG hit from the hoisted table,
     // returning `(hit, has_zero_decoys)`.
+    let min_table = idx.minimizer_table();
     let lookup_unique_csg = |hash: u64| -> Option<(crate::index::PackedSeedHit, bool)> {
-        match idx.lookup_minimizer(hash)? {
+        match min_table.lookup(hash)? {
             MinimizerLookup::Inline(hit) => Some((hit, true)),
             MinimizerLookup::Postings {
                 csg,
@@ -366,46 +367,63 @@ pub fn align_paired_reads(
         ) {
             return fast;
         }
-        collect_seeds_from_mins(
+        collect_seeds_from_mins_pair(
             idx,
             scratch.fwd_norm.len() as u32,
             r1_allow_sense,
             r1_allow_anti,
-            cfg.max_gene_candidates,
-            &mut scratch.seed,
-        );
-        collect_seeds_from_mins(
-            idx,
             scratch.r2_fwd_norm.len() as u32,
             r2_allow_sense,
             r2_allow_anti,
             cfg.max_gene_candidates,
+            &mut scratch.seed,
             &mut scratch.seed_r2,
         );
     } else {
-        if scratch.fwd_norm.len() >= k {
-            collect_seeds(
+        let w = idx.header().minimizer_w as usize;
+        let hash_bits = idx.hash_bits();
+        if scratch.fwd_norm.len() >= k && scratch.r2_fwd_norm.len() >= k {
+            scratch.seed.mins.clear();
+            extract_minimizers(&scratch.fwd_norm, k, w, hash_bits, &mut scratch.seed.mins);
+            scratch.seed_r2.mins.clear();
+            extract_minimizers(&scratch.r2_fwd_norm, k, w, hash_bits, &mut scratch.seed_r2.mins);
+            collect_seeds_from_mins_pair(
                 idx,
-                &scratch.fwd_norm,
+                scratch.fwd_norm.len() as u32,
                 r1_allow_sense,
                 r1_allow_anti,
-                cfg.max_gene_candidates,
-                &mut scratch.seed,
-            );
-        } else {
-            scratch.seed.clear();
-        }
-        if scratch.r2_fwd_norm.len() >= k {
-            collect_seeds(
-                idx,
-                &scratch.r2_fwd_norm,
+                scratch.r2_fwd_norm.len() as u32,
                 r2_allow_sense,
                 r2_allow_anti,
                 cfg.max_gene_candidates,
+                &mut scratch.seed,
                 &mut scratch.seed_r2,
             );
         } else {
-            scratch.seed_r2.clear();
+            if scratch.fwd_norm.len() >= k {
+                collect_seeds(
+                    idx,
+                    &scratch.fwd_norm,
+                    r1_allow_sense,
+                    r1_allow_anti,
+                    cfg.max_gene_candidates,
+                    &mut scratch.seed,
+                );
+            } else {
+                scratch.seed.clear();
+            }
+            if scratch.r2_fwd_norm.len() >= k {
+                collect_seeds(
+                    idx,
+                    &scratch.r2_fwd_norm,
+                    r2_allow_sense,
+                    r2_allow_anti,
+                    cfg.max_gene_candidates,
+                    &mut scratch.seed_r2,
+                );
+            } else {
+                scratch.seed_r2.clear();
+            }
         }
     }
     if scratch.seed.gene_candidates.is_empty() && scratch.seed_r2.gene_candidates.is_empty() {
