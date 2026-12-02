@@ -3,7 +3,6 @@
 use crate::index::format::{unpack_multi_slot, MinimizerTable};
 use crate::index::{MmapIndex, PackedSeedHit};
 use crate::seq::{extract_read_minimizers, extract_read_minimizers_clean, ReadMinimizer};
-use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 
 /// Maximum anchors retained per `(gene_id, read_is_sense)` candidate (in insertion order).
@@ -11,6 +10,9 @@ const MAX_ANCHORS_PER_CAND: u32 = 16;
 
 /// Initial active window size (slots) of `SeedScratch::gene_table` (64 * 8 B = 512 B, L1-resident).
 const INIT_GENE_TABLE_CAP: usize = 64;
+
+/// Initial active window size (slots) of `SeedScratch::decoy_table` (64 * 16 B = 1 KB, L1-resident).
+const INIT_DECOY_TABLE_CAP: usize = 64;
 
 /// Pass 1 increment added to a `u64` slot `((hit_count as u64) << 32) | (key as u64)`.
 const COUNT_ONE: u64 = 1u64 << 32;
@@ -21,6 +23,9 @@ const PASS2_STEP: u64 = (1u64 << 59) - (1u64 << 32);
 
 /// Golden-ratio 32-bit Fibonacci hash multiplier for open-addressing probe index computation.
 const FIB_HASH_U32: u32 = 0x9E37_79B1;
+
+/// Golden-ratio 64-bit Fibonacci hash multiplier for open-addressing decoy table probing.
+const FIB_HASH_U64: u64 = 0x9E37_79B9_7F4A_7C15;
 
 /// Pack `(gene_id, read_is_sense)` into a single `u32` whose ascending unsigned order
 /// matches `(gene_id ASC, read_is_sense DESC)` (i.e. `true` before `false`).
@@ -174,6 +179,18 @@ pub struct DecoyCandidate {
     pub hit_count: u32,
 }
 
+/// Compact 16-byte open-addressing slot for decoy `(decoy_id, read_is_fwd, diag_bucket)` clustering.
+#[derive(Copy, Clone, Default)]
+struct DecoyTableSlot {
+    /// `(1u64 << 63) | decoy_id (24b) | (read_is_fwd << 24) | ((diag_bucket & 0x0FFF_FFFF) << 25)`,
+    /// or `0` when empty.
+    key: u64,
+    /// Index in `SeedScratch::decoy_candidates` (when `key != 0`).
+    cidx: u32,
+    /// Accumulated hit count for this cluster.
+    hit_count: u32,
+}
+
 /// Reusable thread-local scratch buffers for seeding (zero per-read heap allocations).
 #[derive(Default)]
 pub struct SeedScratch {
@@ -193,9 +210,15 @@ pub struct SeedScratch {
     sort_buf: Vec<u64>,
     /// Flat reusable `Copy` pool of 8-byte bit-packed anchors, contiguous per selected candidate.
     anchor_pool: Vec<PackedAnchor>,
-    /// Keyed by `(decoy_id, read_is_fwd, diag_bucket)` so spurious hits on a different diagonal
-    /// of a long decoy contig never shadow a real match downstream.
-    pub decoy_map: FxHashMap<(u32, bool, i32), usize>,
+    /// Compact touched-cleared open-addressing table (`key == 0` = empty), always all-zeros between calls.
+    /// Active window sizes to `total_hits` (min 64 slots = 1 KB, L1-resident) on every call.
+    decoy_table: Vec<DecoyTableSlot>,
+    /// Indices of currently occupied slots in `decoy_table` (never shrunk; active slice is `[..n_cands]`).
+    decoy_touched: Vec<u32>,
+    /// Reusable pool of raw decoy candidates (never shrunk; active slice is `[..n_cands]`).
+    decoy_pool: Vec<DecoyCandidate>,
+    /// Scratch buffer for rehashing `decoy_table` when the active window grows.
+    decoy_rehash: Vec<DecoyTableSlot>,
     pub gene_candidates: Vec<GeneCandidate>,
     pub decoy_candidates: Vec<DecoyCandidate>,
     /// True iff at least one minimizer from the read had a non-empty decoy posting list.
@@ -1443,6 +1466,76 @@ pub fn collect_seeds_from_mins_pair(
     }
 }
 
+#[inline]
+const fn pack_decoy_key(decoy_id: u32, read_is_fwd: bool, diag_bucket: i32) -> u64 {
+    (1u64 << 63)
+        | ((decoy_id & 0xFF_FFFF) as u64)
+        | ((read_is_fwd as u64) << 24)
+        | (((diag_bucket as u32 & 0x0FFF_FFFF) as u64) << 25)
+}
+
+#[inline]
+const fn decoy_hash_slot(key: u64, shift: u32) -> usize {
+    ((key ^ (key >> 25)).wrapping_mul(FIB_HASH_U64) >> shift) as usize
+}
+
+#[inline]
+const fn decoy_primary_key(hit_count: u32, decoy_id: u32, read_is_fwd: bool) -> u64 {
+    (((!hit_count) as u64) << 25) | ((decoy_id as u64) << 1) | ((!read_is_fwd) as u64)
+}
+
+#[inline]
+fn cmp_decoy_candidate(a: &DecoyCandidate, b: &DecoyCandidate) -> std::cmp::Ordering {
+    decoy_primary_key(a.hit_count, a.decoy_id, a.read_is_fwd_on_decoy)
+        .cmp(&decoy_primary_key(
+            b.hit_count,
+            b.decoy_id,
+            b.read_is_fwd_on_decoy,
+        ))
+        .then_with(|| a.decoy_offset.cmp(&b.decoy_offset))
+}
+
+#[cold]
+#[inline(never)]
+fn grow_active_decoy_table(
+    decoy_table: &mut Vec<DecoyTableSlot>,
+    touched_slots: &mut [u32],
+    rehash_buf: &mut Vec<DecoyTableSlot>,
+    active_cap: usize,
+) -> (usize, u32) {
+    let new_cap = (active_cap * 2).max(INIT_DECOY_TABLE_CAP);
+    if decoy_table.len() < new_cap {
+        decoy_table.resize(new_cap, DecoyTableSlot::default());
+    }
+    rehash_buf.clear();
+    rehash_buf.reserve(touched_slots.len());
+    for &s in touched_slots.iter() {
+        let idx = s as usize;
+        rehash_buf.push(decoy_table[idx]);
+        decoy_table[idx].key = 0;
+    }
+    let table = &mut decoy_table[..new_cap];
+    let new_mask = new_cap - 1;
+    let new_shift = 64 - new_cap.trailing_zeros();
+    for (dst, &entry) in touched_slots.iter_mut().zip(rehash_buf.iter()) {
+        let mut slot = decoy_hash_slot(entry.key, new_shift);
+        while table[slot].key != 0 {
+            slot = (slot + 1) & new_mask;
+        }
+        table[slot] = entry;
+        *dst = slot as u32;
+    }
+    (new_cap, new_shift)
+}
+
+const ZERO_DECOY_CAND: DecoyCandidate = DecoyCandidate {
+    decoy_id: 0,
+    read_is_fwd_on_decoy: false,
+    decoy_offset: 0,
+    oriented_read_pos: 0,
+    hit_count: 0,
+};
+
 /// Lazily collect and sort decoy candidates from the already-extracted `scratch.mins`.
 /// Called ONLY when a read/pair has an imperfect CSG best score (`best_score < max_possible_score`)
 /// and `scratch.has_any_decoy_posting` is true.
@@ -1452,69 +1545,211 @@ pub fn collect_decoy_seeds(
     max_decoy_candidates: usize,
     scratch: &mut SeedScratch,
 ) {
-    scratch.decoy_map.clear();
     scratch.decoy_candidates.clear();
-    if !scratch.has_any_decoy_posting || scratch.mins.is_empty() {
+    if !scratch.has_any_decoy_posting
+        || scratch.mins.is_empty()
+        || max_decoy_candidates == 0
+        || scratch.decoy_ranges.is_empty()
+    {
         return;
     }
+
     let k = idx.header().minimizer_k as u32;
     let postings = idx.min_postings();
+    let n_ranges = scratch.decoy_ranges.len();
 
-    for i in 0..scratch.decoy_ranges.len() {
+    // MLP prefetch burst: issue the first `min_postings` load for every decoy range up front
+    // while computing `total_hits` so `active_cap`, `decoy_pool`, and `decoy_touched` are
+    // pre-sized once with zero inner-loop capacity checks or growth spills.
+    let mut first_hits = [PackedSeedHit(0); 32];
+    let mut total_hits = 0usize;
+    for (i, &(_, d_off, d_len)) in scratch.decoy_ranges.iter().enumerate() {
+        total_hits += d_len;
+        if i < 32 && d_len > 0 {
+            first_hits[i] = postings[d_off];
+        }
+    }
+    if total_hits == 0 {
+        return;
+    }
+
+    let mut active_cap = total_hits
+        .saturating_mul(2)
+        .next_power_of_two()
+        .clamp(INIT_DECOY_TABLE_CAP, 4096);
+    if scratch.decoy_table.len() < active_cap {
+        scratch
+            .decoy_table
+            .resize(active_cap, DecoyTableSlot::default());
+    }
+    if scratch.decoy_pool.len() < total_hits {
+        scratch.decoy_pool.resize(total_hits, ZERO_DECOY_CAND);
+    }
+    if scratch.decoy_touched.len() < total_hits {
+        scratch.decoy_touched.resize(total_hits, 0);
+    }
+
+    let mut shift = 64 - active_cap.trailing_zeros();
+    let mut table = &mut scratch.decoy_table[..active_cap];
+    let mut mask = active_cap - 1;
+    let pool = &mut scratch.decoy_pool[..total_hits];
+    let touched = &mut scratch.decoy_touched[..total_hits];
+    let mut n_cands = 0usize;
+
+    macro_rules! insert_decoy_hit {
+        ($dhit:expr, $m_is_rc:expr, $fwd_pos:expr, $rc_pos:expr) => {{
+            let (decoy_id, decoy_offset, hit_rc) = $dhit.unpack_decoy();
+            let read_is_fwd = $m_is_rc == hit_rc;
+            let oriented_read_pos = if read_is_fwd { $fwd_pos } else { $rc_pos };
+            let diag_bucket = ((decoy_offset as i32) - (oriented_read_pos as i32)) >> 4;
+            let key = pack_decoy_key(decoy_id, read_is_fwd, diag_bucket);
+
+            let mut slot = decoy_hash_slot(key, shift);
+            loop {
+                let te = &mut table[slot];
+                if te.key == 0 {
+                    let cidx = n_cands;
+                    te.key = key;
+                    te.cidx = cidx as u32;
+                    te.hit_count = 1;
+                    pool[cidx] = DecoyCandidate {
+                        decoy_id,
+                        read_is_fwd_on_decoy: read_is_fwd,
+                        decoy_offset,
+                        oriented_read_pos,
+                        hit_count: 1,
+                    };
+                    touched[cidx] = slot as u32;
+                    n_cands = cidx + 1;
+                    if n_cands * 2 >= active_cap {
+                        let (new_cap, new_shift) = grow_active_decoy_table(
+                            &mut scratch.decoy_table,
+                            &mut touched[..n_cands],
+                            &mut scratch.decoy_rehash,
+                            active_cap,
+                        );
+                        active_cap = new_cap;
+                        shift = new_shift;
+                        table = &mut scratch.decoy_table[..active_cap];
+                        mask = active_cap - 1;
+                    }
+                    break;
+                }
+                if te.key == key {
+                    te.hit_count += 1;
+                    break;
+                }
+                slot = (slot + 1) & mask;
+            }
+        }};
+    }
+
+    for i in 0..n_ranges {
         let (m, d_off, d_len) = scratch.decoy_ranges[i];
-        let decoys = &postings[d_off..d_off + d_len];
-        for &dhit in decoys {
-            record_decoy_hit(
-                dhit,
-                m,
-                k,
-                read_len,
-                &mut scratch.decoy_map,
-                &mut scratch.decoy_candidates,
-            );
+        if d_len == 0 {
+            continue;
+        }
+        let fwd_pos = m.pos;
+        let rc_pos = read_len - (fwd_pos + k);
+        let m_is_rc = m.is_rc;
+        if i < 32 {
+            insert_decoy_hit!(first_hits[i], m_is_rc, fwd_pos, rc_pos);
+            for &dhit in &postings[d_off + 1..d_off + d_len] {
+                insert_decoy_hit!(dhit, m_is_rc, fwd_pos, rc_pos);
+            }
+        } else {
+            for &dhit in &postings[d_off..d_off + d_len] {
+                insert_decoy_hit!(dhit, m_is_rc, fwd_pos, rc_pos);
+            }
         }
     }
 
-    scratch.decoy_candidates.sort_unstable_by(|a, b| {
-        b.hit_count
-            .cmp(&a.hit_count)
-            .then_with(|| a.decoy_id.cmp(&b.decoy_id))
-            .then_with(|| b.read_is_fwd_on_decoy.cmp(&a.read_is_fwd_on_decoy))
-            .then_with(|| a.decoy_offset.cmp(&b.decoy_offset))
-    });
-    if scratch.decoy_candidates.len() > max_decoy_candidates {
-        scratch.decoy_candidates.truncate(max_decoy_candidates);
+    let touched_active = &touched[..n_cands];
+    if n_cands <= max_decoy_candidates {
+        scratch.decoy_candidates.reserve(n_cands);
+        for &s in touched_active {
+            let slot = &mut table[s as usize];
+            let mut dc = pool[slot.cidx as usize];
+            dc.hit_count = slot.hit_count;
+            slot.key = 0;
+            scratch.decoy_candidates.push(dc);
+        }
+        if n_cands > 1 {
+            scratch.decoy_candidates.sort_unstable_by(cmp_decoy_candidate);
+        }
+        return;
     }
-}
 
-#[inline]
-fn record_decoy_hit(
-    hit: PackedSeedHit,
-    m: ReadMinimizer,
-    k: u32,
-    read_len: u32,
-    decoy_map: &mut FxHashMap<(u32, bool, i32), usize>,
-    candidates: &mut Vec<DecoyCandidate>,
-) {
-    let (decoy_id, decoy_offset, hit_rc) = hit.unpack_decoy();
-    let read_is_fwd = m.is_rc == hit_rc;
-    let oriented_read_pos = if read_is_fwd {
-        m.pos
+    const MAX_INLINE_TOP: usize = 16;
+    if max_decoy_candidates <= MAX_INLINE_TOP {
+        let k_keep = max_decoy_candidates;
+        // (primary_key, decoy_offset, hit_count, cidx)
+        let mut top = [(u64::MAX, u32::MAX, 0u32, 0u32); MAX_INLINE_TOP];
+        let mut top_len = 0usize;
+        let mut worst_idx = 0usize;
+        let mut worst_primary = 0u64;
+        let mut worst_off = 0u32;
+
+        for &s in touched_active {
+            let slot = &mut table[s as usize];
+            let key = slot.key;
+            let hc = slot.hit_count;
+            let cidx = slot.cidx;
+            slot.key = 0;
+
+            let primary = (((!hc) as u64) << 25)
+                | ((key & 0xFF_FFFF) << 1)
+                | (((key >> 24) & 1) ^ 1);
+
+            if top_len < k_keep {
+                let off = pool[cidx as usize].decoy_offset;
+                top[top_len] = (primary, off, hc, cidx);
+                if top_len == 0
+                    || primary > worst_primary
+                    || (primary == worst_primary && off > worst_off)
+                {
+                    worst_idx = top_len;
+                    worst_primary = primary;
+                    worst_off = off;
+                }
+                top_len += 1;
+            } else if primary < worst_primary
+                || (primary == worst_primary && pool[cidx as usize].decoy_offset < worst_off)
+            {
+                let off = pool[cidx as usize].decoy_offset;
+                top[worst_idx] = (primary, off, hc, cidx);
+                let mut wi = 0usize;
+                let mut wp = top[0].0;
+                let mut wo = top[0].1;
+                for (j, &(p, o, _, _)) in top.iter().enumerate().take(k_keep).skip(1) {
+                    if p > wp || (p == wp && o > wo) {
+                        wi = j;
+                        wp = p;
+                        wo = o;
+                    }
+                }
+                worst_idx = wi;
+                worst_primary = wp;
+                worst_off = wo;
+            }
+        }
+        top[..k_keep].sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        scratch.decoy_candidates.reserve(k_keep);
+        for &(_, _, hc, cidx) in top.iter().take(k_keep) {
+            let mut dc = pool[cidx as usize];
+            dc.hit_count = hc;
+            scratch.decoy_candidates.push(dc);
+        }
     } else {
-        read_len - (m.pos + k)
-    };
-    let diag_bucket = ((decoy_offset as i32) - (oriented_read_pos as i32)) >> 4;
-    if let Some(&cidx) = decoy_map.get(&(decoy_id, read_is_fwd, diag_bucket)) {
-        candidates[cidx].hit_count += 1;
-    } else {
-        let cidx = candidates.len();
-        decoy_map.insert((decoy_id, read_is_fwd, diag_bucket), cidx);
-        candidates.push(DecoyCandidate {
-            decoy_id,
-            read_is_fwd_on_decoy: read_is_fwd,
-            decoy_offset,
-            oriented_read_pos,
-            hit_count: 1,
-        });
+        for &s in touched_active {
+            let slot = &mut table[s as usize];
+            pool[slot.cidx as usize].hit_count = slot.hit_count;
+            slot.key = 0;
+        }
+        let active_pool = &mut pool[..n_cands];
+        active_pool.select_nth_unstable_by(max_decoy_candidates - 1, cmp_decoy_candidate);
+        let top_slice = &mut active_pool[..max_decoy_candidates];
+        top_slice.sort_unstable_by(cmp_decoy_candidate);
+        scratch.decoy_candidates.extend_from_slice(top_slice);
     }
 }

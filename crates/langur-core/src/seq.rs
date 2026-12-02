@@ -150,15 +150,78 @@ pub fn pack_2bit_append(seq: &[u8], dst: &mut Vec<u8>) -> usize {
     dst.len() - start_len
 }
 
+/// Precomputed 1 KB lookup table mapping each 2-bit packed byte (4 LSB-first bases) to 4 ASCII bytes.
+const BYTE_TO_4ASCII: [[u8; 4]; 256] = {
+    let mut lut = [[0u8; 4]; 256];
+    let mut b = 0usize;
+    while b < 256 {
+        lut[b] = [
+            TWOBIT_TO_ASCII[b & 3],
+            TWOBIT_TO_ASCII[(b >> 2) & 3],
+            TWOBIT_TO_ASCII[(b >> 4) & 3],
+            TWOBIT_TO_ASCII[(b >> 6) & 3],
+        ];
+        b += 1;
+    }
+    lut
+};
+
+/// Unpack `out.len()` bases starting at `base_start` from a 2-bit packed buffer directly into `out`.
+#[inline]
+pub fn unpack_2bit_into(packed: &[u8], base_start: usize, out: &mut [u8]) {
+    let len = out.len();
+    if len == 0 {
+        return;
+    }
+    let head_phase = base_start & 3;
+    let mut byte_idx = base_start >> 2;
+    let mut out_pos = 0usize;
+    if head_phase != 0 {
+        let head_n = (4 - head_phase).min(len);
+        let quad = BYTE_TO_4ASCII[packed[byte_idx] as usize];
+        out[..head_n].copy_from_slice(&quad[head_phase..head_phase + head_n]);
+        byte_idx += 1;
+        out_pos = head_n;
+    }
+    let rem_bases = len - out_pos;
+    let full_bytes = rem_bases >> 2;
+    if full_bytes > 0 {
+        let src = &packed[byte_idx..byte_idx + full_bytes];
+        let dst = &mut out[out_pos..out_pos + (full_bytes << 2)];
+        let (src_chunks, src_tail) = src.as_chunks::<8>();
+        let (dst_chunks, dst_tail) = dst.as_chunks_mut::<32>();
+        for (sc, dc) in src_chunks.iter().zip(dst_chunks.iter_mut()) {
+            dc[0..4].copy_from_slice(&BYTE_TO_4ASCII[sc[0] as usize]);
+            dc[4..8].copy_from_slice(&BYTE_TO_4ASCII[sc[1] as usize]);
+            dc[8..12].copy_from_slice(&BYTE_TO_4ASCII[sc[2] as usize]);
+            dc[12..16].copy_from_slice(&BYTE_TO_4ASCII[sc[3] as usize]);
+            dc[16..20].copy_from_slice(&BYTE_TO_4ASCII[sc[4] as usize]);
+            dc[20..24].copy_from_slice(&BYTE_TO_4ASCII[sc[5] as usize]);
+            dc[24..28].copy_from_slice(&BYTE_TO_4ASCII[sc[6] as usize]);
+            dc[28..32].copy_from_slice(&BYTE_TO_4ASCII[sc[7] as usize]);
+        }
+        let (dst_quads, _) = dst_tail.as_chunks_mut::<4>();
+        for (&b, dq) in src_tail.iter().zip(dst_quads.iter_mut()) {
+            *dq = BYTE_TO_4ASCII[b as usize];
+        }
+        byte_idx += full_bytes;
+        out_pos += full_bytes << 2;
+    }
+    let tail_n = rem_bases & 3;
+    if tail_n != 0 {
+        let quad = BYTE_TO_4ASCII[packed[byte_idx] as usize];
+        out[out_pos..out_pos + tail_n].copy_from_slice(&quad[..tail_n]);
+    }
+}
+
 /// Unpack `len` bases from a byte-aligned 2-bit packed buffer into ASCII `A/C/G/T`.
 pub fn unpack_2bit(packed: &[u8], base_start: usize, len: usize, dst: &mut Vec<u8>) {
-    dst.clear();
-    dst.reserve(len);
-    for pos in base_start..(base_start + len) {
-        let byte = packed[pos >> 2];
-        let code = (byte >> ((pos & 3) << 1)) & 3;
-        dst.push(TWOBIT_TO_ASCII[code as usize]);
+    if dst.len() < len {
+        dst.resize(len, 0);
+    } else {
+        dst.truncate(len);
     }
+    unpack_2bit_into(packed, base_start, &mut dst[..len]);
 }
 
 /// Returns `true` iff `2 * k <= hash_bits`, in which case `hash_kmer` is a strict mathematical

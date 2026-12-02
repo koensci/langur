@@ -4,7 +4,7 @@
 //! zero per-pair scratch clones, and strict-inequality paired decoy validation.
 
 use crate::align::extend::{
-    extend_gene_candidate_min_score, min_valid_score, score_single_decoy, score_tolerance,
+    extend_gene_candidate_min_score, min_valid_score, score_single_decoy_min_score, score_tolerance,
     AlignScratch,
 };
 use crate::align::seed::{
@@ -680,12 +680,15 @@ pub fn align_paired_reads(
     // Mathematically impossible for any decoy pair to exceed `max_possible_pair`, so defer decoy
     // seed collection completely until `best_pair_score < max_possible_pair`.
     if best_pair_score < max_possible_pair
+        && cfg.max_decoy_candidates > 0
         && ((scratch.seed.has_any_decoy_posting && scratch.seed_r2.has_any_decoy_posting)
             || (used_rescue
                 && (scratch.seed.has_any_decoy_posting || scratch.seed_r2.has_any_decoy_posting)))
     {
         let mut r1_decoys_collected = false;
         let mut r2_decoys_collected = false;
+        let decoy_gapped = max_possible_pair + cfg.gap_open > best_pair_score;
+        let min_r1_req = best_pair_score.saturating_add(1).saturating_sub(max_r2);
 
         if scratch.seed.has_any_decoy_posting && scratch.seed_r2.has_any_decoy_posting {
             collect_decoy_seeds(
@@ -704,13 +707,14 @@ pub fn align_paired_reads(
                 );
                 r2_decoys_collected = true;
                 if !scratch.seed_r2.decoy_candidates.is_empty() {
-                    let mut best_decoy_pair = i32::MIN;
+                    let max_read_len = r1_len.max(r2_len) as u32;
                     for d1 in &scratch.seed.decoy_candidates {
                         let want_d2_fwd = if cfg.pair_is_rc {
                             !d1.read_is_fwd_on_decoy
                         } else {
                             d1.read_is_fwd_on_decoy
                         };
+                        let mut sc1_cached: Option<i32> = None;
                         for d2 in &scratch.seed_r2.decoy_candidates {
                             if d2.decoy_id != d1.decoy_id
                                 || d2.read_is_fwd_on_decoy != want_d2_fwd
@@ -724,7 +728,7 @@ pub fn align_paired_reads(
                                 } else {
                                     (d2.decoy_offset, d1.decoy_offset)
                                 };
-                                if rev_off.saturating_add(r1_len.max(r2_len) as u32) < fwd_off
+                                if rev_off.saturating_add(max_read_len) < fwd_off
                                     || rev_off.saturating_sub(fwd_off) > cfg.max_frag_len
                                 {
                                     continue;
@@ -735,15 +739,34 @@ pub fn align_paired_reads(
                                     continue;
                                 }
                             }
-                            let q1: &[u8] = if d1.read_is_fwd_on_decoy {
-                                &scratch.fwd_norm
+                            let sc1 = if let Some(cached) = sc1_cached {
+                                cached
                             } else {
-                                if !r1_rc_ready {
-                                    scratch.rc_norm.clear();
-                                    append_revcomp_normalized(r1_raw, &mut scratch.rc_norm);
-                                    r1_rc_ready = true;
+                                let q1: &[u8] = if d1.read_is_fwd_on_decoy {
+                                    &scratch.fwd_norm
+                                } else {
+                                    if !r1_rc_ready {
+                                        scratch.rc_norm.clear();
+                                        append_revcomp_normalized(r1_raw, &mut scratch.rc_norm);
+                                        r1_rc_ready = true;
+                                    }
+                                    &scratch.rc_norm
+                                };
+                                let s1 = score_single_decoy_min_score(
+                                    idx,
+                                    *d1,
+                                    q1,
+                                    r1_has_n,
+                                    decoy_gapped,
+                                    min_r1_req,
+                                    cfg,
+                                    &mut scratch.work,
+                                );
+                                if s1.saturating_add(max_r2) <= best_pair_score {
+                                    break;
                                 }
-                                &scratch.rc_norm
+                                sc1_cached = Some(s1);
+                                s1
                             };
                             let q2: &[u8] = if d2.read_is_fwd_on_decoy {
                                 &scratch.r2_fwd_norm
@@ -755,34 +778,19 @@ pub fn align_paired_reads(
                                 }
                                 &scratch.r2_rc_norm
                             };
-                            let decoy_gapped = max_possible_pair + cfg.gap_open > best_pair_score;
-                            let sc1 = score_single_decoy(
-                                idx,
-                                *d1,
-                                q1,
-                                r1_has_n,
-                                decoy_gapped,
-                                cfg,
-                                &mut scratch.work,
-                            );
-                            if sc1.saturating_add(max_r2) <= best_pair_score {
-                                continue;
-                            }
-                            let sc2 = score_single_decoy(
+                            let min_r2_req = best_pair_score.saturating_add(1).saturating_sub(sc1);
+                            let sc2 = score_single_decoy_min_score(
                                 idx,
                                 *d2,
                                 q2,
                                 r2_has_n,
                                 decoy_gapped,
+                                min_r2_req,
                                 cfg,
                                 &mut scratch.work,
                             );
-                            let total = sc1.saturating_add(sc2);
-                            if total > best_decoy_pair {
-                                best_decoy_pair = total;
-                                if best_decoy_pair > best_pair_score {
-                                    return PairedAlignOutcome::DecoyFiltered;
-                                }
+                            if sc1.saturating_add(sc2) > best_pair_score {
+                                return PairedAlignOutcome::DecoyFiltered;
                             }
                         }
                     }
@@ -793,7 +801,6 @@ pub fn align_paired_reads(
         // For rescued pairs, ALSO screen any single-mate decoy hit with a local window scan of its
         // rescued partner (even if the other mate coincidentally hit an unrelated decoy contig!).
         if used_rescue {
-            let decoy_gapped = max_possible_pair + cfg.gap_open > best_pair_score;
             if scratch.seed.has_any_decoy_posting {
                 if !r1_decoys_collected {
                     collect_decoy_seeds(
@@ -803,8 +810,7 @@ pub fn align_paired_reads(
                         &mut scratch.seed,
                     );
                 }
-                let dcs = scratch.seed.decoy_candidates.clone();
-                for dc in dcs {
+                for &dc in &scratch.seed.decoy_candidates {
                     let q1: &[u8] = if dc.read_is_fwd_on_decoy {
                         &scratch.fwd_norm
                     } else {
@@ -815,12 +821,13 @@ pub fn align_paired_reads(
                         }
                         &scratch.rc_norm
                     };
-                    let sc1 = score_single_decoy(
+                    let sc1 = score_single_decoy_min_score(
                         idx,
                         dc,
                         q1,
                         r1_has_n,
                         decoy_gapped,
+                        min_r1_req,
                         cfg,
                         &mut scratch.work,
                     );
@@ -865,8 +872,8 @@ pub fn align_paired_reads(
                     );
                 }
                 let max_r1 = (r1_len as i32) * cfg.match_score;
-                let dcs = scratch.seed_r2.decoy_candidates.clone();
-                for dc in dcs {
+                let min_r2_req = best_pair_score.saturating_add(1).saturating_sub(max_r1);
+                for &dc in &scratch.seed_r2.decoy_candidates {
                     let q2: &[u8] = if dc.read_is_fwd_on_decoy {
                         &scratch.r2_fwd_norm
                     } else {
@@ -877,12 +884,13 @@ pub fn align_paired_reads(
                         }
                         &scratch.r2_rc_norm
                     };
-                    let sc2 = score_single_decoy(
+                    let sc2 = score_single_decoy_min_score(
                         idx,
                         dc,
                         q2,
                         r2_has_n,
                         decoy_gapped,
+                        min_r2_req,
                         cfg,
                         &mut scratch.work,
                     );

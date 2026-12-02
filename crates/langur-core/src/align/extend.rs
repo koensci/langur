@@ -9,7 +9,7 @@ use crate::align::{AlignConfig, AlignedNodeSeg, ReadAlignment, SingleAlignOutcom
 use crate::index::{MmapIndex, NodeRecord};
 use crate::seq::{
     append_normalized, append_revcomp_normalized, encode_flank_lsb_from_end, encode_flank_msb,
-    ASCII_NORM,
+    unpack_2bit_into, ASCII_NORM,
 };
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
@@ -178,12 +178,13 @@ pub fn align_single_read(
                 scratch.rc_norm.clear();
                 append_revcomp_normalized(raw_seq, &mut scratch.rc_norm);
             }
-            let best_decoy = score_decoy_candidates(
+            let best_decoy = score_decoy_candidates_min_score(
                 idx,
                 &scratch.seed.decoy_candidates,
                 &scratch.fwd_norm,
                 &scratch.rc_norm,
                 q_has_n,
+                best_score.saturating_add(1),
                 cfg,
                 &mut scratch.work,
             );
@@ -2909,6 +2910,477 @@ fn flank_matches_donor(
     mm <= max_mm
 }
 
+/// Return the smallest forward index `i` where `a[i] != b[i]`, or `a.len()` if equal.
+#[inline]
+fn first_mismatch_fwd(a: &[u8], b: &[u8]) -> usize {
+    debug_assert_eq!(a.len(), b.len());
+    let (ac, ar) = a.as_chunks::<8>();
+    let (bc, br) = b.as_chunks::<8>();
+    for (i, (x, y)) in ac.iter().zip(bc.iter()).enumerate() {
+        let diff = u64::from_le_bytes(*x) ^ u64::from_le_bytes(*y);
+        if diff != 0 {
+            return i * 8 + (diff.trailing_zeros() >> 3) as usize;
+        }
+    }
+    let base = ac.len() * 8;
+    for (j, (&x, &y)) in ar.iter().zip(br.iter()).enumerate() {
+        if x != y {
+            return base + j;
+        }
+    }
+    a.len()
+}
+
+/// Return the smallest reverse distance `d` from the end where `a[n - 1 - d] != b[n - 1 - d]`,
+/// or `a.len()` if equal.
+#[inline]
+fn first_mismatch_rev(a: &[u8], b: &[u8]) -> usize {
+    debug_assert_eq!(a.len(), b.len());
+    let (ar, ac) = a.as_rchunks::<8>();
+    let (br, bc) = b.as_rchunks::<8>();
+    let n_chunks = ac.len();
+    for i in 0..n_chunks {
+        let diff = u64::from_le_bytes(ac[n_chunks - 1 - i])
+            ^ u64::from_le_bytes(bc[n_chunks - 1 - i]);
+        if diff != 0 {
+            return i * 8 + (diff.leading_zeros() >> 3) as usize;
+        }
+    }
+    let base = n_chunks * 8;
+    let rem = ar.len();
+    for j in 0..rem {
+        if ar[rem - 1 - j] != br[rem - 1 - j] {
+            return base + j;
+        }
+    }
+    a.len()
+}
+
+/// Forward decoy segment scorer (`r_slice` comes from 2-bit unpack so it never contains `'N'`,
+/// `need_counts = false`). Returns the exact peak score whenever `>= min_branch`, or a score
+/// provably `< min_branch` when pruned.
+#[allow(clippy::too_many_arguments)]
+fn score_decoy_seg_fwd(
+    q_slice: &[u8],
+    r_slice: &[u8],
+    q_has_n: bool,
+    allow_gapped: bool,
+    min_branch: i32,
+    cfg: &AlignConfig,
+    dp_trace: &mut Vec<u8>,
+) -> i32 {
+    let qlen = q_slice.len();
+    let rlen = r_slice.len();
+    let max_n = qlen.min(rlen);
+    if max_n == 0 {
+        return 0;
+    }
+    let match_sc = cfg.match_score;
+    let mm_pen = cfg.mismatch_penalty;
+
+    let mut first_mm_fast: Option<usize> = None;
+    if !q_has_n {
+        let fm = first_mismatch_fwd(&q_slice[..max_n], &r_slice[..max_n]);
+        if fm == max_n {
+            return (max_n as i32) * match_sc;
+        }
+        first_mm_fast = Some(fm);
+    }
+
+    let gapped_drop = cfg.gap_open.max(-37);
+    let max_q_score = (qlen as i32) * match_sc;
+    let gapped_possible = cfg.enable_gapped
+        && allow_gapped
+        && qlen >= 10
+        && rlen >= 10
+        && (min_branch <= 0 || max_q_score + gapped_drop >= min_branch);
+    let ungapped_loss_prune = !gapped_possible && min_branch > 0;
+
+    let mut score: i32;
+    let mut best_score: i32;
+    let mut best_len: usize;
+    let mut mismatches: u32;
+    let mut max_consec_mm: u32;
+    let mut first_mm_pos: Option<usize>;
+    let mut first_non_match: Option<usize>;
+    let mut stopped_early = false;
+
+    if let Some(first_mm) = first_mm_fast.filter(|_| match_sc >= 0 && mm_pen < 0) {
+        score = (first_mm as i32) * match_sc;
+        best_score = score;
+        best_len = first_mm;
+        score += mm_pen;
+        mismatches = 1;
+        let mut consec_mm: u32 = 1;
+        max_consec_mm = 1;
+        first_mm_pos = Some(first_mm);
+        first_non_match = Some(first_mm);
+        let mut rem_max = ((qlen - 1 - first_mm) as i32) * match_sc;
+        if score < best_score - 36 || (ungapped_loss_prune && score + rem_max < min_branch) {
+            stopped_early = true;
+            if !gapped_possible {
+                return best_score;
+            }
+        } else if !gapped_possible {
+            // Branchless ungapped-only scan (no mismatch/consec tracking needed).
+            if ungapped_loss_prune {
+                for (&qb, &rb) in q_slice[first_mm + 1..max_n]
+                    .iter()
+                    .zip(&r_slice[first_mm + 1..max_n])
+                {
+                    let eq = qb == rb;
+                    rem_max -= match_sc;
+                    score += if eq { match_sc } else { mm_pen };
+                    best_score = best_score.max(score);
+                    if score < best_score - 36 || score + rem_max < min_branch {
+                        break;
+                    }
+                }
+            } else {
+                for (&qb, &rb) in q_slice[first_mm + 1..max_n]
+                    .iter()
+                    .zip(&r_slice[first_mm + 1..max_n])
+                {
+                    let eq = qb == rb;
+                    score += if eq { match_sc } else { mm_pen };
+                    best_score = best_score.max(score);
+                    if score < best_score - 36 {
+                        break;
+                    }
+                }
+            }
+            return best_score;
+        } else {
+            // Branchless scan when gapped fallback may trigger (`match_sc >= 0 && mm_pen < 0`
+            // guarantees matches never break X-drop and mismatches never set a new `best_score`).
+            for i in (first_mm + 1)..max_n {
+                let eq = q_slice[i] == r_slice[i];
+                score += if eq { match_sc } else { mm_pen };
+                mismatches += (!eq) as u32;
+                consec_mm = if eq { 0 } else { consec_mm + 1 };
+                max_consec_mm = max_consec_mm.max(consec_mm);
+                if score >= best_score {
+                    best_score = score;
+                    best_len = i + 1;
+                }
+                if score < best_score - 36 {
+                    stopped_early = true;
+                    break;
+                }
+            }
+        }
+    } else {
+        score = 0;
+        best_score = 0;
+        best_len = 0;
+        mismatches = 0;
+        let mut consec_mm: u32 = 0;
+        max_consec_mm = 0;
+        first_mm_pos = None;
+        first_non_match = None;
+        for i in 0..max_n {
+            let qb = q_slice[i];
+            let rb = r_slice[i];
+            if qb == b'N' {
+                score += cfg.ambig_score;
+                consec_mm = 0;
+                if first_non_match.is_none() {
+                    first_non_match = Some(i);
+                }
+                if ungapped_loss_prune
+                    && score + ((qlen - 1 - i) as i32) * match_sc < min_branch
+                {
+                    stopped_early = true;
+                    break;
+                }
+            } else if qb == rb {
+                score += match_sc;
+                consec_mm = 0;
+            } else {
+                score += mm_pen;
+                mismatches += 1;
+                consec_mm += 1;
+                if first_mm_pos.is_none() {
+                    first_mm_pos = Some(i);
+                }
+                if first_non_match.is_none() {
+                    first_non_match = Some(i);
+                }
+                if consec_mm > max_consec_mm {
+                    max_consec_mm = consec_mm;
+                }
+                if score < best_score - 36
+                    || (ungapped_loss_prune
+                        && score + ((qlen - 1 - i) as i32) * match_sc < min_branch)
+                {
+                    stopped_early = true;
+                    break;
+                }
+            }
+            if score >= best_score {
+                best_score = score;
+                best_len = i + 1;
+            }
+        }
+    }
+
+    if !gapped_possible {
+        return best_score;
+    }
+
+    let has_to_boundary = !stopped_early
+        && rlen <= qlen
+        && best_len < max_n
+        && (max_n - best_len) <= 3
+        && score >= best_score - 12;
+    let reached_end = best_len == max_n;
+    let needs_gapped =
+        (!reached_end && !has_to_boundary) || max_consec_mm >= 2 || mismatches >= 3;
+
+    if needs_gapped {
+        let div = if !reached_end {
+            best_len
+        } else {
+            first_mm_pos.unwrap_or(0)
+        };
+        if has_small_shift_support(&q_slice[div..], &r_slice[div..]) {
+            let prefix = first_non_match.unwrap_or(max_n).min(div).saturating_sub(4);
+            let pref_score = (prefix as i32) * match_sc;
+            let q_sub = &q_slice[prefix..];
+            let r_sub = &r_slice[prefix..];
+            let ungapped_peak = best_score - pref_score;
+            let min_beat = if min_branch > 0 {
+                ungapped_peak.max(min_branch.saturating_sub(pref_score).saturating_sub(1))
+            } else {
+                ungapped_peak
+            };
+            if let Some(g) =
+                banded_gapped_prefix::<false>(q_sub, r_sub, cfg, min_beat, 0, dp_trace)
+            {
+                let g_total = g.score + pref_score;
+                if g_total > best_score {
+                    best_score = g_total;
+                }
+            }
+        }
+    }
+
+    best_score
+}
+
+/// Zero-copy backward decoy segment scorer (`r_slice` comes from 2-bit unpack so it never contains
+/// `'N'`). Only reverses slices into `rev_q_buf`/`rev_r_buf` if banded gapped DP actually triggers.
+#[allow(clippy::too_many_arguments)]
+fn score_decoy_seg_rev(
+    q_slice: &[u8],
+    r_slice: &[u8],
+    q_has_n: bool,
+    allow_gapped: bool,
+    min_branch: i32,
+    cfg: &AlignConfig,
+    rev_q_buf: &mut Vec<u8>,
+    rev_r_buf: &mut Vec<u8>,
+    dp_trace: &mut Vec<u8>,
+) -> i32 {
+    let qlen = q_slice.len();
+    let rlen = r_slice.len();
+    let max_n = qlen.min(rlen);
+    if max_n == 0 {
+        return 0;
+    }
+    let match_sc = cfg.match_score;
+    let mm_pen = cfg.mismatch_penalty;
+    let q_seg = &q_slice[qlen - max_n..qlen];
+    let r_seg = &r_slice[rlen - max_n..rlen];
+
+    let mut first_mm_fast: Option<usize> = None;
+    if !q_has_n {
+        let fm = first_mismatch_rev(q_seg, r_seg);
+        if fm == max_n {
+            return (max_n as i32) * match_sc;
+        }
+        first_mm_fast = Some(fm);
+    }
+
+    let gapped_drop = cfg.gap_open.max(-37);
+    let max_q_score = (qlen as i32) * match_sc;
+    let gapped_possible = cfg.enable_gapped
+        && allow_gapped
+        && qlen >= 10
+        && rlen >= 10
+        && (min_branch <= 0 || max_q_score + gapped_drop >= min_branch);
+    let ungapped_loss_prune = !gapped_possible && min_branch > 0;
+
+    let mut score: i32;
+    let mut best_score: i32;
+    let mut best_len: usize;
+    let mut mismatches: u32;
+    let mut max_consec_mm: u32;
+    let mut first_mm_dist: Option<usize>;
+    let mut first_non_match_dist: Option<usize>;
+    let mut stopped_early = false;
+
+    if let Some(first_mm) = first_mm_fast.filter(|_| match_sc >= 0 && mm_pen < 0) {
+        score = (first_mm as i32) * match_sc;
+        best_score = score;
+        best_len = first_mm;
+        score += mm_pen;
+        mismatches = 1;
+        let mut consec_mm: u32 = 1;
+        max_consec_mm = 1;
+        first_mm_dist = Some(first_mm);
+        first_non_match_dist = Some(first_mm);
+        let mut rem_max = ((qlen - 1 - first_mm) as i32) * match_sc;
+        if score < best_score - 36 || (ungapped_loss_prune && score + rem_max < min_branch) {
+            stopped_early = true;
+            if !gapped_possible {
+                return best_score;
+            }
+        } else if !gapped_possible {
+            let rem_n = max_n - 1 - first_mm;
+            if ungapped_loss_prune {
+                for (&qb, &rb) in q_seg[..rem_n].iter().rev().zip(r_seg[..rem_n].iter().rev()) {
+                    let eq = qb == rb;
+                    rem_max -= match_sc;
+                    score += if eq { match_sc } else { mm_pen };
+                    best_score = best_score.max(score);
+                    if score < best_score - 36 || score + rem_max < min_branch {
+                        break;
+                    }
+                }
+            } else {
+                for (&qb, &rb) in q_seg[..rem_n].iter().rev().zip(r_seg[..rem_n].iter().rev()) {
+                    let eq = qb == rb;
+                    score += if eq { match_sc } else { mm_pen };
+                    best_score = best_score.max(score);
+                    if score < best_score - 36 {
+                        break;
+                    }
+                }
+            }
+            return best_score;
+        } else {
+            for d in (first_mm + 1)..max_n {
+                let idx_b = max_n - 1 - d;
+                let eq = q_seg[idx_b] == r_seg[idx_b];
+                score += if eq { match_sc } else { mm_pen };
+                mismatches += (!eq) as u32;
+                consec_mm = if eq { 0 } else { consec_mm + 1 };
+                max_consec_mm = max_consec_mm.max(consec_mm);
+                if score >= best_score {
+                    best_score = score;
+                    best_len = d + 1;
+                }
+                if score < best_score - 36 {
+                    stopped_early = true;
+                    break;
+                }
+            }
+        }
+    } else {
+        score = 0;
+        best_score = 0;
+        best_len = 0;
+        mismatches = 0;
+        let mut consec_mm: u32 = 0;
+        max_consec_mm = 0;
+        first_mm_dist = None;
+        first_non_match_dist = None;
+        for d in 0..max_n {
+            let idx_b = max_n - 1 - d;
+            let qb = q_seg[idx_b];
+            let rb = r_seg[idx_b];
+            if qb == b'N' {
+                score += cfg.ambig_score;
+                consec_mm = 0;
+                if first_non_match_dist.is_none() {
+                    first_non_match_dist = Some(d);
+                }
+                if ungapped_loss_prune
+                    && score + ((qlen - 1 - d) as i32) * match_sc < min_branch
+                {
+                    stopped_early = true;
+                    break;
+                }
+            } else if qb == rb {
+                score += match_sc;
+                consec_mm = 0;
+            } else {
+                score += mm_pen;
+                mismatches += 1;
+                consec_mm += 1;
+                if first_mm_dist.is_none() {
+                    first_mm_dist = Some(d);
+                }
+                if first_non_match_dist.is_none() {
+                    first_non_match_dist = Some(d);
+                }
+                if consec_mm > max_consec_mm {
+                    max_consec_mm = consec_mm;
+                }
+                if score < best_score - 36
+                    || (ungapped_loss_prune
+                        && score + ((qlen - 1 - d) as i32) * match_sc < min_branch)
+                {
+                    stopped_early = true;
+                    break;
+                }
+            }
+            if score >= best_score {
+                best_score = score;
+                best_len = d + 1;
+            }
+        }
+    }
+
+    if !gapped_possible {
+        return best_score;
+    }
+
+    let has_to_boundary = !stopped_early
+        && rlen <= qlen
+        && best_len < max_n
+        && (max_n - best_len) <= 3
+        && score >= best_score - 12;
+    let reached_end = best_len == max_n;
+    let needs_gapped =
+        (!reached_end && !has_to_boundary) || max_consec_mm >= 2 || mismatches >= 3;
+
+    if needs_gapped {
+        let div = if !reached_end {
+            best_len
+        } else {
+            first_mm_dist.unwrap_or(0)
+        };
+        if has_small_shift_support_rev(&q_slice[..qlen - div], &r_slice[..rlen - div]) {
+            let prefix = first_non_match_dist.unwrap_or(max_n).min(div).saturating_sub(4);
+            let pref_score = (prefix as i32) * match_sc;
+            let q_rem = qlen - prefix;
+            let r_rem = rlen - prefix;
+            rev_q_buf.clear();
+            rev_q_buf.extend(q_slice[..q_rem].iter().rev().copied());
+            rev_r_buf.clear();
+            rev_r_buf.extend(r_slice[..r_rem].iter().rev().copied());
+            let ungapped_peak = best_score - pref_score;
+            let min_beat = if min_branch > 0 {
+                ungapped_peak.max(min_branch.saturating_sub(pref_score).saturating_sub(1))
+            } else {
+                ungapped_peak
+            };
+            if let Some(g) =
+                banded_gapped_prefix::<false>(rev_q_buf, rev_r_buf, cfg, min_beat, 0, dp_trace)
+            {
+                let g_total = g.score + pref_score;
+                if g_total > best_score {
+                    best_score = g_total;
+                }
+            }
+        }
+    }
+
+    best_score
+}
+
 /// Score a single read against candidate decoy contigs using the EXACT same scoring matrix
 /// as CSG alignment (Safeguard #1, zero clones).
 pub fn score_decoy_candidates(
@@ -2923,9 +3395,41 @@ pub fn score_decoy_candidates(
     let mut best = i32::MIN;
     for dc in decoys {
         let q = if dc.read_is_fwd_on_decoy { fwd_q } else { rc_q };
-        let sc = score_single_decoy(idx, *dc, q, q_has_n, true, cfg, work);
+        let min_req = if best == i32::MIN {
+            i32::MIN
+        } else {
+            best.saturating_add(1)
+        };
+        let sc = score_single_decoy_min_score(idx, *dc, q, q_has_n, true, min_req, cfg, work);
         if sc > best {
             best = sc;
+        }
+    }
+    best
+}
+
+/// Score decoy candidates against a strict target threshold `min_req`, returning immediately once
+/// any candidate reaches `>= min_req` (exact for strict `best_decoy > best_score` filtering).
+#[allow(clippy::too_many_arguments)]
+pub fn score_decoy_candidates_min_score(
+    idx: &MmapIndex,
+    decoys: &[DecoyCandidate],
+    fwd_q: &[u8],
+    rc_q: &[u8],
+    q_has_n: bool,
+    min_req: i32,
+    cfg: &AlignConfig,
+    work: &mut AlignWorkBuf,
+) -> i32 {
+    let mut best = i32::MIN;
+    for dc in decoys {
+        let q = if dc.read_is_fwd_on_decoy { fwd_q } else { rc_q };
+        let sc = score_single_decoy_min_score(idx, *dc, q, q_has_n, true, min_req, cfg, work);
+        if sc > best {
+            best = sc;
+            if best >= min_req {
+                return best;
+            }
         }
     }
     best
@@ -2940,61 +3444,113 @@ pub fn score_single_decoy(
     cfg: &AlignConfig,
     work: &mut AlignWorkBuf,
 ) -> i32 {
+    score_single_decoy_min_score(idx, dc, q, q_has_n, allow_gapped, i32::MIN, cfg, work)
+}
+
+/// Score one decoy candidate with exact strict lower bound `min_req`.
+///
+/// Whenever the true score `S >= min_req`, returns the exact same score as [`score_single_decoy`].
+/// Whenever `S < min_req`, may prune early and return a value strictly `< min_req`.
+#[allow(clippy::too_many_arguments)]
+pub fn score_single_decoy_min_score(
+    idx: &MmapIndex,
+    dc: DecoyCandidate,
+    q: &[u8],
+    q_has_n: bool,
+    allow_gapped: bool,
+    min_req: i32,
+    cfg: &AlignConfig,
+    work: &mut AlignWorkBuf,
+) -> i32 {
     let drec = &idx.decoys()[dc.decoy_id as usize];
     let dlen = drec.seq_len as usize;
     let rpos = dc.oriented_read_pos as usize;
     let doff = dc.decoy_offset as usize;
     let qlen = q.len();
 
-    let pad = 16usize;
-    let win_start = doff.saturating_sub(rpos + pad);
-    let win_end = (doff + (qlen - rpos) + pad).min(dlen);
-    if win_end <= win_start {
-        return i32::MIN;
+    if dlen == 0 || doff > dlen || rpos > qlen {
+        let pad = 16usize;
+        let win_start = doff.saturating_sub(rpos + pad);
+        let win_end = (doff + qlen.saturating_sub(rpos) + pad).min(dlen);
+        if win_end <= win_start {
+            return i32::MIN;
+        }
     }
 
-    idx.unpack_decoy_slice(
-        dc.decoy_id,
-        win_start,
-        win_end - win_start,
-        &mut work.decoy_buf,
-    );
-    let anchor_in_win = doff - win_start;
+    let fwd_q_len = qlen - rpos;
+    let rev_q_len = rpos;
+    let fwd_avail = dlen - doff;
+    let rev_avail = doff;
 
-    // Disjoint borrows on `work.decoy_buf`, `work.rev_q_buf`, `work.rev_r_buf`, and `work.dp_trace` — zero clones!
-    // Decoy slices are 2-bit unpacked (guaranteed A/C/G/T, no 'N'), so passing `q_has_n` safely enables
-    // the SIMD memcmp fast path, and `need_counts = false` skips DP traceback completely!
-    let fwd_sc = align_node_segment_fwd(
-        &q[rpos..],
-        &work.decoy_buf[anchor_in_win..],
-        q_has_n,
-        false,
-        allow_gapped,
-        -1,
-        cfg,
-        &mut work.dp_trace,
-    )
-    .0
-    .score;
+    let std_bounds = has_standard_score_bounds(cfg);
+    let use_prune = std_bounds && min_req > 0;
+    let max_fwd = (fwd_q_len.min(fwd_avail) as i32) * cfg.match_score;
+    let max_rev = (rev_q_len.min(rev_avail) as i32) * cfg.match_score;
+    let max_total = max_fwd + max_rev;
 
-    let rev_sc = if rpos > 0 && anchor_in_win > 0 {
-        work.rev_q_buf.clear();
-        work.rev_q_buf.extend(q[..rpos].iter().rev().copied());
-        work.rev_r_buf.clear();
-        work.rev_r_buf
-            .extend(work.decoy_buf[..anchor_in_win].iter().rev().copied());
-        align_node_segment_fwd(
-            &work.rev_q_buf,
-            &work.rev_r_buf,
+    if use_prune && max_total < min_req {
+        return i32::MIN / 4;
+    }
+
+    let gapped_drop = cfg.gap_open.max(-37);
+    let eff_gapped =
+        cfg.enable_gapped && allow_gapped && (!use_prune || max_total + gapped_drop >= min_req);
+    let decoy_base = (drec.seq_byte_offset as usize) * 4;
+    let decoy_2bit = idx.decoy_seq_2bit();
+
+    // Score forward half first with exact `min_fwd = min_req - max_rev`.
+    let min_fwd = if use_prune { min_req - max_rev } else { -1 };
+    let fwd_gapped = eff_gapped && (!use_prune || max_fwd + gapped_drop >= min_fwd);
+    let fwd_sc = if fwd_q_len > 0 && fwd_avail > 0 {
+        let fwd_pad = if fwd_gapped { 16usize } else { 0usize };
+        let fwd_r_len = (fwd_q_len + fwd_pad).min(fwd_avail);
+        if work.decoy_buf.len() < fwd_r_len {
+            work.decoy_buf.resize(fwd_r_len, 0);
+        }
+        unpack_2bit_into(decoy_2bit, decoy_base + doff, &mut work.decoy_buf[..fwd_r_len]);
+        score_decoy_seg_fwd(
+            &q[rpos..],
+            &work.decoy_buf[..fwd_r_len],
             q_has_n,
-            false,
-            allow_gapped,
-            -1,
+            fwd_gapped,
+            min_fwd,
             cfg,
             &mut work.dp_trace,
         )
-        .0
-        .score
+    } else {
+        0
+    };
+
+    if use_prune && fwd_sc + max_rev < min_req {
+        return i32::MIN / 4;
+    }
+
+    // Score backward half zero-copy (only unpacking and scanning if forward half left enough headroom).
+    let rev_sc = if rev_q_len > 0 && rev_avail > 0 {
+        let min_rev = if use_prune { min_req - fwd_sc } else { -1 };
+        let rev_gapped = eff_gapped && (!use_prune || max_rev + gapped_drop >= min_rev);
+        let rev_pad = if rev_gapped { 16usize } else { 0usize };
+        let rev_start = doff.saturating_sub(rev_q_len + rev_pad);
+        let rev_r_len = doff - rev_start;
+        if work.decoy_buf.len() < rev_r_len {
+            work.decoy_buf.resize(rev_r_len, 0);
+        }
+        unpack_2bit_into(
+            decoy_2bit,
+            decoy_base + rev_start,
+            &mut work.decoy_buf[..rev_r_len],
+        );
+        score_decoy_seg_rev(
+            &q[..rpos],
+            &work.decoy_buf[..rev_r_len],
+            q_has_n,
+            rev_gapped,
+            min_rev,
+            cfg,
+            &mut work.rev_q_buf,
+            &mut work.rev_r_buf,
+            &mut work.dp_trace,
+        )
     } else {
         0
     };

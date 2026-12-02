@@ -3,7 +3,7 @@
 
 use crate::error::{LangurError, Result};
 use crate::graph::{EdgeMotif, EdgeType};
-use crate::seq::{mismatch_count_lsb, mismatch_count_msb, unpack_2bit};
+use crate::seq::{mismatch_count_lsb, mismatch_count_msb, unpack_2bit, unpack_2bit_into};
 use bytemuck::{Pod, Zeroable};
 use memmap2::Mmap;
 use std::fs::File;
@@ -1238,6 +1238,26 @@ impl MmapIndex {
         let bins = self.header.gc_bins as usize;
         let s = tx_idx * bins;
         &self.tx_expected_gc()[s..s + bins]
+    }
+
+    /// Unpack a decoy contig's sequence (or sub-slice `[rel_start .. rel_start + len]`) into
+    /// `dst[..written]` without shrinking `dst` (avoiding repeated zero-fill on size oscillation).
+    #[inline]
+    pub fn unpack_decoy_slice_into(
+        &self,
+        decoy_id: u32,
+        rel_start: usize,
+        len: usize,
+        dst: &mut Vec<u8>,
+    ) -> usize {
+        let d = &self.decoys()[decoy_id as usize];
+        let base_start = (d.seq_byte_offset as usize) * 4 + rel_start;
+        let clamped_len = len.min((d.seq_len as usize).saturating_sub(rel_start));
+        if dst.len() < clamped_len {
+            dst.resize(clamped_len, 0);
+        }
+        unpack_2bit_into(self.decoy_seq_2bit(), base_start, &mut dst[..clamped_len]);
+        clamped_len
     }
 
     /// Unpack a decoy contig's sequence (or sub-slice `[rel_start .. rel_start + len]`) into `dst`.
