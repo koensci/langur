@@ -49,7 +49,7 @@ pub fn render_marimo_notebook(
     title: &str,
     include_pep723: bool,
 ) -> String {
-    let mut out = String::with_capacity(20_000);
+    let mut out = String::with_capacity(MARIMO_TEMPLATE.len() + 512);
     if include_pep723 {
         out.push_str(
             "# /// script\n\
@@ -127,7 +127,7 @@ def _():
             fv = float(v)
         except (TypeError, ValueError):
             return str(v)
-        if math.isnan(fv):
+        if not math.isfinite(fv):
             return "NA"
         if fv == 0.0:
             return "<1e-300"
@@ -142,7 +142,7 @@ def _():
             fv = float(v)
         except (TypeError, ValueError):
             return str(v)
-        if math.isnan(fv):
+        if not math.isfinite(fv):
             return "NA"
         return f"{fv:.{digits}f}"
 
@@ -153,7 +153,7 @@ def _():
             fv = float(v)
         except (TypeError, ValueError):
             return str(v)
-        if math.isnan(fv):
+        if not math.isfinite(fv):
             return "NA"
         return f"{int(round(fv)):,}"
 
@@ -217,7 +217,7 @@ def _():
             fv = float(v)
         except (TypeError, ValueError):
             return None
-        return None if math.isnan(fv) else fv
+        return None if not math.isfinite(fv) else fv
 
     def _truthy(val):
         return str(val).strip().lower() in ("true", "yes", "1")
@@ -239,14 +239,18 @@ def _():
         post_dpsi = _fval(row, "Post_DeltaPsi")
         reads_a = _fval(row, "MeanReads_A")
         reads_b = _fval(row, "MeanReads_B")
+        mean_psi = _fval(row, "MeanPsi")
+        mean_reads = _fval(row, "MeanReads")
         fdr = _fval(row, "FDR")
         sval = _fval(row, "Svalue")
         ptc_inc = _truthy(row.get("PTC_Inc")) or cons in ("NMD_on_Inclusion", "PTC_Both")
         ptc_exc = _truthy(row.get("PTC_Exc")) or cons in ("NMD_on_Exclusion", "PTC_Both")
 
         len_txt = f"{int(round(elen)):,} bp" if elen is not None else ""
-        cons_parts = [p for p in [cons, frame, (f"ΔAA {int(round(daa))}" if daa is not None else "")] if p and p != "NA"]
+        cons_parts = [p for p in [cons, frame, (f"ΔAA {fmt_int(daa)}" if daa is not None else "")] if p and p != "NA"]
         meta_left = " · ".join(p for p in [gname, f"Node {node}" if node else "", etype, f"{coord} ({strand})" if coord else "", len_txt] if p)
+        if len(meta_left) > 74:
+            meta_left = meta_left[:71] + "..."
         stat_parts = []
         if dpsi is not None:
             stat_parts.append(f"ΔΨ {dpsi:+.3f}")
@@ -259,11 +263,16 @@ def _():
         meta_right = " | ".join(stat_parts)
         cons_badge = " · ".join(cons_parts)
 
-        W, H = 780, 236
-        tracks = [
-            (label_a, psi_a, reads_a, "#2563eb", 92),
-            (label_b, psi_b, reads_b, "#64748b", 180),
-        ]
+        W = 780
+        if psi_a is None and psi_b is None:
+            H = 152
+            tracks = [("Cohort Mean", mean_psi, mean_reads, "#2563eb", 98)]
+        else:
+            H = 236
+            tracks = [
+                (label_a, psi_a, reads_a, "#2563eb", 92),
+                (label_b, psi_b, reads_b, "#64748b", 180),
+            ]
 
         def _sw(frac):
             if frac is None:
@@ -275,6 +284,11 @@ def _():
                 return 0.45
             return 0.25 + 0.75 * max(0.0, min(1.0, frac))
 
+        def _alt_pill_text():
+            if ptc_inc:
+                return "PTC"
+            return len_txt if len(len_txt) <= 10 else ""
+
         parts = [
             f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {W} {H}" '
             f'style="width:100%;max-width:{W}px;height:auto;background:#f8fafc;border:1px solid #e2e8f0;border-radius:10px;font-family:-apple-system,BlinkMacSystemFont,Segoe UI,sans-serif;">',
@@ -284,8 +298,10 @@ def _():
         if cons_badge:
             badge_col = "#dc2626" if (ptc_inc or ptc_exc) else ("#0284c7" if cons == "In-frame_CDS" else "#475569")
             parts.append(f'<text x="16" y="38" font-size="11" font-weight="600" fill="{badge_col}">{html.escape(cons_badge)}</text>')
-
+        parts.append(f'<text x="{W - 16}" y="38" font-size="10" fill="#64748b" text-anchor="end">5&#8242; &#8594; 3&#8242; transcript</text>')
         parts.append(f'<line x1="16" y1="47" x2="{W - 16}" y2="47" stroke="#e2e8f0" stroke-width="1"/>')
+
+        pill_txt = _alt_pill_text()
 
         for t_label, psi, reads, col, cy in tracks:
             inc = max(0.0, min(1.0, psi)) if psi is not None else None
@@ -295,81 +311,127 @@ def _():
             psi_txt = f"Ψ = {inc:.3f}" if inc is not None else "Ψ = NA"
             rds_txt = f"{reads:,.1f} reads" if reads is not None else "reads NA"
 
-            # Track label & right stats
             parts.append(f'<text x="16" y="{cy - 2}" font-size="12" font-weight="700" fill="{col}">{html.escape(t_label[:16])}</text>')
             parts.append(f'<text x="16" y="{cy + 13}" font-size="10.5" fill="#475569">{html.escape(psi_txt)}</text>')
             parts.append(f'<text x="{W - 16}" y="{cy + 4}" font-size="10.5" fill="#475569" text-anchor="end">{html.escape(rds_txt)}</text>')
 
-            # Intron baseline
             x0, x1 = 128, 636
             parts.append(f'<line x1="{x0}" y1="{cy}" x2="{x1}" y2="{cy}" stroke="#cbd5e1" stroke-width="2"/>')
 
             alt_fill = "#ef4444" if ptc_inc else "#f59e0b"
             alt_stroke = "#b91c1c" if ptc_inc else "#d97706"
+            exc_col = "#dc2626" if ptc_exc else "#94a3b8"
+            skip_note = " · PTC on skip" if ptc_exc else ""
 
             if etype == "RI":
-                # Retained intron: left exon, intron fill scaled by Psi, right exon, spliced-out arc
-                ri_op = (0.15 + 0.70 * inc) if inc is not None else 0.35
+                ri_op = (0.20 + 0.70 * inc) if inc is not None else 0.35
                 parts.append(f'<rect x="135" y="{cy - 11}" width="115" height="22" rx="3" fill="#334155"/>')
-                parts.append(f'<rect x="250" y="{cy - 7}" width="260" height="14" fill="{alt_fill}" fill-opacity="{ri_op:.2f}" stroke="{alt_stroke}" stroke-dasharray="3,2"/>')
+                parts.append(f'<rect x="250" y="{cy - 8}" width="260" height="16" fill="{alt_fill}" fill-opacity="{ri_op:.2f}" stroke="{alt_stroke}" stroke-dasharray="3,2"/>')
                 parts.append(f'<rect x="510" y="{cy - 11}" width="115" height="22" rx="3" fill="#334155"/>')
                 parts.append(f'<path d="M 250 {cy - 11} Q 380 {cy - 44} 510 {cy - 11}" fill="none" stroke="{col}" stroke-width="{_sw(exc):.2f}" stroke-opacity="{_op(exc):.2f}"/>')
                 exc_lbl = f"spliced {exc:.2f}{exc_r}" if exc is not None else "spliced"
                 parts.append(f'<text x="380" y="{cy - 30}" font-size="10" fill="{col}" text-anchor="middle">{html.escape(exc_lbl)}</text>')
+                if pill_txt:
+                    parts.append(f'<text x="380" y="{cy + 3.5}" font-size="9" font-weight="700" fill="#7f1d1d" text-anchor="middle">{html.escape(pill_txt)}</text>')
                 if inc is not None:
-                    parts.append(f'<text x="380" y="{cy + 20}" font-size="10" fill="#92400e" text-anchor="middle">retained Ψ={inc:.2f}{html.escape(inc_r)}</text>')
-            elif etype in ("AA", "AD"):
-                # Alternative 3' / 5' splice site
+                    parts.append(f'<text x="380" y="{cy + 22}" font-size="10" fill="#92400e" text-anchor="middle">retained Ψ={inc:.2f}{html.escape(inc_r)}</text>')
+            elif etype == "AA":
+                # Alternative 3' acceptor: upstream exon -> alt 5' extension of downstream exon (incl) vs core acceptor (excl)
                 parts.append(f'<rect x="135" y="{cy - 11}" width="105" height="22" rx="3" fill="#334155"/>')
-                if etype == "AA":
-                    parts.append(f'<rect x="405" y="{cy - 11}" width="85" height="22" rx="2" fill="{alt_fill}" stroke="{alt_stroke}"/>')
-                    parts.append(f'<rect x="490" y="{cy - 11}" width="135" height="22" rx="3" fill="#334155"/>')
-                    parts.append(f'<path d="M 240 {cy - 11} Q 322 {cy - 42} 405 {cy - 11}" fill="none" stroke="{col}" stroke-width="{_sw(inc):.2f}" stroke-opacity="{_op(inc):.2f}"/>')
-                    parts.append(f'<path d="M 240 {cy + 11} Q 365 {cy + 40} 490 {cy + 11}" fill="none" stroke="#94a3b8" stroke-width="{_sw(exc):.2f}" stroke-opacity="{_op(exc):.2f}"/>')
-                else:
-                    parts.append(f'<rect x="240" y="{cy - 11}" width="85" height="22" rx="2" fill="{alt_fill}" stroke="{alt_stroke}"/>')
-                    parts.append(f'<rect x="515" y="{cy - 11}" width="110" height="22" rx="3" fill="#334155"/>')
-                    parts.append(f'<path d="M 325 {cy - 11} Q 420 {cy - 42} 515 {cy - 11}" fill="none" stroke="{col}" stroke-width="{_sw(inc):.2f}" stroke-opacity="{_op(inc):.2f}"/>')
-                    parts.append(f'<path d="M 240 {cy + 11} Q 377 {cy + 40} 515 {cy + 11}" fill="none" stroke="#94a3b8" stroke-width="{_sw(exc):.2f}" stroke-opacity="{_op(exc):.2f}"/>')
+                parts.append(f'<rect x="395" y="{cy - 11}" width="90" height="22" rx="2" fill="{alt_fill}" stroke="{alt_stroke}" stroke-width="1.4"/>')
+                parts.append(f'<rect x="485" y="{cy - 11}" width="140" height="22" rx="3" fill="#334155"/>')
+                parts.append(f'<path d="M 240 {cy - 11} Q 317 {cy - 42} 395 {cy - 11}" fill="none" stroke="{col}" stroke-width="{_sw(inc):.2f}" stroke-opacity="{_op(inc):.2f}"/>')
+                parts.append(f'<path d="M 240 {cy + 11} Q 362 {cy + 40} 485 {cy + 11}" fill="none" stroke="{exc_col}" stroke-width="{_sw(exc):.2f}" stroke-opacity="{_op(exc):.2f}"/>')
+                if pill_txt:
+                    parts.append(f'<text x="440" y="{cy + 4}" font-size="9.5" font-weight="700" fill="#ffffff" text-anchor="middle">{html.escape(pill_txt)}</text>')
                 if inc is not None:
-                    parts.append(f'<text x="375" y="{cy - 30}" font-size="10" fill="{col}" text-anchor="middle">prox {inc:.2f}{html.escape(inc_r)}</text>')
-                    parts.append(f'<text x="375" y="{cy + 36}" font-size="10" fill="#64748b" text-anchor="middle">dist {exc:.2f}{html.escape(exc_r)}</text>')
+                    parts.append(f'<text x="317" y="{cy - 30}" font-size="10" font-weight="600" fill="{col}" text-anchor="middle">incl {inc:.2f}{html.escape(inc_r)}</text>')
+                    parts.append(f'<text x="362" y="{cy + 36}" font-size="10" fill="{exc_col}" text-anchor="middle">excl {exc:.2f}{html.escape(exc_r)}{skip_note}</text>')
+            elif etype == "AD":
+                # Alternative 5' donor: core upstream exon + alt 3' extension (incl) vs core donor (excl) -> downstream exon
+                parts.append(f'<rect x="135" y="{cy - 11}" width="140" height="22" rx="3" fill="#334155"/>')
+                parts.append(f'<rect x="275" y="{cy - 11}" width="90" height="22" rx="2" fill="{alt_fill}" stroke="{alt_stroke}" stroke-width="1.4"/>')
+                parts.append(f'<rect x="520" y="{cy - 11}" width="105" height="22" rx="3" fill="#334155"/>')
+                parts.append(f'<path d="M 365 {cy - 11} Q 442 {cy - 42} 520 {cy - 11}" fill="none" stroke="{col}" stroke-width="{_sw(inc):.2f}" stroke-opacity="{_op(inc):.2f}"/>')
+                parts.append(f'<path d="M 275 {cy + 11} Q 397 {cy + 40} 520 {cy + 11}" fill="none" stroke="{exc_col}" stroke-width="{_sw(exc):.2f}" stroke-opacity="{_op(exc):.2f}"/>')
+                if pill_txt:
+                    parts.append(f'<text x="320" y="{cy + 4}" font-size="9.5" font-weight="700" fill="#ffffff" text-anchor="middle">{html.escape(pill_txt)}</text>')
+                if inc is not None:
+                    parts.append(f'<text x="442" y="{cy - 30}" font-size="10" font-weight="600" fill="{col}" text-anchor="middle">incl {inc:.2f}{html.escape(inc_r)}</text>')
+                    parts.append(f'<text x="397" y="{cy + 36}" font-size="10" fill="{exc_col}" text-anchor="middle">excl {exc:.2f}{html.escape(exc_r)}{skip_note}</text>')
             elif etype == "BS":
-                # Back-splice / circRNA loop
-                parts.append(f'<rect x="220" y="{cy - 11}" width="120" height="22" rx="3" fill="{alt_fill}" stroke="{alt_stroke}"/>')
-                parts.append(f'<rect x="420" y="{cy - 11}" width="120" height="22" rx="3" fill="{alt_fill}" stroke="{alt_stroke}"/>')
-                parts.append(f'<path d="M 540 {cy - 11} C 540 {cy - 48}, 220 {cy - 48}, 220 {cy - 11}" fill="none" stroke="{col}" stroke-width="{_sw(inc):.2f}" stroke-opacity="{_op(inc):.2f}"/>')
-                lbl = f"back-splice circ Ψ={inc:.2f}{inc_r}" if inc is not None else "back-splice"
-                parts.append(f'<text x="380" y="{cy - 32}" font-size="10" fill="{col}" text-anchor="middle">{html.escape(lbl)}</text>')
-            elif etype in ("AF", "AL", "TS", "TE"):
-                # Alternative first/last exon or TSS/APA
-                parts.append(f'<rect x="145" y="{cy - 11}" width="110" height="22" rx="3" fill="{alt_fill}" stroke="{alt_stroke}"/>')
-                parts.append(f'<rect x="315" y="{cy - 11}" width="110" height="22" rx="3" fill="#94a3b8"/>')
-                parts.append(f'<rect x="505" y="{cy - 11}" width="120" height="22" rx="3" fill="#334155"/>')
-                parts.append(f'<path d="M 255 {cy - 11} Q 380 {cy - 44} 505 {cy - 11}" fill="none" stroke="{col}" stroke-width="{_sw(inc):.2f}" stroke-opacity="{_op(inc):.2f}"/>')
-                parts.append(f'<path d="M 425 {cy + 11} Q 465 {cy + 36} 505 {cy + 11}" fill="none" stroke="#94a3b8" stroke-width="{_sw(exc):.2f}" stroke-opacity="{_op(exc):.2f}"/>')
+                # Back-splice / circRNA: directional 3'->5' back-splice loop + linear forward-splice reference
+                parts.append(f'<rect x="215" y="{cy - 11}" width="120" height="22" rx="3" fill="{alt_fill}" stroke="{alt_stroke}" stroke-width="1.4"/>')
+                parts.append(f'<rect x="425" y="{cy - 11}" width="120" height="22" rx="3" fill="{alt_fill}" stroke="{alt_stroke}" stroke-width="1.4"/>')
+                parts.append(f'<path d="M 545 {cy - 11} C 545 {cy - 48}, 215 {cy - 48}, 215 {cy - 11}" fill="none" stroke="{col}" stroke-width="{_sw(inc):.2f}" stroke-opacity="{_op(inc):.2f}"/>')
+                # Directional arrowhead at 5' acceptor pointing down-left into exon start
+                parts.append(f'<polygon points="215,{cy - 11} 210,{cy - 19} 221,{cy - 18}" fill="{col}" fill-opacity="{_op(inc):.2f}"/>')
+                parts.append(f'<path d="M 335 {cy + 11} Q 380 {cy + 36} 425 {cy + 11}" fill="none" stroke="#94a3b8" stroke-width="{_sw(exc):.2f}" stroke-opacity="{_op(exc):.2f}"/>')
+                lbl = f"back-splice circ Ψ={inc:.2f}{inc_r}" if inc is not None else "back-splice circ"
+                parts.append(f'<text x="380" y="{cy - 33}" font-size="10" font-weight="600" fill="{col}" text-anchor="middle">{html.escape(lbl)}</text>')
+                if exc is not None:
+                    parts.append(f'<text x="380" y="{cy + 34}" font-size="10" fill="#64748b" text-anchor="middle">linear {exc:.2f}{html.escape(exc_r)}</text>')
+            elif etype == "AF":
+                # Alternative First Exon: two 5' exons splicing into one shared downstream exon
+                parts.append(f'<rect x="145" y="{cy - 11}" width="105" height="22" rx="3" fill="{alt_fill}" stroke="{alt_stroke}" stroke-width="1.4"/>')
+                parts.append(f'<rect x="315" y="{cy - 11}" width="105" height="22" rx="3" fill="#94a3b8"/>')
+                parts.append(f'<rect x="510" y="{cy - 11}" width="115" height="22" rx="3" fill="#334155"/>')
+                parts.append(f'<path d="M 250 {cy - 11} Q 380 {cy - 44} 510 {cy - 11}" fill="none" stroke="{col}" stroke-width="{_sw(inc):.2f}" stroke-opacity="{_op(inc):.2f}"/>')
+                parts.append(f'<path d="M 420 {cy + 11} Q 465 {cy + 36} 510 {cy + 11}" fill="none" stroke="{exc_col}" stroke-width="{_sw(exc):.2f}" stroke-opacity="{_op(exc):.2f}"/>')
+                if pill_txt:
+                    parts.append(f'<text x="197" y="{cy + 4}" font-size="9.5" font-weight="700" fill="#ffffff" text-anchor="middle">{html.escape(pill_txt)}</text>')
                 if inc is not None:
-                    parts.append(f'<text x="380" y="{cy - 31}" font-size="10" fill="{col}" text-anchor="middle">isoform A {inc:.2f}{html.escape(inc_r)}</text>')
-                    parts.append(f'<text x="465" y="{cy + 34}" font-size="10" fill="#64748b" text-anchor="middle">alt {exc:.2f}</text>')
+                    parts.append(f'<text x="380" y="{cy - 31}" font-size="10" font-weight="600" fill="{col}" text-anchor="middle">incl {inc:.2f}{html.escape(inc_r)}</text>')
+                    parts.append(f'<text x="465" y="{cy + 34}" font-size="10" fill="{exc_col}" text-anchor="middle">alt {exc:.2f}{html.escape(exc_r)}</text>')
+            elif etype == "AL":
+                # Alternative Last Exon (mirror of AF): one shared upstream exon splicing into two 3' terminal exons
+                parts.append(f'<rect x="135" y="{cy - 11}" width="115" height="22" rx="3" fill="#334155"/>')
+                parts.append(f'<rect x="340" y="{cy - 11}" width="105" height="22" rx="3" fill="{alt_fill}" stroke="{alt_stroke}" stroke-width="1.4"/>')
+                parts.append(f'<rect x="515" y="{cy - 11}" width="110" height="22" rx="3" fill="#94a3b8"/>')
+                parts.append(f'<path d="M 250 {cy - 11} Q 295 {cy - 40} 340 {cy - 11}" fill="none" stroke="{col}" stroke-width="{_sw(inc):.2f}" stroke-opacity="{_op(inc):.2f}"/>')
+                parts.append(f'<path d="M 250 {cy + 11} Q 382 {cy + 42} 515 {cy + 11}" fill="none" stroke="{exc_col}" stroke-width="{_sw(exc):.2f}" stroke-opacity="{_op(exc):.2f}"/>')
+                if pill_txt:
+                    parts.append(f'<text x="392" y="{cy + 4}" font-size="9.5" font-weight="700" fill="#ffffff" text-anchor="middle">{html.escape(pill_txt)}</text>')
+                if inc is not None:
+                    parts.append(f'<text x="295" y="{cy - 29}" font-size="10" font-weight="600" fill="{col}" text-anchor="middle">incl {inc:.2f}{html.escape(inc_r)}</text>')
+                    parts.append(f'<text x="382" y="{cy + 36}" font-size="10" fill="{exc_col}" text-anchor="middle">alt {exc:.2f}{html.escape(exc_r)}</text>')
+            elif etype == "TS":
+                # Tandem Transcription Start Site: contiguous 5' extension abutting core exon
+                ext_op = (0.30 + 0.70 * inc) if inc is not None else 0.55
+                parts.append(f'<rect x="180" y="{cy - 11}" width="140" height="22" rx="2" fill="{alt_fill}" fill-opacity="{ext_op:.2f}" stroke="{alt_stroke}" stroke-width="1.4"/>')
+                parts.append(f'<rect x="320" y="{cy - 11}" width="250" height="22" rx="3" fill="#334155"/>')
+                parts.append(f'<path d="M 180 {cy - 15} L 180 {cy - 24} L 205 {cy - 24}" fill="none" stroke="{col}" stroke-width="2"/>')
+                parts.append(f'<path d="M 320 {cy + 15} L 320 {cy + 24} L 345 {cy + 24}" fill="none" stroke="#64748b" stroke-width="2"/>')
+                if pill_txt:
+                    parts.append(f'<text x="250" y="{cy + 4}" font-size="9.5" font-weight="700" fill="#ffffff" text-anchor="middle">{html.escape(pill_txt)}</text>')
+                if inc is not None:
+                    parts.append(f'<text x="212" y="{cy - 21}" font-size="10" font-weight="600" fill="{col}">5&#8242; ext {inc:.2f}{html.escape(inc_r)}</text>')
+                    parts.append(f'<text x="352" y="{cy + 27}" font-size="10" fill="#64748b">short {exc:.2f}{html.escape(exc_r)}</text>')
+            elif etype == "TE":
+                # Tandem Polyadenylation Site (APA): core exon + contiguous 3' UTR extension
+                ext_op = (0.30 + 0.70 * inc) if inc is not None else 0.55
+                parts.append(f'<rect x="180" y="{cy - 11}" width="240" height="22" rx="3" fill="#334155"/>')
+                parts.append(f'<rect x="420" y="{cy - 11}" width="150" height="22" rx="2" fill="{alt_fill}" fill-opacity="{ext_op:.2f}" stroke="{alt_stroke}" stroke-width="1.4"/>')
+                parts.append(f'<line x1="570" y1="{cy - 18}" x2="570" y2="{cy + 18}" stroke="{col}" stroke-width="2"/>')
+                parts.append(f'<line x1="420" y1="{cy - 18}" x2="420" y2="{cy + 18}" stroke="#64748b" stroke-width="1.6" stroke-dasharray="3,2"/>')
+                if pill_txt:
+                    parts.append(f'<text x="495" y="{cy + 4}" font-size="9.5" font-weight="700" fill="#ffffff" text-anchor="middle">{html.escape(pill_txt)}</text>')
+                if inc is not None:
+                    parts.append(f'<text x="495" y="{cy - 22}" font-size="10" font-weight="600" fill="{col}" text-anchor="middle">distal 3&#8242; {inc:.2f}{html.escape(inc_r)}</text>')
+                    parts.append(f'<text x="420" y="{cy + 31}" font-size="10" fill="#64748b" text-anchor="middle">prox {exc:.2f}{html.escape(exc_r)}</text>')
             else:
-                # Default: Cassette Exon (CE) — flanking constitutive exons + central alt exon
+                # Cassette Exon (CE) — flanking constitutive exons + central alt exon
                 parts.append(f'<rect x="135" y="{cy - 11}" width="100" height="22" rx="3" fill="#334155"/>')
                 parts.append(f'<rect x="330" y="{cy - 11}" width="100" height="22" rx="3" fill="{alt_fill}" stroke="{alt_stroke}" stroke-width="1.5"/>')
                 parts.append(f'<rect x="525" y="{cy - 11}" width="100" height="22" rx="3" fill="#334155"/>')
-                # Inclusion arcs (top)
                 parts.append(f'<path d="M 235 {cy - 11} Q 282 {cy - 40} 330 {cy - 11}" fill="none" stroke="{col}" stroke-width="{_sw(inc):.2f}" stroke-opacity="{_op(inc):.2f}"/>')
                 parts.append(f'<path d="M 430 {cy - 11} Q 477 {cy - 40} 525 {cy - 11}" fill="none" stroke="{col}" stroke-width="{_sw(inc):.2f}" stroke-opacity="{_op(inc):.2f}"/>')
-                # Exclusion arc (bottom)
-                exc_col = "#dc2626" if ptc_exc else "#94a3b8"
                 parts.append(f'<path d="M 235 {cy + 11} Q 380 {cy + 40} 525 {cy + 11}" fill="none" stroke="{exc_col}" stroke-width="{_sw(exc):.2f}" stroke-opacity="{_op(exc):.2f}"/>')
                 if inc is not None:
                     parts.append(f'<text x="380" y="{cy - 28}" font-size="10" font-weight="600" fill="{col}" text-anchor="middle">incl {inc:.2f}{html.escape(inc_r)}</text>')
-                    skip_note = " · PTC on skip" if ptc_exc else ""
                     parts.append(f'<text x="380" y="{cy + 36}" font-size="10" fill="{exc_col}" text-anchor="middle">skip {exc:.2f}{html.escape(exc_r)}{skip_note}</text>')
-                if ptc_inc:
-                    parts.append(f'<text x="380" y="{cy + 4}" font-size="9.5" font-weight="700" fill="#ffffff" text-anchor="middle">PTC</text>')
-                elif len_txt:
-                    parts.append(f'<text x="380" y="{cy + 4}" font-size="9.5" font-weight="700" fill="#ffffff" text-anchor="middle">{html.escape(len_txt)}</text>')
+                if pill_txt:
+                    parts.append(f'<text x="380" y="{cy + 4}" font-size="9.5" font-weight="700" fill="#ffffff" text-anchor="middle">{html.escape(pill_txt)}</text>')
 
         parts.append("</svg>")
         return "".join(parts)
@@ -378,9 +440,12 @@ def _():
         vals = series.drop_nulls()
         if vals.len() == 0:
             return None
+        vals = vals.filter(vals.is_finite())
+        if vals.len() == 0:
+            return None
         lo = float(vals.min())
         hi = float(vals.max())
-        if math.isnan(lo) or math.isnan(hi):
+        if not (math.isfinite(lo) and math.isfinite(hi)):
             return None
         span = max(hi - lo, min_span)
         d_lo = lo - span * pad_low
@@ -409,13 +474,13 @@ def _():
         if left_df.height > 0:
             layers.append(
                 alt.Chart(left_df)
-                .mark_text(align="left", dx=dx, dy=dy, fontSize=font_size, fontWeight=font_weight, color=color)
+                .mark_text(align="left", dx=dx, dy=dy, fontSize=font_size, fontWeight=font_weight, color=color, clip=True)
                 .encode(x=alt.X(f"{x_col}:Q"), y=alt.Y(f"{y_col}:Q"), text=f"{text_col}:N")
             )
         if right_df.height > 0:
             layers.append(
                 alt.Chart(right_df)
-                .mark_text(align="right", dx=-dx, dy=dy, fontSize=font_size, fontWeight=font_weight, color=color)
+                .mark_text(align="right", dx=-dx, dy=dy, fontSize=font_size, fontWeight=font_weight, color=color, clip=True)
                 .encode(x=alt.X(f"{x_col}:Q"), y=alt.Y(f"{y_col}:Q"), text=f"{text_col}:N")
             )
         return layers
@@ -462,7 +527,7 @@ def _():
 
 
 @app.cell
-def _(DEFAULT_MANIFEST_REL, Path, REPORT_TITLE, mo):
+def _(DEFAULT_MANIFEST_REL, Path, REPORT_TITLE, html, mo):
     _nb_dir = Path(__file__).resolve().parent
     _default_path = str((_nb_dir / DEFAULT_MANIFEST_REL).resolve())
     manifest_path_ui = mo.ui.text(
@@ -472,7 +537,7 @@ def _(DEFAULT_MANIFEST_REL, Path, REPORT_TITLE, mo):
     )
     mo.vstack(
         [
-            mo.md(f"# {REPORT_TITLE}"),
+            mo.md(f"# {html.escape(REPORT_TITLE)}"),
             mo.accordion({"Data Source (Manifest JSON)": manifest_path_ui}),
         ],
         gap=0.25,
@@ -518,6 +583,7 @@ def _(NULL_VALUES, Path, json, manifest_path_ui, mo, pl):
         "FLD_Mean", "FLD_SD", "Decay_3p_5p", "Median_RI_Psi",
         "Delta_AA", "Event_Len_bp", "Num_Tested", "Num_Sig_Events",
         "Total_Reads", "XIST_TPM", "ChrY_TPM", "MeanReads_A", "MeanReads_B",
+        "MeanPsi", "MeanReads", "SampleCnt", "DF",
         "SE", "Dispersion", "LRT", "Entropy", "Gene_BaseMean", "Gene_Log2FC",
         "Gene_DGE_Pvalue", "Gene_DGE_FDR", "Top_Pvalue",
     }
@@ -690,7 +756,6 @@ def _(
     fdr_slider,
     has_annot,
     has_dge,
-    has_diff,
     has_eb_dge,
     has_eb_diff,
     has_gene,
@@ -736,6 +801,10 @@ def _(
             if "Gene_Name" in coupled.columns and "DGE_Gene_Name" in coupled.columns:
                 coupled = coupled.with_columns(
                     pl.coalesce([pl.col("Gene_Name"), pl.col("DGE_Gene_Name"), pl.col("Gene")]).alias("Gene_Name")
+                ).drop("DGE_Gene_Name")
+            elif "DGE_Gene_Name" in coupled.columns:
+                coupled = coupled.with_columns(
+                    pl.coalesce([pl.col("DGE_Gene_Name"), pl.col("Gene")]).alias("Gene_Name")
                 ).drop("DGE_Gene_Name")
             elif "Gene_Name" not in coupled.columns:
                 coupled = coupled.with_columns(pl.col("Gene").alias("Gene_Name"))
@@ -909,7 +978,13 @@ def _(df_dge, df_diff, df_gene, get_coup_gene, has_dge, has_diff, has_gene, mo, 
             if len(_choices) >= 2000:
                 break
     if not _choices and has_diff:
-        _ranked = df_diff.sort(by=["FDR", "Gene"], nulls_last=True).select("Gene").unique(maintain_order=True).head(2000)
+        _sort_diff = [c for c in ["FDR", "Gene"] if c in df_diff.columns]
+        _ranked = (
+            (df_diff.sort(by=_sort_diff, nulls_last=True) if _sort_diff else df_diff)
+            .select("Gene")
+            .unique(maintain_order=True)
+            .head(2000)
+        )
         for (_gid,) in _ranked.iter_rows():
             _choices[str(_gid)] = str(_gid)
 
@@ -940,9 +1015,8 @@ def _(df_dge, df_diff, df_gene, get_coup_gene, has_dge, has_diff, has_gene, mo, 
 
 
 @app.cell
-def _(build_fmt_map, df_diff, fmt_num, fmt_sig, gene_inspector_ui, has_diff, mo, pl, select_display_df):
-    # Separate cell for event picker + selectable events table so clicking a row updates the Mini-Sashimi cleanly
-    _evt_choices = {}
+def _(build_fmt_map, df_diff, gene_inspector_ui, has_diff, mo, pl, select_display_df):
+    # Separate cell for selectable per-gene splicing events table (single source of truth for Tab 3 Sashimi)
     _sel_gid = gene_inspector_ui.value
     gene_events_df = None
     gene_events_table_ui = None
@@ -952,39 +1026,21 @@ def _(build_fmt_map, df_diff, fmt_num, fmt_sig, gene_inspector_ui, has_diff, mo,
         if _sort_cols:
             _g_evts = _g_evts.sort(_sort_cols[0], nulls_last=True)
         gene_events_df = _g_evts
-        for _i, _r in enumerate(_g_evts.iter_rows(named=True)):
-            _etype = _r.get("Type") or "?"
-            _coord = _r.get("Coord") or ""
-            _dpsi = _r.get("DeltaPsi")
-            _dpsi_s = f"ΔΨ {fmt_num(_dpsi, 3)}" if _dpsi is not None else ""
-            _fdr_s = f"FDR {fmt_sig(_r.get('FDR'))}" if _r.get("FDR") is not None else ""
-            _cons = _r.get("Consequence") or ""
-            _parts = [p for p in [f"#{_i + 1} {_etype}", _coord, _dpsi_s, _fdr_s, _cons] if p and p != "NA"]
-            _evt_choices[" | ".join(_parts)] = _i
-        _ev_priority = [
-            "Node", "Type", "Coord", "Strand", "Post_DeltaPsi", "DeltaPsi",
-            "Svalue", "FDR", "Psi_A", "Psi_B", "MeanReads_A", "MeanReads_B",
-            "Consequence", "Frame_Effect", "Delta_AA", "Event_Len_bp", "Pvalue",
-        ]
-        _ev_disp = select_display_df(_g_evts, _ev_priority, drop_cols=["Gene", "Gene_Name"])
-        gene_events_table_ui = mo.ui.table(
-            _ev_disp,
-            selection="single",
-            freeze_columns_left=[c for c in ["Node", "Type"] if c in _ev_disp.columns] or None,
-            format_mapping=build_fmt_map(_ev_disp.columns),
-        )
-    _def_evt = next(iter(_evt_choices.keys()), None)
-    event_inspector_ui = (
-        mo.ui.dropdown(
-            options=_evt_choices,
-            value=_def_evt,
-            label="Sashimi Event",
-            searchable=True,
-        )
-        if _evt_choices
-        else None
-    )
-    return event_inspector_ui, gene_events_df, gene_events_table_ui
+        if _g_evts.height > 0:
+            _ev_priority = [
+                "Node", "Type", "Coord", "Strand", "Post_DeltaPsi", "DeltaPsi",
+                "Svalue", "FDR", "Psi_A", "Psi_B", "MeanPsi", "MeanReads_A", "MeanReads_B", "MeanReads",
+                "Consequence", "Frame_Effect", "Delta_AA", "Event_Len_bp", "Pvalue",
+            ]
+            _ev_disp = select_display_df(_g_evts, _ev_priority, drop_cols=["Gene", "Gene_Name"])
+            gene_events_table_ui = mo.ui.table(
+                _ev_disp,
+                selection="single",
+                initial_selection=[0],
+                freeze_columns_left=[c for c in ["Node", "Type"] if c in _ev_disp.columns] or None,
+                format_mapping=build_fmt_map(_ev_disp.columns),
+            )
+    return gene_events_df, gene_events_table_ui
 
 
 @app.cell
@@ -1024,8 +1080,8 @@ def _(build_fmt_map, df_qc, has_qc, manifest, mo, pl):
         if "Sample" in df_qc_flagged.columns and "Group" not in df_qc_flagged.columns and _samples_meta:
             _grp_df = pl.DataFrame(
                 {
-                    "Sample": [str(s.get("sample", "")) for s in _samples_meta],
-                    "Group": [str(s.get("group", "")) for s in _samples_meta],
+                    "Sample": [str(s.get("sample") or "") for s in _samples_meta],
+                    "Group": [str(s.get("group") or "") for s in _samples_meta],
                 }
             ).unique(subset=["Sample"], keep="first")
             df_qc_flagged = df_qc_flagged.join(_grp_df, on="Sample", how="left")
@@ -1040,22 +1096,22 @@ def _(build_fmt_map, df_qc, has_qc, manifest, mo, pl):
 
 
 @app.cell
-def _(alt, df_qc_flagged, has_qc, inward_label_layers, manifest, mo, padded_domain, pl, qc_table_ui):
-    design_info = manifest.get("design", {})
-    summary_info = manifest.get("summary", {})
-    mods_info = manifest.get("modalities", {})
+def _(alt, df_qc_flagged, has_qc, html, inward_label_layers, manifest, mo, padded_domain, pl, qc_table_ui):
+    _design_info = manifest.get("design", {})
+    _summary_info = manifest.get("summary", {})
+    _mods_info = manifest.get("modalities", {})
 
     _nmd_val = (
-        f"{summary_info.get('events_nmd_inc', 0):,} / {summary_info.get('events_nmd_exc', 0):,}"
-        if mods_info.get("annotated")
+        f"{_summary_info.get('events_nmd_inc', 0):,} / {_summary_info.get('events_nmd_exc', 0):,}"
+        if _mods_info.get("annotated")
         else "N/A"
     )
-    kpi_row = mo.hstack(
+    _kpi_row = mo.hstack(
         [
-            mo.stat(label="Samples", value=f"{design_info.get('n_samples', 0):,}"),
-            mo.stat(label="Events Tested", value=f"{summary_info.get('events_tested', 0):,}"),
-            mo.stat(label="Events FDR <= 0.05", value=f"{summary_info.get('events_fdr_05', 0):,}"),
-            mo.stat(label="DGE FDR <= 0.05", value=f"{summary_info.get('genes_dge_fdr_05', 0):,}"),
+            mo.stat(label="Samples", value=f"{_design_info.get('n_samples', 0):,}"),
+            mo.stat(label="Events Tested", value=f"{_summary_info.get('events_tested', 0):,}"),
+            mo.stat(label="Events FDR <= 0.05", value=f"{_summary_info.get('events_fdr_05', 0):,}"),
+            mo.stat(label="DGE FDR <= 0.05", value=f"{_summary_info.get('genes_dge_fdr_05', 0):,}"),
             mo.stat(label="Annotated NMD (Inc / Exc)", value=_nmd_val),
         ],
         widths="equal",
@@ -1063,25 +1119,24 @@ def _(alt, df_qc_flagged, has_qc, inward_label_layers, manifest, mo, padded_doma
         gap=0.75,
     )
 
-    _samples_meta = design_info.get("samples", [])
+    _samples_meta = _design_info.get("samples", [])
     _group_counts = {}
     for _s in _samples_meta:
         _g = str(_s.get("group") or "unassigned")
         _group_counts[_g] = _group_counts.get(_g, 0) + 1
-    _groups_str = ", ".join(f"{k} (n={v})" for k, v in _group_counts.items()) if _group_counts else "N/A"
-    _enabled_mods = ", ".join(f"`{k}`" for k, v in mods_info.items() if v)
+    _groups_str = ", ".join(f"{html.escape(k)} (n={v})" for k, v in _group_counts.items()) if _group_counts else "N/A"
+    _enabled_mods = ", ".join(f"`{k}`" for k, v in _mods_info.items() if v)
 
-    meta_md = mo.md(
-        f"**Langur** `v{manifest.get('langur_version', '?')}` &nbsp;|&nbsp; "
-        f"**Mode:** `{design_info.get('mode', '?')}` &nbsp;|&nbsp; "
-        f"**Test:** `{design_info.get('test_label', '?')}` &nbsp;|&nbsp; "
-        f"**Formula:** `{design_info.get('formula') or '2-group'}` &nbsp;|&nbsp; "
+    _meta_md = mo.md(
+        f"**Langur** `v{html.escape(str(manifest.get('langur_version', '?')))}` &nbsp;|&nbsp; "
+        f"**Mode:** `{html.escape(str(_design_info.get('mode', '?')))}` &nbsp;|&nbsp; "
+        f"**Test:** `{html.escape(str(_design_info.get('test_label', '?')))}` &nbsp;|&nbsp; "
+        f"**Formula:** `{html.escape(str(_design_info.get('formula') or '2-group'))}` &nbsp;|&nbsp; "
         f"**Groups:** {_groups_str} &nbsp;|&nbsp; "
         f"**Modalities:** {_enabled_mods}"
     )
 
     if has_qc and df_qc_flagged is not None:
-        # Extract selected Sample names from qc_table_ui
         _sel_samples = set()
         if qc_table_ui is not None and qc_table_ui.value is not None:
             _qv = qc_table_ui.value
@@ -1105,148 +1160,166 @@ def _(alt, df_qc_flagged, has_qc, inward_label_layers, manifest, mo, padded_doma
         if _color_col is None and "Group" in _qc_plot_df.columns and _qc_plot_df["Group"].is_not_null().any():
             _color_col = "Group"
 
-        qc_charts = []
+        _qc_charts = []
         if "Decay_3p_5p" in _qc_plot_df.columns and "Median_RI_Psi" in _qc_plot_df.columns:
-            _qc_x_dom = padded_domain(_qc_plot_df["Decay_3p_5p"], pad_low=0.22, pad_high=0.22, min_span=0.1)
-            _qc_y_dom = padded_domain(_qc_plot_df["Median_RI_Psi"], pad_low=0.22, pad_high=0.22, min_span=0.05, floor_val=0.0)
-            _qc_mid_x = 0.5 * (_qc_x_dom[0] + _qc_x_dom[1]) if _qc_x_dom else 1.0
-            _pts = (
-                alt.Chart(_qc_plot_df)
-                .mark_circle(size=110)
-                .encode(
-                    x=alt.X("Decay_3p_5p:Q", title="3'/5' Coverage Decay Ratio", scale=alt.Scale(domain=_qc_x_dom, zero=False) if _qc_x_dom else alt.Scale(zero=False)),
-                    y=alt.Y("Median_RI_Psi:Q", title="Median RI PSI", scale=alt.Scale(domain=_qc_y_dom, zero=False) if _qc_y_dom else alt.Scale(zero=False)),
-                    color=alt.Color(f"{_color_col}:N") if _color_col else alt.value("#2563eb"),
-                    opacity=(
-                        alt.condition(alt.datum._is_sel, alt.value(1.0), alt.value(0.32))
-                        if _has_sel_qc
-                        else alt.value(0.9)
-                    ),
-                    tooltip=[c for c in ["Sample", "Group", "Mapped_Pct", "Decay_3p_5p", "Median_RI_Psi", "Inferred_Sex", "QC_Flags"] if c in _qc_plot_df.columns],
-                )
+            _qc_ri_df = _qc_plot_df.filter(
+                pl.col("Decay_3p_5p").is_not_null()
+                & pl.col("Decay_3p_5p").is_finite()
+                & pl.col("Median_RI_Psi").is_not_null()
+                & pl.col("Median_RI_Psi").is_finite()
             )
-            _c1_layers = []
-            if _qc_x_dom is not None and _qc_x_dom[0] <= 1.0 <= _qc_x_dom[1]:
-                _c1_layers.append(
-                    alt.Chart(pl.DataFrame({"x": [1.0]}))
-                    .mark_rule(strokeDash=[4, 4], color="#94a3b8", opacity=0.75)
-                    .encode(x="x:Q")
-                )
-            _decay_vals = _qc_plot_df["Decay_3p_5p"].drop_nulls()
-            if _decay_vals.len() > 0 and float(_decay_vals.max()) > 1.6:
-                _c1_layers.append(
-                    alt.Chart(pl.DataFrame({"x": [2.0]}))
-                    .mark_rule(strokeDash=[4, 4], color="#f59e0b", opacity=0.75)
-                    .encode(x="x:Q")
-                )
-            _c1_layers.append(_pts)
-            if "Sample" in _qc_plot_df.columns and _qc_plot_df.height <= 30:
-                _unsel_df = _qc_plot_df.filter(~pl.col("_is_sel")) if _has_sel_qc else _qc_plot_df
-                _c1_layers.extend(
-                    inward_label_layers(
-                        _unsel_df,
-                        "Decay_3p_5p",
-                        "Median_RI_Psi",
-                        "Sample",
-                        mid_x=_qc_mid_x,
-                        dx=8,
-                        dy=-6,
-                        font_size=11,
-                        font_weight="normal",
-                        color="#64748b" if _has_sel_qc else "#334155",
+            if _qc_ri_df.height > 0:
+                _qc_x_dom = padded_domain(_qc_ri_df["Decay_3p_5p"], pad_low=0.22, pad_high=0.22, min_span=0.1)
+                _qc_y_dom = padded_domain(_qc_ri_df["Median_RI_Psi"], pad_low=0.22, pad_high=0.22, min_span=0.05, floor_val=0.0)
+                _show_decay_warn = float(_qc_ri_df["Decay_3p_5p"].max()) > 1.6
+                if _show_decay_warn and _qc_x_dom is not None:
+                    _qc_x_dom = [_qc_x_dom[0], max(_qc_x_dom[1], 2.08)]
+                _qc_mid_x = 0.5 * (_qc_x_dom[0] + _qc_x_dom[1]) if _qc_x_dom else 1.0
+                _pts = (
+                    alt.Chart(_qc_ri_df)
+                    .mark_circle(size=110, clip=True)
+                    .encode(
+                        x=alt.X("Decay_3p_5p:Q", title="3'/5' Coverage Decay Ratio", scale=alt.Scale(domain=_qc_x_dom, zero=False) if _qc_x_dom else alt.Scale(zero=False)),
+                        y=alt.Y("Median_RI_Psi:Q", title="Median RI PSI", scale=alt.Scale(domain=_qc_y_dom, zero=False) if _qc_y_dom else alt.Scale(zero=False)),
+                        color=alt.Color(f"{_color_col}:N") if _color_col else alt.value("#2563eb"),
+                        opacity=(
+                            alt.condition(alt.datum._is_sel, alt.value(1.0), alt.value(0.32))
+                            if _has_sel_qc
+                            else alt.value(0.9)
+                        ),
+                        tooltip=[c for c in ["Sample", "Group", "Mapped_Pct", "Decay_3p_5p", "Median_RI_Psi", "Inferred_Sex", "QC_Flags"] if c in _qc_ri_df.columns],
                     )
                 )
-            if _qc_sel_df is not None and _qc_sel_df.height > 0:
-                _c1_layers.append(
-                    alt.Chart(_qc_sel_df)
-                    .mark_point(size=240, filled=False, stroke="#0f172a", strokeWidth=2.8)
-                    .encode(x=alt.X("Decay_3p_5p:Q"), y=alt.Y("Median_RI_Psi:Q"))
-                )
-                if "Sample" in _qc_sel_df.columns:
+                _c1_layers = []
+                if _qc_x_dom is not None and _qc_x_dom[0] <= 1.0 <= _qc_x_dom[1]:
+                    _c1_layers.append(
+                        alt.Chart(pl.DataFrame({"x": [1.0]}))
+                        .mark_rule(strokeDash=[4, 4], color="#94a3b8", opacity=0.75, clip=True)
+                        .encode(x="x:Q")
+                    )
+                if _show_decay_warn:
+                    _c1_layers.append(
+                        alt.Chart(pl.DataFrame({"x": [2.0]}))
+                        .mark_rule(strokeDash=[4, 4], color="#f59e0b", opacity=0.75, clip=True)
+                        .encode(x="x:Q")
+                    )
+                _c1_layers.append(_pts)
+                if "Sample" in _qc_ri_df.columns and _qc_ri_df.height <= 30:
+                    _unsel_df = _qc_ri_df.filter(~pl.col("_is_sel")) if _has_sel_qc else _qc_ri_df
                     _c1_layers.extend(
                         inward_label_layers(
-                            _qc_sel_df,
+                            _unsel_df,
                             "Decay_3p_5p",
                             "Median_RI_Psi",
                             "Sample",
                             mid_x=_qc_mid_x,
-                            dx=10,
-                            dy=-7,
-                            font_size=12,
-                            font_weight="bold",
-                            color="#b91c1c",
+                            dx=8,
+                            dy=-6,
+                            font_size=11,
+                            font_weight="normal",
+                            color="#64748b" if _has_sel_qc else "#334155",
                         )
                     )
-            _c1 = alt.layer(*_c1_layers).properties(title="RNA Integrity (3'/5' Decay vs. Intron Retention)", width=430, height=270).interactive()
-            qc_charts.append(mo.ui.altair_chart(_c1, chart_selection=None, legend_selection=False))
+                _qc_ri_sel = _qc_ri_df.filter(pl.col("_is_sel")) if _has_sel_qc else None
+                if _qc_ri_sel is not None and _qc_ri_sel.height > 0:
+                    _c1_layers.append(
+                        alt.Chart(_qc_ri_sel)
+                        .mark_point(size=240, filled=False, stroke="#0f172a", strokeWidth=2.8, clip=True)
+                        .encode(x=alt.X("Decay_3p_5p:Q"), y=alt.Y("Median_RI_Psi:Q"))
+                    )
+                    if "Sample" in _qc_ri_sel.columns:
+                        _c1_layers.extend(
+                            inward_label_layers(
+                                _qc_ri_sel,
+                                "Decay_3p_5p",
+                                "Median_RI_Psi",
+                                "Sample",
+                                mid_x=_qc_mid_x,
+                                dx=10,
+                                dy=-7,
+                                font_size=12,
+                                font_weight="bold",
+                                color="#b91c1c",
+                            )
+                        )
+                _c1 = alt.layer(*_c1_layers).properties(title="RNA Integrity (3'/5' Decay vs. Intron Retention)", width=430, height=270).interactive()
+                _qc_charts.append(mo.ui.altair_chart(_c1, chart_selection=False, legend_selection=False))
 
-        if "Mapped_Pct" in _qc_plot_df.columns:
-            _c2_bars = (
-                alt.Chart(_qc_plot_df)
-                .mark_bar()
-                .encode(
-                    x=alt.X("Sample:N", sort=None, axis=alt.Axis(labelAngle=-25)),
-                    y=alt.Y("Mapped_Pct:Q", title="Mapped Reads (%)", scale=alt.Scale(domain=[0, 108])),
-                    color=alt.Color(f"{_color_col}:N") if _color_col else alt.value("#2563eb"),
-                    opacity=(
-                        alt.condition(alt.datum._is_sel, alt.value(1.0), alt.value(0.32))
-                        if _has_sel_qc
-                        else alt.value(0.92)
-                    ),
-                    stroke=(
-                        alt.condition(alt.datum._is_sel, alt.value("#0f172a"), alt.value(None))
-                        if _has_sel_qc
-                        else alt.value(None)
-                    ),
-                    strokeWidth=(
-                        alt.condition(alt.datum._is_sel, alt.value(2.5), alt.value(0))
-                        if _has_sel_qc
-                        else alt.value(0)
-                    ),
-                    tooltip=[c for c in ["Sample", "Group", "Total_Reads", "Mapped_Pct", "Decoy_Filtered_Pct", "Resolved_Strand", "Inferred_Sex"] if c in _qc_plot_df.columns],
+        if "Sample" in _qc_plot_df.columns and "Mapped_Pct" in _qc_plot_df.columns:
+            _qc_map_df = _qc_plot_df.filter(pl.col("Mapped_Pct").is_not_null() & pl.col("Mapped_Pct").is_finite())
+            if _qc_map_df.height > 0:
+                _x_axis_qc = (
+                    alt.Axis(labels=False, ticks=False, title=f"Samples (n={_qc_map_df.height:,})")
+                    if _qc_map_df.height > 30
+                    else alt.Axis(labelAngle=-25)
                 )
-            )
-            _c2_layers = [
-                _c2_bars,
-                alt.Chart(pl.DataFrame({"y": [50.0]}))
-                .mark_rule(strokeDash=[4, 4], color="#ef4444", opacity=0.55)
-                .encode(y="y:Q"),
-            ]
-            if _qc_plot_df.height <= 20:
-                _unsel_b = _qc_plot_df.filter(~pl.col("_is_sel")) if _has_sel_qc else _qc_plot_df
-                if _unsel_b.height > 0:
-                    _c2_layers.append(
-                        alt.Chart(_unsel_b)
-                        .mark_text(dy=-6, fontSize=11, color="#64748b" if _has_sel_qc else "#334155")
-                        .encode(
-                            x=alt.X("Sample:N", sort=None),
-                            y=alt.Y("Mapped_Pct:Q"),
-                            text=alt.Text("Mapped_Pct:Q", format=".1f"),
-                        )
+                _c2_bars = (
+                    alt.Chart(_qc_map_df)
+                    .mark_bar(clip=True)
+                    .encode(
+                        x=alt.X("Sample:N", sort=None, axis=_x_axis_qc),
+                        y=alt.Y("Mapped_Pct:Q", title="Mapped Reads (%)", scale=alt.Scale(domain=[0, 108])),
+                        color=alt.Color(f"{_color_col}:N") if _color_col else alt.value("#2563eb"),
+                        opacity=(
+                            alt.condition(alt.datum._is_sel, alt.value(1.0), alt.value(0.32))
+                            if _has_sel_qc
+                            else alt.value(0.92)
+                        ),
+                        stroke=(
+                            alt.condition(alt.datum._is_sel, alt.value("#0f172a"), alt.value(None))
+                            if _has_sel_qc
+                            else alt.value(None)
+                        ),
+                        strokeWidth=(
+                            alt.condition(alt.datum._is_sel, alt.value(2.5), alt.value(0))
+                            if _has_sel_qc
+                            else alt.value(0)
+                        ),
+                        tooltip=[c for c in ["Sample", "Group", "Total_Reads", "Mapped_Pct", "Decoy_Filtered_Pct", "Resolved_Strand", "Inferred_Sex"] if c in _qc_map_df.columns],
                     )
-                if _qc_sel_df is not None and _qc_sel_df.height > 0:
-                    _c2_layers.append(
-                        alt.Chart(_qc_sel_df)
-                        .mark_text(dy=-8, fontSize=12, fontWeight="bold", color="#b91c1c")
-                        .encode(
-                            x=alt.X("Sample:N", sort=None),
-                            y=alt.Y("Mapped_Pct:Q"),
-                            text=alt.Text("Mapped_Pct:Q", format=".1f"),
+                )
+                _c2_layers = [
+                    _c2_bars,
+                    alt.Chart(pl.DataFrame({"y": [50.0]}))
+                    .mark_rule(strokeDash=[4, 4], color="#ef4444", opacity=0.55, clip=True)
+                    .encode(y="y:Q"),
+                ]
+                if _qc_map_df.height <= 20:
+                    _unsel_b = _qc_map_df.filter(~pl.col("_is_sel")) if _has_sel_qc else _qc_map_df
+                    if _unsel_b.height > 0:
+                        _c2_layers.append(
+                            alt.Chart(_unsel_b)
+                            .mark_text(dy=-6, fontSize=11, color="#64748b" if _has_sel_qc else "#334155")
+                            .encode(
+                                x=alt.X("Sample:N", sort=None),
+                                y=alt.Y("Mapped_Pct:Q"),
+                                text=alt.Text("Mapped_Pct:Q", format=".1f"),
+                            )
                         )
-                    )
-            _c2 = alt.layer(*_c2_layers).properties(title="Per-Sample Alignment Rate", width=430, height=270)
-            qc_charts.append(mo.ui.altair_chart(_c2, chart_selection=None, legend_selection=False))
+                    _qc_map_sel = _qc_map_df.filter(pl.col("_is_sel")) if _has_sel_qc else None
+                    if _qc_map_sel is not None and _qc_map_sel.height > 0:
+                        _c2_layers.append(
+                            alt.Chart(_qc_map_sel)
+                            .mark_text(dy=-8, fontSize=12, fontWeight="bold", color="#b91c1c")
+                            .encode(
+                                x=alt.X("Sample:N", sort=None),
+                                y=alt.Y("Mapped_Pct:Q"),
+                                text=alt.Text("Mapped_Pct:Q", format=".1f"),
+                            )
+                        )
+                _c2 = alt.layer(*_c2_layers).properties(title="Per-Sample Alignment Rate", width=430, height=270)
+                _qc_charts.append(mo.ui.altair_chart(_c2, chart_selection=False, legend_selection=False))
 
-        qc_section = mo.vstack(
+        _qc_section = mo.vstack(
             [
                 mo.md("### Cohort Library QC"),
-                mo.hstack(qc_charts, justify="start", align="start", wrap=True, gap=1.0) if qc_charts else mo.md(""),
+                mo.hstack(_qc_charts, justify="start", align="start", wrap=True, gap=1.0) if _qc_charts else mo.md(""),
                 mo.md("*Check sample(s) in the table below to highlight them on the QC charts.*"),
                 qc_table_ui,
             ]
         )
     else:
-        qc_section = mo.callout(
+        _qc_section = mo.callout(
             mo.md(
                 "No `cohort_qc.tsv` linked in this manifest. Pass `--qc cohort_qc.tsv` to `langur delta` "
                 "(or use `cohort_qc.tsv` from `langur quant --batch` as `--design`) to enable Cohort QC charts."
@@ -1254,41 +1327,50 @@ def _(alt, df_qc_flagged, has_qc, inward_label_layers, manifest, mo, padded_doma
             kind="info",
         )
 
-    tab_overview = mo.vstack([meta_md, kpi_row, qc_section], gap=0.75)
+    tab_overview = mo.vstack([_meta_md, _kpi_row, _qc_section], gap=0.75)
     return (tab_overview,)
 
 
 @app.cell
 def _(mo):
-    # Track chart-clicked points across Discovery volcanoes and Coupling scatter
+    # Track chart-clicked points and active tab without triggering unwanted resets
     get_sp_pick, set_sp_pick = mo.state((0, []))
     get_dge_pick, set_dge_pick = mo.state((0, []))
     get_coup_gene, set_coup_gene = mo.state((0, None))
-    return get_coup_gene, get_dge_pick, get_sp_pick, set_coup_gene, set_dge_pick, set_sp_pick
+    sp_active_pick_ref = [[]]
+    dge_active_pick_ref = [[]]
+    active_tab_box = ["Overview & Cohort QC"]
+    return (
+        active_tab_box,
+        dge_active_pick_ref,
+        get_coup_gene,
+        get_dge_pick,
+        get_sp_pick,
+        set_coup_gene,
+        set_dge_pick,
+        set_sp_pick,
+        sp_active_pick_ref,
+    )
 
 
 @app.cell
 def _(
     build_fmt_map,
     consequence_ms,
-    df_dge,
     df_diff,
     dpsi_slider,
     event_type_ms,
     fdr_slider,
-    get_dge_pick,
     get_sp_pick,
     has_annot,
-    has_dge,
     has_diff,
-    has_eb_dge,
     has_eb_diff,
-    lfc_slider,
     math,
     max_bg_slider,
     mo,
     pl,
     select_display_df,
+    sp_active_pick_ref,
     use_eb_toggle,
 ):
     def _cap_points(df, sig_col, max_bg):
@@ -1296,133 +1378,163 @@ def _(
         bg_df = df.filter(~pl.col(sig_col))
         if bg_df.height > max_bg:
             bg_df = bg_df.sample(n=max_bg, seed=42)
-        return pl.concat([sig_df, bg_df], how="vertical")
+        return pl.concat([bg_df, sig_df], how="vertical")
 
-    fdr_cut = float(fdr_slider.value)
-    dpsi_cut = float(dpsi_slider.value)
-    lfc_cut = float(lfc_slider.value)
-    max_bg = int(max_bg_slider.value)
-    use_eb = bool(use_eb_toggle.value)
-    y_cap = 30.0
-    sig_line_y = -math.log10(max(fdr_cut, 1e-300))
+    _fdr_cut = float(fdr_slider.value)
+    _dpsi_cut = float(dpsi_slider.value)
+    _max_bg = int(max_bg_slider.value)
+    _use_eb = bool(use_eb_toggle.value)
+    _y_cap = 30.0
+    _sig_line_y = -math.log10(max(_fdr_cut, 1e-300))
 
     filtered_diff = None
-    filtered_dge = None
     sp_ctx = None
-    dge_ctx = None
     sp_table_ui = None
-    dge_table_ui = None
 
     if has_diff:
-        d_eff_col = "Post_DeltaPsi" if (use_eb and has_eb_diff) else "DeltaPsi"
-        d_sig_col = "Svalue" if (use_eb and has_eb_diff and "Svalue" in df_diff.columns) else "FDR"
-        sub = df_diff
-        if event_type_ms.value and "Type" in sub.columns:
-            sub = sub.filter(pl.col("Type").is_in(list(event_type_ms.value)))
-        if has_annot and consequence_ms.value:
-            sub = sub.filter(pl.col("Consequence").fill_null("NA").is_in(list(consequence_ms.value)))
+        _d_eff_col = "Post_DeltaPsi" if (_use_eb and has_eb_diff) else "DeltaPsi"
+        _d_sig_col = "Svalue" if (_use_eb and has_eb_diff and "Svalue" in df_diff.columns) else "FDR"
+        if _d_eff_col == "Post_DeltaPsi" and (_d_eff_col not in df_diff.columns or df_diff[_d_eff_col].is_not_null().sum() == 0):
+            _d_eff_col = "DeltaPsi"
+        if _d_sig_col == "Svalue" and (_d_sig_col not in df_diff.columns or df_diff[_d_sig_col].is_not_null().sum() == 0):
+            _d_sig_col = "FDR"
 
-        if d_eff_col == "Post_DeltaPsi" and (d_eff_col not in sub.columns or sub[d_eff_col].is_not_null().sum() == 0):
-            d_eff_col = "DeltaPsi"
-        if d_sig_col == "Svalue" and (d_sig_col not in sub.columns or sub[d_sig_col].is_not_null().sum() == 0):
-            d_sig_col = "FDR"
-        d_eff_ok = d_eff_col in sub.columns and sub[d_eff_col].is_not_null().sum() > 0
-        d_sig_ok = d_sig_col in sub.columns and sub[d_sig_col].is_not_null().sum() > 0
+        # Determine volcano vs omnibus mode from unfiltered df_diff so empty multiselects don't misclassify
+        _d_eff_ok = _d_eff_col in df_diff.columns and df_diff[_d_eff_col].is_not_null().sum() > 0
+        _d_sig_ok = _d_sig_col in df_diff.columns and df_diff[_d_sig_col].is_not_null().sum() > 0
+
+        _sub = df_diff
+        if "Type" in _sub.columns:
+            _sub = _sub.filter(pl.col("Type").is_in(list(event_type_ms.value))) if event_type_ms.value else _sub.head(0)
+        if has_annot:
+            _sub = _sub.filter(pl.col("Consequence").fill_null("NA").is_in(list(consequence_ms.value))) if consequence_ms.value else _sub.head(0)
 
         _sp_priority = [
-            "Gene_Name", "Type", "Coord", "Strand", d_eff_col, "DeltaPsi",
-            d_sig_col, "FDR", "Consequence", "Frame_Effect", "Delta_AA",
-            "Psi_A", "Psi_B", "MeanReads_A", "MeanReads_B", "Event_Len_bp", "Node", "Gene",
+            "Gene_Name", "Type", "Coord", "Strand", _d_eff_col, "DeltaPsi",
+            _d_sig_col, "FDR", "Consequence", "Frame_Effect", "Delta_AA",
+            "Psi_A", "Psi_B", "MeanPsi", "MeanReads_A", "MeanReads_B", "MeanReads",
+            "Event_Len_bp", "Node", "Gene",
         ]
 
-        if d_eff_ok and d_sig_ok:
+        if _d_eff_ok and _d_sig_ok:
             _label_expr = (
                 (pl.col("Gene_Name").fill_null(pl.col("Gene")) + pl.lit(" (") + pl.col("Type").fill_null("?") + pl.lit(")"))
-                if ("Gene_Name" in sub.columns and "Type" in sub.columns)
+                if ("Gene_Name" in _sub.columns and "Type" in _sub.columns)
                 else pl.col("Gene")
             )
-            _sp_key_cols = [c for c in ["Gene", "Node", "Coord", "Type"] if c in sub.columns]
+            _sp_key_cols = [c for c in ["Gene", "Node", "Coord", "Type"] if c in _sub.columns]
             _sp_key_expr = (
                 pl.concat_str([pl.col(c).cast(pl.Utf8).fill_null("") for c in _sp_key_cols], separator="|")
                 if _sp_key_cols
                 else pl.col("Gene").cast(pl.Utf8).fill_null("")
             )
-            sub_plot = sub.filter(pl.col(d_eff_col).is_not_null() & pl.col(d_sig_col).is_not_null()).with_columns(
-                (-pl.col(d_sig_col).clip(lower_bound=1e-300).log10()).alias("neg_log10_sig"),
-                ((pl.col(d_sig_col) <= fdr_cut) & (pl.col(d_eff_col).abs() >= dpsi_cut)).alias("is_sig"),
+            _sub_plot = _sub.filter(
+                pl.col(_d_eff_col).is_not_null()
+                & pl.col(_d_eff_col).is_finite()
+                & pl.col(_d_sig_col).is_not_null()
+                & pl.col(_d_sig_col).is_finite()
+            ).with_columns(
+                (-pl.col(_d_sig_col).clip(lower_bound=1e-300).log10()).alias("neg_log10_sig"),
+                ((pl.col(_d_sig_col) <= _fdr_cut) & (pl.col(_d_eff_col).abs() >= _dpsi_cut)).alias("is_sig"),
                 _label_expr.alias("Point_Label"),
                 _sp_key_expr.alias("_row_key"),
             )
-            _max_y = float(sub_plot["neg_log10_sig"].max()) if sub_plot.height > 0 else 0.0
-            _is_capped = _max_y > y_cap
-            sub_plot = sub_plot.with_columns(
-                pl.col("neg_log10_sig").clip(upper_bound=y_cap).alias("neg_log10_plot"),
-            )
+            if _sub_plot.height == 0:
+                filtered_diff = select_display_df(
+                    _sub_plot,
+                    _sp_priority,
+                    drop_cols=["neg_log10_sig", "is_sig", "Point_Label", "_row_key"],
+                )
+                sp_ctx = {"mode": "empty_filter", "n_sig": 0, "n_tested": 0}
+            else:
+                _max_y = float(_sub_plot["neg_log10_sig"].max())
+                _is_capped = _max_y > _y_cap
+                _sub_plot = _sub_plot.with_columns(
+                    pl.col("neg_log10_sig").clip(upper_bound=_y_cap).alias("neg_log10_plot"),
+                )
 
-            _helper_cols = ["neg_log10_sig", "neg_log10_plot", "is_sig", "Point_Label", "_row_key"]
-            filtered_diff = select_display_df(
-                sub_plot.filter(pl.col("is_sig")).sort(d_sig_col),
-                _sp_priority,
-                drop_cols=_helper_cols,
-            )
-            capped = _cap_points(sub_plot, "is_sig", max_bg)
-            # Balanced top-5 up + top-5 down auto-labels by combined volcano score |effect| * -log10(sig)
-            _scored_sp = (
-                sub_plot.filter(pl.col("is_sig"))
-                .with_columns((pl.col(d_eff_col).abs() * pl.col("neg_log10_plot")).alias("_vscore"))
-                .sort("_vscore", descending=True)
-                .unique(subset=["Gene"], keep="first", maintain_order=True)
-            )
-            _auto_sp_lbls = pl.concat(
-                [
-                    _scored_sp.filter(pl.col(d_eff_col) > 0).head(5),
-                    _scored_sp.filter(pl.col(d_eff_col) < 0).head(5),
-                ],
-                how="vertical",
-            )
-            _sp_base = sub_plot.filter(pl.col("is_sig")).sort(d_sig_col).head(2000)
-            _, _sp_pick_keys = get_sp_pick()
-            _sp_init_sel = None
-            if _sp_pick_keys:
-                _pinned_sp = sub_plot.filter(pl.col("_row_key").is_in(_sp_pick_keys))
-                if _pinned_sp.height > 0:
-                    _rest_sp = _sp_base.filter(~pl.col("_row_key").is_in(_sp_pick_keys))
-                    _sp_base = pl.concat([_pinned_sp, _rest_sp], how="vertical")
-                    _sp_init_sel = list(range(_pinned_sp.height))
-            _sp_disp = select_display_df(_sp_base, _sp_priority, drop_cols=_helper_cols)
-            _sp_freeze = [c for c in ["Gene_Name", "Type"] if c in _sp_disp.columns]
-            if "Gene_Name" not in _sp_freeze and "Gene" in _sp_disp.columns:
-                _sp_freeze = ["Gene"] + _sp_freeze
-            sp_table_ui = mo.ui.table(
-                _sp_disp,
-                selection="multi",
-                initial_selection=_sp_init_sel,
-                freeze_columns_left=_sp_freeze or None,
-                format_mapping=build_fmt_map(_sp_disp.columns),
-            )
-            sp_ctx = {
-                "mode": "volcano",
-                "sub_plot": sub_plot,
-                "capped": capped,
-                "auto_lbls": _auto_sp_lbls,
-                "eff_col": d_eff_col,
-                "sig_col": d_sig_col,
-                "eff_cut": dpsi_cut,
-                "sig_line_y": sig_line_y,
-                "y_cap": y_cap,
-                "is_capped": _is_capped,
-                "n_sig": filtered_diff.height,
-                "n_tested": sub_plot.height,
-            }
+                _helper_cols = ["neg_log10_sig", "neg_log10_plot", "is_sig", "Point_Label", "_row_key"]
+                filtered_diff = select_display_df(
+                    _sub_plot.filter(pl.col("is_sig")).sort(_d_sig_col),
+                    _sp_priority,
+                    drop_cols=_helper_cols,
+                )
+                _capped = _cap_points(_sub_plot, "is_sig", _max_bg)
+                _scored_sp = (
+                    _sub_plot.filter(pl.col("is_sig"))
+                    .with_columns((pl.col(_d_eff_col).abs() * pl.col("neg_log10_plot")).alias("_vscore"))
+                    .sort("_vscore", descending=True)
+                    .unique(subset=["Gene"], keep="first", maintain_order=True)
+                )
+                _auto_sp_lbls = pl.concat(
+                    [
+                        _scored_sp.filter(pl.col(_d_eff_col) > 0).head(5),
+                        _scored_sp.filter(pl.col(_d_eff_col) < 0).head(5),
+                    ],
+                    how="vertical",
+                )
+                _sp_base = _sub_plot.filter(pl.col("is_sig")).sort(_d_sig_col).head(2000)
+                _sp_pick_seq, _ = get_sp_pick()
+                _sp_pick_keys = list(sp_active_pick_ref[0]) if _sp_pick_seq > 0 else []
+                _sp_init_sel = None
+                if _sp_pick_keys:
+                    _pinned_sp = _sub_plot.filter(pl.col("_row_key").is_in(_sp_pick_keys))
+                    if _pinned_sp.height > 0:
+                        _rest_sp = _sp_base.filter(~pl.col("_row_key").is_in(_sp_pick_keys))
+                        _sp_base = pl.concat([_pinned_sp, _rest_sp], how="vertical")
+                        _sp_init_sel = list(range(_pinned_sp.height))
+                _sp_disp = select_display_df(_sp_base, _sp_priority, drop_cols=_helper_cols)
+                _sp_freeze = [c for c in ["Gene_Name", "Type"] if c in _sp_disp.columns]
+                if "Gene_Name" not in _sp_freeze and "Gene" in _sp_disp.columns:
+                    _sp_freeze = ["Gene"] + _sp_freeze
+
+                def _on_sp_tbl_change(_val):
+                    if _val is None:
+                        sp_active_pick_ref[0] = []
+                        return
+                    _dfv = _val if isinstance(_val, pl.DataFrame) else (pl.DataFrame(_val) if isinstance(_val, list) and len(_val) > 0 else None)
+                    if _dfv is None or _dfv.height == 0:
+                        sp_active_pick_ref[0] = []
+                        return
+                    _kcols = [c for c in _sp_key_cols if c in _dfv.columns]
+                    if _kcols:
+                        sp_active_pick_ref[0] = (
+                            _dfv.select(pl.concat_str([pl.col(c).cast(pl.Utf8).fill_null("") for c in _kcols], separator="|"))
+                            .to_series()
+                            .to_list()
+                        )
+
+                sp_table_ui = mo.ui.table(
+                    _sp_disp,
+                    selection="multi",
+                    initial_selection=_sp_init_sel,
+                    freeze_columns_left=_sp_freeze or None,
+                    format_mapping=build_fmt_map(_sp_disp.columns),
+                    on_change=_on_sp_tbl_change,
+                )
+                sp_ctx = {
+                    "mode": "volcano",
+                    "sub_plot": _sub_plot,
+                    "capped": _capped,
+                    "auto_lbls": _auto_sp_lbls,
+                    "eff_col": _d_eff_col,
+                    "sig_col": _d_sig_col,
+                    "eff_cut": _dpsi_cut,
+                    "sig_line_y": _sig_line_y,
+                    "y_cap": _y_cap,
+                    "is_capped": _is_capped,
+                    "n_sig": filtered_diff.height,
+                    "n_tested": _sub_plot.height,
+                }
         else:
             filtered_diff = select_display_df(
-                sub.filter(pl.col("FDR").is_not_null() & (pl.col("FDR") <= fdr_cut)).sort("FDR", nulls_last=True)
-                if "FDR" in sub.columns
-                else sub,
+                _sub.filter(pl.col("FDR").is_not_null() & (pl.col("FDR") <= _fdr_cut)).sort("FDR", nulls_last=True)
+                if "FDR" in _sub.columns
+                else _sub,
                 _sp_priority,
             )
             _sp_disp = select_display_df(
-                sub.sort("FDR", nulls_last=True).head(2000) if "FDR" in sub.columns else sub.head(2000),
+                _sub.sort("FDR", nulls_last=True).head(2000) if "FDR" in _sub.columns else _sub.head(2000),
                 _sp_priority,
             )
             _sp_freeze = [c for c in ["Gene_Name", "Type"] if c in _sp_disp.columns]
@@ -1437,94 +1549,149 @@ def _(
             sp_ctx = {
                 "mode": "omnibus",
                 "n_sig": filtered_diff.height,
-                "fdr_cut": fdr_cut,
+                "fdr_cut": _fdr_cut,
             }
 
+    return filtered_diff, sp_ctx, sp_table_ui
+
+
+@app.cell
+def _(
+    build_fmt_map,
+    df_dge,
+    dge_active_pick_ref,
+    fdr_slider,
+    get_dge_pick,
+    has_dge,
+    has_eb_dge,
+    lfc_slider,
+    math,
+    max_bg_slider,
+    mo,
+    pl,
+    select_display_df,
+    use_eb_toggle,
+):
+    def _cap_points_dge(df, sig_col, max_bg):
+        sig_df = df.filter(pl.col(sig_col))
+        bg_df = df.filter(~pl.col(sig_col))
+        if bg_df.height > max_bg:
+            bg_df = bg_df.sample(n=max_bg, seed=42)
+        return pl.concat([bg_df, sig_df], how="vertical")
+
+    _fdr_cut = float(fdr_slider.value)
+    _lfc_cut = float(lfc_slider.value)
+    _max_bg = int(max_bg_slider.value)
+    _use_eb = bool(use_eb_toggle.value)
+    _y_cap = 30.0
+    _sig_line_y = -math.log10(max(_fdr_cut, 1e-300))
+
+    filtered_dge = None
+    dge_ctx = None
+    dge_table_ui = None
+
     if has_dge:
-        g_eff_col = "Post_Log2FC" if (use_eb and has_eb_dge) else "Log2FC"
-        g_sig_col = "Svalue" if (use_eb and has_eb_dge and "Svalue" in df_dge.columns) else "FDR"
-        if g_eff_col == "Post_Log2FC" and (g_eff_col not in df_dge.columns or df_dge[g_eff_col].is_not_null().sum() == 0):
-            g_eff_col = "Log2FC"
-        if g_sig_col == "Svalue" and (g_sig_col not in df_dge.columns or df_dge[g_sig_col].is_not_null().sum() == 0):
-            g_sig_col = "FDR"
-        g_eff_ok = g_eff_col in df_dge.columns and df_dge[g_eff_col].is_not_null().sum() > 0
-        g_sig_ok = g_sig_col in df_dge.columns and df_dge[g_sig_col].is_not_null().sum() > 0
+        _g_eff_col = "Post_Log2FC" if (_use_eb and has_eb_dge) else "Log2FC"
+        _g_sig_col = "Svalue" if (_use_eb and has_eb_dge and "Svalue" in df_dge.columns) else "FDR"
+        if _g_eff_col == "Post_Log2FC" and (_g_eff_col not in df_dge.columns or df_dge[_g_eff_col].is_not_null().sum() == 0):
+            _g_eff_col = "Log2FC"
+        if _g_sig_col == "Svalue" and (_g_sig_col not in df_dge.columns or df_dge[_g_sig_col].is_not_null().sum() == 0):
+            _g_sig_col = "FDR"
+        _g_eff_ok = _g_eff_col in df_dge.columns and df_dge[_g_eff_col].is_not_null().sum() > 0
+        _g_sig_ok = _g_sig_col in df_dge.columns and df_dge[_g_sig_col].is_not_null().sum() > 0
 
-        _dge_priority = ["Gene_Name", g_eff_col, "Log2FC", g_sig_col, "FDR", "BaseMean", "Pvalue", "Gene"]
+        _dge_priority = ["Gene_Name", _g_eff_col, "Log2FC", _g_sig_col, "FDR", "BaseMean", "Pvalue", "Gene"]
 
-        if g_eff_ok and g_sig_ok:
+        if _g_eff_ok and _g_sig_ok:
             _dge_lbl_expr = (
                 pl.col("Gene_Name").fill_null(pl.col("Gene"))
                 if "Gene_Name" in df_dge.columns
                 else pl.col("Gene")
             )
-            dge_plot = df_dge.filter(pl.col(g_eff_col).is_not_null() & pl.col(g_sig_col).is_not_null()).with_columns(
-                (-pl.col(g_sig_col).clip(lower_bound=1e-300).log10()).alias("neg_log10_sig"),
-                ((pl.col(g_sig_col) <= fdr_cut) & (pl.col(g_eff_col).abs() >= lfc_cut)).alias("is_sig"),
+            _dge_plot = df_dge.filter(
+                pl.col(_g_eff_col).is_not_null()
+                & pl.col(_g_eff_col).is_finite()
+                & pl.col(_g_sig_col).is_not_null()
+                & pl.col(_g_sig_col).is_finite()
+            ).with_columns(
+                (-pl.col(_g_sig_col).clip(lower_bound=1e-300).log10()).alias("neg_log10_sig"),
+                ((pl.col(_g_sig_col) <= _fdr_cut) & (pl.col(_g_eff_col).abs() >= _lfc_cut)).alias("is_sig"),
                 _dge_lbl_expr.alias("Point_Label"),
                 pl.col("Gene").cast(pl.Utf8).fill_null("").alias("_row_key"),
             )
-            _dge_max_y = float(dge_plot["neg_log10_sig"].max()) if dge_plot.height > 0 else 0.0
-            _dge_capped = _dge_max_y > y_cap
-            dge_plot = dge_plot.with_columns(
-                pl.col("neg_log10_sig").clip(upper_bound=y_cap).alias("neg_log10_plot"),
+            _dge_max_y = float(_dge_plot["neg_log10_sig"].max()) if _dge_plot.height > 0 else 0.0
+            _dge_capped = _dge_max_y > _y_cap
+            _dge_plot = _dge_plot.with_columns(
+                pl.col("neg_log10_sig").clip(upper_bound=_y_cap).alias("neg_log10_plot"),
             )
 
             _dge_helpers = ["neg_log10_sig", "neg_log10_plot", "is_sig", "Point_Label", "_row_key"]
             filtered_dge = select_display_df(
-                dge_plot.filter(pl.col("is_sig")).sort(g_sig_col),
+                _dge_plot.filter(pl.col("is_sig")).sort(_g_sig_col),
                 _dge_priority,
                 drop_cols=_dge_helpers,
             )
-            capped_dge = _cap_points(dge_plot, "is_sig", max_bg)
-            # Balanced top-5 up + top-5 down auto-labels by combined volcano score |Log2FC| * -log10(sig)
+            _capped_dge = _cap_points_dge(_dge_plot, "is_sig", _max_bg)
             _scored_dge = (
-                dge_plot.filter(pl.col("is_sig"))
-                .with_columns((pl.col(g_eff_col).abs() * pl.col("neg_log10_plot")).alias("_vscore"))
+                _dge_plot.filter(pl.col("is_sig"))
+                .with_columns((pl.col(_g_eff_col).abs() * pl.col("neg_log10_plot")).alias("_vscore"))
                 .sort("_vscore", descending=True)
             )
             _auto_dge_lbls = pl.concat(
                 [
-                    _scored_dge.filter(pl.col(g_eff_col) > 0).head(5),
-                    _scored_dge.filter(pl.col(g_eff_col) < 0).head(5),
+                    _scored_dge.filter(pl.col(_g_eff_col) > 0).head(5),
+                    _scored_dge.filter(pl.col(_g_eff_col) < 0).head(5),
                 ],
                 how="vertical",
             )
-            _dge_base = dge_plot.filter(pl.col("is_sig")).sort(g_sig_col).head(2000)
-            _, _dge_pick_keys = get_dge_pick()
+            _dge_base = _dge_plot.filter(pl.col("is_sig")).sort(_g_sig_col).head(2000)
+            _dge_pick_seq, _ = get_dge_pick()
+            _dge_pick_keys = list(dge_active_pick_ref[0]) if _dge_pick_seq > 0 else []
             _dge_init_sel = None
             if _dge_pick_keys:
-                _pinned_dge = dge_plot.filter(pl.col("_row_key").is_in(_dge_pick_keys))
+                _pinned_dge = _dge_plot.filter(pl.col("_row_key").is_in(_dge_pick_keys))
                 if _pinned_dge.height > 0:
                     _rest_dge = _dge_base.filter(~pl.col("_row_key").is_in(_dge_pick_keys))
                     _dge_base = pl.concat([_pinned_dge, _rest_dge], how="vertical")
                     _dge_init_sel = list(range(_pinned_dge.height))
             _dge_disp = select_display_df(_dge_base, _dge_priority, drop_cols=_dge_helpers)
             _dge_freeze = ["Gene_Name"] if "Gene_Name" in _dge_disp.columns else (["Gene"] if "Gene" in _dge_disp.columns else None)
+
+            def _on_dge_tbl_change(_val):
+                if _val is None:
+                    dge_active_pick_ref[0] = []
+                    return
+                _dfv = _val if isinstance(_val, pl.DataFrame) else (pl.DataFrame(_val) if isinstance(_val, list) and len(_val) > 0 else None)
+                if _dfv is None or _dfv.height == 0 or "Gene" not in _dfv.columns:
+                    dge_active_pick_ref[0] = []
+                    return
+                dge_active_pick_ref[0] = _dfv["Gene"].cast(pl.Utf8).fill_null("").to_list()
+
             dge_table_ui = mo.ui.table(
                 _dge_disp,
                 selection="multi",
                 initial_selection=_dge_init_sel,
                 freeze_columns_left=_dge_freeze,
                 format_mapping=build_fmt_map(_dge_disp.columns),
+                on_change=_on_dge_tbl_change,
             )
             dge_ctx = {
                 "mode": "volcano",
-                "sub_plot": dge_plot,
-                "capped": capped_dge,
+                "sub_plot": _dge_plot,
+                "capped": _capped_dge,
                 "auto_lbls": _auto_dge_lbls,
-                "eff_col": g_eff_col,
-                "sig_col": g_sig_col,
-                "eff_cut": lfc_cut,
-                "sig_line_y": sig_line_y,
-                "y_cap": y_cap,
+                "eff_col": _g_eff_col,
+                "sig_col": _g_sig_col,
+                "eff_cut": _lfc_cut,
+                "sig_line_y": _sig_line_y,
+                "y_cap": _y_cap,
                 "is_capped": _dge_capped,
                 "n_sig": filtered_dge.height,
-                "n_tested": dge_plot.height,
+                "n_tested": _dge_plot.height,
             }
         else:
             filtered_dge = select_display_df(
-                df_dge.filter(pl.col("FDR").is_not_null() & (pl.col("FDR") <= fdr_cut)).sort("FDR", nulls_last=True)
+                df_dge.filter(pl.col("FDR").is_not_null() & (pl.col("FDR") <= _fdr_cut)).sort("FDR", nulls_last=True)
                 if "FDR" in df_dge.columns
                 else df_dge,
                 _dge_priority,
@@ -1543,16 +1710,17 @@ def _(
             dge_ctx = {
                 "mode": "omnibus",
                 "n_sig": filtered_dge.height,
-                "fdr_cut": fdr_cut,
+                "fdr_cut": _fdr_cut,
             }
 
-    return dge_ctx, dge_table_ui, filtered_dge, filtered_diff, sp_ctx, sp_table_ui
+    return dge_ctx, dge_table_ui, filtered_dge
 
 
 @app.cell
 def _(
     alt,
     controls_panel,
+    dge_active_pick_ref,
     dge_ctx,
     dge_table_ui,
     extract_pick_keys,
@@ -1565,6 +1733,7 @@ def _(
     render_mini_sashimi_svg,
     set_dge_pick,
     set_sp_pick,
+    sp_active_pick_ref,
     sp_ctx,
     sp_table_ui,
 ):
@@ -1586,14 +1755,14 @@ def _(
         keys = [c for c in key_candidates if c in sel_df.columns and c in sub_plot.columns]
         if not keys:
             return None, auto_lbls
-        sel_keys = sel_df.select([pl.col(c).cast(pl.Utf8) for c in keys]).unique()
-        sp_cast = sub_plot.with_columns([pl.col(c).cast(pl.Utf8).alias(f"__k_{c}") for c in keys])
+        sel_keys = sel_df.select([pl.col(c).cast(pl.Utf8).fill_null("") for c in keys]).unique()
+        sp_cast = sub_plot.with_columns([pl.col(c).cast(pl.Utf8).fill_null("").alias(f"__k_{c}") for c in keys])
         rk_map = {c: f"__k_{c}" for c in keys}
         sel_keys_r = sel_keys.rename(rk_map)
         join_cols = list(rk_map.values())
         sel_pts = sp_cast.join(sel_keys_r, on=join_cols, how="semi").drop(join_cols)
         if auto_lbls is not None and auto_lbls.height > 0:
-            al_cast = auto_lbls.with_columns([pl.col(c).cast(pl.Utf8).alias(f"__k_{c}") for c in keys])
+            al_cast = auto_lbls.with_columns([pl.col(c).cast(pl.Utf8).fill_null("").alias(f"__k_{c}") for c in keys])
             dedup_auto = al_cast.join(sel_keys_r, on=join_cols, how="anti").drop(join_cols)
         else:
             dedup_auto = auto_lbls
@@ -1622,7 +1791,7 @@ def _(
                     legend=alt.Legend(orient="bottom", title="Significant"),
                 )
             )
-            _tip_cols = [c for c in ["Gene_Name", "Gene", "Node", "Coord", "Type", _d_eff_col, _d_sig_col, "Consequence", "Delta_AA"] if c in _capped.columns]
+            _tip_cols = list(dict.fromkeys(c for c in ["Gene_Name", "Gene", "Node", "Coord", "Type", _d_eff_col, _d_sig_col, "Consequence", "Delta_AA"] if c in _capped.columns))
             _y_title = f"-log10({_d_sig_col})" + (" [capped at 30]" if sp_ctx["is_capped"] else "")
 
             _sp_x_dom = padded_domain(_capped[_d_eff_col], pad_low=0.16, pad_high=0.16, min_span=0.2)
@@ -1630,7 +1799,7 @@ def _(
             _sp_pick = alt.selection_point(name="pick", on="click", fields=["_row_key"], empty=False)
             _sp_layers = [
                 alt.Chart(_capped)
-                .mark_circle(size=55, opacity=0.78)
+                .mark_circle(size=55, opacity=0.78, clip=True)
                 .encode(
                     x=alt.X(f"{_d_eff_col}:Q", title=_d_eff_col, scale=alt.Scale(domain=_sp_x_dom) if _sp_x_dom else alt.Undefined),
                     y=alt.Y("neg_log10_plot:Q", title=_y_title, scale=alt.Scale(domain=_sp_y_dom) if _sp_y_dom else alt.Undefined),
@@ -1642,19 +1811,19 @@ def _(
             if sp_ctx["eff_cut"] > 0:
                 _sp_layers.append(
                     alt.Chart(pl.DataFrame({"x": [-sp_ctx["eff_cut"], sp_ctx["eff_cut"]]}))
-                    .mark_rule(strokeDash=[4, 4], color="#94a3b8", opacity=0.7)
+                    .mark_rule(strokeDash=[4, 4], color="#94a3b8", opacity=0.7, clip=True)
                     .encode(x="x:Q")
                 )
             if sp_ctx["sig_line_y"] <= sp_ctx["y_cap"]:
                 _sp_layers.append(
                     alt.Chart(pl.DataFrame({"y": [sp_ctx["sig_line_y"]]}))
-                    .mark_rule(strokeDash=[4, 4], color="#94a3b8", opacity=0.7)
+                    .mark_rule(strokeDash=[4, 4], color="#94a3b8", opacity=0.7, clip=True)
                     .encode(y="y:Q")
                 )
             if sp_ctx["is_capped"]:
                 _sp_layers.append(
                     alt.Chart(pl.DataFrame({"y": [sp_ctx["y_cap"]]}))
-                    .mark_rule(strokeDash=[2, 2], color="#ef4444", opacity=0.55)
+                    .mark_rule(strokeDash=[2, 2], color="#ef4444", opacity=0.55, clip=True)
                     .encode(y="y:Q")
                 )
             _sp_layers.extend(
@@ -1663,7 +1832,7 @@ def _(
             if _sel_sp_pts is not None:
                 _sp_layers.append(
                     alt.Chart(_sel_sp_pts)
-                    .mark_point(size=185, filled=False, stroke="#0f172a", strokeWidth=2.5)
+                    .mark_point(size=185, filled=False, stroke="#0f172a", strokeWidth=2.5, clip=True)
                     .encode(x=alt.X(f"{_d_eff_col}:Q"), y=alt.Y("neg_log10_plot:Q"))
                 )
                 _sp_layers.extend(
@@ -1708,8 +1877,8 @@ def _(
                     'background:#f8fafc;border:1.5px dashed #cbd5e1;border-radius:10px;color:#64748b;'
                     'font-size:13.5px;line-height:1.55;font-family:-apple-system,BlinkMacSystemFont,Segoe UI,sans-serif;">'
                     '<div><strong style="color:#334155;">Event Sashimi Preview</strong><br/>'
-                    'Check one or more rows in the table below to highlight them on the volcano '
-                    'and inspect their splice-graph Sashimi diagram here.</div></div>'
+                    'Click a point on the volcano or check row(s) in the table below '
+                    'to highlight events and inspect their splice-graph Sashimi diagram here.</div></div>'
                 )
 
             _sp_ui_box = [None]
@@ -1717,8 +1886,13 @@ def _(
             def _on_sp_pick(_val):
                 if _sp_ui_box[0] is None:
                     return
-                _keys = extract_pick_keys(_sp_ui_box[0].selections)
-                set_sp_pick(lambda prev: (prev[0] + 1, _keys) if (_keys or prev[1]) else prev)
+                _sel = _sp_ui_box[0].selections
+                if not isinstance(_sel, dict) or "pick" not in _sel:
+                    return
+                _keys = extract_pick_keys(_sel)
+                if _keys:
+                    sp_active_pick_ref[0] = list(_keys)
+                    set_sp_pick(lambda prev: (prev[0] + 1, _keys))
 
             _sp_chart_ui = mo.ui.altair_chart(
                 _sp_chart,
@@ -1742,9 +1916,17 @@ def _(
                 )
             )
             _discovery_blocks.append(
-                mo.md("*Click any point on the volcano to pin & select it at the top of the table (Shift+click for multiple; double-click empty space or uncheck below to clear), or check rows directly.*")
+                mo.md("*Click any point on the volcano to pin & select it at Row 1 of the table; check/uncheck rows in the table to compare multiple events or clear.*")
             )
             _discovery_blocks.append(sp_table_ui)
+        elif sp_ctx["mode"] == "empty_filter":
+            _discovery_blocks.append(mo.md("### Differential Splicing"))
+            _discovery_blocks.append(
+                mo.callout(
+                    mo.md("0 splicing events match the current **Event Types** / **Consequence** filter selection."),
+                    kind="info",
+                )
+            )
         else:
             _discovery_blocks.append(
                 mo.md(f"### Differential Splicing (Omnibus / Multi-df Table — {sp_ctx['n_sig']:,} sig at FDR <= {sp_ctx['fdr_cut']})")
@@ -1771,7 +1953,7 @@ def _(
             _dge_pick = alt.selection_point(name="pick", on="click", fields=["_row_key"], empty=False)
             _dge_layers = [
                 alt.Chart(_capped_dge)
-                .mark_circle(size=55, opacity=0.75)
+                .mark_circle(size=55, opacity=0.75, clip=True)
                 .encode(
                     x=alt.X(f"{_g_eff_col}:Q", title=_g_eff_col, scale=alt.Scale(domain=_dge_x_dom) if _dge_x_dom else alt.Undefined),
                     y=alt.Y("neg_log10_plot:Q", title=_dy_title, scale=alt.Scale(domain=_dge_y_dom) if _dge_y_dom else alt.Undefined),
@@ -1783,19 +1965,19 @@ def _(
             if dge_ctx["eff_cut"] > 0:
                 _dge_layers.append(
                     alt.Chart(pl.DataFrame({"x": [-dge_ctx["eff_cut"], dge_ctx["eff_cut"]]}))
-                    .mark_rule(strokeDash=[4, 4], color="#94a3b8", opacity=0.7)
+                    .mark_rule(strokeDash=[4, 4], color="#94a3b8", opacity=0.7, clip=True)
                     .encode(x="x:Q")
                 )
             if dge_ctx["sig_line_y"] <= dge_ctx["y_cap"]:
                 _dge_layers.append(
                     alt.Chart(pl.DataFrame({"y": [dge_ctx["sig_line_y"]]}))
-                    .mark_rule(strokeDash=[4, 4], color="#94a3b8", opacity=0.7)
+                    .mark_rule(strokeDash=[4, 4], color="#94a3b8", opacity=0.7, clip=True)
                     .encode(y="y:Q")
                 )
             if dge_ctx["is_capped"]:
                 _dge_layers.append(
                     alt.Chart(pl.DataFrame({"y": [dge_ctx["y_cap"]]}))
-                    .mark_rule(strokeDash=[2, 2], color="#ef4444", opacity=0.55)
+                    .mark_rule(strokeDash=[2, 2], color="#ef4444", opacity=0.55, clip=True)
                     .encode(y="y:Q")
                 )
             _dge_layers.extend(
@@ -1804,7 +1986,7 @@ def _(
             if _sel_dge_pts is not None:
                 _dge_layers.append(
                     alt.Chart(_sel_dge_pts)
-                    .mark_point(size=185, filled=False, stroke="#0f172a", strokeWidth=2.5)
+                    .mark_point(size=185, filled=False, stroke="#0f172a", strokeWidth=2.5, clip=True)
                     .encode(x=alt.X(f"{_g_eff_col}:Q"), y=alt.Y("neg_log10_plot:Q"))
                 )
                 _dge_layers.extend(
@@ -1826,8 +2008,13 @@ def _(
             def _on_dge_pick(_val):
                 if _dge_ui_box[0] is None:
                     return
-                _keys = extract_pick_keys(_dge_ui_box[0].selections)
-                set_dge_pick(lambda prev: (prev[0] + 1, _keys) if (_keys or prev[1]) else prev)
+                _sel = _dge_ui_box[0].selections
+                if not isinstance(_sel, dict) or "pick" not in _sel:
+                    return
+                _keys = extract_pick_keys(_sel)
+                if _keys:
+                    dge_active_pick_ref[0] = list(_keys)
+                    set_dge_pick(lambda prev: (prev[0] + 1, _keys))
 
             _dge_chart_ui = mo.ui.altair_chart(
                 _dge_chart,
@@ -1840,7 +2027,7 @@ def _(
             _discovery_blocks.append(mo.md("### Differential Gene Expression (NB-QLF)"))
             _discovery_blocks.append(_dge_chart_ui)
             _discovery_blocks.append(
-                mo.md("*Click any point on the volcano to pin & select it at the top of the table (Shift+click for multiple; double-click empty space or uncheck below to clear), or check rows directly.*")
+                mo.md("*Click any point on the volcano to pin & select it at Row 1 of the table; check/uncheck rows in the table to compare multiple genes or clear.*")
             )
             _discovery_blocks.append(dge_table_ui)
         else:
@@ -1857,8 +2044,8 @@ def _(
 def _(
     alt,
     df_coupled,
-    event_inspector_ui,
     extract_pick_keys,
+    fmt_int,
     fmt_num,
     fmt_sig,
     gene_events_df,
@@ -1876,10 +2063,9 @@ def _(
     render_mini_sashimi_svg,
     set_coup_gene,
 ):
-    coupling_blocks = []
-    sel_gid = gene_inspector_ui.value
+    _coupling_blocks = []
+    _sel_gid = gene_inspector_ui.value
 
-    # Derive readable Group A / Group B labels for Sashimi from test_label (e.g. "condition:KD_vs_Ctrl")
     _tl = str(manifest.get("design", {}).get("test_label") or "")
     _tl_clean = _tl.split(":", 1)[1] if ":" in _tl else _tl
     if "_vs_" in _tl_clean:
@@ -1907,28 +2093,31 @@ def _(
     ]
 
     if df_coupled is not None and has_gene and has_dge:
-        both = df_coupled.filter(
-            pl.col("Plot_DeltaPsi").is_not_null() & pl.col("Plot_Log2FC").is_not_null()
+        _both = df_coupled.filter(
+            pl.col("Plot_DeltaPsi").is_not_null()
+            & pl.col("Plot_DeltaPsi").is_finite()
+            & pl.col("Plot_Log2FC").is_not_null()
+            & pl.col("Plot_Log2FC").is_finite()
         )
-        tag_counts = (
+        _tag_counts = (
             df_coupled.group_by("Mechanism_Tag")
             .len()
             .rename({"len": "Genes"})
             .sort("Genes", descending=True)
         )
-        if both.height > 0:
-            sig_both = both.filter(pl.col("Mechanism_Tag") != "Background")
-            bg_both = both.filter(pl.col("Mechanism_Tag") == "Background")
-            if bg_both.height > int(max_bg_slider.value):
-                bg_both = bg_both.sample(n=int(max_bg_slider.value), seed=42)
-            plot_df = pl.concat([bg_both, sig_both], how="vertical")
+        if _both.height > 0:
+            _sig_both = _both.filter(pl.col("Mechanism_Tag") != "Background")
+            _bg_both = _both.filter(pl.col("Mechanism_Tag") == "Background")
+            if _bg_both.height > int(max_bg_slider.value):
+                _bg_both = _bg_both.sample(n=int(max_bg_slider.value), seed=42)
+            _plot_df = pl.concat([_bg_both, _sig_both], how="vertical")
 
-            _coup_x_dom = padded_domain(plot_df["Plot_DeltaPsi"], pad_low=0.16, pad_high=0.16, min_span=0.2)
-            _coup_y_dom = padded_domain(plot_df["Plot_Log2FC"], pad_low=0.12, pad_high=0.16, min_span=1.0)
+            _coup_x_dom = padded_domain(_plot_df["Plot_DeltaPsi"], pad_low=0.16, pad_high=0.16, min_span=0.2)
+            _coup_y_dom = padded_domain(_plot_df["Plot_Log2FC"], pad_low=0.12, pad_high=0.16, min_span=1.0)
             _coup_pick = alt.selection_point(name="pick", on="click", fields=["Gene"], empty=False)
             _base_coup = (
-                alt.Chart(plot_df)
-                .mark_circle(size=55)
+                alt.Chart(_plot_df)
+                .mark_circle(size=55, clip=True)
                 .encode(
                     x=alt.X("Plot_DeltaPsi:Q", title="Top Splicing Event DeltaPsi", scale=alt.Scale(domain=_coup_x_dom) if _coup_x_dom else alt.Undefined),
                     y=alt.Y("Plot_Log2FC:Q", title="Gene Expression Log2FC", scale=alt.Scale(domain=_coup_y_dom) if _coup_y_dom else alt.Undefined),
@@ -1942,22 +2131,21 @@ def _(
                         alt.value(0.28),
                         alt.value(0.85),
                     ),
-                    tooltip=[c for c in ["Gene_Name", "Gene", "Mechanism_Tag", "Top_Type", "Plot_DeltaPsi", "Gene_FDR", "Plot_Log2FC", "DGE_FDR", "Consequence"] if c in plot_df.columns],
+                    tooltip=[c for c in ["Gene_Name", "Gene", "Mechanism_Tag", "Top_Type", "Plot_DeltaPsi", "Gene_FDR", "Plot_Log2FC", "DGE_FDR", "Consequence"] if c in _plot_df.columns],
                 )
                 .add_params(_coup_pick)
             )
             _coup_layers = [
-                alt.Chart(pl.DataFrame({"x": [0.0]})).mark_rule(strokeDash=[4, 4], color="#94a3b8").encode(x="x:Q"),
-                alt.Chart(pl.DataFrame({"y": [0.0]})).mark_rule(strokeDash=[4, 4], color="#94a3b8").encode(y="y:Q"),
+                alt.Chart(pl.DataFrame({"x": [0.0]})).mark_rule(strokeDash=[4, 4], color="#94a3b8", clip=True).encode(x="x:Q"),
+                alt.Chart(pl.DataFrame({"y": [0.0]})).mark_rule(strokeDash=[4, 4], color="#94a3b8", clip=True).encode(y="y:Q"),
                 _base_coup,
             ]
 
-            # Auto-label NMD coupled outliers + top isoform-switch / complex-coupled hits
-            _nmd_hits = sig_both.filter(
+            _nmd_hits = _sig_both.filter(
                 pl.col("Mechanism_Tag").is_in(["Poison_Exon_NMD_Down", "NMD_Rescue_Up"])
             ).head(15)
             _other_hits = (
-                sig_both.filter(
+                _sig_both.filter(
                     pl.col("Mechanism_Tag").is_in(["Protein_Isoform_Switch", "Complex_Coupled"])
                 )
                 .sort(pl.col("Plot_DeltaPsi").abs(), descending=True)
@@ -1966,26 +2154,25 @@ def _(
             _lbl_df = pl.concat([_nmd_hits, _other_hits], how="vertical").unique(
                 subset=["Gene"], keep="first", maintain_order=True
             )
-            if sel_gid:
-                _lbl_df = _lbl_df.filter(pl.col("Gene") != sel_gid)
+            if _sel_gid:
+                _lbl_df = _lbl_df.filter(pl.col("Gene") != _sel_gid)
             _coup_layers.extend(
                 inward_label_layers(_lbl_df, "Plot_DeltaPsi", "Plot_Log2FC", "Gene_Name", mid_x=0.0, dx=7, dy=-6, font_size=10.5, color="#0f172a")
             )
 
-            # Highlight currently inspected gene on the scatter plot
-            if sel_gid:
-                _sel_pt = both.filter(pl.col("Gene") == sel_gid)
+            if _sel_gid:
+                _sel_pt = _both.filter(pl.col("Gene") == _sel_gid)
                 if _sel_pt.height > 0:
                     _coup_layers.append(
                         alt.Chart(_sel_pt)
-                        .mark_point(size=200, filled=False, stroke="#0f172a", strokeWidth=2.5)
+                        .mark_point(size=200, filled=False, stroke="#0f172a", strokeWidth=2.5, clip=True)
                         .encode(x=alt.X("Plot_DeltaPsi:Q"), y=alt.Y("Plot_Log2FC:Q"))
                     )
                     _coup_layers.extend(
                         inward_label_layers(_sel_pt, "Plot_DeltaPsi", "Plot_Log2FC", "Gene_Name", mid_x=0.0, dx=10, dy=12, font_size=11.5, color="#0f172a")
                     )
 
-            coup_chart = (
+            _coup_chart = (
                 alt.layer(*_coup_layers)
                 .properties(
                     title="Cross-Layer Splicing-to-Expression Coupling (DeltaPsi vs. Log2FC)",
@@ -1999,12 +2186,15 @@ def _(
             def _on_coup_click(_val):
                 if _coup_ui_box[0] is None:
                     return
-                _keys = extract_pick_keys(_coup_ui_box[0].selections, field="Gene")
+                _sel = _coup_ui_box[0].selections
+                if not isinstance(_sel, dict) or "pick" not in _sel:
+                    return
+                _keys = extract_pick_keys(_sel, field="Gene")
                 if _keys:
                     set_coup_gene(lambda prev: (prev[0] + 1, _keys[0]))
 
             _coup_chart_ui = mo.ui.altair_chart(
-                coup_chart,
+                _coup_chart,
                 chart_selection=False,
                 legend_selection=False,
                 on_change=_on_coup_click,
@@ -2012,15 +2202,14 @@ def _(
             _coup_ui_box[0] = _coup_chart_ui
 
             _tag_tbl = mo.ui.table(
-                tag_counts,
+                _tag_counts,
                 selection=None,
                 pagination=False,
                 show_column_summaries=False,
                 show_download=False,
-                show_search=False,
                 format_mapping={"Genes": lambda v: f"{int(v):,}"},
             )
-            coupling_blocks.extend(
+            _coupling_blocks.extend(
                 [
                     mo.md("### Splicing-DGE Mechanistic Coupling"),
                     mo.hstack(
@@ -2035,18 +2224,18 @@ def _(
                 ]
             )
         else:
-            coupling_blocks.extend(
+            _coupling_blocks.extend(
                 [
                     mo.md("### Splicing-DGE Mechanistic Coupling (Omnibus / Multi-df)"),
                     mo.callout(
                         mo.md("Directional `DeltaPsi` / `Log2FC` quadrant scatter is not applicable to multi-df omnibus or interaction contrasts; Mechanism Tag counts are shown below."),
                         kind="info",
                     ),
-                    mo.ui.table(tag_counts, selection=None, format_mapping={"Genes": lambda v: f"{int(v):,}"}),
+                    mo.ui.table(_tag_counts, selection=None, format_mapping={"Genes": lambda v: f"{int(v):,}"}),
                 ]
             )
     else:
-        coupling_blocks.append(
+        _coupling_blocks.append(
             mo.callout(
                 mo.md(
                     "Cross-layer coupling scatter requires both `.gene.diff.gz` and `.dge.diff.gz` "
@@ -2056,18 +2245,17 @@ def _(
             )
         )
 
-    coupling_blocks.append(mo.md("### Gene Drill-Down Inspector"))
-    _pickers = [gene_inspector_ui] + ([event_inspector_ui] if event_inspector_ui is not None else [])
-    coupling_blocks.append(mo.hstack(_pickers, justify="start", wrap=True, gap=1.0))
+    _coupling_blocks.append(mo.md("### Gene Drill-Down Inspector"))
+    _coupling_blocks.append(gene_inspector_ui)
 
-    if sel_gid:
-        _g_display = sel_gid
+    if _sel_gid:
+        _g_display = _sel_gid
         if df_coupled is not None:
-            _gs = df_coupled.filter(pl.col("Gene") == sel_gid)
+            _gs = df_coupled.filter(pl.col("Gene") == _sel_gid)
             if _gs.height > 0:
                 _gr = _gs.row(0, named=True)
-                _g_sym = str(_gr.get("Gene_Name") or sel_gid)
-                _g_display = f"{_g_sym} ({sel_gid})" if _g_sym != sel_gid else sel_gid
+                _g_sym = str(_gr.get("Gene_Name") or _sel_gid)
+                _g_display = f"{_g_sym} ({_sel_gid})" if _g_sym != _sel_gid else _sel_gid
                 _top_dpsi = _gr.get("Top_DeltaPsi")
                 _top_post = _gr.get("Top_Post_DeltaPsi")
                 _dge_lfc = _gr.get("DGE_Log2FC")
@@ -2085,10 +2273,11 @@ def _(
                         f"FDR {fmt_sig(_gr.get('DGE_FDR'))}" if _gr.get("DGE_FDR") is not None else "",
                     ] if p
                 ]
+                _daa_str = fmt_int(_gr.get("Delta_AA"))
                 _orf_cap_parts = [
                     p for p in [
                         str(_gr.get("Frame_Effect") or ""),
-                        f"ΔAA {int(round(float(_gr['Delta_AA']))):,}" if _gr.get("Delta_AA") is not None else "",
+                        f"ΔAA {_daa_str}" if _daa_str != "NA" else "",
                     ] if p and p != "NA"
                 ]
                 _gene_cards = mo.hstack(
@@ -2118,7 +2307,7 @@ def _(
                     wrap=True,
                     gap=0.75,
                 )
-                coupling_blocks.append(_gene_cards)
+                _coupling_blocks.append(_gene_cards)
 
         if has_diff and gene_events_df is not None:
             if gene_events_df.height > 0:
@@ -2132,41 +2321,40 @@ def _(
                             _r0 = _sel_tbl_df.row(0, named=True)
                             _cond = pl.lit(True)
                             for _mk in _mkeys:
-                                _cond = _cond & (pl.col(_mk).cast(pl.Utf8) == str(_r0[_mk]))
+                                _rv = "" if _r0[_mk] is None else str(_r0[_mk])
+                                _cond = _cond & (pl.col(_mk).cast(pl.Utf8).fill_null("") == _rv)
                             _matched = gene_events_df.filter(_cond)
                             if _matched.height > 0:
                                 _sel_evt_row = _matched.row(0, named=True)
-                        if _sel_evt_row is None:
-                            _sel_evt_row = _sel_tbl_df.row(0, named=True)
                 if _sel_evt_row is None:
-                    _evt_idx = int(event_inspector_ui.value) if (event_inspector_ui is not None and event_inspector_ui.value is not None) else 0
-                    if _evt_idx < 0 or _evt_idx >= gene_events_df.height:
-                        _evt_idx = 0
-                    _sel_evt_row = gene_events_df.row(_evt_idx, named=True)
-                coupling_blocks.append(
+                    _sel_evt_row = gene_events_df.row(0, named=True)
+                _coupling_blocks.append(
                     mo.Html(render_mini_sashimi_svg(_sel_evt_row, label_a=_label_a, label_b=_label_b))
                 )
-
-            coupling_blocks.append(
-                mo.md(
-                    f"**All Quantified Splicing Events in `{_g_display}` ({gene_events_df.height})** "
-                    f"— *select a row below (or use the Sashimi Event dropdown) to update the Sashimi diagram.*"
+                _coupling_blocks.append(
+                    mo.md(
+                        f"**All Quantified Splicing Events in `{_g_display}` ({gene_events_df.height})** "
+                        f"— *select any row below to update the Sashimi diagram.*"
+                    )
                 )
-            )
-            if gene_events_table_ui is not None:
-                coupling_blocks.append(gene_events_table_ui)
+                if gene_events_table_ui is not None:
+                    _coupling_blocks.append(gene_events_table_ui)
+            else:
+                _coupling_blocks.append(
+                    mo.md(f"*No quantified splicing events in `{_g_display}` (DGE-only gene).*")
+                )
 
-    tab_coupling = mo.vstack(coupling_blocks, gap=0.75)
+    tab_coupling = mo.vstack(_coupling_blocks, gap=0.75)
     return (tab_coupling,)
 
 
 @app.cell
 def _(df_coupled, filtered_dge, filtered_diff, mo, pl):
-    downloads = []
+    _downloads = []
     if filtered_diff is not None and filtered_diff.height > 0:
-        downloads.append(
+        _downloads.append(
             mo.download(
-                data=filtered_diff.write_csv().encode("utf-8"),
+                data=lambda _df=filtered_diff: _df.write_csv().encode("utf-8"),
                 filename="langur_filtered_splicing_events.csv",
                 mimetype="text/csv",
                 label=f"Splicing CSV ({filtered_diff.height:,})",
@@ -2174,44 +2362,44 @@ def _(df_coupled, filtered_dge, filtered_diff, mo, pl):
         )
     if df_coupled is not None and df_coupled.height > 0:
         _dual_tags = ["Poison_Exon_NMD_Down", "NMD_Rescue_Up", "Protein_Isoform_Switch", "Complex_Coupled"]
-        dual_genes = df_coupled.filter(pl.col("Mechanism_Tag").is_in(_dual_tags)).drop(
+        _dual_genes = df_coupled.filter(pl.col("Mechanism_Tag").is_in(_dual_tags)).drop(
             [c for c in ["Plot_DeltaPsi", "Plot_Log2FC"] if c in df_coupled.columns]
         )
-        if dual_genes.height > 0:
-            downloads.append(
+        if _dual_genes.height > 0:
+            _downloads.append(
                 mo.download(
-                    data=dual_genes.write_csv().encode("utf-8"),
+                    data=lambda _df=_dual_genes: _df.write_csv().encode("utf-8"),
                     filename="langur_splicing_coupled_genes.csv",
                     mimetype="text/csv",
-                    label=f"Splicing-Coupled Genes CSV ({dual_genes.height:,})",
+                    label=f"Splicing-Coupled Genes CSV ({_dual_genes.height:,})",
                 )
             )
-        sig_genes = df_coupled.filter(pl.col("Mechanism_Tag") != "Background").drop(
+        _sig_genes = df_coupled.filter(pl.col("Mechanism_Tag") != "Background").drop(
             [c for c in ["Plot_DeltaPsi", "Plot_Log2FC"] if c in df_coupled.columns]
         )
-        if sig_genes.height > 0:
-            downloads.append(
+        if _sig_genes.height > 0:
+            _downloads.append(
                 mo.download(
-                    data=sig_genes.write_csv().encode("utf-8"),
+                    data=lambda _df=_sig_genes: _df.write_csv().encode("utf-8"),
                     filename="langur_all_significant_genes.csv",
                     mimetype="text/csv",
-                    label=f"All Sig Genes CSV ({sig_genes.height:,})",
+                    label=f"All Sig Genes CSV ({_sig_genes.height:,})",
                 )
             )
-            _sym_list = sig_genes["Gene_Name"].drop_nulls().unique(maintain_order=True).to_list()
+            _sym_list = _sig_genes["Gene_Name"].drop_nulls().unique(maintain_order=True).to_list()
             if _sym_list:
-                downloads.append(
+                _downloads.append(
                     mo.download(
-                        data="\n".join(_sym_list).encode("utf-8"),
+                        data=lambda _syms=_sym_list: "\n".join(_syms).encode("utf-8"),
                         filename="langur_significant_gene_symbols.txt",
                         mimetype="text/plain",
                         label=f"Gene Symbols .txt ({len(_sym_list):,})",
                     )
                 )
     if filtered_dge is not None and filtered_dge.height > 0:
-        downloads.append(
+        _downloads.append(
             mo.download(
-                data=filtered_dge.write_csv().encode("utf-8"),
+                data=lambda _df=filtered_dge: _df.write_csv().encode("utf-8"),
                 filename="langur_filtered_dge.csv",
                 mimetype="text/csv",
                 label=f"DGE CSV ({filtered_dge.height:,})",
@@ -2226,7 +2414,7 @@ def _(df_coupled, filtered_dge, filtered_diff, mo, pl):
                 f"`{r[0]}` ({r[1]:,})" for r in _cnts.iter_rows()
             ) + ".\n\n"
 
-    starter_code = (
+    _starter_code = (
         _tag_note
         + """```python
 # Run in `uvx marimo edit --sandbox` (with `gseapy` installed):
@@ -2258,9 +2446,9 @@ enr.results.head(15)
     tab_export = mo.vstack(
         [
             mo.md("### Export Filtered Results"),
-            mo.hstack(downloads, justify="start", wrap=True, gap=0.75) if downloads else mo.md("No significant hits at current slider thresholds."),
+            mo.hstack(_downloads, justify="start", wrap=True, gap=0.75) if _downloads else mo.md("No significant hits at current slider thresholds."),
             mo.md("### Follow-Up GO / Pathway Enrichment Starter"),
-            mo.md(starter_code),
+            mo.md(_starter_code),
         ],
         gap=0.75,
     )
@@ -2268,14 +2456,16 @@ enr.results.head(15)
 
 
 @app.cell
-def _(mo, tab_coupling, tab_discovery, tab_export, tab_overview):
+def _(active_tab_box, mo, tab_coupling, tab_discovery, tab_export, tab_overview):
     mo.ui.tabs(
         {
             "Overview & Cohort QC": tab_overview,
             "Multi-Modal Discovery": tab_discovery,
             "Cross-Layer Coupling & Gene Drill-Down": tab_coupling,
             "Export & Follow-Up": tab_export,
-        }
+        },
+        value=active_tab_box[0],
+        on_change=lambda v: active_tab_box.__setitem__(0, v),
     )
     return
 
