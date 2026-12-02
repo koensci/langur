@@ -55,7 +55,7 @@ pub fn render_marimo_notebook(
             "# /// script\n\
              # requires-python = \">=3.10\"\n\
              # dependencies = [\n\
-             #     \"marimo>=0.11.0\",\n\
+             #     \"marimo>=0.14.0\",\n\
              #     \"polars>=1.0.0\",\n\
              #     \"altair>=5.5.0\",\n\
              # ]\n\
@@ -99,7 +99,7 @@ pub fn render_marimo_notebook(
 
 const MARIMO_TEMPLATE: &str = r####"import marimo
 
-__generated_with = "0.11.0"
+__generated_with = "0.14.0"
 app = marimo.App(width="full", app_title=__LANGUR_TITLE__)
 
 
@@ -164,20 +164,20 @@ def _():
     }
     _DEC3_COLS = {
         "DeltaPsi", "Post_DeltaPsi", "Post_SD", "Top_DeltaPsi",
-        "Top_Post_DeltaPsi", "Top_Post_SD", "Psi_A", "Psi_B",
+        "Top_Post_DeltaPsi", "Top_Post_SD", "Psi_A", "Psi_B", "MeanPsi",
         "Log2FC", "Post_Log2FC", "DGE_Log2FC", "DGE_Post_Log2FC",
         "Gene_Log2FC", "LogOddsRatio", "SE", "Dispersion", "LRT",
         "Prob_Dpsi", "Max_Prob_Dpsi", "Prob_LFC", "Entropy",
         "Decay_3p_5p", "Median_RI_Psi",
     }
     _DEC1_COLS = {
-        "BaseMean", "DGE_BaseMean", "Gene_BaseMean", "MeanReads_A", "MeanReads_B",
+        "BaseMean", "DGE_BaseMean", "Gene_BaseMean", "MeanReads_A", "MeanReads_B", "MeanReads",
         "Mapped_Pct", "Decoy_Filtered_Pct", "Strand_Sense_Pct",
         "FLD_Mean", "FLD_SD", "XIST_TPM", "ChrY_TPM",
     }
     _INT_COLS = {
         "Total_Reads", "Event_Len_bp", "Delta_AA", "Num_Tested",
-        "Num_Poly", "Num_Sig_Events", "SampleCnt_A", "SampleCnt_B",
+        "Num_Poly", "Num_Sig_Events", "SampleCnt_A", "SampleCnt_B", "SampleCnt", "DF",
     }
 
     def build_fmt_map(cols):
@@ -249,8 +249,8 @@ def _():
         len_txt = f"{int(round(elen)):,} bp" if elen is not None else ""
         cons_parts = [p for p in [cons, frame, (f"ΔAA {fmt_int(daa)}" if daa is not None else "")] if p and p != "NA"]
         meta_left = " · ".join(p for p in [gname, f"Node {node}" if node else "", etype, f"{coord} ({strand})" if coord else "", len_txt] if p)
-        if len(meta_left) > 74:
-            meta_left = meta_left[:71] + "..."
+        if len(meta_left) > 66:
+            meta_left = meta_left[:63] + "..."
         stat_parts = []
         if dpsi is not None:
             stat_parts.append(f"ΔΨ {dpsi:+.3f}")
@@ -363,12 +363,12 @@ def _():
                 # Back-splice / circRNA: directional 3'->5' back-splice loop + linear forward-splice reference
                 parts.append(f'<rect x="215" y="{cy - 11}" width="120" height="22" rx="3" fill="{alt_fill}" stroke="{alt_stroke}" stroke-width="1.4"/>')
                 parts.append(f'<rect x="425" y="{cy - 11}" width="120" height="22" rx="3" fill="{alt_fill}" stroke="{alt_stroke}" stroke-width="1.4"/>')
-                parts.append(f'<path d="M 545 {cy - 11} C 545 {cy - 48}, 215 {cy - 48}, 215 {cy - 11}" fill="none" stroke="{col}" stroke-width="{_sw(inc):.2f}" stroke-opacity="{_op(inc):.2f}"/>')
+                parts.append(f'<path d="M 545 {cy - 11} C 545 {cy - 36}, 215 {cy - 36}, 215 {cy - 11}" fill="none" stroke="{col}" stroke-width="{_sw(inc):.2f}" stroke-opacity="{_op(inc):.2f}"/>')
                 # Directional arrowhead at 5' acceptor pointing down-left into exon start
                 parts.append(f'<polygon points="215,{cy - 11} 210,{cy - 19} 221,{cy - 18}" fill="{col}" fill-opacity="{_op(inc):.2f}"/>')
                 parts.append(f'<path d="M 335 {cy + 11} Q 380 {cy + 36} 425 {cy + 11}" fill="none" stroke="#94a3b8" stroke-width="{_sw(exc):.2f}" stroke-opacity="{_op(exc):.2f}"/>')
                 lbl = f"back-splice circ Ψ={inc:.2f}{inc_r}" if inc is not None else "back-splice circ"
-                parts.append(f'<text x="380" y="{cy - 33}" font-size="10" font-weight="600" fill="{col}" text-anchor="middle">{html.escape(lbl)}</text>')
+                parts.append(f'<text x="380" y="{cy - 34}" font-size="10" font-weight="600" fill="{col}" text-anchor="middle">{html.escape(lbl)}</text>')
                 if exc is not None:
                     parts.append(f'<text x="380" y="{cy + 34}" font-size="10" fill="#64748b" text-anchor="middle">linear {exc:.2f}{html.escape(exc_r)}</text>')
             elif etype == "AF":
@@ -398,24 +398,26 @@ def _():
             elif etype == "TS":
                 # Tandem Transcription Start Site: contiguous 5' extension abutting core exon
                 ext_op = (0.30 + 0.70 * inc) if inc is not None else 0.55
+                ext_txt_col = ("#7f1d1d" if ptc_inc else "#0f172a") if ext_op < 0.65 else "#ffffff"
                 parts.append(f'<rect x="180" y="{cy - 11}" width="140" height="22" rx="2" fill="{alt_fill}" fill-opacity="{ext_op:.2f}" stroke="{alt_stroke}" stroke-width="1.4"/>')
                 parts.append(f'<rect x="320" y="{cy - 11}" width="250" height="22" rx="3" fill="#334155"/>')
                 parts.append(f'<path d="M 180 {cy - 15} L 180 {cy - 24} L 205 {cy - 24}" fill="none" stroke="{col}" stroke-width="2"/>')
                 parts.append(f'<path d="M 320 {cy + 15} L 320 {cy + 24} L 345 {cy + 24}" fill="none" stroke="#64748b" stroke-width="2"/>')
                 if pill_txt:
-                    parts.append(f'<text x="250" y="{cy + 4}" font-size="9.5" font-weight="700" fill="#ffffff" text-anchor="middle">{html.escape(pill_txt)}</text>')
+                    parts.append(f'<text x="250" y="{cy + 4}" font-size="9.5" font-weight="700" fill="{ext_txt_col}" text-anchor="middle">{html.escape(pill_txt)}</text>')
                 if inc is not None:
                     parts.append(f'<text x="212" y="{cy - 21}" font-size="10" font-weight="600" fill="{col}">5&#8242; ext {inc:.2f}{html.escape(inc_r)}</text>')
                     parts.append(f'<text x="352" y="{cy + 27}" font-size="10" fill="#64748b">short {exc:.2f}{html.escape(exc_r)}</text>')
             elif etype == "TE":
                 # Tandem Polyadenylation Site (APA): core exon + contiguous 3' UTR extension
                 ext_op = (0.30 + 0.70 * inc) if inc is not None else 0.55
+                ext_txt_col = ("#7f1d1d" if ptc_inc else "#0f172a") if ext_op < 0.65 else "#ffffff"
                 parts.append(f'<rect x="180" y="{cy - 11}" width="240" height="22" rx="3" fill="#334155"/>')
                 parts.append(f'<rect x="420" y="{cy - 11}" width="150" height="22" rx="2" fill="{alt_fill}" fill-opacity="{ext_op:.2f}" stroke="{alt_stroke}" stroke-width="1.4"/>')
                 parts.append(f'<line x1="570" y1="{cy - 18}" x2="570" y2="{cy + 18}" stroke="{col}" stroke-width="2"/>')
                 parts.append(f'<line x1="420" y1="{cy - 18}" x2="420" y2="{cy + 18}" stroke="#64748b" stroke-width="1.6" stroke-dasharray="3,2"/>')
                 if pill_txt:
-                    parts.append(f'<text x="495" y="{cy + 4}" font-size="9.5" font-weight="700" fill="#ffffff" text-anchor="middle">{html.escape(pill_txt)}</text>')
+                    parts.append(f'<text x="495" y="{cy + 4}" font-size="9.5" font-weight="700" fill="{ext_txt_col}" text-anchor="middle">{html.escape(pill_txt)}</text>')
                 if inc is not None:
                     parts.append(f'<text x="495" y="{cy - 22}" font-size="10" font-weight="600" fill="{col}" text-anchor="middle">distal 3&#8242; {inc:.2f}{html.escape(inc_r)}</text>')
                     parts.append(f'<text x="420" y="{cy + 31}" font-size="10" fill="#64748b" text-anchor="middle">prox {exc:.2f}{html.escape(exc_r)}</text>')
@@ -806,7 +808,11 @@ def _(
                 coupled = coupled.with_columns(
                     pl.coalesce([pl.col("DGE_Gene_Name"), pl.col("Gene")]).alias("Gene_Name")
                 ).drop("DGE_Gene_Name")
-            elif "Gene_Name" not in coupled.columns:
+            elif "Gene_Name" in coupled.columns:
+                coupled = coupled.with_columns(
+                    pl.coalesce([pl.col("Gene_Name"), pl.col("Gene")]).alias("Gene_Name")
+                )
+            else:
                 coupled = coupled.with_columns(pl.col("Gene").alias("Gene_Name"))
         elif has_gene:
             coupled = df_gene.clone()
@@ -1057,6 +1063,7 @@ def _(build_fmt_map, df_qc, has_qc, manifest, mo, pl):
             )
         if "Median_RI_Psi" in df_qc.columns:
             _ri_vals = df_qc["Median_RI_Psi"].drop_nulls()
+            _ri_vals = _ri_vals.filter(_ri_vals.is_finite())
             _ri_med = float(_ri_vals.median()) if _ri_vals.len() > 0 else 0.0
             _flag_parts.append(
                 pl.when((pl.col("Median_RI_Psi") > (_ri_med + 0.15)) | (pl.col("Median_RI_Psi") > 0.60))
@@ -1150,7 +1157,6 @@ def _(alt, df_qc_flagged, has_qc, html, inward_label_layers, manifest, mo, padde
             if ("Sample" in df_qc_flagged.columns and _has_sel_qc)
             else pl.lit(False).alias("_is_sel")
         )
-        _qc_sel_df = _qc_plot_df.filter(pl.col("_is_sel")) if _has_sel_qc else None
 
         _color_col = None
         for _cand in ("Group", "condition", "Condition", "Inferred_Sex"):
