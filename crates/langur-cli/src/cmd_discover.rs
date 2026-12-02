@@ -51,6 +51,10 @@ pub struct DiscoverArgs {
     #[arg(long = "max-intron", default_value_t = 500_000)]
     pub max_intron: u32,
 
+    /// Upstream/downstream genomic flank padding (bp) beyond annotated gene span for cryptic first/last exons (0 = off)
+    #[arg(long = "flank-pad", default_value_t = 10_000)]
+    pub flank_pad: u32,
+
     /// Strandedness mode: `--stranded` (FR), `--stranded fr|rf|auto|unstranded` (default: auto)
     #[arg(long = "stranded", num_args = 0..=1, default_missing_value = "fr", conflicts_with = "stranded_reverse")]
     pub stranded: Option<String>,
@@ -150,6 +154,7 @@ pub fn run(mut args: DiscoverArgs) -> Result<()> {
         min_anchor: args.min_anchor,
         min_intron: args.min_intron,
         max_intron: args.max_intron,
+        flank_pad: args.flank_pad,
         strand_mode,
         pair_is_rc: !args.pair_same_strand,
         force_gz: args.force_gz,
@@ -179,13 +184,17 @@ pub fn run(mut args: DiscoverArgs) -> Result<()> {
     write_discovered_sj_tsv(&args.out, &jncs)?;
 
     eprintln!(
-        "langur discover: wrote {} novel canonical junctions -> {} in {:.2}s \
-         [mates={}, clips={}, cand_genes={}, pass1={:.2}s, pass2={:.2}s]",
+        "langur discover: wrote {} novel canonical junctions (GT-AG={}, GC-AG={}, AT-AC={}) -> {} in {:.2}s \
+         [mates={}, clips={}, mate_rescued={}, cand_genes={}, pass1={:.2}s, pass2={:.2}s]",
         summary.novel_junctions,
+        summary.gt_ag_junctions,
+        summary.gc_ag_junctions,
+        summary.at_ac_junctions,
         args.out.display(),
         t0.elapsed().as_secs_f64(),
         summary.total_mates_scanned,
         summary.boundary_clips_collected,
+        summary.mate_rescued_clips,
         summary.candidate_genes,
         summary.pass1_secs,
         summary.pass2_secs,
