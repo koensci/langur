@@ -3,7 +3,7 @@
 //! strict-inequality selective decoy validation, and zero-clone reusable scratch buffers.
 
 use crate::align::seed::{
-    collect_decoy_seeds, collect_seeds, DecoyCandidate, GeneAnchor, GeneCandidate, SeedScratch,
+    collect_decoy_seeds, collect_seeds, DecoyCandidate, GeneAnchor, SeedScratch,
 };
 use crate::align::{AlignConfig, AlignedNodeSeg, ReadAlignment, SingleAlignOutcome, StrandMode};
 use crate::index::{MmapIndex, NodeRecord};
@@ -32,7 +32,7 @@ pub struct AlignScratch {
     pub rc_norm: Vec<u8>,
     pub r2_fwd_norm: Vec<u8>,
     pub r2_rc_norm: Vec<u8>,
-    pub r2_lookup: FxHashMap<(u32, bool), usize>,
+    pub r2_lookup: FxHashMap<u32, usize>,
     pub work: AlignWorkBuf,
 }
 
@@ -102,12 +102,14 @@ pub fn align_single_read(
     let mut rc_ready = false;
 
     for cand in &scratch.seed.gene_candidates {
+        let hit_count = cand.hit_count();
         // Once a multi-hit (>= 4 minimizers) candidate achieved the mathematical maximum score,
         // single-minimizer (hit_count == 1) noise candidates cannot be exact-match paralogs.
-        if best_score >= max_possible && best_hit_count >= 4 && cand.hit_count <= 1 {
+        if best_score >= max_possible && best_hit_count >= 4 && hit_count <= 1 {
             break;
         }
-        let q: &[u8] = if cand.read_is_sense {
+        let read_is_sense = cand.read_is_sense();
+        let q: &[u8] = if read_is_sense {
             &scratch.fwd_norm
         } else {
             if !rc_ready {
@@ -117,12 +119,21 @@ pub fn align_single_read(
             }
             &scratch.rc_norm
         };
-        if let Some(aln) = extend_gene_candidate(idx, cand, q, q_has_n, cfg, &mut scratch.work) {
+        if let Some(aln) = extend_gene_candidate(
+            idx,
+            cand.gene_id(),
+            read_is_sense,
+            scratch.seed.candidate_anchors(cand),
+            q,
+            q_has_n,
+            cfg,
+            &mut scratch.work,
+        ) {
             if aln.score >= min_score {
                 if aln.score > best_score
-                    || (aln.score == best_score && cand.hit_count > best_hit_count)
+                    || (aln.score == best_score && hit_count > best_hit_count)
                 {
-                    best_hit_count = cand.hit_count;
+                    best_hit_count = hit_count;
                 }
                 push_scored_alignment(
                     &mut alignments,
@@ -246,15 +257,20 @@ pub fn push_scored_alignment(
 
 /// Extend all seed anchors belonging to one `(gene_id, read_is_sense)` candidate and return
 /// the highest-scoring alignment on that gene.
-pub fn extend_gene_candidate(
+#[allow(clippy::too_many_arguments)]
+pub fn extend_gene_candidate<I>(
     idx: &MmapIndex,
-    cand: &GeneCandidate,
+    gene_id: u32,
+    read_is_sense: bool,
+    anchors: I,
     q: &[u8],
     q_has_n: bool,
     cfg: &AlignConfig,
     work: &mut AlignWorkBuf,
-) -> Option<ReadAlignment> {
-    let gene_id = cand.gene_id;
+) -> Option<ReadAlignment>
+where
+    I: IntoIterator<Item = GeneAnchor>,
+{
     let nodes = idx.gene_nodes(gene_id);
     if nodes.is_empty() {
         return None;
@@ -269,7 +285,7 @@ pub fn extend_gene_candidate(
     let mut seen_jncs: SmallVec<[(u16, u16, u32); 8]> = SmallVec::new();
     let mut local_cfg = cfg.clone();
 
-    for &anchor in &cand.anchors {
+    for anchor in anchors {
         let aln_opt = match anchor {
             GeneAnchor::CsgNode {
                 node_id,
@@ -283,7 +299,7 @@ pub fn extend_gene_candidate(
                 seen_diags.push((node_id, diag));
                 extend_from_node_anchor(
                     gene_id,
-                    cand.read_is_sense,
+                    read_is_sense,
                     is_pos_strand,
                     nodes,
                     gene_seq,
@@ -308,7 +324,7 @@ pub fn extend_gene_candidate(
                 seen_jncs.push((jnc.src_node, jnc.dst_node, oriented_jnc_pos));
                 extend_from_jnc_anchor(
                     gene_id,
-                    cand.read_is_sense,
+                    read_is_sense,
                     is_pos_strand,
                     nodes,
                     gene_seq,
