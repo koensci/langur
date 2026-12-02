@@ -310,128 +310,245 @@ const STRICT_CSG_CUTOFF: usize = 16;
 const LOW_OCC_CSG_CUTOFF: usize = 64;
 const LOOKUP_BATCH: usize = 64;
 
-enum CsgHitSource<'a> {
-    Inline(PackedSeedHit),
-    Slice(&'a [PackedSeedHit]),
+/// Sentinel hit value placed in `PrefetchedCsgEntry::first` for multi-hit entries before
+/// Pass 4 loads `csg[0]`; never matches valid CsgNode (`raw >> 61 == 0`) or AnnoJunction
+/// (`(raw >> 61) & 3 == 1`) hits.
+const SKIP_HIT: PackedSeedHit = PackedSeedHit(u64::MAX);
+
+/// Screened, Pass-4-prefetched minimizer posting entry ready for candidate accumulation.
+///
+/// For inline singleton hits, `first` holds the hit and `rest` is empty.
+/// For surviving multi-hit posting slices, Pass 4 loads `first = csg[0]` across all
+/// surviving slices of the read/pair back-to-back (overlapping DRAM misses into the
+/// `min_postings` table) and sets `rest = &csg[1..]`.
+#[derive(Copy, Clone)]
+struct PrefetchedCsgEntry<'a> {
+    first: PackedSeedHit,
+    rest: &'a [PackedSeedHit],
+    pos: u32,
+    is_rc_u32: u32,
 }
 
-struct CachedCsgLookup<'a> {
-    source: CsgHitSource<'a>,
-    pos: u32,
-    /// Lower 31 bits: `compat_csg`; bit 31: `m.is_rc`.
-    compat_and_rc: u32,
+#[inline]
+const fn compute_max_csg_occ(n_very_low_csg: usize, n_low_occ_csg: usize) -> usize {
+    if n_very_low_csg >= 3 {
+        STRICT_CSG_CUTOFF
+    } else if n_low_occ_csg >= 2 {
+        LOW_OCC_CSG_CUTOFF
+    } else {
+        usize::MAX
+    }
 }
 
 /// Three-stage batched minimizer lookup over `mins_a` followed by `mins_b` (`mins_a.len() + mins_b.len() <= 64`):
-/// (1) load all `(lo, hi)` bucket ranges from `min_bucket_offsets`,
-/// (2) run breadth-first branchless binary search over `min_key_lo`,
-/// (3) branchlessly load all matched `min_slots` entries into `raw_slots[..n]`.
-/// Returns a bitmask with bit `i` set iff minimizer `i` matched in the index.
+/// (1) load `(lo, hi)` bucket ranges from `min_bucket_offsets` and compact out empty buckets,
+/// (2) run a single lockstep midpoint MLP burst over `min_key_lo`, then finish each active bucket's
+///     branchless binary search in registers (`4` steps when `max_len <= 32`, `5` when `<= 64`,
+///     with a `while s > 32` prefix for wider buckets) and branchlessly compact matched positions,
+/// (3) load `min_slots` only for matched hits into `raw_slots[..n_hits_total]`, recording each
+///     hit's per-mate minimizer index in `hit_orig[..n_hits_total]`.
+/// Returns `(n_hits_a, n_hits_total)`.
 #[inline]
 fn lookup_minimizer_batch(
     table: &MinimizerTable<'_>,
     mins_a: &[ReadMinimizer],
     mins_b: &[ReadMinimizer],
     raw_slots: &mut [u64; LOOKUP_BATCH],
-) -> u64 {
-    let max_bucket = table.bucket_offsets.len().saturating_sub(1);
+    hit_orig: &mut [u8; LOOKUP_BATCH],
+) -> (usize, usize) {
+    let offsets = table.bucket_offsets;
+    let max_bucket = offsets.len().saturating_sub(1);
     let na = mins_a.len();
     let nb = mins_b.len();
     let n = na + nb;
     debug_assert!(n <= LOOKUP_BATCH);
     if n == 0 || max_bucket == 0 || table.key_lo.is_empty() || table.slots.is_empty() {
-        return 0;
+        return (0, 0);
     }
 
     let mut base_arr = [0u32; LOOKUP_BATCH];
     let mut size_arr = [0u32; LOOKUP_BATCH];
     let mut key_arr = [0u32; LOOKUP_BATCH];
-    let mut slot_pos = [0u32; LOOKUP_BATCH];
+    let mut orig_arr = [0u8; LOOKUP_BATCH];
 
-    // Pass 1: load all (lo, hi) bucket ranges to overlap min_bucket_offsets cache misses.
-    let mut non_empty_mask = 0u64;
+    // Pass 1: load (lo, hi) bucket ranges to overlap min_bucket_offsets misses and compact
+    // out empty buckets before Pass 2.
+    let mut active = 0usize;
     let mut max_len = 1u32;
     for (i, m) in mins_a.iter().enumerate() {
         let h = m.hash;
         let b = (h >> 32) as usize;
-        key_arr[i] = h as u32;
-        let (lo, hi) = if b < max_bucket {
-            (table.bucket_offsets[b], table.bucket_offsets[b + 1])
-        } else {
-            (0, 0)
-        };
-        let non_empty = lo < hi;
-        non_empty_mask |= (non_empty as u64) << i;
-        let len = if non_empty { hi - lo } else { 1 };
-        base_arr[i] = if non_empty { lo } else { 0 };
-        size_arr[i] = len;
-        max_len = max_len.max(len);
+        if b < max_bucket {
+            let lo = offsets[b];
+            let hi = offsets[b + 1];
+            if lo < hi {
+                let len = hi - lo;
+                base_arr[active] = lo;
+                size_arr[active] = len;
+                key_arr[active] = h as u32;
+                orig_arr[active] = i as u8;
+                max_len = max_len.max(len);
+                active += 1;
+            }
+        }
     }
+    let active_a = active;
     for (j, m) in mins_b.iter().enumerate() {
-        let i = na + j;
         let h = m.hash;
         let b = (h >> 32) as usize;
-        key_arr[i] = h as u32;
-        let (lo, hi) = if b < max_bucket {
-            (table.bucket_offsets[b], table.bucket_offsets[b + 1])
-        } else {
-            (0, 0)
-        };
-        let non_empty = lo < hi;
-        non_empty_mask |= (non_empty as u64) << i;
-        let len = if non_empty { hi - lo } else { 1 };
-        base_arr[i] = if non_empty { lo } else { 0 };
-        size_arr[i] = len;
-        max_len = max_len.max(len);
+        if b < max_bucket {
+            let lo = offsets[b];
+            let hi = offsets[b + 1];
+            if lo < hi {
+                let len = hi - lo;
+                base_arr[active] = lo;
+                size_arr[active] = len;
+                key_arr[active] = h as u32;
+                orig_arr[active] = j as u8;
+                max_len = max_len.max(len);
+                active += 1;
+            }
+        }
+    }
+    if active == 0 {
+        return (0, 0);
     }
 
-    // Pass 2: breadth-first branchless binary search across all n buckets in lockstep.
-    // Step 1 touches all n bucket midpoints back-to-back to maximize min_key_lo MLP.
-    if max_len > 64 {
-        for i in 0..n {
-            let mut b = base_arr[i];
-            let mut s = size_arr[i];
-            let target = key_arr[i];
-            while s > 64 {
+    let key_lo = table.key_lo;
+    // Pass 2a: single lockstep midpoint MLP burst across all active buckets.
+    for j in 0..active {
+        let b = base_arr[j];
+        let s = size_arr[j];
+        let half = s >> 1;
+        let mid = b + half;
+        base_arr[j] = if key_lo[mid as usize] <= key_arr[j] {
+            mid
+        } else {
+            b
+        };
+        size_arr[j] = s - half;
+    }
+
+    // Pass 2b: finish each active bucket's branchless binary search in registers (zero per-step
+    // stack reloads) and branchlessly compact matched positions into `hit_pos[..n_hits]`.
+    let mut hit_pos = [0u32; LOOKUP_BATCH];
+    let mut n_hits = 0usize;
+
+    let n_hits_a = if max_len <= 32 {
+        for j in 0..active_a {
+            let mut b = base_arr[j];
+            let mut s = size_arr[j];
+            let target = key_arr[j];
+            for _ in 0..4 {
                 let half = s >> 1;
                 let mid = b + half;
-                let cmp = table.key_lo[mid as usize] <= target;
-                b = if cmp { mid } else { b };
+                b = if key_lo[mid as usize] <= target {
+                    mid
+                } else {
+                    b
+                };
                 s -= half;
             }
-            base_arr[i] = b;
-            size_arr[i] = s;
+            let matched = key_lo[b as usize] == target;
+            hit_pos[n_hits] = b;
+            hit_orig[n_hits] = orig_arr[j];
+            n_hits += matched as usize;
         }
-    }
-    let mut rem = max_len.min(64);
-    while rem > 1 {
-        for i in 0..n {
-            let s = size_arr[i];
-            let half = s >> 1;
-            let b = base_arr[i];
-            let mid = b + half;
-            let cmp = table.key_lo[mid as usize] <= key_arr[i];
-            base_arr[i] = if cmp { mid } else { b };
-            size_arr[i] = s - half;
+        let nha = n_hits;
+        for j in active_a..active {
+            let mut b = base_arr[j];
+            let mut s = size_arr[j];
+            let target = key_arr[j];
+            for _ in 0..4 {
+                let half = s >> 1;
+                let mid = b + half;
+                b = if key_lo[mid as usize] <= target {
+                    mid
+                } else {
+                    b
+                };
+                s -= half;
+            }
+            let matched = key_lo[b as usize] == target;
+            hit_pos[n_hits] = b;
+            hit_orig[n_hits] = orig_arr[j];
+            n_hits += matched as usize;
         }
-        rem -= rem >> 1;
-    }
-    let mut hit_mask = 0u64;
-    for i in 0..n {
-        let pos = base_arr[i];
-        let matched = table.key_lo[pos as usize] == key_arr[i];
-        hit_mask |= (matched as u64) << i;
-        slot_pos[i] = if matched { pos } else { 0 };
-    }
-    hit_mask &= non_empty_mask;
+        nha
+    } else {
+        let needs_wide = max_len > 64;
+        for j in 0..active_a {
+            let mut b = base_arr[j];
+            let mut s = size_arr[j];
+            let target = key_arr[j];
+            if needs_wide {
+                while s > 32 {
+                    let half = s >> 1;
+                    let mid = b + half;
+                    b = if key_lo[mid as usize] <= target {
+                        mid
+                    } else {
+                        b
+                    };
+                    s -= half;
+                }
+            }
+            for _ in 0..5 {
+                let half = s >> 1;
+                let mid = b + half;
+                b = if key_lo[mid as usize] <= target {
+                    mid
+                } else {
+                    b
+                };
+                s -= half;
+            }
+            let matched = key_lo[b as usize] == target;
+            hit_pos[n_hits] = b;
+            hit_orig[n_hits] = orig_arr[j];
+            n_hits += matched as usize;
+        }
+        let nha = n_hits;
+        for j in active_a..active {
+            let mut b = base_arr[j];
+            let mut s = size_arr[j];
+            let target = key_arr[j];
+            if needs_wide {
+                while s > 32 {
+                    let half = s >> 1;
+                    let mid = b + half;
+                    b = if key_lo[mid as usize] <= target {
+                        mid
+                    } else {
+                        b
+                    };
+                    s -= half;
+                }
+            }
+            for _ in 0..5 {
+                let half = s >> 1;
+                let mid = b + half;
+                b = if key_lo[mid as usize] <= target {
+                    mid
+                } else {
+                    b
+                };
+                s -= half;
+            }
+            let matched = key_lo[b as usize] == target;
+            hit_pos[n_hits] = b;
+            hit_orig[n_hits] = orig_arr[j];
+            n_hits += matched as usize;
+        }
+        nha
+    };
 
-    // Pass 3: branchlessly load all matched min_slots entries before screening postings.
-    if hit_mask != 0 {
-        for i in 0..n {
-            raw_slots[i] = table.slots[slot_pos[i] as usize];
-        }
+    // Pass 3: load table.slots only for matched hits (skips misses without branch mispredictions).
+    let slots = table.slots;
+    for k in 0..n_hits {
+        raw_slots[k] = slots[hit_pos[k] as usize];
     }
-    hit_mask
+    (n_hits_a, n_hits)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -440,11 +557,12 @@ fn screen_batch_slots<'a>(
     postings: &'a [PackedSeedHit],
     mins_offset: usize,
     raw_slots: &[u64],
-    hit_mask: u64,
+    hit_orig: &[u8],
     allow_sense: bool,
     allow_antisense: bool,
     scratch: &mut SeedScratch,
-    lookups: &mut SmallVec<[CachedCsgLookup<'a>; 64]>,
+    entries: &mut SmallVec<[PrefetchedCsgEntry<'a>; 64]>,
+    multi_entries: &mut SmallVec<[(u32, u32); 64]>,
     n_very_low_csg: &mut usize,
     n_low_occ_csg: &mut usize,
 ) {
@@ -457,21 +575,19 @@ fn screen_batch_slots<'a>(
             allow_antisense
         }
     };
-    let mut mask = hit_mask;
-    while mask != 0 {
-        let i = mask.trailing_zeros() as usize;
-        mask &= mask - 1;
-        let m = scratch.mins[mins_offset + i];
-        let slot = raw_slots[i];
+    for k in 0..raw_slots.len() {
+        let m = scratch.mins[mins_offset + (hit_orig[k] as usize)];
+        let slot = raw_slots[k];
         if (slot >> 63) == 0 {
             let hit = PackedSeedHit(slot);
             if both_strands || hit_strand_ok(hit, m.is_rc) {
                 *n_very_low_csg += 1;
                 *n_low_occ_csg += 1;
-                lookups.push(CachedCsgLookup {
-                    source: CsgHitSource::Inline(hit),
+                entries.push(PrefetchedCsgEntry {
+                    first: hit,
+                    rest: &[],
                     pos: m.pos,
-                    compat_and_rc: 1 | ((m.is_rc as u32) << 31),
+                    is_rc_u32: m.is_rc as u32,
                 });
             }
         } else {
@@ -493,11 +609,14 @@ fn screen_batch_slots<'a>(
                 if n_ok <= LOW_OCC_CSG_CUTOFF {
                     *n_low_occ_csg += 1;
                 }
-                lookups.push(CachedCsgLookup {
-                    source: CsgHitSource::Slice(csg),
+                let eidx = entries.len() as u32;
+                entries.push(PrefetchedCsgEntry {
+                    first: SKIP_HIT,
+                    rest: csg,
                     pos: m.pos,
-                    compat_and_rc: (n_ok as u32) | ((m.is_rc as u32) << 31),
+                    is_rc_u32: m.is_rc as u32,
                 });
+                multi_entries.push((eidx, n_ok as u32));
             }
         }
     }
@@ -542,8 +661,7 @@ fn grow_active_gene_table(
 /// starting from `INIT_GENE_TABLE_CAP` (512 B, L1-resident) with zero `PackedAnchor` construction.
 #[allow(clippy::too_many_arguments)]
 fn pass1_count<const BOTH_STRANDS: bool>(
-    lookups: &[CachedCsgLookup<'_>],
-    max_csg_occ: usize,
+    entries: &[PrefetchedCsgEntry<'_>],
     k32: u32,
     read_len: u32,
     allow_sense: bool,
@@ -590,52 +708,44 @@ fn pass1_count<const BOTH_STRANDS: bool>(
         }};
     }
 
-    for entry in lookups {
-        let m_rc_bit = entry.compat_and_rc >> 31;
-        let req_hit_rc = m_rc_bit ^ req_not_sense;
-        let hits: &[PackedSeedHit] = match &entry.source {
-            CsgHitSource::Inline(hit) => std::slice::from_ref(hit),
-            CsgHitSource::Slice(csg) => {
-                let compat_csg = (entry.compat_and_rc & 0x7FFF_FFFF) as usize;
-                if compat_csg > max_csg_occ {
-                    continue;
-                }
-                csg
-            }
-        };
-        for &hit in hits {
-            let raw = hit.0;
+    macro_rules! count_hit {
+        ($hit:expr, $m_rc_bit:expr, $req_hit_rc:expr, $fwd_pos:expr) => {{
+            let raw = $hit.0;
             if (raw >> 61) == 0 {
                 let hit_rc = (raw >> 60) as u32;
-                let key = if BOTH_STRANDS {
-                    (((raw as u32) << 1) & 0x1F_FFFE) | (hit_rc ^ m_rc_bit)
-                } else {
-                    if hit_rc != req_hit_rc {
-                        continue;
-                    }
-                    (((raw as u32) << 1) & 0x1F_FFFE) | req_not_sense
-                };
-                count_key_in_table!(key);
+                if BOTH_STRANDS {
+                    let key = (((raw as u32) << 1) & 0x1F_FFFE) | (hit_rc ^ $m_rc_bit);
+                    count_key_in_table!(key);
+                } else if hit_rc == $req_hit_rc {
+                    let key = (((raw as u32) << 1) & 0x1F_FFFE) | req_not_sense;
+                    count_key_in_table!(key);
+                }
             } else if ((raw >> 61) & 0x03) == 1 {
-                let (gene_id, _local_jnc_idx, left_overhang, hit_rc) = hit.unpack_anno_junction();
-                let read_is_sense = (m_rc_bit != 0) == hit_rc;
-                if !BOTH_STRANDS
-                    && ((read_is_sense && !allow_sense) || (!read_is_sense && !allow_antisense))
+                let (gene_id, _local_jnc_idx, left_overhang, hit_rc) = $hit.unpack_anno_junction();
+                let read_is_sense = ($m_rc_bit != 0) == hit_rc;
+                if BOTH_STRANDS
+                    || !((read_is_sense && !allow_sense) || (!read_is_sense && !allow_antisense))
                 {
-                    continue;
+                    let oriented_pos = if read_is_sense {
+                        $fwd_pos
+                    } else {
+                        read_len - ($fwd_pos + k32)
+                    };
+                    let oriented_jnc_pos = oriented_pos + (left_overhang as u32);
+                    if oriented_jnc_pos > 0 && oriented_jnc_pos < read_len {
+                        count_key_in_table!(pack_gene_key(gene_id, read_is_sense));
+                    }
                 }
-                let fwd_pos = entry.pos;
-                let oriented_pos = if read_is_sense {
-                    fwd_pos
-                } else {
-                    read_len - (fwd_pos + k32)
-                };
-                let oriented_jnc_pos = oriented_pos + (left_overhang as u32);
-                if oriented_jnc_pos == 0 || oriented_jnc_pos >= read_len {
-                    continue;
-                }
-                count_key_in_table!(pack_gene_key(gene_id, read_is_sense));
             }
+        }};
+    }
+
+    for entry in entries {
+        let m_rc_bit = entry.is_rc_u32;
+        let req_hit_rc = m_rc_bit ^ req_not_sense;
+        count_hit!(entry.first, m_rc_bit, req_hit_rc, entry.pos);
+        for &hit in entry.rest {
+            count_hit!(hit, m_rc_bit, req_hit_rc, entry.pos);
         }
     }
 
@@ -645,8 +755,7 @@ fn pass1_count<const BOTH_STRANDS: bool>(
 /// Pass 2 fast path for a single selected candidate (zero hash-table probing).
 #[allow(clippy::too_many_arguments)]
 fn pass2_fill_single<const BOTH_STRANDS: bool, const CHECK_KEY: bool>(
-    lookups: &[CachedCsgLookup<'_>],
-    max_csg_occ: usize,
+    entries: &[PrefetchedCsgEntry<'_>],
     k32: u32,
     read_len: u32,
     allow_sense: bool,
@@ -663,23 +772,13 @@ fn pass2_fill_single<const BOTH_STRANDS: bool, const CHECK_KEY: bool>(
     let req_not_sense = (!allow_sense) as u32;
     let target_is_sense = (target_key & 1) == 0;
 
-    'pass2: for entry in lookups {
-        let m_rc_bit = entry.compat_and_rc >> 31;
+    'pass2: for entry in entries {
+        let m_rc_bit = entry.is_rc_u32;
         let req_hit_rc = m_rc_bit ^ req_not_sense;
         let fwd_pos = entry.pos;
         let rc_pos = read_len - (fwd_pos + k32);
-        let hits: &[PackedSeedHit] = match &entry.source {
-            CsgHitSource::Inline(hit) => std::slice::from_ref(hit),
-            CsgHitSource::Slice(csg) => {
-                let compat_csg = (entry.compat_and_rc & 0x7FFF_FFFF) as usize;
-                if compat_csg > max_csg_occ {
-                    continue;
-                }
-                csg
-            }
-        };
         let target_csg_pos = if target_is_sense { fwd_pos } else { rc_pos };
-        for &hit in hits {
+        for &hit in std::iter::once(&entry.first).chain(entry.rest.iter()) {
             let raw = hit.0;
             if (raw >> 61) == 0 {
                 let hit_rc = (raw >> 60) as u32;
@@ -730,13 +829,12 @@ fn pass2_fill_single<const BOTH_STRANDS: bool, const CHECK_KEY: bool>(
     debug_assert_eq!(wp, alen);
 }
 
-/// Pass 2 (flat prefix-summed fill): stream L1-warm `lookups` into contiguous `anchor_pool`
+/// Pass 2 (flat prefix-summed fill): stream L1-warm `entries` into contiguous `anchor_pool`
 /// slices for the selected candidates tagged in `gene_table[..p2_cap]`, constructing
 /// `PackedAnchor` only for retained candidate anchors.
 #[allow(clippy::too_many_arguments)]
 fn pass2_fill_table<const BOTH_STRANDS: bool>(
-    lookups: &[CachedCsgLookup<'_>],
-    max_csg_occ: usize,
+    entries: &[PrefetchedCsgEntry<'_>],
     k32: u32,
     read_len: u32,
     allow_sense: bool,
@@ -757,22 +855,12 @@ fn pass2_fill_table<const BOTH_STRANDS: bool>(
     let mut remaining = total_anchors;
     let req_not_sense = (!allow_sense) as u32;
 
-    'pass2: for entry in lookups {
-        let m_rc_bit = entry.compat_and_rc >> 31;
+    'pass2: for entry in entries {
+        let m_rc_bit = entry.is_rc_u32;
         let req_hit_rc = m_rc_bit ^ req_not_sense;
         let fwd_pos = entry.pos;
         let rc_pos = read_len - (fwd_pos + k32);
-        let hits: &[PackedSeedHit] = match &entry.source {
-            CsgHitSource::Inline(hit) => std::slice::from_ref(hit),
-            CsgHitSource::Slice(csg) => {
-                let compat_csg = (entry.compat_and_rc & 0x7FFF_FFFF) as usize;
-                if compat_csg > max_csg_occ {
-                    continue;
-                }
-                csg
-            }
-        };
-        for &hit in hits {
+        for &hit in std::iter::once(&entry.first).chain(entry.rest.iter()) {
             let raw = hit.0;
             if (raw >> 61) == 0 {
                 let hit_rc = (raw >> 60) as u32;
@@ -851,9 +939,7 @@ fn pass2_fill_table<const BOTH_STRANDS: bool>(
 #[allow(clippy::too_many_arguments)]
 #[inline]
 fn finish_gene_candidates(
-    lookups: &[CachedCsgLookup<'_>],
-    n_very_low_csg: usize,
-    n_low_occ_csg: usize,
+    entries: &[PrefetchedCsgEntry<'_>],
     k: usize,
     read_len: u32,
     allow_sense: bool,
@@ -861,20 +947,12 @@ fn finish_gene_candidates(
     max_gene_candidates: usize,
     scratch: &mut SeedScratch,
 ) {
-    if lookups.is_empty() || max_gene_candidates == 0 || (!allow_sense && !allow_antisense) {
+    if entries.is_empty() || max_gene_candidates == 0 || (!allow_sense && !allow_antisense) {
         return;
     }
     if scratch.gene_table.len() < INIT_GENE_TABLE_CAP {
         scratch.gene_table.resize(INIT_GENE_TABLE_CAP, 0);
     }
-
-    let max_csg_occ = if n_very_low_csg >= 3 {
-        STRICT_CSG_CUTOFF
-    } else if n_low_occ_csg >= 2 {
-        LOW_OCC_CSG_CUTOFF
-    } else {
-        usize::MAX
-    };
 
     let k32 = k as u32;
     let both_strands = allow_sense && allow_antisense;
@@ -882,8 +960,7 @@ fn finish_gene_candidates(
     // Pass 1: count hits per (gene_id, read_is_sense) in a compact L1-resident u64 table.
     let (active_cap, shift) = if both_strands {
         pass1_count::<true>(
-            lookups,
-            max_csg_occ,
+            entries,
             k32,
             read_len,
             allow_sense,
@@ -894,8 +971,7 @@ fn finish_gene_candidates(
         )
     } else {
         pass1_count::<false>(
-            lookups,
-            max_csg_occ,
+            entries,
             k32,
             read_len,
             allow_sense,
@@ -929,8 +1005,7 @@ fn finish_gene_candidates(
         });
         if both_strands {
             pass2_fill_single::<true, false>(
-                lookups,
-                max_csg_occ,
+                entries,
                 k32,
                 read_len,
                 allow_sense,
@@ -941,8 +1016,7 @@ fn finish_gene_candidates(
             );
         } else {
             pass2_fill_single::<false, false>(
-                lookups,
-                max_csg_occ,
+                entries,
                 k32,
                 read_len,
                 allow_sense,
@@ -1005,8 +1079,7 @@ fn finish_gene_candidates(
             });
             if both_strands {
                 pass2_fill_single::<true, true>(
-                    lookups,
-                    max_csg_occ,
+                    entries,
                     k32,
                     read_len,
                     allow_sense,
@@ -1017,8 +1090,7 @@ fn finish_gene_candidates(
                 );
             } else {
                 pass2_fill_single::<false, true>(
-                    lookups,
-                    max_csg_occ,
+                    entries,
                     k32,
                     read_len,
                     allow_sense,
@@ -1068,8 +1140,7 @@ fn finish_gene_candidates(
     // Pass 2: fill flat prefix-summed `anchor_pool` for selected candidates only, then clear touched slots.
     if both_strands {
         pass2_fill_table::<true>(
-            lookups,
-            max_csg_occ,
+            entries,
             k32,
             read_len,
             allow_sense,
@@ -1082,8 +1153,7 @@ fn finish_gene_candidates(
         );
     } else {
         pass2_fill_table::<false>(
-            lookups,
-            max_csg_occ,
+            entries,
             k32,
             read_len,
             allow_sense,
@@ -1118,30 +1188,34 @@ pub fn collect_seeds_from_mins(
     }
     let k = idx.header().minimizer_k as usize;
     let table = idx.minimizer_table();
-    let mut lookups: SmallVec<[CachedCsgLookup<'_>; 64]> = SmallVec::new();
+    let mut entries: SmallVec<[PrefetchedCsgEntry<'_>; 64]> = SmallVec::new();
+    let mut multi_entries: SmallVec<[(u32, u32); 64]> = SmallVec::new();
     let mut n_very_low_csg = 0usize;
     let mut n_low_occ_csg = 0usize;
     let mut raw_slots = [0u64; LOOKUP_BATCH];
+    let mut hit_orig = [0u8; LOOKUP_BATCH];
 
     let mut chunk_start = 0usize;
     while chunk_start < total_mins {
         let n = (total_mins - chunk_start).min(LOOKUP_BATCH);
-        let hit_mask = lookup_minimizer_batch(
+        let (n_hits, _) = lookup_minimizer_batch(
             &table,
             &scratch.mins[chunk_start..chunk_start + n],
             &[],
             &mut raw_slots,
+            &mut hit_orig,
         );
-        if hit_mask != 0 {
+        if n_hits != 0 {
             screen_batch_slots(
                 table.postings,
                 chunk_start,
-                &raw_slots[..n],
-                hit_mask,
+                &raw_slots[..n_hits],
+                &hit_orig[..n_hits],
                 allow_sense,
                 allow_antisense,
                 scratch,
-                &mut lookups,
+                &mut entries,
+                &mut multi_entries,
                 &mut n_very_low_csg,
                 &mut n_low_occ_csg,
             );
@@ -1149,10 +1223,37 @@ pub fn collect_seeds_from_mins(
         chunk_start += n;
     }
 
+    if entries.is_empty() {
+        return;
+    }
+
+    let max_csg_occ = compute_max_csg_occ(n_very_low_csg, n_low_occ_csg);
+    let max_occ_u32 = max_csg_occ.min(u32::MAX as usize) as u32;
+    let mut surv_idx: SmallVec<[u32; 64]> = SmallVec::new();
+    let mut any_filtered = false;
+    for &(eidx, compat) in &multi_entries {
+        if compat <= max_occ_u32 {
+            surv_idx.push(eidx);
+        } else {
+            entries[eidx as usize].rest = &[];
+            any_filtered = true;
+        }
+    }
+
+    // Pass 4: zero-branch prefetch burst loading `csg[0]` for all surviving multi-hit slices.
+    let es = entries.as_mut_slice();
+    for &idx_u32 in &surv_idx {
+        let e = &mut es[idx_u32 as usize];
+        let csg = e.rest;
+        e.first = csg[0];
+        e.rest = &csg[1..];
+    }
+    if any_filtered {
+        entries.retain(|e| e.first.0 != SKIP_HIT.0);
+    }
+
     finish_gene_candidates(
-        &lookups,
-        n_very_low_csg,
-        n_low_occ_csg,
+        &entries,
         k,
         read_len,
         allow_sense,
@@ -1204,31 +1305,123 @@ pub fn collect_seeds_from_mins_pair(
     let k = idx.header().minimizer_k as usize;
     let table = idx.minimizer_table();
     let mut raw_slots = [0u64; LOOKUP_BATCH];
-    let hit_mask = lookup_minimizer_batch(&table, &scratch1.mins, &scratch2.mins, &mut raw_slots);
+    let mut hit_orig = [0u8; LOOKUP_BATCH];
+    let (n_hits1, n_hits_total) = lookup_minimizer_batch(
+        &table,
+        &scratch1.mins,
+        &scratch2.mins,
+        &mut raw_slots,
+        &mut hit_orig,
+    );
+    if n_hits_total == 0 {
+        return;
+    }
 
-    let mask1 = hit_mask & ((1u64 << n1) - 1);
-    let mask2 = hit_mask >> n1;
+    let mut entries: SmallVec<[PrefetchedCsgEntry<'_>; 64]> = SmallVec::new();
+    let mut multi_entries: SmallVec<[(u32, u32); 64]> = SmallVec::new();
 
-    if mask1 != 0 {
-        let mut lookups1: SmallVec<[CachedCsgLookup<'_>; 64]> = SmallVec::new();
-        let mut n_very_low1 = 0usize;
-        let mut n_low1 = 0usize;
+    let mut n_very_low1 = 0usize;
+    let mut n_low1 = 0usize;
+    if n_hits1 > 0 {
         screen_batch_slots(
             table.postings,
             0,
-            &raw_slots[..n1],
-            mask1,
+            &raw_slots[..n_hits1],
+            &hit_orig[..n_hits1],
             r1_allow_sense,
             r1_allow_antisense,
             scratch1,
-            &mut lookups1,
+            &mut entries,
+            &mut multi_entries,
             &mut n_very_low1,
             &mut n_low1,
         );
+    }
+    let mut e1_end = entries.len();
+    let m1_end = multi_entries.len();
+
+    let mut n_very_low2 = 0usize;
+    let mut n_low2 = 0usize;
+    if n_hits_total > n_hits1 {
+        screen_batch_slots(
+            table.postings,
+            0,
+            &raw_slots[n_hits1..n_hits_total],
+            &hit_orig[n_hits1..n_hits_total],
+            r2_allow_sense,
+            r2_allow_antisense,
+            scratch2,
+            &mut entries,
+            &mut multi_entries,
+            &mut n_very_low2,
+            &mut n_low2,
+        );
+    }
+    if entries.is_empty() {
+        return;
+    }
+
+    // Filter surviving multi-hit indices for R1 and R2 in L1 before Pass 4 DRAM prefetch burst.
+    let max1_u32 = compute_max_csg_occ(n_very_low1, n_low1).min(u32::MAX as usize) as u32;
+    let max2_u32 = compute_max_csg_occ(n_very_low2, n_low2).min(u32::MAX as usize) as u32;
+    let mut surv_idx = [0u8; LOOKUP_BATCH];
+    let mut n_surv = 0usize;
+    let mut any_filtered = false;
+
+    for &(eidx, compat) in &multi_entries[..m1_end] {
+        if compat <= max1_u32 {
+            surv_idx[n_surv] = eidx as u8;
+            n_surv += 1;
+        } else {
+            entries[eidx as usize].rest = &[];
+            any_filtered = true;
+        }
+    }
+    for &(eidx, compat) in &multi_entries[m1_end..] {
+        if compat <= max2_u32 {
+            surv_idx[n_surv] = eidx as u8;
+            n_surv += 1;
+        } else {
+            entries[eidx as usize].rest = &[];
+            any_filtered = true;
+        }
+    }
+
+    // Pass 4: zero-branch MLP burst loading `csg[0]` across all surviving multi-hit
+    // `min_postings` slices for R1 and R2 together before either mate accumulates candidates.
+    let es = entries.as_mut_slice();
+    for &idx_u8 in &surv_idx[..n_surv] {
+        let e = &mut es[idx_u8 as usize];
+        let csg = e.rest;
+        e.first = csg[0];
+        e.rest = &csg[1..];
+    }
+
+    if any_filtered {
+        let mut wp = 0usize;
+        for rp in 0..e1_end {
+            let e = entries[rp];
+            if e.first.0 != SKIP_HIT.0 {
+                entries[wp] = e;
+                wp += 1;
+            }
+        }
+        let new_e1_end = wp;
+        let tot = entries.len();
+        for rp in e1_end..tot {
+            let e = entries[rp];
+            if e.first.0 != SKIP_HIT.0 {
+                entries[wp] = e;
+                wp += 1;
+            }
+        }
+        entries.truncate(wp);
+        e1_end = new_e1_end;
+    }
+
+    if e1_end > 0 {
         finish_gene_candidates(
-            &lookups1,
-            n_very_low1,
-            n_low1,
+            &entries[..e1_end],
             k,
             r1_len,
             r1_allow_sense,
@@ -1237,27 +1430,9 @@ pub fn collect_seeds_from_mins_pair(
             scratch1,
         );
     }
-
-    if mask2 != 0 {
-        let mut lookups2: SmallVec<[CachedCsgLookup<'_>; 64]> = SmallVec::new();
-        let mut n_very_low2 = 0usize;
-        let mut n_low2 = 0usize;
-        screen_batch_slots(
-            table.postings,
-            0,
-            &raw_slots[n1..n1 + n2],
-            mask2,
-            r2_allow_sense,
-            r2_allow_antisense,
-            scratch2,
-            &mut lookups2,
-            &mut n_very_low2,
-            &mut n_low2,
-        );
+    if entries.len() > e1_end {
         finish_gene_candidates(
-            &lookups2,
-            n_very_low2,
-            n_low2,
+            &entries[e1_end..],
             k,
             r2_len,
             r2_allow_sense,
