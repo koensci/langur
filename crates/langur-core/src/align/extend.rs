@@ -538,7 +538,7 @@ where
 
             let is_perfect = aln.score >= max_possible;
             if aln.score >= min_req && best.as_ref().is_none_or(|b| aln.score > b.score) {
-                if aln.score >= max_possible + cfg.gap_open {
+                if std_bounds && aln.score >= max_possible + cfg.gap_open {
                     // Exact guard: any alignment with >= 1 gap scores <= max_possible + gap_open,
                     // so gapped DP cannot strictly beat `aln.score` on remaining anchors.
                     local_cfg.enable_gapped = false;
@@ -547,7 +547,8 @@ where
                     cur_min_req = cur_min_req.max(aln.score.saturating_add(1));
                 }
                 best = Some(aln);
-            } else if best.as_ref().is_none_or(|b| aln.score > b.score)
+            } else if std_bounds
+                && best.as_ref().is_none_or(|b| aln.score > b.score)
                 && aln.score >= max_possible + cfg.gap_open
             {
                 local_cfg.enable_gapped = false;
@@ -1513,6 +1514,7 @@ fn banded_gapped_prefix_i32<const NEED_COUNTS: bool>(
     let ambig_sc = cfg.ambig_score;
     let gap_open = cfg.gap_open;
     let gap_ext = cfg.gap_extend;
+    let std_bounds = has_standard_score_bounds(cfg);
 
     if NEED_COUNTS {
         let needed = (qlen + 1) * BANDED_BW;
@@ -1675,11 +1677,11 @@ fn banded_gapped_prefix_i32<const NEED_COUNTS: bool>(
 
         let rem_max = ((qlen - i) as i32) * match_sc;
         if row_max < best_score - BANDED_X_DROP
-            || (best_score <= min_beat && row_max + rem_max <= min_beat)
+            || (std_bounds && best_score <= min_beat && row_max + rem_max <= min_beat)
         {
             break;
         }
-        if min_branch_rem > 0 && row_max + rem_max < min_branch_rem {
+        if std_bounds && min_branch_rem > 0 && row_max + rem_max < min_branch_rem {
             let best_pot = if best_j == r_slice.len() {
                 best_score + ((qlen - best_i) as i32) * match_sc
             } else {
@@ -3469,12 +3471,7 @@ pub fn score_single_decoy_min_score(
     let qlen = q.len();
 
     if dlen == 0 || doff > dlen || rpos > qlen {
-        let pad = 16usize;
-        let win_start = doff.saturating_sub(rpos + pad);
-        let win_end = (doff + qlen.saturating_sub(rpos) + pad).min(dlen);
-        if win_end <= win_start {
-            return i32::MIN;
-        }
+        return i32::MIN;
     }
 
     let fwd_q_len = qlen - rpos;

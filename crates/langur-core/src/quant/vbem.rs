@@ -185,7 +185,7 @@ impl VbemCcGraph {
         //    (replaces FxHashMap + sort_unstable + re-insert).
         let mut tx_to_lid = vec![u32::MAX; n_tx];
         for (txs, cnt) in ecs {
-            if *cnt <= 0.0 {
+            if !cnt.is_finite() || *cnt <= 0.0 {
                 continue;
             }
             for &tid in txs {
@@ -214,7 +214,7 @@ impl VbemCcGraph {
         let mut multi_ec_indices: Vec<usize> = Vec::new();
 
         for (ec_idx, (txs, cnt)) in ecs.iter().enumerate() {
-            if *cnt <= 0.0 || txs.is_empty() {
+            if !cnt.is_finite() || *cnt <= 0.0 || txs.is_empty() {
                 continue;
             }
             if txs.len() == 1 {
@@ -297,7 +297,7 @@ impl VbemCcGraph {
             comp.ec_counts.push(cnt);
         }
 
-        if rayon::current_num_threads() > 1 {
+        if rayon::current_num_threads() > 1 && rayon::current_thread_index().is_none() {
             for comp in &mut components {
                 if comp.qualifies_for_intra_par() {
                     comp.build_csc();
@@ -821,11 +821,13 @@ fn eval_comp_objective_serial(
 /// (prevents deadlock if multiple OS threads invoke `solve_cc_vbem` concurrently on the shared rayon pool).
 static PERSISTENT_SOLVER_LOCK: Mutex<()> = Mutex::new(());
 
-/// Lightweight generation-based spin barrier with `yield_now()` fallback for oversubscribed systems.
+/// Lightweight generation-based spin barrier with `yield_now()` fallback for oversubscribed
+/// systems and panic-abort wakeups so remaining workers never deadlock if one panics.
 struct SpinBarrier {
     n: usize,
     arrived: AtomicUsize,
     gen: AtomicUsize,
+    aborted: AtomicBool,
 }
 
 impl SpinBarrier {
@@ -834,12 +836,24 @@ impl SpinBarrier {
             n,
             arrived: AtomicUsize::new(0),
             gen: AtomicUsize::new(0),
+            aborted: AtomicBool::new(false),
         }
     }
 
     #[inline]
+    fn abort(&self) {
+        self.aborted.store(true, Ordering::Release);
+        self.gen.fetch_add(1, Ordering::Release);
+    }
+
+    #[inline]
+    fn is_aborted(&self) -> bool {
+        self.aborted.load(Ordering::Acquire)
+    }
+
+    #[inline]
     fn wait(&self) {
-        if self.n <= 1 {
+        if self.n <= 1 || self.aborted.load(Ordering::Acquire) {
             return;
         }
         let g = self.gen.load(Ordering::Acquire);
@@ -849,6 +863,9 @@ impl SpinBarrier {
         } else {
             let mut spins = 0u32;
             while self.gen.load(Ordering::Acquire) == g {
+                if self.aborted.load(Ordering::Acquire) {
+                    return;
+                }
                 if spins < 4096 {
                     std::hint::spin_loop();
                     spins += 1;
@@ -863,7 +880,7 @@ impl SpinBarrier {
     /// before releasing the barrier (happens-before guaranteed by Release/Acquire).
     #[inline]
     fn wait_reset(&self, next_cursor: &AtomicUsize) {
-        if self.n <= 1 {
+        if self.n <= 1 || self.aborted.load(Ordering::Acquire) {
             next_cursor.store(0, Ordering::Relaxed);
             return;
         }
@@ -875,6 +892,9 @@ impl SpinBarrier {
         } else {
             let mut spins = 0u32;
             while self.gen.load(Ordering::Acquire) == g {
+                if self.aborted.load(Ordering::Acquire) {
+                    return;
+                }
                 if spins < 4096 {
                     std::hint::spin_loop();
                     spins += 1;
@@ -882,6 +902,16 @@ impl SpinBarrier {
                     std::thread::sleep(std::time::Duration::from_micros(20));
                 }
             }
+        }
+    }
+}
+
+struct BarrierAbortGuard<'a>(&'a SpinBarrier);
+
+impl Drop for BarrierAbortGuard<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.0.abort();
         }
     }
 }
@@ -1059,6 +1089,7 @@ fn solve_single_component_par(
     let final_iters_ref = &final_iters;
 
     let run_worker = move |wid: usize| {
+        let _abort_guard = BarrierAbortGuard(barrier_ref);
         let ec_members = &comp.ec_members;
         let ec_offsets = &comp.ec_offsets;
         let ec_counts = &comp.ec_counts;
@@ -1104,9 +1135,15 @@ fn solve_single_component_par(
             }
         }
         barrier_ref.wait_reset(ec_cursor_ref);
+        if barrier_ref.is_aborted() {
+            return;
+        }
 
         let mut iters = 0usize;
         for it in 1..=cfg.max_iters {
+            if barrier_ref.is_aborted() {
+                return;
+            }
             iters = it;
 
             // --- em_step 1 (x -> x1): Phase A (EC scales) ---

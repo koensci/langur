@@ -197,7 +197,7 @@ pub fn build_splice_graph(gene: &RefGene, chrom_seq: &[u8]) -> Result<BuiltSplic
         let sub_size_i64 =
             (sec_val as i64 - min_val as i64) - (left_adj as i64) - (right_adj as i64) + 1;
 
-        let (push_val, node_size, edge, is_nov_acc, is_nov_don) =
+        let (push_val, raw_node_size, edge, is_nov_acc, is_nov_don) =
             if in_exon_or_novel && sub_size_i64 > 0 {
                 let g_start = min_val.saturating_add(left_adj);
                 let size = sub_size_i64 as u32;
@@ -234,6 +234,13 @@ pub fn build_splice_graph(gene: &RefGene, chrom_seq: &[u8]) -> Result<BuiltSplic
                     thr_idx == 2 && novel_don_set.contains(&thr_val),
                 )
             };
+
+        // Clamp synthesized downstream flanking exons (novel_acc past annotated span) cleanly to chrom_len
+        let node_size = if is_nov_acc && push_val >= 1 && push_val <= chrom_len {
+            raw_node_size.min(chrom_len - push_val + 1)
+        } else {
+            raw_node_size
+        };
 
         let mut node_seq = Vec::with_capacity(node_size as usize);
         let has_ambig = extract_genomic_slice(
@@ -454,7 +461,13 @@ pub fn build_splice_graph(gene: &RefGene, chrom_seq: &[u8]) -> Result<BuiltSplic
         .collect();
     anno_junctions.sort_unstable_by_key(|j| (j.src_node, j.dst_node));
 
-    let (genomic_start, genomic_end) = gene.genomic_span();
+    let (mut genomic_start, mut genomic_end) = gene.genomic_span();
+    for n in &nodes {
+        if n.len > 0 {
+            genomic_start = genomic_start.min(n.genomic_coord);
+            genomic_end = genomic_end.max(n.genomic_coord.saturating_add(n.len).saturating_sub(1));
+        }
+    }
     let has_bam_novel = !gene.novel_acc.is_empty() || !gene.novel_don.is_empty();
 
     Ok(BuiltSpliceGraph {

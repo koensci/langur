@@ -218,11 +218,20 @@ fn probe_strand_single_with_limit(
 type ShardResult = (QuantShard, Vec<String>);
 type MergerOut = Result<(SampleCounts, Option<std::io::BufWriter<std::io::Stdout>>)>;
 
+struct WavePermit(Arc<InFlightGate>);
+
+impl Drop for WavePermit {
+    fn drop(&mut self) {
+        self.0.release();
+    }
+}
+
 struct MergedWaveMsg {
     wave_id: usize,
     shard: QuantShard,
     sam_lines: Vec<String>,
     collapse_pw: Option<Arc<Vec<f64>>>,
+    _wave_permit: Option<WavePermit>,
 }
 
 enum TreeAction {
@@ -349,6 +358,7 @@ struct PrimerWaveState {
     sealed_count: Option<usize>,
     accum: BiasAccum,
     result: Option<Option<Arc<Vec<f64>>>>,
+    aborted: bool,
 }
 
 impl PrimerWaveState {
@@ -358,7 +368,12 @@ impl PrimerWaveState {
             sealed_count: None,
             accum: BiasAccum::default(),
             result: None,
+            aborted: false,
         }
+    }
+
+    fn abort(&mut self) {
+        self.aborted = true;
     }
 
     fn record_chunk(&mut self, bias: &BiasAccum) -> bool {
@@ -407,12 +422,14 @@ struct WaveContext {
     wave_id: usize,
     tree: Mutex<WaveTree>,
     primer: Option<(Mutex<PrimerWaveState>, Condvar)>,
+    permit: Mutex<Option<WavePermit>>,
 }
 
 struct InFlightGate {
     count: Mutex<usize>,
     cv: Condvar,
     limit: usize,
+    aborted: AtomicBool,
 }
 
 impl InFlightGate {
@@ -421,39 +438,86 @@ impl InFlightGate {
             count: Mutex::new(0),
             cv: Condvar::new(),
             limit: limit.max(1),
+            aborted: AtomicBool::new(false),
         }
     }
 
-    fn acquire(&self, in_rayon_pool: bool) {
-        let mut g = self.count.lock().unwrap();
-        while *g >= self.limit {
+    /// Acquire one permit; returns `false` without acquiring if aborted (e.g. merger exited or worker panicked).
+    fn acquire(&self, in_rayon_pool: bool) -> bool {
+        let mut g = self.count.lock().unwrap_or_else(|e| e.into_inner());
+        while *g >= self.limit && !self.aborted.load(Ordering::Acquire) {
             if in_rayon_pool {
                 drop(g);
                 if rayon::yield_now() != Some(rayon::Yield::Executed) {
-                    let g2 = self.count.lock().unwrap();
-                    if *g2 >= self.limit {
+                    let g2 = self.count.lock().unwrap_or_else(|e| e.into_inner());
+                    if *g2 >= self.limit && !self.aborted.load(Ordering::Acquire) {
                         let (g3, _) = self
                             .cv
                             .wait_timeout(g2, Duration::from_micros(100))
-                            .unwrap();
+                            .unwrap_or_else(|e| e.into_inner());
                         g = g3;
                     } else {
                         g = g2;
                     }
                 } else {
-                    g = self.count.lock().unwrap();
+                    g = self.count.lock().unwrap_or_else(|e| e.into_inner());
                 }
             } else {
-                g = self.cv.wait(g).unwrap();
+                g = self.cv.wait(g).unwrap_or_else(|e| e.into_inner());
             }
         }
+        if self.aborted.load(Ordering::Acquire) {
+            return false;
+        }
         *g += 1;
+        true
     }
 
     fn release(&self) {
-        let mut g = self.count.lock().unwrap();
-        *g -= 1;
+        let mut g = self.count.lock().unwrap_or_else(|e| e.into_inner());
+        *g = g.saturating_sub(1);
         self.cv.notify_one();
+    }
+
+    fn abort(&self) {
+        let _g = self.count.lock().unwrap_or_else(|e| e.into_inner());
+        self.aborted.store(true, Ordering::Release);
+        self.cv.notify_all();
+    }
+}
+
+struct ChunkTaskGuard<'a> {
+    gate: &'a InFlightGate,
+    wave_gate: &'a InFlightGate,
+    wctx: &'a WaveContext,
+    panicked: &'a AtomicBool,
+    released: bool,
+}
+
+impl ChunkTaskGuard<'_> {
+    fn release_gate(&mut self) {
+        if !self.released {
+            self.released = true;
+            self.gate.release();
+        }
+    }
+}
+
+impl Drop for ChunkTaskGuard<'_> {
+    fn drop(&mut self) {
+        if !self.released {
+            self.released = true;
+            self.gate.release();
+        }
+        if std::thread::panicking() {
+            self.panicked.store(true, Ordering::Release);
+            self.gate.abort();
+            self.wave_gate.abort();
+            if let Some((ref pm, ref pcv)) = self.wctx.primer {
+                pm.lock().unwrap_or_else(|e| e.into_inner()).abort();
+                pcv.notify_all();
+            }
+        }
     }
 }
 
@@ -462,28 +526,31 @@ fn wait_primer_ready(
     pcv: &Condvar,
     in_rayon_pool: bool,
 ) -> Option<Arc<Vec<f64>>> {
-    let mut g = pm.lock().unwrap();
-    while g.result.is_none() {
+    let mut g = pm.lock().unwrap_or_else(|e| e.into_inner());
+    while g.result.is_none() && !g.aborted {
         if in_rayon_pool {
             drop(g);
             if rayon::yield_now() != Some(rayon::Yield::Executed) {
-                let g2 = pm.lock().unwrap();
-                if g2.result.is_none() {
+                let g2 = pm.lock().unwrap_or_else(|e| e.into_inner());
+                if g2.result.is_none() && !g2.aborted {
                     let (g3, _) = pcv
                         .wait_timeout(g2, Duration::from_micros(100))
-                        .unwrap();
+                        .unwrap_or_else(|e| e.into_inner());
                     g = g3;
                 } else {
                     g = g2;
                 }
             } else {
-                g = pm.lock().unwrap();
+                g = pm.lock().unwrap_or_else(|e| e.into_inner());
             }
         } else {
-            g = pcv.wait(g).unwrap();
+            g = pcv.wait(g).unwrap_or_else(|e| e.into_inner());
         }
     }
-    g.result.clone().unwrap()
+    if g.aborted {
+        return None;
+    }
+    g.result.clone().flatten()
 }
 
 fn complete_tree_action(
@@ -514,12 +581,14 @@ fn complete_tree_action(
                     .primer
                     .as_ref()
                     .and_then(|(m, _)| m.lock().unwrap().result.clone().flatten());
+                let wave_permit = wave_ctx.permit.lock().unwrap().take();
                 if tx_merge
                     .send(MergedWaveMsg {
                         wave_id: wave_ctx.wave_id,
                         shard,
                         sam_lines,
                         collapse_pw,
+                        _wave_permit: wave_permit,
                     })
                     .is_err()
                 {
@@ -535,8 +604,16 @@ fn spawn_merger_thread(
     mut init_sc: SampleCounts,
     mut stdout_handle: Option<std::io::BufWriter<std::io::Stdout>>,
     rx_merge: mpsc::Receiver<MergedWaveMsg>,
+    wave_gate: Arc<InFlightGate>,
 ) -> std::thread::JoinHandle<MergerOut> {
     std::thread::spawn(move || -> MergerOut {
+        struct MergerAbortOnDrop(Arc<InFlightGate>);
+        impl Drop for MergerAbortOnDrop {
+            fn drop(&mut self) {
+                self.0.abort();
+            }
+        }
+        let _abort_on_exit = MergerAbortOnDrop(wave_gate);
         let mut pending: BTreeMap<usize, MergedWaveMsg> = BTreeMap::new();
         let mut next_wave_id = 0usize;
         for msg in rx_merge {
@@ -551,6 +628,8 @@ fn spawn_merger_thread(
                         out.write_all(line.as_bytes())?;
                     }
                 }
+                // Dropping `_wave_permit` here releases the wave slot, unblocking the next wave.
+                drop(ready._wave_permit);
                 next_wave_id += 1;
             }
         }
@@ -605,9 +684,11 @@ struct StreamState<'a> {
     is_paired: bool,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn stream_chunks_into_merger<T, FNext, FLen, FProbe, FProc, FRec>(
     state: &mut StreamState<'_>,
     tx_merge: &mpsc::Sender<MergedWaveMsg>,
+    wave_gate: &Arc<InFlightGate>,
     mut next_chunk: FNext,
     chunk_len: FLen,
     probe_strand: FProbe,
@@ -811,12 +892,17 @@ where
                 }
             }
             if let Some((shard, sam_lines)) = wave_done {
+                if !wave_gate.acquire(false) {
+                    break;
+                }
+                let permit = WavePermit(Arc::clone(wave_gate));
                 if tx_merge
                     .send(MergedWaveMsg {
                         wave_id,
                         shard,
                         sam_lines,
                         collapse_pw,
+                        _wave_permit: Some(permit),
                     })
                     .is_err()
                 {
@@ -835,18 +921,23 @@ where
     let gate = InFlightGate::new(state.max_in_flight);
     let in_rayon_pool = rayon::current_thread_index().is_some();
     let merge_closed = AtomicBool::new(false);
+    let worker_panicked = AtomicBool::new(false);
     let mut wave_err: Option<LangurError> = None;
 
     let scratch_pool_ref = &scratch_pool;
     let gate_ref = &gate;
+    let wave_gate_ref = wave_gate.as_ref();
     let merge_closed_ref = &merge_closed;
+    let worker_panicked_ref = &worker_panicked;
     let process_ref = &process_chunk;
     let recycle_ref = &recycle_chunk;
 
     rayon::in_place_scope(|s| {
         let mut wave_id = 0usize;
         loop {
-            if merge_closed_ref.load(Ordering::Relaxed) {
+            if merge_closed_ref.load(Ordering::Relaxed)
+                || worker_panicked_ref.load(Ordering::Acquire)
+            {
                 break;
             }
             let need_primer = wave_cfg.bias_correct && state.locked_primer.is_none();
@@ -855,7 +946,9 @@ where
             let mut hit_eof = false;
 
             for slot in 0..chunks_per_wave {
-                if merge_closed_ref.load(Ordering::Relaxed) {
+                if merge_closed_ref.load(Ordering::Relaxed)
+                    || worker_panicked_ref.load(Ordering::Acquire)
+                {
                     break;
                 }
                 let item = match pull() {
@@ -869,8 +962,13 @@ where
                         break;
                     }
                 };
-                let wctx = wave_ctx.get_or_insert_with(|| {
-                    Arc::new(WaveContext {
+                if wave_ctx.is_none() {
+                    if !wave_gate_ref.acquire(in_rayon_pool) {
+                        recycle_ref(item);
+                        merge_closed_ref.store(true, Ordering::Relaxed);
+                        break;
+                    }
+                    wave_ctx = Some(Arc::new(WaveContext {
                         wave_id,
                         tree: Mutex::new(WaveTree::new(chunks_per_wave)),
                         primer: if need_primer {
@@ -878,10 +976,17 @@ where
                         } else {
                             None
                         },
-                    })
-                });
-                gate_ref.acquire(in_rayon_pool);
-                if merge_closed_ref.load(Ordering::Relaxed) {
+                        permit: Mutex::new(Some(WavePermit(Arc::clone(wave_gate)))),
+                    }));
+                }
+                let wctx = wave_ctx.as_ref().unwrap();
+                if !gate_ref.acquire(in_rayon_pool) {
+                    recycle_ref(item);
+                    break;
+                }
+                if merge_closed_ref.load(Ordering::Relaxed)
+                    || worker_panicked_ref.load(Ordering::Acquire)
+                {
                     recycle_ref(item);
                     gate_ref.release();
                     break;
@@ -890,6 +995,13 @@ where
                 let pw_task = state.locked_primer.clone();
                 let tx_m = tx_merge.clone();
                 s.spawn(move |_| {
+                    let mut guard = ChunkTaskGuard {
+                        gate: gate_ref,
+                        wave_gate: wave_gate_ref,
+                        wctx: &wctx_task,
+                        panicked: worker_panicked_ref,
+                        released: false,
+                    };
                     let mut scratch = scratch_pool_ref
                         .lock()
                         .unwrap()
@@ -903,7 +1015,7 @@ where
                     );
                     scratch_pool_ref.lock().unwrap().push(scratch);
                     recycle_ref(item);
-                    gate_ref.release();
+                    guard.release_gate();
 
                     if let Some((ref pm, ref pcv)) = wctx_task.primer {
                         let finalized = pm.lock().unwrap().record_chunk(&res.0.bias);
@@ -917,7 +1029,10 @@ where
                 wave_count += 1;
             }
 
-            if wave_err.is_some() || merge_closed_ref.load(Ordering::Relaxed) {
+            if wave_err.is_some()
+                || merge_closed_ref.load(Ordering::Relaxed)
+                || worker_panicked_ref.load(Ordering::Acquire)
+            {
                 break;
             }
             let Some(wctx) = wave_ctx else {
@@ -940,12 +1055,14 @@ where
                             .primer
                             .as_ref()
                             .and_then(|(m, _)| m.lock().unwrap().result.clone().flatten());
+                        let wave_permit = wctx.permit.lock().unwrap().take();
                         if tx_merge
                             .send(MergedWaveMsg {
                                 wave_id,
                                 shard,
                                 sam_lines,
                                 collapse_pw,
+                                _wave_permit: wave_permit,
                             })
                             .is_err()
                         {
@@ -1033,11 +1150,13 @@ pub fn quantify_sample_with_apa(
         None
     };
 
+    let chunk_size = cfg.chunk_size.max(1);
     let chunks_per_wave = cfg.chunks_per_wave.max(1);
     let n_threads = rayon::current_num_threads().max(1);
     let max_in_flight = n_threads + (n_threads / 2).max(2);
     let chan_cap = n_threads.clamp(4, chunks_per_wave.max(4));
     let free_cap = chan_cap + max_in_flight + chunks_per_wave;
+    const MAX_ACTIVE_WAVES: usize = 3;
 
     // 1. 3-stage streaming overlapped pipeline:
     //    - Stage A: Concurrent flat-buffer R1/R2 `zlib-ng` decompression streaming individual chunks
@@ -1054,7 +1173,7 @@ pub fn quantify_sample_with_apa(
             cfg.r1.clone(),
             cfg.force_gz,
             cfg.emit_sam,
-            cfg.chunk_size,
+            chunk_size,
             tx1,
             rx_free1,
         );
@@ -1062,14 +1181,15 @@ pub fn quantify_sample_with_apa(
             r2_path.clone(),
             cfg.force_gz,
             cfg.emit_sam,
-            cfg.chunk_size,
+            chunk_size,
             tx2,
             rx_free2,
         );
 
         let init_sc = SampleCounts::with_index_capacity(idx);
         let (tx_merge, rx_merge) = mpsc::channel::<MergedWaveMsg>();
-        let merger = spawn_merger_thread(init_sc, stdout_handle, rx_merge);
+        let wave_gate = Arc::new(InFlightGate::new(MAX_ACTIVE_WAVES));
+        let merger = spawn_merger_thread(init_sc, stdout_handle, rx_merge, Arc::clone(&wave_gate));
 
         let mut stream_state = StreamState {
             active_cfg: &mut active_cfg,
@@ -1084,21 +1204,29 @@ pub fn quantify_sample_with_apa(
         let wave_err = stream_chunks_into_merger(
             &mut stream_state,
             &tx_merge,
-            || match (rx1.recv(), rx2.recv()) {
-                (Ok(Ok(c1)), Ok(Ok(c2))) => {
-                    if c1.len() != c2.len() {
-                        Some(Err(LangurError::Fasta(
-                            "paired FASTQ files have different numbers of reads".into(),
-                        )))
-                    } else {
-                        Some(Ok((c1, c2)))
-                    }
+            &wave_gate,
+            || {
+                let r1 = rx1.recv();
+                if let Ok(Err(e)) = r1 {
+                    return Some(Err(e));
                 }
-                (Err(_), Err(_)) => None,
-                (Ok(Err(e)), _) | (_, Ok(Err(e))) => Some(Err(e)),
-                _ => Some(Err(LangurError::Fasta(
-                    "paired FASTQ files have different numbers of reads".into(),
-                ))),
+                let r2 = rx2.recv();
+                match (r1, r2) {
+                    (Ok(Ok(c1)), Ok(Ok(c2))) => {
+                        if c1.len() != c2.len() {
+                            Some(Err(LangurError::Fasta(
+                                "paired FASTQ files have different numbers of reads".into(),
+                            )))
+                        } else {
+                            Some(Ok((c1, c2)))
+                        }
+                    }
+                    (Err(_), Err(_)) => None,
+                    (_, Ok(Err(e))) => Some(Err(e)),
+                    _ => Some(Err(LangurError::Fasta(
+                        "paired FASTQ files have different numbers of reads".into(),
+                    ))),
+                }
             },
             |(c1, _)| c1.len(),
             |wave, qcfg, limit| probe_strand_paired_with_limit(idx, wave, qcfg, limit),
@@ -1137,14 +1265,15 @@ pub fn quantify_sample_with_apa(
             cfg.r1.clone(),
             cfg.force_gz,
             cfg.emit_sam,
-            cfg.chunk_size,
+            chunk_size,
             tx1,
             rx_free,
         );
 
         let init_sc = SampleCounts::with_index_capacity(idx);
         let (tx_merge, rx_merge) = mpsc::channel::<MergedWaveMsg>();
-        let merger = spawn_merger_thread(init_sc, stdout_handle, rx_merge);
+        let wave_gate = Arc::new(InFlightGate::new(MAX_ACTIVE_WAVES));
+        let merger = spawn_merger_thread(init_sc, stdout_handle, rx_merge, Arc::clone(&wave_gate));
 
         let mut stream_state = StreamState {
             active_cfg: &mut active_cfg,
@@ -1159,6 +1288,7 @@ pub fn quantify_sample_with_apa(
         let wave_err = stream_chunks_into_merger(
             &mut stream_state,
             &tx_merge,
+            &wave_gate,
             || rx1.recv().ok(),
             FastqChunk::len,
             |wave, qcfg, limit| probe_strand_single_with_limit(idx, wave, qcfg, limit),

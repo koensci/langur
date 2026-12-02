@@ -3,7 +3,7 @@
 
 use crate::error::{LangurError, Result};
 use crate::graph::{EdgeMotif, EdgeType};
-use crate::seq::{mismatch_count_lsb, mismatch_count_msb, unpack_2bit, unpack_2bit_into};
+use crate::seq::{mismatch_count_lsb, mismatch_count_msb, unpack_2bit};
 use bytemuck::{Pod, Zeroable};
 use memmap2::Mmap;
 use std::fs::File;
@@ -466,6 +466,7 @@ fn bsearch_step(slice: &[u32], idx: usize, target: u32) -> (&[u32], usize) {
 /// (zero data-dependent branches) after reducing any larger bucket to `<= 64`.
 #[inline]
 pub(crate) fn find_key_nonempty(keys: &[u32], target: u32) -> (usize, bool) {
+    debug_assert!(!keys.is_empty());
     let mut slice = keys;
     let mut idx = 0usize;
     while slice.len() > 64 {
@@ -1238,26 +1239,6 @@ impl MmapIndex {
         let bins = self.header.gc_bins as usize;
         let s = tx_idx * bins;
         &self.tx_expected_gc()[s..s + bins]
-    }
-
-    /// Unpack a decoy contig's sequence (or sub-slice `[rel_start .. rel_start + len]`) into
-    /// `dst[..written]` without shrinking `dst` (avoiding repeated zero-fill on size oscillation).
-    #[inline]
-    pub fn unpack_decoy_slice_into(
-        &self,
-        decoy_id: u32,
-        rel_start: usize,
-        len: usize,
-        dst: &mut Vec<u8>,
-    ) -> usize {
-        let d = &self.decoys()[decoy_id as usize];
-        let base_start = (d.seq_byte_offset as usize) * 4 + rel_start;
-        let clamped_len = len.min((d.seq_len as usize).saturating_sub(rel_start));
-        if dst.len() < clamped_len {
-            dst.resize(clamped_len, 0);
-        }
-        unpack_2bit_into(self.decoy_seq_2bit(), base_start, &mut dst[..clamped_len]);
-        clamped_len
     }
 
     /// Unpack a decoy contig's sequence (or sub-slice `[rel_start .. rel_start + len]`) into `dst`.

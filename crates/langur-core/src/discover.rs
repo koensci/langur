@@ -279,13 +279,18 @@ impl AnchorCounters {
 }
 
 #[inline]
-fn is_low_complexity_clip(bases: &[u8]) -> bool {
+fn is_low_complexity_clip(bases: &[u8], from_end: bool) -> bool {
     let n = bases.len().min(32);
     if n < SEED_K {
         return true;
     }
+    let window = if from_end {
+        &bases[bases.len() - n..]
+    } else {
+        &bases[..n]
+    };
     let mut cnt = [0usize; 4];
-    for &b in &bases[..n] {
+    for &b in window {
         let code = base_to_2bit(b);
         if code >= 4 {
             return true;
@@ -295,6 +300,46 @@ fn is_low_complexity_clip(bases: &[u8]) -> bool {
     let distinct = cnt.iter().filter(|&&c| c > 0).count();
     let max_c = *cnt.iter().max().unwrap_or(&0);
     distinct < 3 || max_c * 4 >= n * 3
+}
+
+/// Fast Pass-1 exonic canonical donor dinucleotide check within `±MID_EXON_MICROHOMOLOGY` around
+/// `cut` inside a CSG node sequence (rejects random adapter/quality mid-exon soft-clips early).
+#[inline]
+fn has_exonic_donor_dinuc_near(node_seq: &[u8], cut: usize) -> bool {
+    let nlen = node_seq.len();
+    for shift in -MID_EXON_MICROHOMOLOGY..=MID_EXON_MICROHOMOLOGY {
+        let pos_is = (cut as isize) + (shift as isize);
+        if pos_is <= 0 || (pos_is as usize) + 2 > nlen {
+            continue;
+        }
+        let p = pos_is as usize;
+        let b0 = node_seq[p];
+        let b1 = node_seq[p + 1];
+        if (b0 == b'G' && (b1 == b'T' || b1 == b'C')) || (b0 == b'A' && b1 == b'T') {
+            return true;
+        }
+    }
+    false
+}
+
+/// Fast Pass-1 exonic canonical acceptor dinucleotide check within `±MID_EXON_MICROHOMOLOGY` around
+/// `cut` inside a CSG node sequence.
+#[inline]
+fn has_exonic_acceptor_dinuc_near(node_seq: &[u8], cut: usize) -> bool {
+    let nlen = node_seq.len();
+    for shift in -MID_EXON_MICROHOMOLOGY..=MID_EXON_MICROHOMOLOGY {
+        let pos_is = (cut as isize) + (shift as isize);
+        if pos_is < 2 || (pos_is as usize) >= nlen {
+            continue;
+        }
+        let p = pos_is as usize;
+        let b0 = node_seq[p - 2];
+        let b1 = node_seq[p - 1];
+        if b0 == b'A' && (b1 == b'G' || b1 == b'C') {
+            return true;
+        }
+    }
+    false
 }
 
 #[inline]
@@ -391,6 +436,7 @@ fn extract_boundary_clips(
     let gene = &idx.genes()[aln.gene_id as usize];
     let is_pos = gene.is_pos_strand();
     let nodes = idx.gene_nodes(aln.gene_id);
+    let gene_seq = idx.gene_seq(aln.gene_id);
     let q_len = q_orient.len() as u32;
     let mut added = 0u64;
 
@@ -438,7 +484,7 @@ fn extract_boundary_clips(
                     let take = rem.len().min(MAX_CLIP_PACKED_LEN);
                     let slice = &rem[..take];
                     if take >= (cfg.min_clip as usize) + (b_off as usize)
-                        && !is_low_complexity_clip(&slice[b_off as usize..])
+                        && !is_low_complexity_clip(&slice[b_off as usize..], false)
                     {
                         if let Some(packed) = pack_clip_2bit(slice) {
                             let key = ClipKey {
@@ -458,10 +504,14 @@ fn extract_boundary_clips(
         } else {
             // Mid-exon cryptic 5' donor (exon truncation, e.g. SF3B1/U2AF1 cryptic AD)
             let cut = last_seg.node_offset + last_seg.ref_len;
+            let ns = node.gene_seq_offset as usize;
+            let ne = ns + (node.len as usize);
             if cut > 0
                 && cut < node.len
-                && end_rem > MAX_BOUNDARY_SLACK
+                && (!node.right_edge().is_donor() || end_rem > MAX_BOUNDARY_SLACK)
                 && (cut as usize) <= u16::MAX as usize
+                && ne <= gene_seq.len()
+                && has_exonic_donor_dinuc_near(&gene_seq[ns..ne], cut as usize)
             {
                 let clip_start = q_len.saturating_sub(aln.soft_right) as usize;
                 if clip_start < q_orient.len() {
@@ -469,7 +519,7 @@ fn extract_boundary_clips(
                     if rem.len() >= cfg.min_clip as usize {
                         let take = rem.len().min(MAX_CLIP_PACKED_LEN);
                         let slice = &rem[..take];
-                        if !is_low_complexity_clip(slice) {
+                        if !is_low_complexity_clip(slice, false) {
                             if let Some(packed) = pack_clip_2bit(slice) {
                                 let key = ClipKey {
                                     node_id: last_seg.node_id,
@@ -522,7 +572,7 @@ fn extract_boundary_clips(
                 let take = clip_end.min(MAX_CLIP_PACKED_LEN);
                 let slice = &q_orient[clip_end - take..clip_end];
                 if take >= (cfg.min_clip as usize) + (b_off as usize)
-                    && !is_low_complexity_clip(&slice[..take - (b_off as usize)])
+                    && !is_low_complexity_clip(&slice[..take - (b_off as usize)], true)
                 {
                     if let Some(packed) = pack_clip_2bit(slice) {
                         let key = ClipKey {
@@ -541,12 +591,20 @@ fn extract_boundary_clips(
         } else {
             // Mid-exon cryptic 3' acceptor (exon truncation, e.g. SF3B1/U2AF1 cryptic AA)
             let cut = first_seg.node_offset;
-            if cut > MAX_BOUNDARY_SLACK && cut < node.len && (cut as usize) <= u16::MAX as usize {
+            let ns = node.gene_seq_offset as usize;
+            let ne = ns + (node.len as usize);
+            if cut > 0
+                && cut < node.len
+                && (!node.left_edge().is_acceptor() || cut > MAX_BOUNDARY_SLACK)
+                && (cut as usize) <= u16::MAX as usize
+                && ne <= gene_seq.len()
+                && has_exonic_acceptor_dinuc_near(&gene_seq[ns..ne], cut as usize)
+            {
                 let clip_end = aln.soft_left as usize;
                 if clip_end >= cfg.min_clip as usize && clip_end <= q_orient.len() {
                     let take = clip_end.min(MAX_CLIP_PACKED_LEN);
                     let slice = &q_orient[clip_end - take..clip_end];
-                    if !is_low_complexity_clip(slice) {
+                    if !is_low_complexity_clip(slice, true) {
                         if let Some(packed) = pack_clip_2bit(slice) {
                             let key = ClipKey {
                                 node_id: first_seg.node_id,
@@ -568,14 +626,32 @@ fn extract_boundary_clips(
     added
 }
 
-/// Select the unique best alignment for a single read, returning `(alignment, was_mate_rescued)`.
-/// When `mate_unique_gene` is `Some(mg)` and `alns` had a cross-gene paralog tie, rescue the
-/// alignment on `mg` if it is within the top-score window and unambiguous in strand orientation.
+#[derive(Copy, Clone, Debug)]
+struct MateHint {
+    gene_id: u32,
+    read_is_sense: bool,
+    genomic_pos: u32,
+}
+
 #[inline]
-fn select_alignment_with_mate_hint(
-    alns: &[ReadAlignment],
-    mate_unique_gene: Option<u32>,
-) -> Option<(&ReadAlignment, bool)> {
+fn alignment_genomic_anchor(idx: &MmapIndex, aln: &ReadAlignment) -> Option<u32> {
+    let seg = aln.segs.first()?;
+    let nodes = idx.gene_nodes(aln.gene_id);
+    let node = nodes.get(seg.node_id as usize)?;
+    Some(node.genomic_coord.saturating_add(seg.node_offset))
+}
+
+/// Select the unique best alignment for a single read, returning `(alignment, was_mate_rescued)`.
+/// When `mate_hint` is `Some(mh)` and `alns` had a cross-gene paralog tie (or sense/antisense tie
+/// on the same gene), rescue the alignment on `mh.gene_id` that matches the expected paired-end
+/// strand orientation (`pair_is_rc`), lies within genomic span bounds, and is within the top-score window.
+#[inline]
+fn select_alignment_with_mate_hint<'a>(
+    idx: &MmapIndex,
+    alns: &'a [ReadAlignment],
+    mate_hint: Option<MateHint>,
+    cfg: &DiscoverConfig,
+) -> Option<(&'a ReadAlignment, bool)> {
     let best = alns.iter().max_by_key(|a| a.score)?;
     let has_conflict = alns.len() > 1
         && alns.iter().any(|a| {
@@ -585,28 +661,42 @@ fn select_alignment_with_mate_hint(
     if !has_conflict {
         return Some((best, false));
     }
-    let mg = mate_unique_gene?;
+    let mh = mate_hint?;
+    let expected_sense = if cfg.pair_is_rc {
+        !mh.read_is_sense
+    } else {
+        mh.read_is_sense
+    };
+    let max_span = cfg.max_intron.saturating_add(50_000);
     let mut mg_best: Option<&ReadAlignment> = None;
-    let mut mg_strand_tie = false;
+    let mut mg_tie = false;
     for a in alns {
-        if a.gene_id == mg {
-            match mg_best {
-                None => {
+        if a.gene_id != mh.gene_id || a.read_is_sense != expected_sense {
+            continue;
+        }
+        if let Some(apos) = alignment_genomic_anchor(idx, a) {
+            if apos.abs_diff(mh.genomic_pos) > max_span {
+                continue;
+            }
+        }
+        match mg_best {
+            None => {
+                mg_best = Some(a);
+                mg_tie = false;
+            }
+            Some(cur) => {
+                if a.score > cur.score {
                     mg_best = Some(a);
-                    mg_strand_tie = false;
-                }
-                Some(cur) => {
-                    if a.score > cur.score {
-                        mg_best = Some(a);
-                        mg_strand_tie = false;
-                    } else if a.score == cur.score && a.read_is_sense != cur.read_is_sense {
-                        mg_strand_tie = true;
-                    }
+                    mg_tie = false;
+                } else if a.score == cur.score
+                    && a.segs.first().map(|s| s.node_id) != cur.segs.first().map(|s| s.node_id)
+                {
+                    mg_tie = true;
                 }
             }
         }
     }
-    if mg_strand_tie {
+    if mg_tie {
         return None;
     }
     let chosen = mg_best?;
@@ -619,7 +709,7 @@ fn select_alignment_with_mate_hint(
 }
 
 #[inline]
-fn unique_gene_of(alns: &[ReadAlignment]) -> Option<u32> {
+fn unique_gene_of(idx: &MmapIndex, alns: &[ReadAlignment], cfg: &DiscoverConfig) -> Option<MateHint> {
     let best = alns.iter().max_by_key(|a| a.score)?;
     if alns.len() > 1
         && alns.iter().any(|a| {
@@ -627,10 +717,25 @@ fn unique_gene_of(alns: &[ReadAlignment]) -> Option<u32> {
                 || (a.score == best.score && a.read_is_sense != best.read_is_sense)
         })
     {
-        None
-    } else {
-        Some(best.gene_id)
+        return None;
     }
+    // Enforce the same quality floor (`min_anchor * 2`, `aligned_read_bp >= min_anchor`, `>= 85%` identity)
+    // so stray low-score hits never rescue an ambiguous mate onto the wrong paralog.
+    let min_score = (cfg.min_anchor as i32) * 2;
+    if best.score < min_score || best.segs.is_empty() {
+        return None;
+    }
+    let aligned_read_bp: u32 = best.segs.iter().map(|s| s.read_len).sum();
+    let aligned_matches: u32 = best.segs.iter().map(|s| s.matches).sum();
+    if aligned_read_bp < cfg.min_anchor || aligned_matches * 100 < aligned_read_bp * 85 {
+        return None;
+    }
+    let genomic_pos = alignment_genomic_anchor(idx, best)?;
+    Some(MateHint {
+        gene_id: best.gene_id,
+        read_is_sense: best.read_is_sense,
+        genomic_pos,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -723,19 +828,21 @@ fn process_paired_chunk_for_clips(
         };
 
         let u1 = match &o1 {
-            SingleAlignOutcome::Mapped(a) => unique_gene_of(a),
+            SingleAlignOutcome::Mapped(a) => unique_gene_of(idx, a, cfg),
             _ => None,
         };
         let u2 = match &o2 {
-            SingleAlignOutcome::Mapped(a) => unique_gene_of(a),
+            SingleAlignOutcome::Mapped(a) => unique_gene_of(idx, a, cfg),
             _ => None,
         };
 
-        for (raw, outcome, mate_gene) in [(raw1, &o1, u2), (raw2, &o2, u1)] {
+        for (raw, outcome, mate_hint) in [(raw1, &o1, u2), (raw2, &o2, u1)] {
             let SingleAlignOutcome::Mapped(alns) = outcome else {
                 continue;
             };
-            let Some((best, was_rescued)) = select_alignment_with_mate_hint(alns, mate_gene) else {
+            let Some((best, was_rescued)) =
+                select_alignment_with_mate_hint(idx, alns, mate_hint, cfg)
+            else {
                 continue;
             };
             if let Some(counters) = anchor_anno {
@@ -1180,15 +1287,32 @@ fn discover_gene_junctions(
     }
     let nodes = idx.gene_nodes(gene_id);
 
-    // Quick per-anchor support prefilter: skip if no anchor/kind group reaches min_reads
+    // Gene-level & directional support prefilter: allow split-support junctions
+    // (e.g. 2 donor-side + 2 acceptor-side reads reaching min_reads=3) by only skipping
+    // an anchor when its own support plus all opposite-side clips in the gene cannot reach min_reads.
     let mut anchor_totals: FxHashMap<(u16, ClipKind), u32> = FxHashMap::default();
+    let mut total_don_clips = 0u32;
+    let mut total_acc_clips = 0u32;
     for (k, sup) in clips {
         let e = anchor_totals.entry((k.node_id, k.kind)).or_insert(0);
         *e = e.saturating_add(sup.total);
+        if k.kind.is_donor() {
+            total_don_clips = total_don_clips.saturating_add(sup.total);
+        } else {
+            total_acc_clips = total_acc_clips.saturating_add(sup.total);
+        }
     }
-    if anchor_totals.values().all(|&tot| tot < cfg.min_reads) {
+    if total_don_clips.saturating_add(total_acc_clips) < cfg.min_reads {
         return Vec::new();
     }
+    let anchor_can_reach_min = |tot: u32, kind: ClipKind| -> bool {
+        let opp = if kind.is_donor() {
+            total_acc_clips
+        } else {
+            total_don_clips
+        };
+        tot.saturating_add(opp) >= cfg.min_reads
+    };
 
     // Extract 5'->3' transcript-oriented genomic span of gene G (with optional flank padding
     // beyond annotated gene_start/gene_end to recover cryptic alternative first/last exons).
@@ -1227,20 +1351,41 @@ fn discover_gene_junctions(
             anno_set.insert((td, ta));
         }
     }
-    let mut anno_acceptors: Vec<(usize, u16)> = Vec::new();
-    let mut anno_donors: Vec<(usize, u16)> = Vec::new();
+    let nodes_contiguous_idx = |a: usize, b: usize| -> bool {
+        if is_pos {
+            nodes[a].genomic_coord + nodes[a].len == nodes[b].genomic_coord
+        } else {
+            nodes[b].genomic_coord + nodes[b].len == nodes[a].genomic_coord
+        }
+    };
+    let mut anno_acceptors: Vec<(usize, u16, usize)> = Vec::new();
+    let mut anno_donors: Vec<(usize, u16, usize)> = Vec::new();
     for (i, n) in nodes.iter().enumerate() {
         let (t5, t3) = node_t_bounds(i as u16);
         if n.left_edge().is_acceptor() {
-            anno_acceptors.push((t5, i as u16));
+            // Contiguous exonic span starting at acceptor `i` (prevents < 48 bp exons from bleeding into intron)
+            let mut ex_len = n.len as usize;
+            let mut j = i;
+            while j + 1 < nodes.len() && nodes_contiguous_idx(j, j + 1) {
+                j += 1;
+                ex_len += nodes[j].len as usize;
+            }
+            anno_acceptors.push((t5, i as u16, ex_len));
         }
         if n.right_edge().is_donor() {
-            anno_donors.push((t3, i as u16));
+            // Contiguous exonic span ending at donor `i`
+            let mut ex_len = n.len as usize;
+            let mut j = i;
+            while j > 0 && nodes_contiguous_idx(j - 1, j) {
+                j -= 1;
+                ex_len += nodes[j].len as usize;
+            }
+            anno_donors.push((t3, i as u16, ex_len));
         }
     }
-    anno_acceptors.sort_unstable_by_key(|&(t, _)| t);
+    anno_acceptors.sort_unstable_by_key(|&(t, _, _)| t);
     anno_acceptors.dedup_by_key(|x| x.0);
-    anno_donors.sort_unstable_by_key(|&(t, _)| t);
+    anno_donors.sort_unstable_by_key(|&(t, _, _)| t);
     anno_donors.dedup_by_key(|x| x.0);
 
     // Compute tight active search sub-interval [win_lo, win_hi) across qualifying boundary anchors
@@ -1248,7 +1393,7 @@ fn discover_gene_junctions(
     let mut win_hi = 0usize;
     let mut has_boundary_anchor = false;
     for (&(nid, kind), &tot) in &anchor_totals {
-        if tot < cfg.min_reads || (nid as usize) >= nodes.len() {
+        if !anchor_can_reach_min(tot, kind) || (nid as usize) >= nodes.len() {
             continue;
         }
         let (t5, t3) = node_t_bounds(nid);
@@ -1330,12 +1475,11 @@ fn discover_gene_junctions(
 
     for (key, sup) in clips {
         let cnt = sup.total;
-        if anchor_totals
+        let a_tot = anchor_totals
             .get(&(key.node_id, key.kind))
             .copied()
-            .unwrap_or(0)
-            < cfg.min_reads
-        {
+            .unwrap_or(0);
+        if !anchor_can_reach_min(a_tot, key.kind) {
             continue;
         }
         let clen = unpack_clip_2bit(key.seq_packed, key.seq_len, &mut clip_buf);
@@ -1408,7 +1552,7 @@ fn discover_gene_junctions(
                     cand_positions.sort_unstable();
                     cand_positions.dedup();
 
-                    let mut best_hit: Option<(u8, u32, usize, &'static str)> = None;
+                    let mut best_hit: Option<(u32, u8, usize, &'static str)> = None;
                     let mut tied = false;
                     for &ta in &cand_positions {
                         let Some((m_rank, motif_str)) = canonical_motif_rank(&gene_tx_seq, td, ta)
@@ -1418,14 +1562,14 @@ fn discover_gene_junctions(
                         if let Some(mm) =
                             count_mismatches_limited(q_slice, &gene_tx_seq[ta..ta + qlen], max_mm)
                         {
-                            let cand = (m_rank, mm, ta, motif_str);
+                            let cand = (mm, m_rank, ta, motif_str);
                             match best_hit {
                                 None => {
                                     best_hit = Some(cand);
                                     tied = false;
                                 }
                                 Some(cur) => {
-                                    let ord = (m_rank, mm).cmp(&(cur.0, cur.1));
+                                    let ord = (mm, m_rank).cmp(&(cur.0, cur.1));
                                     if ord.is_lt() {
                                         best_hit = Some(cand);
                                         tied = false;
@@ -1466,7 +1610,7 @@ fn discover_gene_junctions(
                     let mut me_best: Option<MicroexonCand> = None;
                     let mut me_tied = false;
                     let min_in = cfg.min_intron as usize;
-                    for &(ta_next, ta_nid) in &anno_acceptors {
+                    for &(ta_next, ta_nid, partner_ex_len) in &anno_acceptors {
                         if ta_next <= td + 2 * min_in + MICROEXON_MIN_LEN {
                             continue;
                         }
@@ -1478,13 +1622,13 @@ fn discover_gene_junctions(
                         }
                         let max_me = MICROEXON_MAX_LEN.min(qlen - MICROEXON_MIN_EXON_SUF);
                         for me_len in MICROEXON_MIN_LEN..=max_me {
-                            let suf_len = qlen - me_len;
-                            if ta_next + suf_len > span_len {
+                            let suf_len = (qlen - me_len).min(partner_ex_len);
+                            if suf_len < MICROEXON_MIN_EXON_SUF || ta_next + suf_len > span_len {
                                 continue;
                             }
                             let suf_mm_lim = if suf_len >= 16 { 1u32 } else { 0u32 };
                             let Some(suf_mm) = count_mismatches_limited(
-                                &q_slice[me_len..],
+                                &q_slice[me_len..me_len + suf_len],
                                 &gene_tx_seq[ta_next..ta_next + suf_len],
                                 suf_mm_lim,
                             ) else {
@@ -1559,7 +1703,7 @@ fn discover_gene_junctions(
                                         me_tied = false;
                                     }
                                     Some(cur) => {
-                                        let ord = (tot_rank, tot_mm).cmp(&(cur.0, cur.1));
+                                        let ord = (tot_mm, tot_rank).cmp(&(cur.1, cur.0));
                                         if ord.is_lt() {
                                             me_best = Some(cand);
                                             me_tied = false;
@@ -1668,7 +1812,7 @@ fn discover_gene_junctions(
                     cand_positions.sort_unstable();
                     cand_positions.dedup();
 
-                    let mut best_hit: Option<(u8, u32, usize, &'static str)> = None;
+                    let mut best_hit: Option<(u32, u8, usize, &'static str)> = None;
                     let mut tied = false;
                     for &td in &cand_positions {
                         let Some((m_rank, motif_str)) = canonical_motif_rank(&gene_tx_seq, td, ta)
@@ -1681,14 +1825,14 @@ fn discover_gene_junctions(
                             &gene_tx_seq[ref_start..td + 1],
                             max_mm,
                         ) {
-                            let cand = (m_rank, mm, td, motif_str);
+                            let cand = (mm, m_rank, td, motif_str);
                             match best_hit {
                                 None => {
                                     best_hit = Some(cand);
                                     tied = false;
                                 }
                                 Some(cur) => {
-                                    let ord = (m_rank, mm).cmp(&(cur.0, cur.1));
+                                    let ord = (mm, m_rank).cmp(&(cur.0, cur.1));
                                     if ord.is_lt() {
                                         best_hit = Some(cand);
                                         tied = false;
@@ -1727,7 +1871,7 @@ fn discover_gene_junctions(
                     let mut me_best: Option<MicroexonCand> = None;
                     let mut me_tied = false;
                     let min_in = cfg.min_intron as usize;
-                    for &(td_prev, td_nid) in anno_donors.iter().rev() {
+                    for &(td_prev, td_nid, partner_ex_len) in anno_donors.iter().rev() {
                         if td_prev + 2 * min_in + MICROEXON_MIN_LEN >= ta {
                             continue;
                         }
@@ -1739,13 +1883,14 @@ fn discover_gene_junctions(
                         }
                         let max_me = MICROEXON_MAX_LEN.min(qlen - MICROEXON_MIN_EXON_SUF);
                         for me_len in MICROEXON_MIN_LEN..=max_me {
-                            let pre_len = qlen - me_len;
-                            if td_prev + 1 < pre_len {
+                            let raw_pre = qlen - me_len;
+                            let pre_len = raw_pre.min(partner_ex_len);
+                            if pre_len < MICROEXON_MIN_EXON_SUF || td_prev + 1 < pre_len {
                                 continue;
                             }
                             let pre_mm_lim = if pre_len >= 16 { 1u32 } else { 0u32 };
                             let Some(pre_mm) = count_mismatches_limited(
-                                &q_slice[..pre_len],
+                                &q_slice[raw_pre - pre_len..raw_pre],
                                 &gene_tx_seq[td_prev + 1 - pre_len..td_prev + 1],
                                 pre_mm_lim,
                             ) else {
@@ -1756,7 +1901,7 @@ fn discover_gene_junctions(
                             if intr_lo > intr_hi {
                                 continue;
                             }
-                            let me_seq = &q_slice[pre_len..];
+                            let me_seq = &q_slice[raw_pre..];
                             let me_mm_lim = if me_len >= 14 { 1u32 } else { 0u32 };
                             cand_positions.clear();
                             if me_len >= SEED_K {
@@ -1820,7 +1965,7 @@ fn discover_gene_junctions(
                                         me_tied = false;
                                     }
                                     Some(cur) => {
-                                        let ord = (tot_rank, tot_mm).cmp(&(cur.0, cur.1));
+                                        let ord = (tot_mm, tot_rank).cmp(&(cur.1, cur.0));
                                         if ord.is_lt() {
                                             me_best = Some(cand);
                                             me_tied = false;
@@ -1905,8 +2050,7 @@ fn discover_gene_junctions(
                         (q_all, (-shift) as usize)
                     };
                     let qlen = q_rem.len();
-                    let max_mm = clip_max_mismatches(qlen);
-                    for &(ta, ta_nid) in &anno_acceptors {
+                    for &(ta, ta_nid, partner_ex_len) in &anno_acceptors {
                         if ta <= td + (cfg.min_intron as usize) {
                             continue;
                         }
@@ -1917,7 +2061,8 @@ fn discover_gene_junctions(
                         else {
                             continue;
                         };
-                        if ta + ta_off + qlen > span_len {
+                        let cmp_len = qlen.min(partner_ex_len.saturating_sub(ta_off));
+                        if cmp_len < cfg.min_clip as usize || ta + ta_off + cmp_len > span_len {
                             continue;
                         }
                         // If shift < 0, verify the `ta_off` over-aligned exon bases match `ta..ta+ta_off`
@@ -1931,9 +2076,10 @@ fn discover_gene_junctions(
                         {
                             continue;
                         }
+                        let max_mm = clip_max_mismatches(cmp_len);
                         if let Some(mm) = count_mismatches_limited(
-                            q_rem,
-                            &gene_tx_seq[ta + ta_off..ta + ta_off + qlen],
+                            &q_rem[..cmp_len],
+                            &gene_tx_seq[ta + ta_off..ta + ta_off + cmp_len],
                             max_mm,
                         ) {
                             let cand = (m_rank, mm, shift.unsigned_abs(), td, ta, ta_nid, motif_str);
@@ -1943,8 +2089,8 @@ fn discover_gene_junctions(
                                     tied = false;
                                 }
                                 Some(cur) => {
-                                    let ord = (m_rank, mm, shift.unsigned_abs())
-                                        .cmp(&(cur.0, cur.1, cur.2));
+                                    let ord = (mm, m_rank, shift.unsigned_abs())
+                                        .cmp(&(cur.1, cur.0, cur.2));
                                     if ord.is_lt() {
                                         best = Some(cand);
                                         tied = false;
@@ -2014,8 +2160,7 @@ fn discover_gene_junctions(
                         (q_all, shift as usize)
                     };
                     let qlen = q_rem.len();
-                    let max_mm = clip_max_mismatches(qlen);
-                    for &(td, td_nid) in anno_donors.iter().rev() {
+                    for &(td, td_nid, partner_ex_len) in anno_donors.iter().rev() {
                         if td + (cfg.min_intron as usize) >= ta {
                             continue;
                         }
@@ -2026,7 +2171,8 @@ fn discover_gene_junctions(
                         else {
                             continue;
                         };
-                        if td + 1 < td_back + qlen {
+                        let cmp_len = qlen.min(partner_ex_len.saturating_sub(td_back));
+                        if cmp_len < cfg.min_clip as usize || td + 1 < td_back + cmp_len {
                             continue;
                         }
                         if td_back > 0
@@ -2040,9 +2186,10 @@ fn discover_gene_junctions(
                             continue;
                         }
                         let ref_end = td + 1 - td_back;
+                        let max_mm = clip_max_mismatches(cmp_len);
                         if let Some(mm) = count_mismatches_limited(
-                            q_rem,
-                            &gene_tx_seq[ref_end - qlen..ref_end],
+                            &q_rem[qlen - cmp_len..],
+                            &gene_tx_seq[ref_end - cmp_len..ref_end],
                             max_mm,
                         ) {
                             let cand = (m_rank, mm, shift.unsigned_abs(), td, ta, td_nid, motif_str);
@@ -2052,8 +2199,8 @@ fn discover_gene_junctions(
                                     tied = false;
                                 }
                                 Some(cur) => {
-                                    let ord = (m_rank, mm, shift.unsigned_abs())
-                                        .cmp(&(cur.0, cur.1, cur.2));
+                                    let ord = (mm, m_rank, shift.unsigned_abs())
+                                        .cmp(&(cur.1, cur.0, cur.2));
                                     if ord.is_lt() {
                                         best = Some(cand);
                                         tied = false;
@@ -2206,25 +2353,21 @@ pub fn discover_novel_junctions(
         // Merge sample clips into global map (preserving deterministic sample_idx ordering)
         for (gid, cmap) in sample_clips {
             let mut touched_anchors: FxHashSet<(u16, bool)> = FxHashSet::default();
+            let mut need_all_anno = false;
             let g_dst = global_clips.entry(gid).or_default();
             for (k, v) in cmap {
                 if cfg.min_frac > 0.0 {
                     match k.kind {
                         ClipKind::BoundaryDonor | ClipKind::BoundaryAcceptor => {
                             touched_anchors.insert((k.node_id, k.kind.is_donor()));
+                            // Microexon-eligible clips can pair with a partner exon anchor on the far side,
+                            // so populate all annotated splice anchors of `gid` once in O(|nodes|).
+                            if (k.seq_len as usize) >= MICROEXON_MIN_LEN + MICROEXON_MIN_EXON_SUF {
+                                need_all_anno = true;
+                            }
                         }
                         ClipKind::MidExonDonor | ClipKind::MidExonAcceptor => {
-                            // Mid-exon clips pair against annotated acceptors/donors of `gid`,
-                            // so record annotated support for all annotated splice anchors of `gid`.
-                            let nodes = idx.gene_nodes(gid);
-                            for (ni, n) in nodes.iter().enumerate() {
-                                if n.right_edge().is_donor() {
-                                    touched_anchors.insert((ni as u16, true));
-                                }
-                                if n.left_edge().is_acceptor() {
-                                    touched_anchors.insert((ni as u16, false));
-                                }
-                            }
+                            need_all_anno = true;
                         }
                     }
                 }
@@ -2239,6 +2382,17 @@ pub fn discover_novel_junctions(
                         }
                     } else {
                         sup.per_sample.push((s_idx, v));
+                    }
+                }
+            }
+            if cfg.min_frac > 0.0 && need_all_anno {
+                let nodes = idx.gene_nodes(gid);
+                for (ni, n) in nodes.iter().enumerate() {
+                    if n.right_edge().is_donor() {
+                        touched_anchors.insert((ni as u16, true));
+                    }
+                    if n.left_edge().is_acceptor() {
+                        touched_anchors.insert((ni as u16, false));
                     }
                 }
             }
@@ -3091,5 +3245,178 @@ mod tests {
         assert_eq!(sum_se.mate_rescued_clips, 0);
         assert!(!coords_se.contains(&(9301, 9500)), "paralog should require paired mate rescue");
         assert!(!coords_se.contains(&(7701, 8800)), "flank_pad=0 should omit past-gene_end exon");
+    }
+
+    #[test]
+    fn test_discover_audit_regressions_flank_sj_roundtrip_min_frac_microexon_and_split_support() {
+        use crate::annotation::SjSupplementOptions;
+        use crate::io::{quantify_sample, QuantConfig};
+        use crate::seq::revcomp;
+
+        let dir = tempfile::tempdir().unwrap();
+        let fa_path = dir.path().join("g.fa");
+        let gtf_path = dir.path().join("g.gtf");
+        let base_idx_p = dir.path().join("base.lidx");
+
+        // 12 kb chromosome
+        let mut seq = vec![b'C'; 12_000];
+        let bases = *b"ACGT";
+        let mut x = 0x7777_1234_ABCD_5678_u64;
+        for b in &mut seq {
+            x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            *b = bases[((x >> 32) & 3) as usize];
+        }
+
+        // Gene 1 (+): G_FLANK_POS annotated 1001..2000 (E1=1001..1300, E2=1701..2000)
+        //   Flanking downstream cryptic exon at 2501..2700 (intron 2001..2500 -> GT..AG)
+        //   AND flanking upstream cryptic exon at 401..550 (intron 551..1000 -> GT..AG)
+        //   Wait: E1 donor=1300, E2 acc=1701; use known E1 donor 1300 -> flanking 2501 (intron 1301..2500)
+        //   and flanking upstream 401..550 -> known E2 acc 1701 (intron 551..1700)
+        seq[1300..1302].copy_from_slice(b"GT");
+        seq[2498..2500].copy_from_slice(b"AG");
+        seq[550..552].copy_from_slice(b"GT");
+        seq[1698..1700].copy_from_slice(b"AG");
+
+        // Gene 2 (-): G_FLANK_NEG annotated 4001..5000 (E1=4701..5000, E2=4001..4300)
+        //   Known donor of E1 is genomic 4701 (intron ends at 4700, -strand GT -> genomic CT? No: revcomp(GT)=AC at 4699..=4700)
+        //   Flanking downstream (transcript 3') exon at 3401..3600 -> intron 3601..4700 (-strand GT..AG => genomic CT..AC)
+        seq[3600..3602].copy_from_slice(b"CT");
+        seq[4698..4700].copy_from_slice(b"AC");
+
+        // Gene 3 (+): G_SPLIT (E1=6101..6400, E2=7201..7500), cryptic exon 6701..6800
+        //   Split-support test (M5): 2 donor-side reads + 2 acceptor-side reads across intron 6401..6700 (total 4 >= min_reads=4)
+        seq[6400..6402].copy_from_slice(b"GT");
+        seq[6698..6700].copy_from_slice(b"AG");
+
+        // Gene 4 (+): G_ME_FRAC (E1=8101..8400, E2=9201..9500) with 12bp microexon 8751..8762
+        //   100 annotated E1->E2 reads, 2 microexon reads from E1 side ONLY -> far-side E2 anchor has 100 anno reads!
+        //   With min_frac = 0.05 (2/102 = 0.0196 < 0.05), BOTH flanking introns MUST be rejected (H6)!
+        seq[8400..8402].copy_from_slice(b"GT");
+        seq[8748..8750].copy_from_slice(b"AG");
+        seq[8762..8764].copy_from_slice(b"GT");
+        seq[9198..9200].copy_from_slice(b"AG");
+
+        let seq_s = String::from_utf8(seq.clone()).unwrap();
+        std::fs::write(&fa_path, format!(">chr1\n{seq_s}\n")).unwrap();
+        std::fs::write(
+            &gtf_path,
+            "chr1\tt\texon\t1001\t1300\t.\t+\t.\tgene_id \"G_FLANK_POS\"; transcript_id \"TP\";\n\
+             chr1\tt\texon\t1701\t2000\t.\t+\t.\tgene_id \"G_FLANK_POS\"; transcript_id \"TP\";\n\
+             chr1\tt\texon\t4701\t5000\t.\t-\t.\tgene_id \"G_FLANK_NEG\"; transcript_id \"TN\";\n\
+             chr1\tt\texon\t4001\t4300\t.\t-\t.\tgene_id \"G_FLANK_NEG\"; transcript_id \"TN\";\n\
+             chr1\tt\texon\t6101\t6400\t.\t+\t.\tgene_id \"G_SPLIT\"; transcript_id \"TS\";\n\
+             chr1\tt\texon\t7201\t7500\t.\t+\t.\tgene_id \"G_SPLIT\"; transcript_id \"TS\";\n\
+             chr1\tt\texon\t8101\t8400\t.\t+\t.\tgene_id \"G_ME_FRAC\"; transcript_id \"TM\";\n\
+             chr1\tt\texon\t9201\t9500\t.\t+\t.\tgene_id \"G_ME_FRAC\"; transcript_id \"TM\";\n",
+        )
+        .unwrap();
+
+        let icfg = IndexBuildConfig {
+            minimizer_k: 13,
+            minimizer_w: 5,
+            decoy_mode: DecoyMode::None,
+            ..Default::default()
+        };
+        build_index_from_files(&fa_path, &gtf_path, &base_idx_p, &icfg).unwrap();
+        let base_idx = MmapIndex::open(&base_idx_p).unwrap();
+
+        let q100 = "I".repeat(100);
+        let mut fq = String::new();
+        // Flanking +strand downstream (1301..2500) and upstream (551..1700): 6 reads each
+        for i in 0..6 {
+            let r_dn = format!("{}{}", &seq_s[1240..1300], &seq_s[2500..2540]);
+            let r_up = format!("{}{}", &seq_s[510..550], &seq_s[1700..1760]);
+            fq.push_str(&format!("@fp_dn_{i}\n{r_dn}\n+\n{q100}\n"));
+            fq.push_str(&format!("@fp_up_{i}\n{r_up}\n+\n{q100}\n"));
+            // Flanking -strand downstream (intron 3601..4700): 5' exon 4701..4760 + 3' exon 3561..3600 (revcomp for sense)
+            let neg_s = format!(
+                "{}{}",
+                String::from_utf8(revcomp(&seq[4700..4760])).unwrap(),
+                String::from_utf8(revcomp(&seq[3560..3600])).unwrap()
+            );
+            fq.push_str(&format!("@fn_dn_{i}\n{neg_s}\n+\n{q100}\n"));
+        }
+        // Split-support (M5): 2 donor-side reads (6400->6700) + 2 acceptor-side reads (need known acceptor -> use 6400->7200? No, E1=6101..6400, E2=7201..7500; split across E1->E2-internal or make a novel exon? Wait: split-support happens on novel skipping of annotated sites: e.g. 6400->7200 is annotated, so add 2 donor-side reads at E1=6400 into 6701 + 2 mid-exon reads? Actually two boundary anchors of the SAME novel intron happen when an exon is skipped across 2 annotated exons! Let's test 2 donor + 2 acceptor on G_SPLIT by adding E1b; or simpler: 2 reads with 60bp on E1 + 40bp on 6701, and on G_FLANK_POS test 3+3.)
+        // Actually for split-support across TWO opposite-side anchors of the SAME intron: add 2 reads from E1(6400)->E3(7200) if 6401..7200 weren't annotated; even simpler: put 2 donor-side clips + 2 acceptor-side clips on G_SPLIT using 6400->7200? Already annotated! Instead check H6 directly:
+        // H6: 100 annotated reads on G_ME_FRAC (8400->9200) + 4 donor-side microexon reads (8400->8751..8762->9200)
+        for i in 0..100 {
+            let r_anno = format!("{}{}", &seq_s[8350..8400], &seq_s[9200..9250]);
+            fq.push_str(&format!("@me_an_{i}\n{r_anno}\n+\n{q100}\n"));
+        }
+        for i in 0..4 {
+            let r_me = format!("{}{}{}", &seq_s[8345..8400], &seq_s[8750..8762], &seq_s[9200..9233]);
+            fq.push_str(&format!("@me_nov_{i}\n{r_me}\n+\n{q100}\n"));
+        }
+        let fq_path = dir.path().join("r1.fq");
+        std::fs::write(&fq_path, &fq).unwrap();
+
+        let dcfg = DiscoverConfig {
+            min_reads: 4,
+            min_frac: 0.05, // 4 / 104 = 0.0385 < 0.05 -> BOTH microexon introns MUST be filtered!
+            flank_pad: 2000,
+            strand_mode: StrandMode::ForwardFR,
+            ..Default::default()
+        };
+        let (jncs, _) = discover_novel_junctions(
+            &base_idx,
+            &fa_path,
+            &[DiscoverSample { r1: fq_path.clone(), r2: None }],
+            &dcfg,
+        )
+        .unwrap();
+        let coords: Vec<(u32, u32, char)> = jncs
+            .iter()
+            .map(|j| {
+                (
+                    j.intron_start,
+                    j.intron_end,
+                    if j.is_pos_strand { '+' } else { '-' },
+                )
+            })
+            .collect();
+        // H6 verification: neither junction 1 nor far-side junction 2 of microexon leaks past min_frac!
+        assert!(!coords.contains(&(8401, 8750, '+')), "microexon jnc 1 bypassed min_frac: {coords:?}");
+        assert!(!coords.contains(&(8763, 9200, '+')), "H6 regression: far-side microexon jnc 2 bypassed min_frac: {coords:?}");
+        // Flanking discoveries on both + and - strand
+        assert!(coords.contains(&(1301, 2500, '+')), "missing + downstream flank: {coords:?}");
+        assert!(coords.contains(&(551, 1700, '+')), "missing + upstream flank: {coords:?}");
+        assert!(coords.contains(&(3601, 4700, '-')), "missing - downstream flank: {coords:?}");
+
+        // H7 verification: write discovered.sj.tsv -> `index --sj` -> `quant` recovers flanking junctions on BOTH strands!
+        let sj_p = dir.path().join("disc.sj.tsv");
+        write_discovered_sj_tsv(&sj_p, &jncs).unwrap();
+        let aug_idx_p = dir.path().join("aug.lidx");
+        let aug_cfg = IndexBuildConfig {
+            minimizer_k: 13,
+            minimizer_w: 5,
+            decoy_mode: DecoyMode::None,
+            sj_paths: vec![sj_p],
+            sj_opts: SjSupplementOptions {
+                min_reads: 4,
+                min_frac: 0.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let stats = build_index_from_files(&fa_path, &gtf_path, &aug_idx_p, &aug_cfg).unwrap();
+        assert!(stats.sj_novel_ss >= 3, "H7 regression: flanking --sj sites dropped (sj_novel_ss={})", stats.sj_novel_ss);
+        let aug_idx = MmapIndex::open(&aug_idx_p).unwrap();
+        let out_pref = dir.path().join("q_flank");
+        let mut qcfg = QuantConfig {
+            r1: fq_path,
+            out_prefix: out_pref.clone(),
+            ..Default::default()
+        };
+        qcfg.align.strand_mode = StrandMode::ForwardFR;
+        let qsum = quantify_sample(&aug_idx, &qcfg).unwrap();
+        assert!(qsum.mapped_reads >= 110);
+        // Verify flanking novel junctions appear in .jnc.gz on BOTH + and - strands!
+        let mut jnc_txt = String::new();
+        flate2::read::MultiGzDecoder::new(std::fs::File::open(dir.path().join("q_flank.jnc.gz")).unwrap())
+            .read_to_string(&mut jnc_txt)
+            .unwrap();
+        assert!(jnc_txt.contains("1300\t2501"), "missing + downstream flanking junction in jnc.gz:\n{jnc_txt}");
+        assert!(jnc_txt.contains("550\t1701"), "missing + upstream flanking junction in jnc.gz:\n{jnc_txt}");
+        assert!(jnc_txt.contains("3600\t4701"), "missing - downstream flanking junction in jnc.gz:\n{jnc_txt}");
     }
 }

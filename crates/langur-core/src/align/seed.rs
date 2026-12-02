@@ -1493,6 +1493,7 @@ fn cmp_decoy_candidate(a: &DecoyCandidate, b: &DecoyCandidate) -> std::cmp::Orde
             b.read_is_fwd_on_decoy,
         ))
         .then_with(|| a.decoy_offset.cmp(&b.decoy_offset))
+        .then_with(|| a.oriented_read_pos.cmp(&b.oriented_read_pos))
 }
 
 #[cold]
@@ -1683,12 +1684,13 @@ pub fn collect_decoy_seeds(
     const MAX_INLINE_TOP: usize = 16;
     if max_decoy_candidates <= MAX_INLINE_TOP {
         let k_keep = max_decoy_candidates;
-        // (primary_key, decoy_offset, hit_count, cidx)
-        let mut top = [(u64::MAX, u32::MAX, 0u32, 0u32); MAX_INLINE_TOP];
+        // (primary_key, decoy_offset, oriented_read_pos, hit_count, cidx)
+        let mut top = [(u64::MAX, u32::MAX, u32::MAX, 0u32, 0u32); MAX_INLINE_TOP];
         let mut top_len = 0usize;
         let mut worst_idx = 0usize;
         let mut worst_primary = 0u64;
         let mut worst_off = 0u32;
+        let mut worst_rpos = 0u32;
 
         for &s in touched_active {
             let slot = &mut table[s as usize];
@@ -1702,40 +1704,45 @@ pub fn collect_decoy_seeds(
                 | (((key >> 24) & 1) ^ 1);
 
             if top_len < k_keep {
-                let off = pool[cidx as usize].decoy_offset;
-                top[top_len] = (primary, off, hc, cidx);
-                if top_len == 0
-                    || primary > worst_primary
-                    || (primary == worst_primary && off > worst_off)
-                {
+                let dc = &pool[cidx as usize];
+                let off = dc.decoy_offset;
+                let rpos = dc.oriented_read_pos;
+                top[top_len] = (primary, off, rpos, hc, cidx);
+                if top_len == 0 || (primary, off, rpos) > (worst_primary, worst_off, worst_rpos) {
                     worst_idx = top_len;
                     worst_primary = primary;
                     worst_off = off;
+                    worst_rpos = rpos;
                 }
                 top_len += 1;
-            } else if primary < worst_primary
-                || (primary == worst_primary && pool[cidx as usize].decoy_offset < worst_off)
-            {
-                let off = pool[cidx as usize].decoy_offset;
-                top[worst_idx] = (primary, off, hc, cidx);
-                let mut wi = 0usize;
-                let mut wp = top[0].0;
-                let mut wo = top[0].1;
-                for (j, &(p, o, _, _)) in top.iter().enumerate().take(k_keep).skip(1) {
-                    if p > wp || (p == wp && o > wo) {
-                        wi = j;
-                        wp = p;
-                        wo = o;
+            } else {
+                let dc = &pool[cidx as usize];
+                let off = dc.decoy_offset;
+                let rpos = dc.oriented_read_pos;
+                if (primary, off, rpos) < (worst_primary, worst_off, worst_rpos) {
+                    top[worst_idx] = (primary, off, rpos, hc, cidx);
+                    let mut wi = 0usize;
+                    let mut wp = top[0].0;
+                    let mut wo = top[0].1;
+                    let mut wr = top[0].2;
+                    for (j, &(p, o, r, _, _)) in top.iter().enumerate().take(k_keep).skip(1) {
+                        if (p, o, r) > (wp, wo, wr) {
+                            wi = j;
+                            wp = p;
+                            wo = o;
+                            wr = r;
+                        }
                     }
+                    worst_idx = wi;
+                    worst_primary = wp;
+                    worst_off = wo;
+                    worst_rpos = wr;
                 }
-                worst_idx = wi;
-                worst_primary = wp;
-                worst_off = wo;
             }
         }
-        top[..k_keep].sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        top[..k_keep].sort_unstable_by_key(|a| (a.0, a.1, a.2));
         scratch.decoy_candidates.reserve(k_keep);
-        for &(_, _, hc, cidx) in top.iter().take(k_keep) {
+        for &(_, _, _, hc, cidx) in top.iter().take(k_keep) {
             let mut dc = pool[cidx as usize];
             dc.hit_count = hc;
             scratch.decoy_candidates.push(dc);

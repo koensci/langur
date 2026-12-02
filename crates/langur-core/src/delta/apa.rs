@@ -177,6 +177,41 @@ pub fn read_apa_cohort(
                     path.display()
                 )));
             }
+            let hdr_cols: FxHashMap<String, usize> = line
+                .trim_end_matches(['\r', '\n'])
+                .strip_prefix('\u{FEFF}')
+                .unwrap_or_else(|| line.trim_end_matches(['\r', '\n']))
+                .split('\t')
+                .enumerate()
+                .map(|(i, c)| (c.trim().to_owned(), i))
+                .collect();
+            let req_col = |name: &str| -> Result<usize> {
+                hdr_cols.get(name).copied().ok_or_else(|| {
+                    LangurError::InvalidParam(format!(
+                        "APA file '{}' missing required header column '{name}'",
+                        path.display()
+                    ))
+                })
+            };
+            let c_gene = req_col("Gene")?;
+            let c_gname = hdr_cols.get("Gene_Name").copied();
+            let c_coord = req_col("Coord")?;
+            let c_strand = req_col("Strand")?;
+            let c_num_pas = req_col("Num_PAS")?;
+            let c_prox = req_col("Proximal_PAS")?;
+            let c_dist = req_col("Distal_PAS")?;
+            let c_span = req_col("UTR_Span_bp")?;
+            let c_psi = req_col("Psi_Distal")?;
+            let c_tot = req_col("Total_Reads")?;
+            let c_iv = req_col("Inf_Var")?;
+            let min_cols = [
+                c_gene, c_coord, c_strand, c_num_pas, c_prox, c_dist, c_span, c_psi, c_tot, c_iv,
+            ]
+            .into_iter()
+            .max()
+            .unwrap_or(0)
+                + 1;
+
             let mut rows = Vec::with_capacity(8192);
             loop {
                 line.clear();
@@ -189,24 +224,24 @@ pub fn read_apa_cohort(
                     continue;
                 }
                 let cols: Vec<&str> = trimmed.split('\t').collect();
-                if cols.len() < 14 {
+                if cols.len() < min_cols {
                     continue;
                 }
-                let gene = cols[0].to_owned();
-                let gene_name = if cols[1].is_empty() {
-                    gene.clone()
-                } else {
-                    cols[1].to_owned()
-                };
-                let coord = cols[2].to_owned();
-                let strand = cols[3].to_owned();
-                let num_pas = cols[4].parse::<usize>().unwrap_or(2);
-                let proximal_pas = cols[5].parse::<u32>().unwrap_or(0);
-                let distal_pas = cols[6].parse::<u32>().unwrap_or(0);
-                let utr_span_bp = cols[7].parse::<u32>().unwrap_or(0);
-                let psi_distal = cols[8].parse::<f64>().unwrap_or(f64::NAN);
-                let total_reads = cols[11].parse::<f64>().unwrap_or(0.0);
-                let inf_var = cols[13].parse::<f64>().unwrap_or(f64::NAN);
+                let gene = cols[c_gene].to_owned();
+                let gene_name = c_gname
+                    .and_then(|ci| cols.get(ci).copied())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| gene.clone());
+                let coord = cols[c_coord].to_owned();
+                let strand = cols[c_strand].to_owned();
+                let num_pas = cols[c_num_pas].parse::<usize>().unwrap_or(2);
+                let proximal_pas = cols[c_prox].parse::<u32>().unwrap_or(0);
+                let distal_pas = cols[c_dist].parse::<u32>().unwrap_or(0);
+                let utr_span_bp = cols[c_span].parse::<u32>().unwrap_or(0);
+                let psi_distal = cols[c_psi].parse::<f64>().unwrap_or(f64::NAN);
+                let total_reads = cols[c_tot].parse::<f64>().unwrap_or(0.0);
+                let inf_var = cols[c_iv].parse::<f64>().unwrap_or(f64::NAN);
                 rows.push(SampleApaRow {
                     meta: ApaMeta {
                         gene,
@@ -361,16 +396,33 @@ fn fmt_e(v: f64) -> String {
 }
 
 #[inline]
-fn classify_apa_shift(res: &GlmResult, fdr: f64) -> &'static str {
-    if !res.tested || !fdr.is_finite() || fdr > 0.05 || !res.delta_psi.is_finite() {
+fn classify_apa_shift(res: &GlmResult, fdr: f64, is_two_group: bool, is_omnibus: bool) -> &'static str {
+    if !res.tested || !fdr.is_finite() || fdr > 0.05 {
         return "Unchanged";
     }
-    if res.delta_psi >= 0.05 {
-        "Lengthening"
-    } else if res.delta_psi <= -0.05 {
-        "Shortening"
+    if is_omnibus {
+        return "Changed";
+    }
+    if is_two_group {
+        if !res.delta_psi.is_finite() {
+            return "Unchanged";
+        }
+        if res.delta_psi >= 0.05 {
+            "Lengthening"
+        } else if res.delta_psi <= -0.05 {
+            "Shortening"
+        } else {
+            "Unchanged"
+        }
+    } else if res.log_odds.is_finite() && res.log_odds != 0.0 {
+        // 1-df continuous covariate or 1-df interaction: classify direction by LogOddsRatio sign
+        if res.log_odds > 0.0 {
+            "Lengthening"
+        } else {
+            "Shortening"
+        }
     } else {
-        "Unchanged"
+        "Changed"
     }
 }
 
@@ -424,14 +476,11 @@ pub fn write_apa_diff_gz(
             .filter(|s| !s.is_empty())
             .map(String::as_str)
             .unwrap_or(m.gene_name.as_str());
-        let shift = if is_omnibus {
-            if r.tested && q.is_finite() && q <= 0.05 {
-                "Changed"
-            } else {
-                "Unchanged"
-            }
+        let shift = classify_apa_shift(r, q, design.is_two_group, is_omnibus);
+        let f_stat = if r.df > 0 && r.lrt.is_finite() {
+            r.lrt / (r.df as f64)
         } else {
-            classify_apa_shift(r, q)
+            f64::NAN
         };
 
         if design.is_two_group {
@@ -452,7 +501,7 @@ pub fn write_apa_diff_gz(
                 fmt_f(r.log_odds, 4),
                 fmt_f(r.se, 4),
                 fmt_f(r.dispersion, 5),
-                fmt_f(r.lrt, 4),
+                fmt_f(f_stat, 4),
                 r.df,
                 fmt_e(r.pvalue),
                 fmt_e(q),
@@ -476,7 +525,7 @@ pub fn write_apa_diff_gz(
                 m.utr_span_bp,
                 fmt_f(r.psi_a, 5),
                 fmt_f(r.dispersion, 5),
-                fmt_f(r.lrt, 4),
+                fmt_f(f_stat, 4),
                 r.df,
                 fmt_e(r.pvalue),
                 fmt_e(q),
@@ -501,7 +550,7 @@ pub fn write_apa_diff_gz(
                 fmt_f(r.log_odds, 4),
                 fmt_f(r.se, 4),
                 fmt_f(r.dispersion, 5),
-                fmt_f(r.lrt, 4),
+                fmt_f(f_stat, 4),
                 r.df,
                 fmt_e(r.pvalue),
                 fmt_e(q),
@@ -688,17 +737,58 @@ mod tests {
                 saw_len = true;
                 assert!(results[i].delta_psi > 0.60);
                 assert!(fdr[i] < 0.01);
-                assert_eq!(classify_apa_shift(&results[i], fdr[i]), "Lengthening");
+                assert_eq!(classify_apa_shift(&results[i], fdr[i], true, false), "Lengthening");
             } else if m.gene == "G_SHORT" {
                 saw_short = true;
                 assert!(results[i].delta_psi < -0.60);
                 assert!(fdr[i] < 0.01);
-                assert_eq!(classify_apa_shift(&results[i], fdr[i]), "Shortening");
+                assert_eq!(classify_apa_shift(&results[i], fdr[i], true, false), "Shortening");
             } else if fdr[i] <= 0.05 {
                 null_sig += 1;
             }
         }
         assert!(saw_len && saw_short);
         assert_eq!(null_sig, 0, "unexpected false positives among null APA genes");
+    }
+
+    #[test]
+    fn test_apa_audit_h3_glob_excludes_diff_and_m8_m9_shift_fstat_and_header_check() {
+        use crate::delta::design::resolve_glob_or_list_with_suffix;
+
+        let dir = tempfile::tempdir().unwrap();
+        // H3 regression: `.apa.diff.gz` output in same directory MUST NOT match `.apa` glob!
+        std::fs::write(dir.path().join("grpA_1.apa.gz"), "x").unwrap();
+        std::fs::write(dir.path().join("grpA_out.apa.diff.gz"), "x").unwrap();
+        let matched = resolve_glob_or_list_with_suffix("grpA", dir.path(), ".apa").unwrap();
+        assert_eq!(matched.len(), 1);
+        assert!(matched[0].to_string_lossy().ends_with("grpA_1.apa.gz"));
+
+        // M8 regression: 1-df interaction (`delta_psi = NaN`, `log_odds > 0`) and continuous slope (`< 0.05`)
+        let r_inter = GlmResult {
+            tested: true,
+            psi_a: 0.5,
+            psi_b: f64::NAN,
+            delta_psi: f64::NAN,
+            log_odds: 1.25,
+            se: 0.2,
+            dispersion: 0.01,
+            lrt: 25.0,
+            df: 1,
+            pvalue: 1e-6,
+        };
+        assert_eq!(classify_apa_shift(&r_inter, 0.001, false, false), "Lengthening");
+        let r_cont_neg = GlmResult {
+            delta_psi: -0.008,
+            log_odds: -0.04,
+            ..r_inter.clone()
+        };
+        assert_eq!(classify_apa_shift(&r_cont_neg, 0.001, false, false), "Shortening");
+        assert_eq!(classify_apa_shift(&r_inter, 0.001, false, true), "Changed");
+
+        // Header validation regression: malformed .apa.gz missing Psi_Distal returns Err
+        let bad = dir.path().join("bad.apa.gz");
+        write_gz(&bad, "Gene\tWrongCol\nG1\t0.5\n");
+        let d = build_two_group_design(vec![bad.clone()], vec![bad], "A", "B").unwrap();
+        assert!(read_apa_cohort(&d.files, &d, &ApaDeltaOptions::default()).is_err());
     }
 }

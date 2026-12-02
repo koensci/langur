@@ -391,7 +391,10 @@ fn test_cli_flag_validation_and_conflict_rejection() {
         vec!["delta", "-a", "a", "-b", "b", "--dge-only", "--gene-summary"],
         vec!["delta", "-a", "a", "-b", "b", "--dge-only", "--fixed-dispersion", "0.05"],
         vec!["quant", "-x", "dummy.lidx", "--stranded", "badmode", "r1.fq"],
-        vec!["discover", "-x", "dummy.lidx", "--fasta", "g.fa", "--min-clip", "25", "r1.fq"],
+        vec!["discover", "-x", "dummy.lidx", "--fasta", "g.fa", "--min-clip", "49", "r1.fq"],
+        vec!["delta", "-a", "a", "-b", "b", "--apa", "--apa-only"],
+        vec!["delta", "-a", "a", "-b", "b", "--all", "--apa-only"],
+        vec!["delta", "-a", "a", "-b", "b", "--dge-only", "--apa-only"],
         vec!["discover", "-x", "dummy.lidx", "--fasta", "g.fa", "--min-frac", "1.0", "r1.fq"],
         vec!["discover", "-x", "dummy.lidx", "--fasta", "g.fa", "--min-frac=-0.1", "r1.fq"],
     ] {

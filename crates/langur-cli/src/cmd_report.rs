@@ -2661,10 +2661,11 @@ def _(
             if _ga.height > 0:
                 _ar = _ga.row(0, named=True)
                 _a_dpsi = _ar.get("DeltaPsi_Distal")
+                _a_eff = _ar.get("Effect")
                 _a_post = _ar.get("Post_DeltaPsi_Distal")
                 _a_cap_parts = [
                     p for p in [
-                        f"ΔΨ_Distal {fmt_num(_a_dpsi, 3)}" if _a_dpsi is not None else "",
+                        f"ΔΨ_Distal {fmt_num(_a_dpsi, 3)}" if _a_dpsi is not None else (f"Effect {fmt_num(_a_eff, 3)}" if _a_eff is not None else ""),
                         f"EB {fmt_num(_a_post, 3)}" if _a_post is not None else "",
                         f"FDR {fmt_sig(_ar.get('FDR'))}" if _ar.get("FDR") is not None else "",
                         f"{fmt_int(_ar.get('Num_PAS'))} PAS ({fmt_int(_ar.get('UTR_Span_bp'))} bp)" if _ar.get("Num_PAS") is not None else "",

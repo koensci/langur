@@ -564,13 +564,20 @@ pub fn supplement_refset_from_sj(
         let mut novel_don_counts: FxHashMap<u32, usize> = FxHashMap::default();
         let mut novel_acc_counts: FxHashMap<u32, usize> = FxHashMap::default();
 
-        let start_idx = jncs.partition_point(|j| j.donor < min_s);
+        // Allow flanking junctions (e.g. `langur discover --flank-pad`) anchored at a known
+        // splice site inside `[min_s, max_e]` whose novel partner extends outside the gene span.
+        const FLANK_SJ_MAX_DIST: u32 = 250_000;
+        const SYNTH_FLANK_EXON_LEN: u32 = 150;
+        let scan_lo = min_s.saturating_sub(FLANK_SJ_MAX_DIST);
+        let scan_hi = max_e.saturating_add(FLANK_SJ_MAX_DIST);
+
+        let start_idx = jncs.partition_point(|j| j.donor < scan_lo);
 
         for j in &jncs[start_idx..] {
             if j.donor > max_e {
                 break;
             }
-            if j.accep > max_e {
+            if j.accep < min_s || j.accep > scan_hi {
                 continue;
             }
             // Honor explicit junction strand strictly; accept unstranded (None) junctions
@@ -585,6 +592,14 @@ pub fn supplement_refset_from_sj(
             }
             let d_known = known.contains(&j.donor);
             let a_known = known.contains(&j.accep);
+            // Flanking junctions extending outside `[min_s, max_e]` MUST be anchored at a known
+            // splice site on the inside end so unrelated neighboring genes' junctions are never pulled in.
+            if j.donor < min_s && !a_known {
+                continue;
+            }
+            if j.accep > max_e && !d_known {
+                continue;
+            }
             if one_known_required && !d_known && !a_known {
                 continue;
             }
@@ -624,12 +639,12 @@ pub fn supplement_refset_from_sj(
 
         let mut new_don: Vec<u32> = novel_don_counts
             .into_iter()
-            .filter(|&(pos, cnt)| cnt >= opts.min_reads && pos >= min_s && pos <= max_e)
+            .filter(|&(pos, cnt)| cnt >= opts.min_reads && pos >= scan_lo && pos <= max_e)
             .map(|(pos, _)| pos)
             .collect();
         let mut new_acc: Vec<u32> = novel_acc_counts
             .into_iter()
-            .filter(|&(pos, cnt)| cnt >= opts.min_reads && pos >= min_s && pos <= max_e)
+            .filter(|&(pos, cnt)| cnt >= opts.min_reads && pos >= min_s && pos <= scan_hi)
             .map(|(pos, _)| pos)
             .collect();
 
@@ -639,6 +654,43 @@ pub fn supplement_refset_from_sj(
 
         new_don.sort_unstable();
         new_acc.sort_unstable();
+
+        // Synthesize flanking terminal exons (AF/AL) for novel sites outside `[min_s, max_e]`
+        let mut added_flank_exons = false;
+        for &d in &new_don {
+            if d < min_s {
+                let flank_s = d.saturating_sub(SYNTH_FLANK_EXON_LEN - 1).max(1);
+                gene.txst.push(flank_s);
+                gene.exons.push((flank_s, d));
+                added_flank_exons = true;
+            }
+        }
+        for &a in &new_acc {
+            if a > max_e {
+                let flank_e = a.saturating_add(SYNTH_FLANK_EXON_LEN - 1);
+                gene.txen.push(flank_e);
+                gene.exons.push((a, flank_e));
+                added_flank_exons = true;
+            }
+        }
+        if added_flank_exons {
+            gene.txst.sort_unstable();
+            gene.txst.dedup();
+            gene.txen.sort_unstable();
+            gene.txen.dedup();
+            gene.exons.sort_unstable();
+            let mut merged: Vec<(u32, u32)> = Vec::with_capacity(gene.exons.len());
+            for (s, e) in gene.exons.drain(..) {
+                if let Some(last) = merged.last_mut() {
+                    if s <= last.1.saturating_add(1) {
+                        last.1 = last.1.max(e);
+                        continue;
+                    }
+                }
+                merged.push((s, e));
+            }
+            gene.exons = merged;
+        }
 
         let prev_don_len = gene.don.len();
         let prev_acc_len = gene.acc.len();
