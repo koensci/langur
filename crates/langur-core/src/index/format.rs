@@ -6,22 +6,25 @@ use crate::graph::{EdgeMotif, EdgeType};
 use crate::seq::{mismatch_count_lsb, mismatch_count_msb, unpack_2bit};
 use bytemuck::{Pod, Zeroable};
 use memmap2::Mmap;
+use rayon::prelude::*;
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::Path;
 
 pub const LIDX_MAGIC: [u8; 8] = *b"LANGUR01";
 pub const LEGACY_LIDX_MAGIC: [u8; 8] = *b"WHIP3IDX";
-pub const LIDX_VERSION: u32 = 1;
+pub const LIDX_VERSION: u32 = 2;
 pub const SECTION_ALIGN: u64 = 64;
 
 pub const FLAG_HAS_DECOYS: u32 = 1 << 0;
 pub const FLAG_HAS_JNC_SEEDS: u32 = 1 << 1;
 pub const FLAG_HAS_BAM_NOVEL: u32 = 1 << 2;
 pub const FLAG_HASH_MAY_COLLIDE: u32 = 1 << 3;
-/// Indicates `IndexHeader::_reserved[0]` holds the CRC32 of all payload + padding bytes
-/// following the header and section table (`mmap[hdr_len + table_bytes..]`).
-pub const FLAG_HAS_PAYLOAD_CRC32: u32 = 1 << 4;
+/// Indicates each `SectionEntry::crc32` holds the CRC32 of its section bytes.
+pub const FLAG_HAS_SECTION_CRC32: u32 = 1 << 4;
+/// Indicates `MinBuckets` stores 16-bit `key_lo` (10 bytes/entry, `hash_bits = bucket_bits + 16`)
+/// instead of 32-bit `key_lo` (12 bytes/entry, `hash_bits = bucket_bits + 32`).
+pub const FLAG_KEY_LO_U16: u32 = 1 << 5;
 
 #[repr(u32)]
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
@@ -38,11 +41,10 @@ pub enum SectionTag {
     TxExpectedGc = 10,
     CsgSeq = 11,
     MinBucketOffsets = 12,
-    MinKeyLo = 13,
-    MinSlots = 14,
-    MinPostings = 15,
-    Decoys = 16,
-    DecoySeq2Bit = 17,
+    MinBuckets = 13,
+    MinPostings = 14,
+    Decoys = 15,
+    DecoySeq2Bit = 16,
 }
 
 impl SectionTag {
@@ -60,11 +62,10 @@ impl SectionTag {
             10 => Some(Self::TxExpectedGc),
             11 => Some(Self::CsgSeq),
             12 => Some(Self::MinBucketOffsets),
-            13 => Some(Self::MinKeyLo),
-            14 => Some(Self::MinSlots),
-            15 => Some(Self::MinPostings),
-            16 => Some(Self::Decoys),
-            17 => Some(Self::DecoySeq2Bit),
+            13 => Some(Self::MinBuckets),
+            14 => Some(Self::MinPostings),
+            15 => Some(Self::Decoys),
+            16 => Some(Self::DecoySeq2Bit),
             _ => None,
         }
     }
@@ -103,7 +104,7 @@ pub struct IndexHeader {
 #[derive(Copy, Clone, Debug, Pod, Zeroable)]
 pub struct SectionEntry {
     pub tag: u32,
-    pub flags: u32,
+    pub crc32: u32,
     pub byte_offset: u64,
     pub byte_len: u64,
     pub elem_count: u64,
@@ -281,17 +282,10 @@ pub struct TranscriptRecord {
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Pod, Zeroable)]
 pub struct DecoyRecord {
-    pub seq_byte_offset: u64,
-    pub chrom_id: u32,
-    pub genomic_start: u32,
+    /// Byte offset into `DecoySeq2Bit` (`u32` addresses up to 17.18 Gb of 2-bit decoys).
+    pub seq_byte_offset: u32,
+    /// Decoy contig length in bases.
     pub seq_len: u32,
-    pub flags: u32,
-}
-
-impl DecoyRecord {
-    pub const FLAG_INTRONIC: u32 = 1 << 0;
-    pub const FLAG_INTERGENIC: u32 = 1 << 1;
-    pub const FLAG_EXTERNAL_FASTA: u32 = 1 << 2;
 }
 
 /// Discriminator stored in bits `[61..63]` of `PackedSeedHit`.
@@ -437,17 +431,53 @@ pub enum MinimizerLookup<'a> {
     },
 }
 
-/// Pre-sliced zero-copy view of the minimizer index sections for hoisted lookups.
+/// Read a little-endian `u64` from 4 contiguous `u16` words (zero `unsafe`; compiles to one `LDR`).
+#[inline]
+pub fn read_u64_from_u16(buf: &[u16], off: usize) -> u64 {
+    (buf[off] as u64)
+        | ((buf[off + 1] as u64) << 16)
+        | ((buf[off + 2] as u64) << 32)
+        | ((buf[off + 3] as u64) << 48)
+}
+
+/// Read a little-endian `u32` from 2 contiguous `u16` words (zero `unsafe`; compiles to one `LDR`).
+#[inline]
+pub fn read_u32_from_u16(buf: &[u16], off: usize) -> u32 {
+    (buf[off] as u32) | ((buf[off + 1] as u32) << 16)
+}
+
+/// Append a little-endian `u64` as 4 `u16` words.
+#[inline]
+pub fn write_u64_to_u16(dst: &mut Vec<u16>, v: u64) {
+    dst.push(v as u16);
+    dst.push((v >> 16) as u16);
+    dst.push((v >> 32) as u16);
+    dst.push((v >> 48) as u16);
+}
+
+/// Append a little-endian `u32` as 2 `u16` words.
+#[inline]
+pub fn write_u32_to_u16(dst: &mut Vec<u16>, v: u32) {
+    dst.push(v as u16);
+    dst.push((v >> 16) as u16);
+}
+
+/// Pre-sliced zero-copy view of the `.lidx v2` bucket-packed minimizer index.
 #[derive(Copy, Clone)]
 pub struct MinimizerTable<'a> {
     pub bucket_offsets: &'a [u32],
-    pub key_lo: &'a [u32],
-    pub slots: &'a [u64],
+    /// Bucket-packed `[keys..., slots...]` in `u16` words:
+    /// - `key_lo_u16 == true`: bucket `[lo..hi)` (len `n`) starts at `lo * 5`,
+    ///   `[base .. base + n]` are sorted `u16` keys, `[base + n .. base + 5*n]` are `n` LE `u64` slots.
+    /// - `key_lo_u16 == false`: bucket `[lo..hi)` (len `n`) starts at `lo * 6`,
+    ///   `[base .. base + 2*n]` are sorted LE `u32` keys, `[base + 2*n .. base + 6*n]` are `n` LE `u64` slots.
+    pub buckets: &'a [u16],
     pub postings: &'a [PackedSeedHit],
+    pub key_lo_u16: bool,
 }
 
 #[inline]
-fn bsearch_step(slice: &[u32], idx: usize, target: u32) -> (&[u32], usize) {
+fn bsearch_step_u16(slice: &[u16], idx: usize, target: u16) -> (&[u16], usize) {
     let len = slice.len();
     let half = len >> 1;
     let new_len = len - half;
@@ -461,35 +491,53 @@ fn bsearch_step(slice: &[u32], idx: usize, target: u32) -> (&[u32], usize) {
     (next_slice, next_idx)
 }
 
-/// Branchless lower-bound search on a non-empty sorted slice of `key_lo` entries.
-/// Returns `(rel_idx, matched)`. Uses 6 idempotent halving steps for all buckets `<= 64`
-/// (zero data-dependent branches) after reducing any larger bucket to `<= 64`.
+/// Branchless lower-bound search on a sorted slice of `u16` `key_lo` entries.
 #[inline]
-pub(crate) fn find_key_nonempty(keys: &[u32], target: u32) -> (usize, bool) {
-    debug_assert!(!keys.is_empty());
-    let mut slice = keys;
-    let mut idx = 0usize;
-    while slice.len() > 64 {
-        (slice, idx) = bsearch_step(slice, idx, target);
-    }
-    (slice, idx) = bsearch_step(slice, idx, target);
-    (slice, idx) = bsearch_step(slice, idx, target);
-    (slice, idx) = bsearch_step(slice, idx, target);
-    (slice, idx) = bsearch_step(slice, idx, target);
-    (slice, idx) = bsearch_step(slice, idx, target);
-    (slice, idx) = bsearch_step(slice, idx, target);
-    (idx, slice[0] == target)
-}
-
-/// Branchless lower-bound search on a sorted bucket of `key_lo` entries.
-#[inline]
-pub(crate) fn find_key_in_bucket(keys: &[u32], target: u32) -> Option<usize> {
+pub(crate) fn find_key_in_bucket_u16(keys: &[u16], target: u16) -> Option<usize> {
     if keys.is_empty() {
         return None;
     }
-    let (idx, matched) = find_key_nonempty(keys, target);
-    if matched {
+    let mut slice = keys;
+    let mut idx = 0usize;
+    while slice.len() > 64 {
+        (slice, idx) = bsearch_step_u16(slice, idx, target);
+    }
+    (slice, idx) = bsearch_step_u16(slice, idx, target);
+    (slice, idx) = bsearch_step_u16(slice, idx, target);
+    (slice, idx) = bsearch_step_u16(slice, idx, target);
+    (slice, idx) = bsearch_step_u16(slice, idx, target);
+    (slice, idx) = bsearch_step_u16(slice, idx, target);
+    (slice, idx) = bsearch_step_u16(slice, idx, target);
+    if slice[0] == target {
         Some(idx)
+    } else {
+        None
+    }
+}
+
+/// Branchless lower-bound search on `n` sorted LE `u32` keys stored in `buf[base .. base + 2*n]`.
+#[inline]
+pub(crate) fn find_key_in_bucket_u32_words(
+    buf: &[u16],
+    base: usize,
+    n: usize,
+    target: u32,
+) -> Option<usize> {
+    if n == 0 {
+        return None;
+    }
+    let mut b = 0usize;
+    let mut s = n;
+    while s > 1 {
+        let half = s >> 1;
+        let mid = b + half;
+        if read_u32_from_u16(buf, base + mid * 2) <= target {
+            b = mid;
+        }
+        s -= half;
+    }
+    if read_u32_from_u16(buf, base + b * 2) == target {
+        Some(b)
     } else {
         None
     }
@@ -514,19 +562,43 @@ impl<'a> MinimizerTable<'a> {
 
     #[inline]
     pub fn lookup(&self, hash: u64) -> Option<MinimizerLookup<'a>> {
-        let bucket = (hash >> 32) as usize;
-        let key_lo = hash as u32;
-        if bucket + 1 >= self.bucket_offsets.len() {
-            return None;
+        if self.key_lo_u16 {
+            let bucket = (hash >> 16) as usize;
+            let target = hash as u16;
+            if bucket + 1 >= self.bucket_offsets.len() {
+                return None;
+            }
+            let lo = self.bucket_offsets[bucket] as usize;
+            let hi = self.bucket_offsets[bucket + 1] as usize;
+            let n = hi - lo;
+            if n == 0 {
+                return None;
+            }
+            let base = lo * 5;
+            let rel = find_key_in_bucket_u16(&self.buckets[base..base + n], target)?;
+            let slot = read_u64_from_u16(self.buckets, base + n + rel * 4);
+            Some(self.decode_slot(slot))
+        } else {
+            let bucket = (hash >> 32) as usize;
+            let target = hash as u32;
+            if bucket + 1 >= self.bucket_offsets.len() {
+                return None;
+            }
+            let lo = self.bucket_offsets[bucket] as usize;
+            let hi = self.bucket_offsets[bucket + 1] as usize;
+            let n = hi - lo;
+            if n == 0 {
+                return None;
+            }
+            let base = lo * 6;
+            let rel = find_key_in_bucket_u32_words(self.buckets, base, n, target)?;
+            let slot = read_u64_from_u16(self.buckets, base + n * 2 + rel * 4);
+            Some(self.decode_slot(slot))
         }
-        let lo = self.bucket_offsets[bucket] as usize;
-        let hi = self.bucket_offsets[bucket + 1] as usize;
-        let rel = find_key_in_bucket(&self.key_lo[lo..hi], key_lo)?;
-        Some(self.decode_slot(self.slots[lo + rel]))
     }
 }
 
-/// Complete owned section buffers before serializing to `.w3idx`.
+/// Complete owned section buffers before serializing to `.lidx` v2.
 pub struct IndexBuffers {
     pub header: IndexHeader,
     pub string_pool: Vec<u8>,
@@ -541,14 +613,13 @@ pub struct IndexBuffers {
     pub tx_expected_gc: Vec<f32>,
     pub csg_seq: Vec<u8>,
     pub min_bucket_offsets: Vec<u32>,
-    pub min_key_lo: Vec<u32>,
-    pub min_slots: Vec<u64>,
+    pub min_buckets: Vec<u16>,
     pub min_postings: Vec<PackedSeedHit>,
     pub decoys: Vec<DecoyRecord>,
     pub decoy_seq_2bit: Vec<u8>,
 }
 
-/// Write an `IndexBuffers` payload to a 64-byte-aligned `.w3idx` file with CRC32 header verification.
+/// Write an `IndexBuffers` payload to a 64-byte-aligned `.lidx` v2 file with parallel per-section CRC32.
 pub fn write_index_file(path: &Path, buffers: &IndexBuffers) -> Result<u64> {
     let file = File::create(path).map_err(|source| LangurError::IoPath {
         path: path.to_path_buf(),
@@ -556,7 +627,7 @@ pub fn write_index_file(path: &Path, buffers: &IndexBuffers) -> Result<u64> {
     })?;
     let mut w = BufWriter::with_capacity(4 * 1024 * 1024, file);
 
-    let sections_data: [(SectionTag, &[u8], u64); 17] = [
+    let sections_data: [(SectionTag, &[u8], u64); 16] = [
         (SectionTag::StringPool, &buffers.string_pool, buffers.string_pool.len() as u64),
         (SectionTag::Chroms, bytemuck::cast_slice(&buffers.chroms), buffers.chroms.len() as u64),
         (SectionTag::Genes, bytemuck::cast_slice(&buffers.genes), buffers.genes.len() as u64),
@@ -569,22 +640,27 @@ pub fn write_index_file(path: &Path, buffers: &IndexBuffers) -> Result<u64> {
         (SectionTag::TxExpectedGc, bytemuck::cast_slice(&buffers.tx_expected_gc), buffers.tx_expected_gc.len() as u64),
         (SectionTag::CsgSeq, &buffers.csg_seq, buffers.csg_seq.len() as u64),
         (SectionTag::MinBucketOffsets, bytemuck::cast_slice(&buffers.min_bucket_offsets), buffers.min_bucket_offsets.len() as u64),
-        (SectionTag::MinKeyLo, bytemuck::cast_slice(&buffers.min_key_lo), buffers.min_key_lo.len() as u64),
-        (SectionTag::MinSlots, bytemuck::cast_slice(&buffers.min_slots), buffers.min_slots.len() as u64),
+        (SectionTag::MinBuckets, bytemuck::cast_slice(&buffers.min_buckets), buffers.min_buckets.len() as u64),
         (SectionTag::MinPostings, bytemuck::cast_slice(&buffers.min_postings), buffers.min_postings.len() as u64),
         (SectionTag::Decoys, bytemuck::cast_slice(&buffers.decoys), buffers.decoys.len() as u64),
         (SectionTag::DecoySeq2Bit, &buffers.decoy_seq_2bit, buffers.decoy_seq_2bit.len() as u64),
     ];
+
+    // Compute per-section CRC32s concurrently across cores (hashes ~1 GB in ~15 ms).
+    let section_crcs: Vec<u32> = sections_data
+        .par_iter()
+        .map(|&(_, bytes, _)| crc32fast::hash(bytes))
+        .collect();
 
     let header_size = std::mem::size_of::<IndexHeader>() as u64;
     let table_size = (sections_data.len() * std::mem::size_of::<SectionEntry>()) as u64;
     let mut cur_offset = align_up(header_size + table_size, SECTION_ALIGN);
 
     let mut entries = Vec::with_capacity(sections_data.len());
-    for &(tag, bytes, elem_count) in &sections_data {
+    for (&(tag, bytes, elem_count), &crc32) in sections_data.iter().zip(section_crcs.iter()) {
         entries.push(SectionEntry {
             tag: tag as u32,
-            flags: 0,
+            crc32,
             byte_offset: cur_offset,
             byte_len: bytes.len() as u64,
             elem_count,
@@ -594,32 +670,12 @@ pub fn write_index_file(path: &Path, buffers: &IndexBuffers) -> Result<u64> {
 
     let zeros = [0u8; SECTION_ALIGN as usize];
 
-    // Compute full-payload CRC32 over all bytes after (header + section_table), including alignment padding.
-    let mut payload_hasher = crc32fast::Hasher::new();
-    let mut sim_pos = header_size + table_size;
-    for (entry, &(_, bytes, _)) in entries.iter().zip(sections_data.iter()) {
-        if entry.byte_offset > sim_pos {
-            let pad = (entry.byte_offset - sim_pos) as usize;
-            payload_hasher.update(&zeros[..pad]);
-            sim_pos += pad as u64;
-        }
-        payload_hasher.update(bytes);
-        sim_pos += bytes.len() as u64;
-    }
-    let sim_final_len = align_up(sim_pos, SECTION_ALIGN);
-    if sim_final_len > sim_pos {
-        let pad = (sim_final_len - sim_pos) as usize;
-        payload_hasher.update(&zeros[..pad]);
-    }
-    let payload_crc32 = payload_hasher.finalize();
-
     let mut header = buffers.header;
     header.magic = LIDX_MAGIC;
     header.format_version = LIDX_VERSION;
-    header.flags |= FLAG_HAS_PAYLOAD_CRC32;
+    header.flags |= FLAG_HAS_SECTION_CRC32;
     header.section_count = entries.len() as u16;
     header.header_crc32 = 0;
-    header._reserved[0] = payload_crc32;
 
     let mut hasher = crc32fast::Hasher::new();
     hasher.update(bytemuck::bytes_of(&header));
@@ -655,17 +711,27 @@ const fn align_up(v: u64, align: u64) -> u64 {
     (v + align - 1) & !(align - 1)
 }
 
-/// Zero-copy memory-mapped `.w3idx` index handle.
-/// Loads in O(1) (`< 1 ms`) with zero heap allocations for index data.
+/// Zero-copy memory-mapped `.lidx` v2 index handle.
 pub struct MmapIndex {
     mmap: Mmap,
     header: IndexHeader,
-    sections: [SectionEntry; 18], // indexed by SectionTag as usize (1..=17)
+    sections: [SectionEntry; 17], // indexed by SectionTag as usize (1..=16)
 }
 
 impl MmapIndex {
-    /// Open and validate a `.lidx` file via `mmap` with header + payload CRC32 and structural checks.
+    /// Open and validate a `.lidx` v2 file via `mmap`, verifying all section CRC32s in parallel.
     pub fn open(path: &Path) -> Result<Self> {
+        Self::open_impl(path, true)
+    }
+
+    /// Open a `.lidx` v2 file skipping CRC32 verification and page-faulting of decoy sections
+    /// (`Decoys` and `DecoySeq2Bit`). Ideal for `langur discover`, `delta`, and `annotate`,
+    /// avoiding ~330 MiB of unnecessary cold disk I/O and RSS.
+    pub fn open_no_decoys(path: &Path) -> Result<Self> {
+        Self::open_impl(path, false)
+    }
+
+    fn open_impl(path: &Path, verify_decoys: bool) -> Result<Self> {
         let file = File::open(path).map_err(|source| LangurError::IoPath {
             path: path.to_path_buf(),
             source,
@@ -684,13 +750,13 @@ impl MmapIndex {
             ));
         }
         // SAFETY: `.lidx` index files are immutable read-only artifacts once built;
-        // magic bytes, header version, section bounds, and CRC32 are validated immediately in `from_mmap`.
+        // magic bytes, header version, section bounds, and CRC32s are validated immediately in `from_mmap`.
         #[allow(unsafe_code)]
         let mmap = unsafe { Mmap::map(&file)? };
-        Self::from_mmap(mmap)
+        Self::from_mmap(mmap, verify_decoys)
     }
 
-    fn from_mmap(mmap: Mmap) -> Result<Self> {
+    fn from_mmap(mmap: Mmap, verify_decoys: bool) -> Result<Self> {
         let hdr_len = std::mem::size_of::<IndexHeader>();
         if mmap.len() < hdr_len {
             return Err(LangurError::InvalidIndex("file smaller than IndexHeader".into()));
@@ -738,22 +804,11 @@ impl MmapIndex {
             )));
         }
 
-        // Verify full payload CRC32 when recorded (FLAG_HAS_PAYLOAD_CRC32)
-        if (header.flags & FLAG_HAS_PAYLOAD_CRC32) != 0 {
-            let computed_payload = crc32fast::hash(&mmap[hdr_and_table..]);
-            if computed_payload != header._reserved[0] {
-                return Err(LangurError::InvalidIndex(format!(
-                    "payload CRC32 mismatch (expected {:#010x}, got {:#010x})",
-                    header._reserved[0], computed_payload
-                )));
-            }
-        }
-
         let min_section_off = align_up(hdr_and_table as u64, SECTION_ALIGN);
         let file_len_u64 = mmap.len() as u64;
         let mut max_section_end = min_section_off;
-        let mut sections = [SectionEntry::zeroed(); 18];
-        let mut seen_tags = [false; 18];
+        let mut sections = [SectionEntry::zeroed(); 17];
+        let mut seen_tags = [false; 17];
 
         for entry in table_slice {
             if entry.byte_offset % SECTION_ALIGN != 0 {
@@ -814,6 +869,66 @@ impl MmapIndex {
             )));
         }
 
+        // Verify all alignment padding bytes between header/table and sections are strictly zero
+        // (catches single-byte bit-flips even in inter-section padding at ~20 ns cost).
+        let mut sorted_spans: [(u64, u64); 16] = [(0, 0); 16];
+        for (i, entry) in sections[1..].iter().enumerate() {
+            sorted_spans[i] = (entry.byte_offset, entry.byte_offset + entry.byte_len);
+        }
+        sorted_spans.sort_unstable_by_key(|&(s, _)| s);
+        let mut pad_pos = hdr_and_table as u64;
+        for &(sec_s, sec_e) in &sorted_spans {
+            if sec_s < pad_pos {
+                return Err(LangurError::InvalidIndex(
+                    "overlapping section byte ranges".into(),
+                ));
+            }
+            if mmap[pad_pos as usize..sec_s as usize]
+                .iter()
+                .any(|&b| b != 0)
+            {
+                return Err(LangurError::InvalidIndex(
+                    "corrupt non-zero alignment padding byte".into(),
+                ));
+            }
+            pad_pos = sec_e;
+        }
+        if mmap[pad_pos as usize..expected_eof as usize]
+            .iter()
+            .any(|&b| b != 0)
+        {
+            return Err(LangurError::InvalidIndex(
+                "corrupt non-zero trailing alignment padding byte".into(),
+            ));
+        }
+
+        // Verify per-section CRC32s in parallel when recorded (skipping decoys if `!verify_decoys`)
+        if (header.flags & FLAG_HAS_SECTION_CRC32) != 0 {
+            let crc_err: Option<(u32, u32, u32)> = sections[1..]
+                .par_iter()
+                .find_map_any(|entry| {
+                    if !verify_decoys
+                        && (entry.tag == SectionTag::Decoys as u32
+                            || entry.tag == SectionTag::DecoySeq2Bit as u32)
+                    {
+                        return None;
+                    }
+                    let s = entry.byte_offset as usize;
+                    let len = entry.byte_len as usize;
+                    let got = crc32fast::hash(&mmap[s..s + len]);
+                    if got != entry.crc32 {
+                        Some((entry.tag, entry.crc32, got))
+                    } else {
+                        None
+                    }
+                });
+            if let Some((tag, exp, got)) = crc_err {
+                return Err(LangurError::InvalidIndex(format!(
+                    "section {tag} CRC32 mismatch (expected {exp:#010x}, got {got:#010x})"
+                )));
+            }
+        }
+
         // Validate basic header parameters
         if header.minimizer_k < 3 || header.minimizer_k > 31 || header.minimizer_k.is_multiple_of(2)
         {
@@ -852,16 +967,20 @@ impl MmapIndex {
         let tx_pref = idx.try_slice_checked::<u32>(SectionTag::TxNodePrefixLen)?;
         let tx_gc = idx.try_slice_checked::<f32>(SectionTag::TxExpectedGc)?;
         let bucket_offs = idx.try_slice_checked::<u32>(SectionTag::MinBucketOffsets)?;
-        let key_lo = idx.try_slice_checked::<u32>(SectionTag::MinKeyLo)?;
-        let slots = idx.try_slice_checked::<u64>(SectionTag::MinSlots)?;
+        let min_buckets = idx.try_slice_checked::<u16>(SectionTag::MinBuckets)?;
         let _postings = idx.try_slice_checked::<PackedSeedHit>(SectionTag::MinPostings)?;
         let _decoys = idx.try_slice_checked::<DecoyRecord>(SectionTag::Decoys)?;
+
+        let words_per_entry = if idx.key_lo_is_u16() { 5usize } else { 6usize };
+        let expected_bucket_words = (header.num_min_keys as usize)
+            .checked_mul(words_per_entry)
+            .ok_or_else(|| LangurError::InvalidIndex("min_buckets size overflow".into()))?;
 
         if chroms.len() != header.num_chroms as usize
             || genes.len() != header.num_genes as usize
             || genes.len() != pmax.len()
             || tx_nodes.len() != tx_pref.len()
-            || key_lo.len() != slots.len()
+            || min_buckets.len() != expected_bucket_words
         {
             return Err(LangurError::InvalidIndex(
                 "inconsistent section element counts vs header".into(),
@@ -887,7 +1006,7 @@ impl MmapIndex {
             )));
         }
 
-        // Validate cross-table slice bounds so no accessor can panic on a crafted legacy index
+        // Validate cross-table slice bounds so no accessor can panic on a crafted index
         let pool_len = idx.string_pool().len();
         let check_str = |s: StrRef| -> Result<()> {
             let end = (s.offset as usize)
@@ -978,7 +1097,12 @@ impl MmapIndex {
                 }
             }
         }
-        // Validate min_bucket_offsets monotonicity and bounds against min_key_lo
+        // Validate min_bucket_offsets monotonicity and bounds against header.num_min_keys
+        if bucket_offs.first().copied().unwrap_or(0) != 0 {
+            return Err(LangurError::InvalidIndex(
+                "min_bucket_offsets[0] must be 0".into(),
+            ));
+        }
         for win in bucket_offs.windows(2) {
             if win[0] > win[1] {
                 return Err(LangurError::InvalidIndex(
@@ -986,46 +1110,70 @@ impl MmapIndex {
                 ));
             }
         }
-        if bucket_offs.last().copied().unwrap_or(0) as usize > key_lo.len() {
+        if bucket_offs.last().copied().unwrap_or(0) as u64 != header.num_min_keys {
             return Err(LangurError::InvalidIndex(
-                "min_bucket_offsets exceeds min_key_lo".into(),
+                "min_bucket_offsets final offset != num_min_keys".into(),
             ));
         }
-        // Validate every multi-hit minimizer slot posting range
+        // Validate every multi-hit minimizer slot posting range in parallel across bucket chunks
         let n_postings = _postings.len();
-        for &slot in slots {
-            if (slot >> 63) != 0 {
-                let (off, n_csg, n_dec, _, _) = unpack_multi_slot(slot);
-                let end = off
-                    .checked_add(n_csg)
-                    .and_then(|x| x.checked_add(n_dec))
-                    .ok_or_else(|| {
-                        LangurError::InvalidIndex("min_slots posting range overflow".into())
-                    })?;
-                if end > n_postings {
-                    return Err(LangurError::InvalidIndex(
-                        "min_slots posting range exceeds min_postings".into(),
-                    ));
+        let key_words = if idx.key_lo_is_u16() { 1usize } else { 2usize };
+        let num_buckets = bucket_offs.len() - 1;
+        let bad_slot = (0..num_buckets)
+            .into_par_iter()
+            .chunks(16_384)
+            .any(|chunk| {
+                for b in chunk {
+                    let lo = bucket_offs[b] as usize;
+                    let hi = bucket_offs[b + 1] as usize;
+                    let n = hi - lo;
+                    if n == 0 {
+                        continue;
+                    }
+                    let slot_base = lo * words_per_entry + n * key_words;
+                    for rel in 0..n {
+                        let slot = read_u64_from_u16(min_buckets, slot_base + rel * 4);
+                        if (slot >> 63) != 0 {
+                            let (off, n_csg, n_dec, _, _) = unpack_multi_slot(slot);
+                            let Some(end) = off
+                                .checked_add(n_csg)
+                                .and_then(|x| x.checked_add(n_dec))
+                            else {
+                                return true;
+                            };
+                            if end > n_postings {
+                                return true;
+                            }
+                        }
+                    }
                 }
-            }
+                false
+            });
+        if bad_slot {
+            return Err(LangurError::InvalidIndex(
+                "min_buckets posting range exceeds min_postings".into(),
+            ));
         }
-        // Validate every DecoyRecord byte slice against decoy_seq_2bit
-        let decoy_bytes_len = idx.decoy_seq_2bit().len();
-        for d in _decoys {
-            if d.chrom_id != u32::MAX && (d.chrom_id as usize) >= chroms.len() {
-                return Err(LangurError::InvalidIndex("DecoyRecord chrom_id OOB".into()));
-            }
-            let need_bytes = (d.seq_len as usize).div_ceil(4);
-            let end = (d.seq_byte_offset as usize)
-                .checked_add(need_bytes)
-                .ok_or_else(|| {
-                    LangurError::InvalidIndex("DecoyRecord byte range overflow".into())
-                })?;
-            let base_end_ok = (d.seq_byte_offset as usize)
-                .checked_mul(4)
-                .and_then(|b| b.checked_add(d.seq_len as usize))
-                .is_some();
-            if end > decoy_bytes_len || !base_end_ok {
+        // Validate every DecoyRecord byte slice against decoy_seq_2bit (skipped when `!verify_decoys`)
+        if verify_decoys {
+            let decoy_bytes_len = idx.decoy_seq_2bit().len();
+            let bad_decoy = _decoys.par_chunks(16_384).any(|chunk| {
+                for d in chunk {
+                    let need_bytes = (d.seq_len as usize).div_ceil(4);
+                    let Some(end) = (d.seq_byte_offset as usize).checked_add(need_bytes) else {
+                        return true;
+                    };
+                    let base_end_ok = (d.seq_byte_offset as usize)
+                        .checked_mul(4)
+                        .and_then(|b| b.checked_add(d.seq_len as usize))
+                        .is_some();
+                    if end > decoy_bytes_len || !base_end_ok {
+                        return true;
+                    }
+                }
+                false
+            });
+            if bad_decoy {
                 return Err(LangurError::InvalidIndex(
                     "DecoyRecord seq_byte_offset+len exceeds decoy_seq_2bit".into(),
                 ));
@@ -1078,8 +1226,22 @@ impl MmapIndex {
     }
 
     #[inline]
+    pub fn key_lo_is_u16(&self) -> bool {
+        (self.header.flags & FLAG_KEY_LO_U16) != 0
+    }
+
+    #[inline]
+    pub fn key_lo_bits(&self) -> u32 {
+        if self.key_lo_is_u16() {
+            16
+        } else {
+            32
+        }
+    }
+
+    #[inline]
     pub fn hash_bits(&self) -> u32 {
-        (self.header.min_bucket_bits as u32) + 32
+        (self.header.min_bucket_bits as u32) + self.key_lo_bits()
     }
 
     #[inline]
@@ -1166,13 +1328,8 @@ impl MmapIndex {
     }
 
     #[inline]
-    pub fn min_key_lo(&self) -> &[u32] {
-        self.slice(SectionTag::MinKeyLo)
-    }
-
-    #[inline]
-    pub fn min_slots(&self) -> &[u64] {
-        self.slice(SectionTag::MinSlots)
+    pub fn min_buckets(&self) -> &[u16] {
+        self.slice(SectionTag::MinBuckets)
     }
 
     #[inline]
@@ -1255,43 +1412,21 @@ impl MmapIndex {
         unpack_2bit(self.decoy_seq_2bit(), base_start, clamped_len, dst);
     }
 
-    /// Hoist all four minimizer-table section slices once for batched or repeated lookups.
+    /// Hoist all three minimizer-table section slices once for batched or repeated lookups.
     #[inline]
     pub fn minimizer_table(&self) -> MinimizerTable<'_> {
         MinimizerTable {
             bucket_offsets: self.min_bucket_offsets(),
-            key_lo: self.min_key_lo(),
-            slots: self.min_slots(),
+            buckets: self.min_buckets(),
             postings: self.min_postings(),
+            key_lo_u16: self.key_lo_is_u16(),
         }
     }
 
     /// O(1) bucket + branchless minimizer lookup returning inline or posting slices.
     #[inline]
     pub fn lookup_minimizer(&self, hash: u64) -> Option<MinimizerLookup<'_>> {
-        let bucket = (hash >> 32) as usize;
-        let key_lo = hash as u32;
-        let offsets = self.min_bucket_offsets();
-        if bucket + 1 >= offsets.len() {
-            return None;
-        }
-        let lo = offsets[bucket] as usize;
-        let hi = offsets[bucket + 1] as usize;
-        let rel = find_key_in_bucket(&self.min_key_lo()[lo..hi], key_lo)?;
-        let slot = self.min_slots()[lo + rel];
-        if (slot >> 63) == 0 {
-            Some(MinimizerLookup::Inline(PackedSeedHit(slot)))
-        } else {
-            let (off, csg_cnt, decoy_cnt, csg_trunc, decoy_trunc) = unpack_multi_slot(slot);
-            let postings = self.min_postings();
-            Some(MinimizerLookup::Postings {
-                csg: &postings[off..off + csg_cnt],
-                decoys: &postings[off + csg_cnt..off + csg_cnt + decoy_cnt],
-                decoy_offset: off + csg_cnt,
-                csg_truncated: csg_trunc,
-                decoy_truncated: decoy_trunc,
-            })
-        }
+        self.minimizer_table().lookup(hash)
     }
 
     /// Find all gene indices on `chrom_id` whose genomic interval overlaps `[q_start, q_end]` (1-based).

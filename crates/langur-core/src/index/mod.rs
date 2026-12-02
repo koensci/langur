@@ -13,5 +13,6 @@ pub use format::{
     AnnoJunctionRecord, ChromRecord, DecoyRecord, GeneRecord, IndexHeader, MinimizerLookup,
     MmapIndex, NodeRecord, PackedSeedHit, SectionEntry, SectionTag, SeedHitKind, StrRef,
     TranscriptRecord, FLAG_HAS_BAM_NOVEL, FLAG_HAS_DECOYS, FLAG_HAS_JNC_SEEDS,
-    FLAG_HASH_MAY_COLLIDE, LEGACY_LIDX_MAGIC, LIDX_MAGIC, LIDX_VERSION,
+    FLAG_HASH_MAY_COLLIDE, FLAG_HAS_SECTION_CRC32, FLAG_KEY_LO_U16, LEGACY_LIDX_MAGIC,
+    LIDX_MAGIC, LIDX_VERSION,
 };

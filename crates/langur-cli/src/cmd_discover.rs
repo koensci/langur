@@ -171,7 +171,7 @@ pub fn run(mut args: DiscoverArgs) -> Result<()> {
             PathBuf::from(format!("{s}.lidx"))
         }
     };
-    let idx = MmapIndex::open(&idx_path)?;
+    let idx = MmapIndex::open_no_decoys(&idx_path)?;
     eprintln!(
         "langur discover: loaded {} in {:.2} ms ({} genes, {} samples)",
         idx_path.display(),

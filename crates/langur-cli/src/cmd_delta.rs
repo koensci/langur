@@ -227,7 +227,7 @@ pub fn run(args: DeltaArgs) -> Result<()> {
 
     // Optional `< 1 ms` mmap load of `.lidx` for real `Gene_Name` symbols
     let gene_names = if let Some(ref idx_p) = args.index {
-        let idx = MmapIndex::open(idx_p)?;
+        let idx = MmapIndex::open_no_decoys(idx_p)?;
         let map = idx.gene_name_map();
         eprintln!(
             "langur delta: loaded {} gene symbols from '{}'",

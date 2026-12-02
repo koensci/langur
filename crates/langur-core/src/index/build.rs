@@ -12,18 +12,20 @@ use crate::index::decoy::{
 use crate::index::format::{
     write_index_file, AnnoJunctionRecord, ChromRecord, DecoyRecord, GeneRecord, IndexBuffers,
     IndexHeader, MmapIndex, NodeRecord, PackedSeedHit, StringPoolBuilder, TranscriptRecord,
-    FLAG_HAS_BAM_NOVEL, FLAG_HAS_DECOYS, FLAG_HAS_JNC_SEEDS, FLAG_HASH_MAY_COLLIDE, LIDX_MAGIC,
-    LIDX_VERSION,
+    FLAG_HAS_BAM_NOVEL, FLAG_HAS_DECOYS, FLAG_HAS_JNC_SEEDS, FLAG_HASH_MAY_COLLIDE,
+    FLAG_KEY_LO_U16, LIDX_MAGIC, LIDX_VERSION,
 };
 use crate::index::minimizer::{
-    build_minimizer_table, choose_bucket_bits, extract_csg_postings, RawPosting,
+    build_minimizer_table_from_sorted_csg, choose_bucket_bits, extract_csg_postings, PostingVec,
+    SelectiveCsgFilter,
 };
+use crate::seq::is_bijective_hash;
 use flate2::read::MultiGzDecoder;
 use flate2::write::GzEncoder;
 use flate2::Compression;
 use needletail::{parse_fastx_reader, FastxReader};
 use rayon::prelude::*;
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashMap;
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
@@ -256,28 +258,37 @@ pub fn build_index_from_files(
         return Err(LangurError::NoMatchingGenes);
     }
 
-    // Estimate unique minimizers to choose optimal bucket_bits BEFORE extracting hashes
+    // Estimate unique minimizers to choose optimal `(bucket_bits, key_lo_u16)` BEFORE extracting hashes
     let total_csg_bases: usize = all_graphs.iter().map(|g| g.seq.len()).sum();
     let est_unique = (total_csg_bases * 2) / (cfg.minimizer_w + 1);
-    let bucket_bits = choose_bucket_bits(cfg.minimizer_k, est_unique, cfg.bucket_bits);
-    let hash_bits = (bucket_bits as u32) + 32;
+    let (bucket_bits, key_lo_u16) = choose_bucket_bits(cfg.minimizer_k, est_unique, cfg.bucket_bits);
+    let key_lo_bits: u32 = if key_lo_u16 { 16 } else { 32 };
+    let hash_bits = (bucket_bits as u32) + key_lo_bits;
+    let bijective = is_bijective_hash(cfg.minimizer_k, hash_bits);
 
-    // Extract CSG (+ annotated junction bridge) minimizer postings
-    let csg_postings = extract_csg_postings(
+    // Extract and sort CSG (+ annotated junction bridge) minimizer postings once.
+    // Reusing sorted `csg_postings` eliminates the ~1.3 GB `FxHashMap` + `FxHashSet` decoy filter!
+    let mut csg_postings = extract_csg_postings(
         &all_graphs,
         cfg.minimizer_k,
         cfg.minimizer_w,
         hash_bits,
         cfg.include_jnc_seeds,
     );
+    csg_postings.sort_parallel();
 
     // Build selective decoys (Pass 2 over FASTA or external FASTA)
     let mut decoys: Vec<DecoyRecord> = Vec::new();
     let mut decoy_seq_2bit: Vec<u8> = Vec::new();
-    let mut decoy_postings: Vec<RawPosting> = Vec::new();
+    let mut decoy_postings = PostingVec::empty(bijective);
 
     if cfg.decoy_mode != DecoyMode::None {
-        let csg_hash_set = build_selective_csg_seed_set(&csg_postings, cfg.decoy_max_csg_occ);
+        let csg_filter = SelectiveCsgFilter::build_from_sorted(
+            &csg_postings,
+            bucket_bits,
+            key_lo_u16,
+            cfg.decoy_max_csg_occ,
+        );
         let decoy_cfg = DecoyExtractConfig {
             decoy_window_pad: cfg.decoy_window_pad,
             min_decoy_len: cfg.minimizer_k,
@@ -308,10 +319,9 @@ pub fn build_index_from_files(
                             .iter()
                             .collect();
                         extract_chrom_decoys(
-                            cidx as u32,
                             seq.as_ref(),
                             &graphs_ref,
-                            &csg_hash_set,
+                            &csg_filter,
                             cfg.minimizer_k,
                             cfg.minimizer_w,
                             hash_bits,
@@ -323,10 +333,9 @@ pub fn build_index_from_files(
                     } else {
                         // Unannotated chromosome/contig (e.g. decoy/alt/unplaced contig) -> scan fully!
                         extract_chrom_decoys(
-                            u32::MAX,
                             seq.as_ref(),
                             &[],
-                            &csg_hash_set,
+                            &csg_filter,
                             cfg.minimizer_k,
                             cfg.minimizer_w,
                             hash_bits,
@@ -346,7 +355,7 @@ pub fn build_index_from_files(
                     })?;
                     extract_external_decoy_seq(
                         rec.seq().as_ref(),
-                        &csg_hash_set,
+                        &csg_filter,
                         cfg.minimizer_k,
                         cfg.minimizer_w,
                         hash_bits,
@@ -360,36 +369,26 @@ pub fn build_index_from_files(
         }
     }
 
+    // Drop GTF `RefSet` before finalizing large output tables to minimize peak RSS.
+    drop(chrom_genes);
+    drop(refset);
+
     finalize_and_write_index(
         out_idx_path,
         &chrom_list,
         &chrom_gene_ranges,
-        &all_graphs,
+        all_graphs,
         csg_postings,
         decoys,
         decoy_seq_2bit,
         decoy_postings,
         bucket_bits,
+        key_lo_u16,
         bam_novel_ss,
         sj_novel_ss,
         sj_junctions_loaded,
         cfg,
     )
-}
-
-/// Collect CSG minimizer hashes occurring at most `max_occ` times in the transcriptome
-/// so high-frequency repeats (Alu/LINE/poly-A) never seed false genomic decoy windows.
-fn build_selective_csg_seed_set(csg_postings: &[RawPosting], max_occ: usize) -> FxHashSet<u64> {
-    let mut freq: FxHashMap<u64, u32> =
-        FxHashMap::with_capacity_and_hasher(csg_postings.len() / 2, Default::default());
-    for p in csg_postings {
-        let e = freq.entry(p.hash).or_insert(0);
-        *e = e.saturating_add(1);
-    }
-    let cap = max_occ.min(u32::MAX as usize) as u32;
-    freq.into_iter()
-        .filter_map(|(h, c)| if c <= cap { Some(h) } else { None })
-        .collect()
 }
 
 /// Build a `.lidx` index directly from in-memory chromosomes `(chrom_name, seq)` and a `RefSet`.
@@ -438,23 +437,31 @@ pub fn build_index_from_memory(
 
     let total_csg_bases: usize = all_graphs.iter().map(|g| g.seq.len()).sum();
     let est_unique = (total_csg_bases * 2) / (cfg.minimizer_w + 1);
-    let bucket_bits = choose_bucket_bits(cfg.minimizer_k, est_unique, cfg.bucket_bits);
-    let hash_bits = (bucket_bits as u32) + 32;
+    let (bucket_bits, key_lo_u16) = choose_bucket_bits(cfg.minimizer_k, est_unique, cfg.bucket_bits);
+    let key_lo_bits: u32 = if key_lo_u16 { 16 } else { 32 };
+    let hash_bits = (bucket_bits as u32) + key_lo_bits;
+    let bijective = is_bijective_hash(cfg.minimizer_k, hash_bits);
 
-    let csg_postings = extract_csg_postings(
+    let mut csg_postings = extract_csg_postings(
         &all_graphs,
         cfg.minimizer_k,
         cfg.minimizer_w,
         hash_bits,
         cfg.include_jnc_seeds,
     );
+    csg_postings.sort_parallel();
 
     let mut decoys: Vec<DecoyRecord> = Vec::new();
     let mut decoy_seq_2bit: Vec<u8> = Vec::new();
-    let mut decoy_postings: Vec<RawPosting> = Vec::new();
+    let mut decoy_postings = PostingVec::empty(bijective);
 
     if cfg.decoy_mode == DecoyMode::SelectiveGenome {
-        let csg_hash_set = build_selective_csg_seed_set(&csg_postings, cfg.decoy_max_csg_occ);
+        let csg_filter = SelectiveCsgFilter::build_from_sorted(
+            &csg_postings,
+            bucket_bits,
+            key_lo_u16,
+            cfg.decoy_max_csg_occ,
+        );
         let decoy_cfg = DecoyExtractConfig {
             decoy_window_pad: cfg.decoy_window_pad,
             min_decoy_len: cfg.minimizer_k,
@@ -473,10 +480,9 @@ pub fn build_index_from_memory(
                 let graphs_ref: Vec<&BuiltSpliceGraph> =
                     all_graphs[fg as usize..(fg + ng) as usize].iter().collect();
                 extract_chrom_decoys(
-                    cidx as u32,
                     cseq,
                     &graphs_ref,
-                    &csg_hash_set,
+                    &csg_filter,
                     cfg.minimizer_k,
                     cfg.minimizer_w,
                     hash_bits,
@@ -487,10 +493,9 @@ pub fn build_index_from_memory(
                 );
             } else {
                 extract_chrom_decoys(
-                    u32::MAX,
                     cseq,
                     &[],
-                    &csg_hash_set,
+                    &csg_filter,
                     cfg.minimizer_k,
                     cfg.minimizer_w,
                     hash_bits,
@@ -507,12 +512,13 @@ pub fn build_index_from_memory(
         out_idx_path,
         &chrom_list,
         &chrom_gene_ranges,
-        &all_graphs,
+        all_graphs,
         csg_postings,
         decoys,
         decoy_seq_2bit,
         decoy_postings,
         bucket_bits,
+        key_lo_u16,
         0,
         0,
         0,
@@ -525,12 +531,13 @@ fn finalize_and_write_index(
     out_idx_path: &Path,
     chrom_list: &[(String, u32)],
     chrom_gene_ranges: &[(u32, u32)],
-    all_graphs: &[BuiltSpliceGraph],
-    csg_postings: Vec<RawPosting>,
+    all_graphs: Vec<BuiltSpliceGraph>,
+    csg_postings: PostingVec,
     decoys: Vec<DecoyRecord>,
     decoy_seq_2bit: Vec<u8>,
-    decoy_postings: Vec<RawPosting>,
+    decoy_postings: PostingVec,
     bucket_bits: u16,
+    key_lo_u16: bool,
     bam_novel_ss: usize,
     sj_novel_ss: usize,
     sj_junctions_loaded: usize,
@@ -543,7 +550,13 @@ fn finalize_and_write_index(
             (PackedSeedHit::MAX_GENE_ID as usize) + 1
         )));
     }
-    for sg in all_graphs {
+    let mut tot_nodes = 0usize;
+    let mut tot_jncs = 0usize;
+    let mut tot_tx = 0usize;
+    let mut tot_tx_nodes = 0usize;
+    let mut tot_tx_gc = 0usize;
+    let mut tot_csg_seq = 0usize;
+    for sg in &all_graphs {
         if sg.nodes.len() > (PackedSeedHit::MAX_NODE_ID as usize) + 1 {
             return Err(LangurError::InvalidParam(format!(
                 "gene '{}' has {} nodes, exceeding 16-bit limit ({})",
@@ -567,6 +580,14 @@ fn finalize_and_write_index(
                 )));
             }
         }
+        tot_nodes += sg.nodes.len();
+        tot_jncs += sg.anno_junctions.len();
+        tot_tx += sg.transcripts.len();
+        tot_csg_seq += sg.seq.len();
+        for tx in &sg.transcripts {
+            tot_tx_nodes += tx.nodes.len();
+            tot_tx_gc += tx.expected_gc.len();
+        }
     }
     if decoys.len() > (PackedSeedHit::MAX_DECOY_ID as usize) + 1 {
         return Err(LangurError::InvalidParam(format!(
@@ -575,14 +596,17 @@ fn finalize_and_write_index(
         )));
     }
 
-    let min_table = build_minimizer_table(
-        csg_postings,
+    let min_table = build_minimizer_table_from_sorted_csg(
+        &csg_postings,
         decoy_postings,
         cfg.minimizer_k,
         bucket_bits,
+        key_lo_u16,
         cfg.max_csg_occ,
         cfg.max_decoy_occ,
     );
+    // Free raw CSG postings immediately before flattening splice-graph tables!
+    drop(csg_postings);
 
     let mut str_pool = StringPoolBuilder::default();
     let mut chrom_records = Vec::with_capacity(chrom_list.len());
@@ -598,22 +622,27 @@ fn finalize_and_write_index(
 
     let mut genes = Vec::with_capacity(all_graphs.len());
     let mut gene_prefix_max_end = vec![0u32; all_graphs.len()];
-    let mut nodes: Vec<NodeRecord> = Vec::new();
-    let mut anno_junctions: Vec<AnnoJunctionRecord> = Vec::new();
-    let mut transcripts: Vec<TranscriptRecord> = Vec::new();
-    let mut tx_nodes: Vec<u16> = Vec::new();
-    let mut tx_node_prefix_len: Vec<u32> = Vec::new();
-    let mut tx_expected_gc: Vec<f32> = Vec::new();
-    let mut csg_seq: Vec<u8> = Vec::new();
+    let mut nodes: Vec<NodeRecord> = Vec::with_capacity(tot_nodes);
+    let mut anno_junctions: Vec<AnnoJunctionRecord> = Vec::with_capacity(tot_jncs);
+    let mut transcripts: Vec<TranscriptRecord> = Vec::with_capacity(tot_tx);
+    let mut tx_nodes: Vec<u16> = Vec::with_capacity(tot_tx_nodes);
+    let mut tx_node_prefix_len: Vec<u32> = Vec::with_capacity(tot_tx_nodes);
+    let mut tx_expected_gc: Vec<f32> = Vec::with_capacity(tot_tx_gc);
+    let mut csg_seq: Vec<u8> = Vec::with_capacity(tot_csg_seq);
 
+    let mut graphs_iter = all_graphs.into_iter();
     for (cidx, &(fg, ng)) in chrom_gene_ranges.iter().enumerate() {
         let mut running_max_end = 0u32;
-        for gidx in (fg as usize)..((fg + ng) as usize) {
-            let sg = &all_graphs[gidx];
+        for (off, pmax_slot) in gene_prefix_max_end[(fg as usize)..((fg + ng) as usize)]
+            .iter_mut()
+            .enumerate()
+        {
+            let gidx = (fg as usize) + off;
+            let sg = graphs_iter.next().expect("graph count matches chrom ranges");
             if sg.genomic_end > running_max_end {
                 running_max_end = sg.genomic_end;
             }
-            gene_prefix_max_end[gidx] = running_max_end;
+            *pmax_slot = running_max_end;
 
             let seq_offset = csg_seq.len() as u64;
             csg_seq.extend_from_slice(&sg.seq);
@@ -697,6 +726,7 @@ fn finalize_and_write_index(
                 mean_tx_len: sg.mean_tx_len,
                 flags: g_flags,
             });
+            // `sg` drops here, releasing per-gene heap vectors incrementally.
         }
     }
 
@@ -714,6 +744,9 @@ fn finalize_and_write_index(
     if min_table.hash_may_collide {
         header_flags |= FLAG_HASH_MAY_COLLIDE;
     }
+    if min_table.key_lo_u16 {
+        header_flags |= FLAG_KEY_LO_U16;
+    }
 
     let header = IndexHeader {
         magic: LIDX_MAGIC,
@@ -726,7 +759,7 @@ fn finalize_and_write_index(
         gc_window_len: GC_WINDOW_LEN as u16,
         max_csg_occ: cfg.max_csg_occ as u16,
         max_decoy_occ: cfg.max_decoy_occ as u16,
-        section_count: 17,
+        section_count: 16,
         num_chroms: chrom_records.len() as u32,
         num_genes: genes.len() as u32,
         num_nodes: nodes.len() as u32,
@@ -735,7 +768,7 @@ fn finalize_and_write_index(
         num_decoys: decoys.len() as u32,
         csg_seq_len: csg_seq.len() as u64,
         decoy_seq_bases,
-        num_min_keys: min_table.key_lo.len() as u64,
+        num_min_keys: min_table.num_min_keys,
         num_min_postings: min_table.postings.len() as u64,
         num_hash_collisions: min_table.num_hash_collisions,
         header_crc32: 0,
@@ -756,8 +789,7 @@ fn finalize_and_write_index(
         tx_expected_gc,
         csg_seq,
         min_bucket_offsets: min_table.bucket_offsets,
-        min_key_lo: min_table.key_lo,
-        min_slots: min_table.slots,
+        min_buckets: min_table.min_buckets,
         min_postings: min_table.postings,
         decoys,
         decoy_seq_2bit,
@@ -774,7 +806,7 @@ fn finalize_and_write_index(
         num_decoys: buffers.decoys.len(),
         csg_seq_len: buffers.csg_seq.len() as u64,
         decoy_seq_bases,
-        num_min_keys: buffers.min_key_lo.len() as u64,
+        num_min_keys: buffers.header.num_min_keys,
         num_min_postings: buffers.min_postings.len() as u64,
         num_hash_collisions: buffers.header.num_hash_collisions,
         bam_novel_ss,

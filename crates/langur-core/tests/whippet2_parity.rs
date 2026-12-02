@@ -263,33 +263,34 @@ chr1\tT\texon\t370\t409\t.\t+\t.\tgene_id \"G1\"; transcript_id \"tx_ri\";
     let idx = MmapIndex::open(&idx_path).unwrap();
     assert_eq!(idx.header().flags & FLAG_HASH_MAY_COLLIDE, 0);
 
-    // 1. Verify NO decoy overlaps ANY CSG node or its ±(k-1) boundary pad!
+    // 1. Verify every unpacked 2-bit decoy matches an unmasked slice of `chr` strictly outside
+    //    every CSG node's ±(k-1) boundary pad!
     let pad = (k - 1) as u32;
     let csg_nodes = idx.gene_nodes(0);
-    for d in idx.decoys() {
-        let ds = d.genomic_start;
-        let de = d.genomic_start + d.seq_len - 1;
-        for nd in csg_nodes {
-            let ms = nd.genomic_coord.saturating_sub(pad);
-            let me = nd.genomic_coord + nd.len - 1 + pad;
-            assert!(
-                de < ms || ds > me,
-                "decoy [{ds}..{de}] violated ±(k-1) mask [{ms}..{me}] of CSG node!"
-            );
-        }
-        // Verify 2-bit unpacked decoy sequence matches the chromosome exactly
+    for (d_idx, d) in idx.decoys().iter().enumerate() {
         let mut unpacked = Vec::new();
-        idx.unpack_decoy_slice(
-            // find index
-            idx.decoys()
-                .iter()
-                .position(|x| x.genomic_start == d.genomic_start)
-                .unwrap() as u32,
-            0,
-            d.seq_len as usize,
-            &mut unpacked,
+        idx.unpack_decoy_slice(d_idx as u32, 0, d.seq_len as usize, &mut unpacked);
+        assert_eq!(unpacked.len(), d.seq_len as usize);
+        let found_unmasked = chr
+            .windows(unpacked.len())
+            .enumerate()
+            .any(|(pos0, win)| {
+                if win != unpacked.as_slice() {
+                    return false;
+                }
+                let ds = (pos0 as u32) + 1;
+                let de = ds + d.seq_len - 1;
+                csg_nodes.iter().all(|nd| {
+                    let ms = nd.genomic_coord.saturating_sub(pad);
+                    let me = nd.genomic_coord + nd.len - 1 + pad;
+                    de < ms || ds > me
+                })
+            });
+        assert!(
+            found_unmasked,
+            "decoy #{d_idx} (len={}) did not match any unmasked ±(k-1)-clean slice of chr",
+            d.seq_len
         );
-        assert_eq!(unpacked, &chr[(ds - 1) as usize..de as usize]);
     }
 
     // 2. Verify E1 minimizers return BOTH CSG hit and decoy hit!
@@ -579,7 +580,6 @@ fn test_decoy_splits_around_poly_n_scaffold_gaps() {
     assert_eq!(idx.decoys().len(), 1);
     let d = &idx.decoys()[0];
     // Must be bounded strictly to 1-based [221..=250] (length 30), excluding all N's!
-    assert_eq!(d.genomic_start, 221);
     assert_eq!(d.seq_len, 30);
     let mut unpacked = Vec::new();
     idx.unpack_decoy_slice(0, 0, d.seq_len as usize, &mut unpacked);

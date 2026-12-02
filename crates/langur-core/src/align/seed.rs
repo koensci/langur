@@ -1,6 +1,8 @@
 //! Minimizer seeding and candidate `(gene_id, sense)` / decoy `(decoy_id, fwd, diag_bucket)` clustering.
 
-use crate::index::format::{unpack_multi_slot, MinimizerTable};
+use crate::index::format::{
+    read_u32_from_u16, read_u64_from_u16, unpack_multi_slot, MinimizerTable,
+};
 use crate::index::{MmapIndex, PackedSeedHit};
 use crate::seq::{extract_read_minimizers, extract_read_minimizers_clean, ReadMinimizer};
 use smallvec::SmallVec;
@@ -363,13 +365,13 @@ const fn compute_max_csg_occ(n_very_low_csg: usize, n_low_occ_csg: usize) -> usi
     }
 }
 
-/// Three-stage batched minimizer lookup over `mins_a` followed by `mins_b` (`mins_a.len() + mins_b.len() <= 64`):
+/// Two-stage cache-line-fused batched minimizer lookup over `mins_a` followed by `mins_b`
+/// (`mins_a.len() + mins_b.len() <= 64`):
 /// (1) load `(lo, hi)` bucket ranges from `min_bucket_offsets` and compact out empty buckets,
-/// (2) run a single lockstep midpoint MLP burst over `min_key_lo`, then finish each active bucket's
-///     branchless binary search in registers (`4` steps when `max_len <= 32`, `5` when `<= 64`,
-///     with a `while s > 32` prefix for wider buckets) and branchlessly compact matched positions,
-/// (3) load `min_slots` only for matched hits into `raw_slots[..n_hits_total]`, recording each
-///     hit's per-mate minimizer index in `hit_orig[..n_hits_total]`.
+/// (2) run a single lockstep midpoint MLP burst over bucket-packed `min_buckets`, pulling BOTH
+///     the sorted `key_lo`s AND their co-located `u64` slots into the same 64-byte cache line,
+///     then finish each active bucket's branchless search in registers and read matched `u64`
+///     slots straight out of L1 cache (eliminating the separate Pass-3 `min_slots` DRAM miss!).
 /// Returns `(n_hits_a, n_hits_total)`.
 #[inline]
 fn lookup_minimizer_batch(
@@ -385,13 +387,19 @@ fn lookup_minimizer_batch(
     let nb = mins_b.len();
     let n = na + nb;
     debug_assert!(n <= LOOKUP_BATCH);
-    if n == 0 || max_bucket == 0 || table.key_lo.is_empty() || table.slots.is_empty() {
+    if n == 0 || max_bucket == 0 || table.buckets.is_empty() {
         return (0, 0);
     }
 
-    let mut base_arr = [0u32; LOOKUP_BATCH];
+    if !table.key_lo_u16 {
+        return lookup_minimizer_batch_u32(table, mins_a, mins_b, raw_slots, hit_orig);
+    }
+
+    let mut key_base_arr = [0usize; LOOKUP_BATCH];
+    let mut base_arr = [0usize; LOOKUP_BATCH];
+    let mut slot_base_arr = [0usize; LOOKUP_BATCH];
     let mut size_arr = [0u32; LOOKUP_BATCH];
-    let mut key_arr = [0u32; LOOKUP_BATCH];
+    let mut key_arr = [0u16; LOOKUP_BATCH];
     let mut orig_arr = [0u8; LOOKUP_BATCH];
 
     // Pass 1: load (lo, hi) bucket ranges to overlap min_bucket_offsets misses and compact
@@ -400,15 +408,18 @@ fn lookup_minimizer_batch(
     let mut max_len = 1u32;
     for (i, m) in mins_a.iter().enumerate() {
         let h = m.hash;
-        let b = (h >> 32) as usize;
+        let b = (h >> 16) as usize;
         if b < max_bucket {
             let lo = offsets[b];
             let hi = offsets[b + 1];
             if lo < hi {
                 let len = hi - lo;
-                base_arr[active] = lo;
+                let kbase = (lo as usize) * 5;
+                key_base_arr[active] = kbase;
+                base_arr[active] = kbase;
+                slot_base_arr[active] = kbase + (len as usize);
                 size_arr[active] = len;
-                key_arr[active] = h as u32;
+                key_arr[active] = h as u16;
                 orig_arr[active] = i as u8;
                 max_len = max_len.max(len);
                 active += 1;
@@ -418,15 +429,18 @@ fn lookup_minimizer_batch(
     let active_a = active;
     for (j, m) in mins_b.iter().enumerate() {
         let h = m.hash;
-        let b = (h >> 32) as usize;
+        let b = (h >> 16) as usize;
         if b < max_bucket {
             let lo = offsets[b];
             let hi = offsets[b + 1];
             if lo < hi {
                 let len = hi - lo;
-                base_arr[active] = lo;
+                let kbase = (lo as usize) * 5;
+                key_base_arr[active] = kbase;
+                base_arr[active] = kbase;
+                slot_base_arr[active] = kbase + (len as usize);
                 size_arr[active] = len;
-                key_arr[active] = h as u32;
+                key_arr[active] = h as u16;
                 orig_arr[active] = j as u8;
                 max_len = max_len.max(len);
                 active += 1;
@@ -437,45 +451,38 @@ fn lookup_minimizer_batch(
         return (0, 0);
     }
 
-    let key_lo = table.key_lo;
-    // Pass 2a: single lockstep midpoint MLP burst across all active buckets.
+    let buckets = table.buckets;
+    // Pass 2a: single lockstep midpoint MLP burst across all active buckets (brings both keys and
+    // co-located u64 slots for each ~56-byte bucket into a single 64-byte L1 cache line!).
     for j in 0..active {
         let b = base_arr[j];
         let s = size_arr[j];
-        let half = s >> 1;
+        let half = (s >> 1) as usize;
         let mid = b + half;
-        base_arr[j] = if key_lo[mid as usize] <= key_arr[j] {
-            mid
-        } else {
-            b
-        };
-        size_arr[j] = s - half;
+        base_arr[j] = if buckets[mid] <= key_arr[j] { mid } else { b };
+        size_arr[j] = s - (half as u32);
     }
 
-    // Pass 2b: finish each active bucket's branchless binary search in registers (zero per-step
-    // stack reloads) and branchlessly compact matched positions into `hit_pos[..n_hits]`.
-    let mut hit_pos = [0u32; LOOKUP_BATCH];
+    // Pass 2b: finish each active bucket's branchless search in registers and immediately load
+    // matched u64 slots from the co-located L1 cache line (zero Pass-3 DRAM misses).
     let mut n_hits = 0usize;
-
     let n_hits_a = if max_len <= 32 {
         for j in 0..active_a {
             let mut b = base_arr[j];
             let mut s = size_arr[j];
             let target = key_arr[j];
             for _ in 0..4 {
-                let half = s >> 1;
+                let half = (s >> 1) as usize;
                 let mid = b + half;
-                b = if key_lo[mid as usize] <= target {
-                    mid
-                } else {
-                    b
-                };
-                s -= half;
+                b = if buckets[mid] <= target { mid } else { b };
+                s -= half as u32;
             }
-            let matched = key_lo[b as usize] == target;
-            hit_pos[n_hits] = b;
-            hit_orig[n_hits] = orig_arr[j];
-            n_hits += matched as usize;
+            if buckets[b] == target {
+                let rel = b - key_base_arr[j];
+                raw_slots[n_hits] = read_u64_from_u16(buckets, slot_base_arr[j] + rel * 4);
+                hit_orig[n_hits] = orig_arr[j];
+                n_hits += 1;
+            }
         }
         let nha = n_hits;
         for j in active_a..active {
@@ -483,19 +490,17 @@ fn lookup_minimizer_batch(
             let mut s = size_arr[j];
             let target = key_arr[j];
             for _ in 0..4 {
-                let half = s >> 1;
+                let half = (s >> 1) as usize;
                 let mid = b + half;
-                b = if key_lo[mid as usize] <= target {
-                    mid
-                } else {
-                    b
-                };
-                s -= half;
+                b = if buckets[mid] <= target { mid } else { b };
+                s -= half as u32;
             }
-            let matched = key_lo[b as usize] == target;
-            hit_pos[n_hits] = b;
-            hit_orig[n_hits] = orig_arr[j];
-            n_hits += matched as usize;
+            if buckets[b] == target {
+                let rel = b - key_base_arr[j];
+                raw_slots[n_hits] = read_u64_from_u16(buckets, slot_base_arr[j] + rel * 4);
+                hit_orig[n_hits] = orig_arr[j];
+                n_hits += 1;
+            }
         }
         nha
     } else {
@@ -506,30 +511,24 @@ fn lookup_minimizer_batch(
             let target = key_arr[j];
             if needs_wide {
                 while s > 32 {
-                    let half = s >> 1;
+                    let half = (s >> 1) as usize;
                     let mid = b + half;
-                    b = if key_lo[mid as usize] <= target {
-                        mid
-                    } else {
-                        b
-                    };
-                    s -= half;
+                    b = if buckets[mid] <= target { mid } else { b };
+                    s -= half as u32;
                 }
             }
             for _ in 0..5 {
-                let half = s >> 1;
+                let half = (s >> 1) as usize;
                 let mid = b + half;
-                b = if key_lo[mid as usize] <= target {
-                    mid
-                } else {
-                    b
-                };
-                s -= half;
+                b = if buckets[mid] <= target { mid } else { b };
+                s -= half as u32;
             }
-            let matched = key_lo[b as usize] == target;
-            hit_pos[n_hits] = b;
-            hit_orig[n_hits] = orig_arr[j];
-            n_hits += matched as usize;
+            if buckets[b] == target {
+                let rel = b - key_base_arr[j];
+                raw_slots[n_hits] = read_u64_from_u16(buckets, slot_base_arr[j] + rel * 4);
+                hit_orig[n_hits] = orig_arr[j];
+                n_hits += 1;
+            }
         }
         let nha = n_hits;
         for j in active_a..active {
@@ -538,38 +537,80 @@ fn lookup_minimizer_batch(
             let target = key_arr[j];
             if needs_wide {
                 while s > 32 {
-                    let half = s >> 1;
+                    let half = (s >> 1) as usize;
                     let mid = b + half;
-                    b = if key_lo[mid as usize] <= target {
-                        mid
-                    } else {
-                        b
-                    };
-                    s -= half;
+                    b = if buckets[mid] <= target { mid } else { b };
+                    s -= half as u32;
                 }
             }
             for _ in 0..5 {
-                let half = s >> 1;
+                let half = (s >> 1) as usize;
                 let mid = b + half;
-                b = if key_lo[mid as usize] <= target {
-                    mid
-                } else {
-                    b
-                };
-                s -= half;
+                b = if buckets[mid] <= target { mid } else { b };
+                s -= half as u32;
             }
-            let matched = key_lo[b as usize] == target;
-            hit_pos[n_hits] = b;
-            hit_orig[n_hits] = orig_arr[j];
-            n_hits += matched as usize;
+            if buckets[b] == target {
+                let rel = b - key_base_arr[j];
+                raw_slots[n_hits] = read_u64_from_u16(buckets, slot_base_arr[j] + rel * 4);
+                hit_orig[n_hits] = orig_arr[j];
+                n_hits += 1;
+            }
         }
         nha
     };
 
-    // Pass 3: load table.slots only for matched hits (skips misses without branch mispredictions).
-    let slots = table.slots;
-    for k in 0..n_hits {
-        raw_slots[k] = slots[hit_pos[k] as usize];
+    (n_hits_a, n_hits)
+}
+
+/// Batched lookup fallback for `k >= 21` indexes using 32-bit `key_lo` (6 `u16`s = 12 bytes/entry).
+#[cold]
+#[inline(never)]
+fn lookup_minimizer_batch_u32(
+    table: &MinimizerTable<'_>,
+    mins_a: &[ReadMinimizer],
+    mins_b: &[ReadMinimizer],
+    raw_slots: &mut [u64; LOOKUP_BATCH],
+    hit_orig: &mut [u8; LOOKUP_BATCH],
+) -> (usize, usize) {
+    let offsets = table.bucket_offsets;
+    let buckets = table.buckets;
+    let max_bucket = offsets.len().saturating_sub(1);
+    let mut n_hits = 0usize;
+
+    let mut search_one = |m: ReadMinimizer, orig: u8, n_hits: &mut usize| {
+        let b = (m.hash >> 32) as usize;
+        if b < max_bucket {
+            let lo = offsets[b] as usize;
+            let hi = offsets[b + 1] as usize;
+            let len = hi - lo;
+            if len > 0 {
+                let target = m.hash as u32;
+                let base = lo * 6;
+                let mut idx = 0usize;
+                let mut s = len;
+                while s > 1 {
+                    let half = s >> 1;
+                    let mid = idx + half;
+                    if read_u32_from_u16(buckets, base + mid * 2) <= target {
+                        idx = mid;
+                    }
+                    s -= half;
+                }
+                if read_u32_from_u16(buckets, base + idx * 2) == target {
+                    raw_slots[*n_hits] = read_u64_from_u16(buckets, base + len * 2 + idx * 4);
+                    hit_orig[*n_hits] = orig;
+                    *n_hits += 1;
+                }
+            }
+        }
+    };
+
+    for (i, &m) in mins_a.iter().enumerate() {
+        search_one(m, i as u8, &mut n_hits);
+    }
+    let n_hits_a = n_hits;
+    for (j, &m) in mins_b.iter().enumerate() {
+        search_one(m, j as u8, &mut n_hits);
     }
     (n_hits_a, n_hits)
 }

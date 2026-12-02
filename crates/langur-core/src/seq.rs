@@ -231,11 +231,11 @@ pub const fn is_bijective_hash(k: usize, hash_bits: u32) -> bool {
     (2 * k) <= (hash_bits as usize)
 }
 
-/// Invertible bijective mixer on `bits`-bit integers (`bits` in `34..=64`).
+/// Invertible bijective mixer on `bits`-bit integers (`bits` in `16..=64`).
 /// Every step is a bijection mod `2^bits` (xorshift right and multiplication by an odd constant).
 #[inline]
 pub fn mix_bits(mut x: u64, bits: u32) -> u64 {
-    debug_assert!((32..=64).contains(&bits));
+    debug_assert!((16..=64).contains(&bits));
     let mask = if bits == 64 {
         u64::MAX
     } else {
