@@ -6,13 +6,15 @@
 
 **Fast, statistically calibrated Contiguous Splice Graph (CSG) quantification and differential splicing for bulk short-read RNA-seq in Rust.**
 
-`langur` (`discover`, `index`, `inspect`, `quant`, `delta`) profiles binary ($K_1$) and complex ($K_n \ge 2$) alternative splicing, circular RNA back-splicing (`--circ`), and gene/isoform expression + differential gene expression (`--dge`) directly from raw FASTQ files in ~1.1–1.9 GiB of private memory, with zero BAM files and 100% bit-for-bit determinism.
+`langur` (`discover`, `index`, `inspect`, `quant`, `delta`, `annotate`, `report`) profiles binary ($K_1$) and complex ($K_n \ge 2$) alternative splicing, circular RNA back-splicing (`--circ`), and gene/isoform expression + differential gene expression (`--dge`) directly from raw FASTQ files in ~1.1–1.9 GiB of private memory, with zero BAM files and 100% bit-for-bit determinism.
 
-- **Optional zero-STAR cryptic-exon discovery (`langur discover`):** Discovers unannotated canonical splice junctions (`GT-AG`, `GC-AG`, `AT-AC`) directly from single or `--batch` FASTQs in `~0.7 GiB` private heap (`97.0%–97.8%` exact 1-bp precision vs. STAR), writing STAR-compatible `SJ.out.tab` tables for `langur index --sj`.
+- **Optional zero-STAR cryptic-exon discovery (`langur discover`):** Discovers unannotated canonical splice junctions (`GT-AG`, `GC-AG`, `AT-AC`) directly from single or `--batch` FASTQs in `~0.7 GiB` private heap (`97.0%–97.8%` exact 1-bp precision vs. STAR), with depth-invariant per-sample filtering (`--min-frac`, `--min-sample-reads`) and STAR-compatible `SJ.out.tab` tables for `langur index --sj` (`--sj-min-frac`).
 - **Instant memory-mapped index (`.lidx`, `< 1 ms` load):** Combines canonical minimizers, annotated junction-bridge seeds, selective genomic decoys, and optional `--sj` (`langur discover`, `STAR SJ.out.tab`, `regtools` BED12, `.jnc.gz`, BED6, TSV) or `--bam` augmentation into a compact `1.11 GB` GRCh38 index (`17.2 s` build on M4 Max).
 - **Gapped, strand-aware spliced & circular alignment:** Pairs fast ungapped matching with banded Gotoh indel recovery, paired-end mate rescue, 1-SNP splice-boundary tolerance, strict-inequality pseudogene filtering, automatic strandness detection (`--stranded auto` for IU/FR/RF), and strand-exact circular RNA back-splicing (`--circ`).
-- **Joint expression and local splicing quantification (`quant`):** Uses connected-component variational Bayes EM with 5'-hexamer and GC bias correction (`--biascorrect`), unbiased 3–27 bp microexon scoring, and two-block data-augmented Gibbs inferential variance (`Inf_Var`) at complex splice hubs.
-- **Calibrated differential splicing & DGE (`delta`):** Fits covariate-aware Beta-Binomial GLMs (`BB-QLF` with Lun–Smyth exact zero-boundary $d_{\text{eff}}$, Phipson–Smyth robust moderation, condition-blind independent filtering, `--eb-posterior`, `--gene-summary`, `--include-circ`, and opt-in `--include-utr`) plus optional `tximport`-style length-offset Negative-Binomial QLF differential gene expression (`--dge` / `--dge-only`, matching `edgeR::glmQLFTest`).
+- **Joint expression, local splicing & cohort QC (`quant`):** Uses connected-component variational Bayes EM with 5'-hexamer and GC bias correction (`--biascorrect`), unbiased 3–27 bp microexon scoring, two-block data-augmented Gibbs inferential variance (`Inf_Var`) at complex splice hubs, and per-sample + automatic `--batch` library QC (`cohort_qc.tsv`: mapping/decoy rates, Wave-0 strandness, empirical FLD, `Decay_3p_5p`, `Median_RI_Psi`, and `Inferred_Sex`).
+- **Calibrated differential splicing & DGE (`delta`):** Fits covariate-aware Beta-Binomial GLMs (`BB-QLF` with Lun–Smyth exact zero-boundary $d_{\text{eff}}$, Phipson–Smyth robust moderation, canonical order-independent interaction matching, condition-blind independent filtering, `--eb-posterior`, `--gene-summary`, `--include-circ`, and opt-in `--include-utr`) plus `tximport`-style length-offset Negative-Binomial QLF differential gene expression (`--dge` / `--dge-only`, matching `edgeR::glmQLFTest`), unified via `--all`, `-x <index.lidx>` HGNC `Gene_Name` lookup, and a deterministic `<out>.manifest.json`.
+- **ORF, frameshift & 50-nt EJC NMD annotation (`annotate`):** Predicts coding region (`5UTR`/`CDS`/`3UTR`/`ncRNA`), reading-frame impact, `Delta_AA`, and 50-nt exon-junction-complex NMD-triggering PTCs (`NMD_on_Inclusion`, `NMD_on_Exclusion`, `PTC_Both`, `In-frame_CDS`, `Frameshift_NoNMD`, `Start_or_Stop_Altered`, `UTR_Only`, `Non-coding`, `Circular_RNA`) for both annotated events and novel cryptic exons in ~5 s at `< 500 MB` RAM.
+- **Zero-install reactive multi-modal report (`report`):** Emits a self-contained PEP 723 Marimo workbook (`uvx marimo run --sandbox report.py`, `marimo>=0.14.0`, Polars, Altair—zero `pyarrow`/`pandas` required) with Cohort QC reference guides, volcano/table two-way linking, inline-SVG Mini-Sashimi schematics across all 9 event types (`CE`/`RI`/`AA`/`AD`/`AF`/`AL`/`TS`/`TE`/`BS`), cross-layer splicing × DGE × NMD mechanism coupling, and lazy CSV/gene-symbol exports.
 
 For full algorithmic details, mathematical derivations, and complete benchmark tables, see **[docs/WHITEPAPER.md](docs/WHITEPAPER.md)**.
 
@@ -25,7 +27,7 @@ Requires Rust Edition 2021 (`cargo >= 1.75`). Optional: `igzip` (Intel ISA-L) ac
 ```bash
 # Recommended: enable host-native CPU optimizations (Apple Silicon arm64 or x86_64 AVX2)
 RUSTFLAGS="-C target-cpu=native" cargo build --release
-cargo test --workspace   # 100 unit, integration & adversarial stress tests
+cargo test --workspace   # 114 unit, integration & adversarial stress tests
 ./target/release/langur --help
 ```
 
@@ -47,27 +49,30 @@ langur -t 16 index \
 langur inspect -x human_grch38.lidx
 ```
 
-### 2. Quantify Single Sample or Cohort (`--batch`)
+### 2. Quantify Single Sample or Cohort (`--batch` + Automatic `cohort_qc.tsv`)
 
 ```bash
-# Single sample (unstranded; add --stranded for FR or --stranded-reverse for RF / TruSeq dUTP)
+# Single sample (auto-detects IU/FR/RF with --stranded auto, or set --stranded / --stranded-reverse explicitly)
 langur -t 16 quant sample1_R1.fq.gz sample1_R2.fq.gz \
-  -x human_grch38.lidx --biascorrect -o results/sample1
+  -x human_grch38.lidx --stranded auto --biascorrect -o results/sample1
 # Writes results/sample1.{psi,gene.tpm,isoform.tpm,jnc,map}.gz
 
-# Cohort --batch mode (maps .lidx once via mmap; peak RAM stays ~1.4 GB)
-langur -t 16 quant --batch cohort.csv -x human_grch38.lidx --biascorrect
+# Cohort --batch mode (maps .lidx once via mmap; writes <manifest_dir>/cohort_qc.tsv automatically)
+langur -t 16 quant --batch cohort.csv -x human_grch38.lidx \
+  --stranded auto --biascorrect --qc-out results/cohort_qc.tsv
 ```
 
 <details>
-<summary><b>Example <code>cohort.csv</code> &amp; <code>design.tsv</code></b></summary>
+<summary><b>Example <code>cohort.csv</code> (extra columns carry into <code>cohort_qc.tsv</code>) &amp; <code>design.tsv</code></b></summary>
 
 ```csv
-sample,r1,r2,out_prefix
-S1,fastq/S1_1.fq.gz,fastq/S1_2.fq.gz,results/S1
-S2,fastq/S2_1.fq.gz,fastq/S2_2.fq.gz,results/S2
-S3,fastq/S3_1.fq.gz,fastq/S3_2.fq.gz,results/S3
-S4,fastq/S4_1.fq.gz,fastq/S4_2.fq.gz,results/S4
+sample,r1,r2,out_prefix,batch,donor,condition
+S1,fastq/S1_1.fq.gz,fastq/S1_2.fq.gz,results/S1,B1,D1,ctrl
+S2,fastq/S2_1.fq.gz,fastq/S2_2.fq.gz,results/S2,B1,D2,ctrl
+S3,fastq/S3_1.fq.gz,fastq/S3_2.fq.gz,results/S3,B2,D3,ctrl
+S4,fastq/S4_1.fq.gz,fastq/S4_2.fq.gz,results/S4,B1,D1,treated
+S5,fastq/S5_1.fq.gz,fastq/S5_2.fq.gz,results/S5,B1,D2,treated
+S6,fastq/S6_1.fq.gz,fastq/S6_2.fq.gz,results/S6,B2,D3,treated
 ```
 
 ```tsv
@@ -82,21 +87,40 @@ S6.psi.gz	B2	D3	treated
 
 </details>
 
-### 3. Differential Splicing (`delta`)
+### 3. Multi-Modal Differential Splicing & DGE (`delta`)
 
 ```bash
 # Two-group comparison (DeltaPsi = Psi_A - Psi_B)
 langur -t 16 delta \
   -a S1.psi.gz,S2.psi.gz,S3.psi.gz \
   -b S4.psi.gz,S5.psi.gz,S6.psi.gz \
+  -x human_grch38.lidx --all \
   -d results/ -r 5 -s 2 -o results/treated_vs_ctrl
 
-# Multivariable covariate-adjusted GLM (add --eb-posterior for shrunk Post_DeltaPsi/Svalue, --gene-summary for .gene.diff.gz, --include-utr for TS/TE)
+# Covariate-adjusted GLM directly from cohort_qc.tsv (--all enables --dge --eb-posterior --gene-summary)
 langur -t 16 delta \
-  --design design.tsv --formula "~ batch + donor + condition" \
+  --design results/cohort_qc.tsv --file-col Out_Prefix \
+  --formula "~ batch + donor + condition" \
   --test condition:treated_vs_ctrl \
-  --eb-posterior --gene-summary \
-  -d results/ -r 5 -s 2 -o results/treated_vs_ctrl_adjusted
+  -x human_grch38.lidx --qc results/cohort_qc.tsv --all \
+  -r 5 -s 2 -o results/treated_vs_ctrl_adjusted
+# Writes .diff.gz, .gene.diff.gz, .dge.diff.gz, and .manifest.json
+```
+
+### 4. Annotate ORF/NMD Consequences & Launch Interactive Report (`annotate` & `report`)
+
+```bash
+# Predict coding impact, Delta_AA, and 50-nt EJC NMD-PTC consequences (atomically updates .manifest.json)
+langur -t 16 annotate \
+  -g Homo_sapiens.GRCh38.gtf.gz \
+  -f Homo_sapiens.GRCh38.dna.primary_assembly.fa.gz \
+  -i results/treated_vs_ctrl_adjusted.manifest.json \
+  -o results/treated_vs_ctrl_adjusted.annotated.diff.gz
+
+# Generate a self-contained PEP 723 Marimo reactive workbook and open with zero Python setup
+langur report results/treated_vs_ctrl_adjusted.manifest.json \
+  -o results/report.py
+uvx marimo run --sandbox results/report.py      # read-only interactive app (or `edit` for notebook mode)
 ```
 
 ---
@@ -160,17 +184,12 @@ Evaluated on RF-stranded ENCODE `PTBP1` shRNA knockdown vs. control in K562 (`EN
 - **3–27 bp microexons:** Unbiased across standard microexons (`90/90` captured, `-0.0024` mean bias under boundary SNPs) and 7–33× cleaner than `Whippet2-turbo` / 3.4–5.0× cleaner than `STAR + rMATS-turbo` on adversarial competing `AD`/`AA` loci.
 - **Hybrid *de novo* BAM augmentation (`index --bam`):** Augmenting GRCh38 with WTC11 PacBio Rep 1 (`--bam-min-reads 3 --bam-both-novel`, `180 s`, `1.45 GB` index) lifted held-out PacBio Reps 2+3 *de novo* intron recovery **3.7×** (`14.9% → 55.9%`) and *de novo* anchor $\Psi$ concordance to **`r = 0.872` (`MAE = 0.074`)** alignment-free at `1.42 GB` RAM.
 - **Single-end & trimmed FASTQs:** Single-end WTC11 (`45.8M` reads) finishes in `76.8 s` at `0.97 GB` RAM (`r = 0.9234` vs. PacBio); variable-length `10–100 bp` trimmed FASTQs run with zero numerical failures.
-- **Cross-platform CI & memory safety:** Verified on Linux (`x86_64`) and macOS (`arm64`) with **`100/100` workspace tests** (including adversarial, CLI, and `5` `proptest` property suites verified at `PROPTEST_CASES=1000` across `5,000` randomized cases), zero Clippy warnings (`-D warnings`), and compiler-enforced `#![forbid(unsafe_code)]` (`langur-cli`) / `#![deny(unsafe_code)]` (`langur-core`, single read-only `Mmap::map`).
+- **Cross-platform CI & memory safety:** Verified on Linux (`x86_64`) and macOS (`arm64`) with **`114/114` workspace tests** (including adversarial, CLI, and `5` `proptest` property suites verified at `PROPTEST_CASES=1000` across `5,000` randomized cases), zero Clippy warnings (`-D warnings`), and compiler-enforced `#![forbid(unsafe_code)]` (`langur-cli`) / `#![deny(unsafe_code)]` (`langur-core`, single read-only `Mmap::map`).
 
 ---
 
 ## Roadmap
 
-- **`v1.4.0` (Planned — QC, Functional Annotation & Interactive Reporting):**
-  - **Sample & cohort QC (`cohort_qc.tsv`):** Automatic 3'/5' coverage decay (`Decay_3p_5p`), median retained-intron $\Psi$ (`Median_RI_Psi`), and inferred sex diagnostics emitted during `langur quant --batch` and directly usable in `langur delta --design`.
-  - **Functional consequence & ORF/NMD annotation (`langur annotate`):** Predicts coding region, reading-frame impact, $\Delta\text{AA}$, and 50-nt EJC rule NMD-triggering PTCs (`NMD_on_Inclusion` / `NMD_on_Exclusion` / `In-frame_CDS`) for both annotated events and novel cryptic exons.
-  - **Run manifest & interactive Marimo notebook (`langur report`):** Emits a deterministic `<out>.manifest.json` unifying separate splicing, DGE, circRNA, annotation, and QC tables and generates a self-contained PEP 723 Marimo notebook (`uvx marimo run --sandbox report.py`) for interactive exploration.
-  - **Depth-invariant novel junction filtering & formula polish:** `--min-frac` / `--min-sample-reads` in `langur discover` and `--sj-min-frac` in `langur index --sj` for deep multi-sample cohorts, plus factor-order-independent `--test` interaction matching.
 - **`v1.5.0` (Planned — Dedicated Alternative Polyadenylation):**
   - **PAS-anchored APA (`--pas`, `.apa.gz`, `delta --apa`):** Curated PolyASite 2.0 / GTF PAS clustering (collapsing `< 100 bp` 3'-UTR slivers with internal-priming poly-A masking), decoupled terminal-3'-UTR segment EM (`Psi_Distal`, `PAU`), and covariate-aware `BB-QLF` differential APA.
 
@@ -195,5 +214,5 @@ ln -s "$(pwd)/.agents/skills/langur" ~/.gemini/config/skills/langur
 
 - **Credit & Lineage:** Independent Rust re-architecture building on the Contiguous Splice Graph representation and event taxonomy pioneered by **Tim Sterne-Weiler** and colleagues in **Whippet** (*Molecular Cell*, 2018), alongside independent implementations of published statistical methods from Salmon, edgeR, DESeq2, and MAJIQ. For a modernized Julia 1.9 Whippet2 implementation (which requires a Julia 1.9 `.jls` index rather than legacy Whippet v1.6 `.jls` files), see **[Whippet2-turbo](https://github.com/koensci/Whippet2.jl)** ([DOI: 10.5281/zenodo.24519354](https://doi.org/10.5281/zenodo.24519354)).
 - **AI-Assisted Development:** Developed with AI-assisted design, coding, and debugging (**Google Gemini via Google Antigravity**), with software behavior validated empirically via automated unit and parity tests and orthogonal long-read, eCLIP, and real-cohort benchmarks.
-- **Archive / Citation:** *Langur* (`v1.3.0`), Zenodo: https://doi.org/10.5281/zenodo.24615835.
+- **Archive / Citation:** *Langur* (`v1.4.0`), Zenodo: https://doi.org/10.5281/zenodo.24615835.
 - **License:** MIT — see [LICENSE](LICENSE).
