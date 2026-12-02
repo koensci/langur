@@ -8,8 +8,8 @@ pub mod writers;
 
 pub use fastq::{FastqBatchReader, FastqChunk, FastqRec, PairedFastqBatchReader};
 pub use pipeline::{
-    quantify_batch_manifest, quantify_batch_manifest_with_qc, quantify_sample, QuantConfig,
-    QuantSummary,
+    quantify_batch_manifest, quantify_batch_manifest_with_qc, quantify_sample,
+    quantify_sample_with_apa, QuantConfig, QuantSummary,
 };
 pub use writers::{
     write_gene_tpm_gz, write_isoform_tpm_gz, write_jnc_gz, write_map_gz, write_psi_gz,

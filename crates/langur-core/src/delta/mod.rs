@@ -4,6 +4,7 @@
 //! DESeq2-style formula parser, per-event pivoted-QR collinearity handling, and
 //! inferential variance (`Inf_Var`) propagation.
 
+pub mod apa;
 pub mod cohort;
 pub mod design;
 pub mod dge;
@@ -13,10 +14,15 @@ pub mod glm;
 pub mod manifest;
 pub mod math;
 
+pub use apa::{
+    process_apa_files_glm, read_apa_cohort, resolve_apa_paths, try_resolve_apa_paths,
+    write_apa_diff_gz, ApaDeltaOptions, ApaDeltaOutput, ApaMeta,
+};
 pub use cohort::{read_psi_cohort, CohortReadOptions, GlmEventData};
 pub use design::{
-    build_design_from_table, build_design_from_table_for_mode, build_two_group_design,
-    parse_formula_terms, resolve_glob_or_list, resolve_glob_or_list_with_suffix, DesignSpec,
+    build_design_from_table, build_design_from_table_for_mode, build_design_from_table_with_exts,
+    build_two_group_design, parse_formula_terms, resolve_glob_or_list,
+    resolve_glob_or_list_with_suffix, DesignSpec,
 };
 pub use dge::{
     fit_dge_cohort, process_dge_files_glm, process_dge_files_glm_with_names,

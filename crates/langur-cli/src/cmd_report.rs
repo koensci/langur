@@ -165,6 +165,8 @@ def _():
     _DEC3_COLS = {
         "DeltaPsi", "Post_DeltaPsi", "Post_SD", "Top_DeltaPsi",
         "Top_Post_DeltaPsi", "Top_Post_SD", "Psi_A", "Psi_B", "MeanPsi",
+        "Psi_Distal_A", "Psi_Distal_B", "DeltaPsi_Distal", "Post_DeltaPsi_Distal",
+        "Mean_Psi_Distal", "Effect", "F_Stat",
         "Log2FC", "Post_Log2FC", "DGE_Log2FC", "DGE_Post_Log2FC",
         "Gene_Log2FC", "LogOddsRatio", "SE", "Dispersion", "LRT",
         "Prob_Dpsi", "Max_Prob_Dpsi", "Prob_LFC", "Entropy",
@@ -172,12 +174,15 @@ def _():
     }
     _DEC1_COLS = {
         "BaseMean", "DGE_BaseMean", "Gene_BaseMean", "MeanReads_A", "MeanReads_B", "MeanReads",
+        "Mean_Reads_A", "Mean_Reads_B", "Mean_Reads",
         "Mapped_Pct", "Decoy_Filtered_Pct", "Strand_Sense_Pct",
         "FLD_Mean", "FLD_SD", "XIST_TPM", "ChrY_TPM",
     }
     _INT_COLS = {
         "Total_Reads", "Event_Len_bp", "Delta_AA", "Num_Tested",
         "Num_Poly", "Num_Sig_Events", "SampleCnt_A", "SampleCnt_B", "SampleCnt", "DF",
+        "Num_PAS", "Proximal_PAS", "Distal_PAS", "UTR_Span_bp",
+        "Samples_A", "Samples_B", "Samples",
     }
 
     def build_fmt_map(cols):
@@ -574,10 +579,15 @@ def _(NULL_VALUES, Path, json, manifest_path_ui, mo, pl):
         "Strand", "Top_Strand", "Type", "Top_Type", "Ref_Tx", "Region",
         "Frame_Effect", "Consequence", "Sample", "Resolved_Strand",
         "Inferred_Sex", "Out_Prefix", "Complexity", "PTC_Inc", "PTC_Exc",
+        "APA_Shift",
     }
     _FLOAT_COLS = {
         "Psi_A", "Psi_B", "DeltaPsi", "Top_DeltaPsi", "Post_DeltaPsi",
         "Top_Post_DeltaPsi", "Post_SD", "Top_Post_SD", "LogOddsRatio",
+        "Psi_Distal_A", "Psi_Distal_B", "DeltaPsi_Distal", "Post_DeltaPsi_Distal",
+        "Mean_Psi_Distal", "Effect", "F_Stat", "Num_PAS", "Proximal_PAS",
+        "Distal_PAS", "UTR_Span_bp", "Samples_A", "Samples_B", "Samples",
+        "Mean_Reads_A", "Mean_Reads_B", "Mean_Reads",
         "Log2FC", "Post_Log2FC", "BaseMean", "Pvalue", "FDR",
         "Gene_Pvalue", "Gene_FDR", "Top_FDR", "LFSR", "Min_LFSR",
         "Svalue", "Min_Svalue", "Prob_Dpsi", "Max_Prob_Dpsi", "Prob_LFC",
@@ -618,11 +628,13 @@ def _(NULL_VALUES, Path, json, manifest_path_ui, mo, pl):
     gene_path = _resolve_existing_file("gene")
     dge_path = _resolve_existing_file("dge")
     qc_path = _resolve_existing_file("qc")
+    apa_path = _resolve_existing_file("apa")
 
     df_diff = _read_tsv(diff_path)
     df_gene = _read_tsv(gene_path)
     df_dge = _read_tsv(dge_path)
     df_qc = _read_tsv(qc_path)
+    df_apa = _read_tsv(apa_path)
 
     # Enrich event-level splicing table with HGNC Gene_Name from gene/DGE tables when available
     if df_diff is not None and df_diff.height > 0 and "Gene" in df_diff.columns and "Gene_Name" not in df_diff.columns:
@@ -644,11 +656,15 @@ def _(NULL_VALUES, Path, json, manifest_path_ui, mo, pl):
     has_gene = df_gene is not None and df_gene.height > 0
     has_dge = df_dge is not None and df_dge.height > 0
     has_qc = df_qc is not None and df_qc.height > 0
+    has_apa = df_apa is not None and df_apa.height > 0
     has_annot = has_diff and ("Consequence" in df_diff.columns)
     has_eb_diff = has_diff and ("Post_DeltaPsi" in df_diff.columns)
     has_eb_dge = has_dge and ("Post_Log2FC" in df_dge.columns)
+    has_eb_apa = has_apa and ("Post_DeltaPsi_Distal" in df_apa.columns)
     return (
+        apa_path,
         base_dir,
+        df_apa,
         df_dge,
         df_diff,
         df_gene,
@@ -657,8 +673,10 @@ def _(NULL_VALUES, Path, json, manifest_path_ui, mo, pl):
         diff_path,
         gene_path,
         has_annot,
+        has_apa,
         has_dge,
         has_diff,
+        has_eb_apa,
         has_eb_dge,
         has_eb_diff,
         has_gene,
@@ -670,7 +688,7 @@ def _(NULL_VALUES, Path, json, manifest_path_ui, mo, pl):
 
 
 @app.cell
-def _(df_diff, has_annot, has_diff, has_eb_dge, has_eb_diff, mo):
+def _(df_diff, has_annot, has_diff, has_eb_apa, has_eb_dge, has_eb_diff, mo):
     fdr_slider = mo.ui.slider(
         start=0.001,
         stop=0.25,
@@ -704,7 +722,7 @@ def _(df_diff, has_annot, has_diff, has_eb_dge, has_eb_diff, mo):
         label="Max background points",
     )
     use_eb_toggle = mo.ui.switch(
-        value=bool(has_eb_diff or has_eb_dge),
+        value=bool(has_eb_diff or has_eb_dge or has_eb_apa),
         label="Use EB shrunken effect sizes & S-values",
     )
 
@@ -952,7 +970,7 @@ def _(
 
 
 @app.cell
-def _(df_dge, df_diff, df_gene, get_coup_gene, has_dge, has_diff, has_gene, mo, pl):
+def _(df_apa, df_dge, df_diff, df_gene, get_coup_gene, has_apa, has_dge, has_diff, has_gene, mo, pl):
     # Build inspector dropdown directly from base tables so dragging sliders never resets selection
     _choices = {}
     if has_gene:
@@ -974,6 +992,23 @@ def _(df_dge, df_diff, df_gene, get_coup_gene, has_dge, has_diff, has_gene, mo, 
         ).head(2000)
         _has_gn = "Gene_Name" in _ranked_d.columns
         for _row in _ranked_d.select(["Gene", "Gene_Name"] if _has_gn else ["Gene"]).iter_rows():
+            _gid = str(_row[0])
+            if _gid in _seen_gids:
+                continue
+            _seen_gids.add(_gid)
+            _gname = str(_row[1]) if _has_gn and _row[1] is not None else _gid
+            _label = f"{_gname} ({_gid})" if _gname and _gname != _gid else _gid
+            _choices[_label] = _gid
+            if len(_choices) >= 2000:
+                break
+    if has_apa and len(_choices) < 2000:
+        _seen_gids = set(_choices.values())
+        _ranked_a = df_apa.sort(
+            by=[c for c in ["FDR", "Gene"] if c in df_apa.columns],
+            nulls_last=True,
+        ).head(2000)
+        _has_gn = "Gene_Name" in _ranked_a.columns
+        for _row in _ranked_a.select(["Gene", "Gene_Name"] if _has_gn else ["Gene"]).iter_rows():
             _gid = str(_row[0])
             if _gid in _seen_gids:
                 continue
@@ -1113,14 +1148,22 @@ def _(alt, df_qc_flagged, has_qc, html, inward_label_layers, manifest, mo, padde
         if _mods_info.get("annotated")
         else "N/A"
     )
+    _kpi_items = [
+        mo.stat(label="Samples", value=f"{_design_info.get('n_samples', 0):,}"),
+        mo.stat(label="Events Tested", value=f"{_summary_info.get('events_tested', 0):,}"),
+        mo.stat(label="Events FDR <= 0.05", value=f"{_summary_info.get('events_fdr_05', 0):,}"),
+        mo.stat(label="DGE FDR <= 0.05", value=f"{_summary_info.get('genes_dge_fdr_05', 0):,}"),
+        mo.stat(label="Annotated NMD (Inc / Exc)", value=_nmd_val),
+    ]
+    if _mods_info.get("apa"):
+        _kpi_items.append(
+            mo.stat(
+                label="APA FDR <= 0.05",
+                value=f"{_summary_info.get('apa_fdr_05', 0):,} / {_summary_info.get('apa_tested', 0):,}",
+            )
+        )
     _kpi_row = mo.hstack(
-        [
-            mo.stat(label="Samples", value=f"{_design_info.get('n_samples', 0):,}"),
-            mo.stat(label="Events Tested", value=f"{_summary_info.get('events_tested', 0):,}"),
-            mo.stat(label="Events FDR <= 0.05", value=f"{_summary_info.get('events_fdr_05', 0):,}"),
-            mo.stat(label="DGE FDR <= 0.05", value=f"{_summary_info.get('genes_dge_fdr_05', 0):,}"),
-            mo.stat(label="Annotated NMD (Inc / Exc)", value=_nmd_val),
-        ],
+        _kpi_items,
         widths="equal",
         wrap=True,
         gap=0.75,
@@ -1342,16 +1385,21 @@ def _(mo):
     # Track chart-clicked points and active tab without triggering unwanted resets
     get_sp_pick, set_sp_pick = mo.state((0, []))
     get_dge_pick, set_dge_pick = mo.state((0, []))
+    get_apa_pick, set_apa_pick = mo.state((0, []))
     get_coup_gene, set_coup_gene = mo.state((0, None))
     sp_active_pick_ref = [[]]
     dge_active_pick_ref = [[]]
+    apa_active_pick_ref = [[]]
     active_tab_box = ["Overview & Cohort QC"]
     return (
         active_tab_box,
+        apa_active_pick_ref,
         dge_active_pick_ref,
+        get_apa_pick,
         get_coup_gene,
         get_dge_pick,
         get_sp_pick,
+        set_apa_pick,
         set_coup_gene,
         set_dge_pick,
         set_sp_pick,
@@ -1724,7 +1772,190 @@ def _(
 
 @app.cell
 def _(
+    apa_active_pick_ref,
+    build_fmt_map,
+    df_apa,
+    dpsi_slider,
+    fdr_slider,
+    get_apa_pick,
+    has_apa,
+    has_eb_apa,
+    math,
+    max_bg_slider,
+    mo,
+    pl,
+    select_display_df,
+    use_eb_toggle,
+):
+    def _cap_points_apa(df, sig_col, max_bg):
+        sig_df = df.filter(pl.col(sig_col))
+        bg_df = df.filter(~pl.col(sig_col))
+        if bg_df.height > max_bg:
+            bg_df = bg_df.sample(n=max_bg, seed=42)
+        return pl.concat([bg_df, sig_df], how="vertical")
+
+    _fdr_cut = float(fdr_slider.value)
+    _dpsi_cut = float(dpsi_slider.value)
+    _max_bg = int(max_bg_slider.value)
+    _use_eb = bool(use_eb_toggle.value)
+    _y_cap = 30.0
+    _sig_line_y = -math.log10(max(_fdr_cut, 1e-300))
+
+    filtered_apa = None
+    apa_ctx = None
+    apa_table_ui = None
+
+    if has_apa:
+        _a_eff_col = (
+            "Post_DeltaPsi_Distal"
+            if (_use_eb and has_eb_apa)
+            else ("DeltaPsi_Distal" if "DeltaPsi_Distal" in df_apa.columns else "Effect")
+        )
+        _a_sig_col = "Svalue" if (_use_eb and has_eb_apa and "Svalue" in df_apa.columns) else "FDR"
+        if _a_eff_col == "Post_DeltaPsi_Distal" and (_a_eff_col not in df_apa.columns or df_apa[_a_eff_col].is_not_null().sum() == 0):
+            _a_eff_col = "DeltaPsi_Distal" if "DeltaPsi_Distal" in df_apa.columns else "Effect"
+        if _a_sig_col == "Svalue" and (_a_sig_col not in df_apa.columns or df_apa[_a_sig_col].is_not_null().sum() == 0):
+            _a_sig_col = "FDR"
+        _a_eff_ok = _a_eff_col in df_apa.columns and df_apa[_a_eff_col].is_not_null().sum() > 0
+        _a_sig_ok = _a_sig_col in df_apa.columns and df_apa[_a_sig_col].is_not_null().sum() > 0
+
+        _apa_priority = [
+            "Gene_Name", "APA_Shift", _a_eff_col, "DeltaPsi_Distal", _a_sig_col, "FDR",
+            "Psi_Distal_A", "Psi_Distal_B", "Mean_Psi_Distal", "Num_PAS", "UTR_Span_bp",
+            "Proximal_PAS", "Distal_PAS", "Coord", "Strand", "Mean_Reads_A", "Mean_Reads_B",
+            "Mean_Reads", "Pvalue", "Gene",
+        ]
+
+        if _a_eff_ok and _a_sig_ok:
+            _apa_lbl_expr = (
+                pl.col("Gene_Name").fill_null(pl.col("Gene"))
+                if "Gene_Name" in df_apa.columns
+                else pl.col("Gene")
+            )
+            _apa_plot = df_apa.filter(
+                pl.col(_a_eff_col).is_not_null()
+                & pl.col(_a_eff_col).is_finite()
+                & pl.col(_a_sig_col).is_not_null()
+                & pl.col(_a_sig_col).is_finite()
+            ).with_columns(
+                (-pl.col(_a_sig_col).clip(lower_bound=1e-300).log10()).alias("neg_log10_sig"),
+                ((pl.col(_a_sig_col) <= _fdr_cut) & (pl.col(_a_eff_col).abs() >= _dpsi_cut)).alias("is_sig"),
+                pl.when((pl.col(_a_sig_col) <= _fdr_cut) & (pl.col(_a_eff_col) >= _dpsi_cut))
+                .then(pl.lit("Lengthening"))
+                .when((pl.col(_a_sig_col) <= _fdr_cut) & (pl.col(_a_eff_col) <= -_dpsi_cut))
+                .then(pl.lit("Shortening"))
+                .otherwise(pl.lit("Background"))
+                .alias("APA_Direction"),
+                _apa_lbl_expr.alias("Point_Label"),
+                pl.col("Gene").cast(pl.Utf8).fill_null("").alias("_row_key"),
+            )
+            _apa_max_y = float(_apa_plot["neg_log10_sig"].max()) if _apa_plot.height > 0 else 0.0
+            _apa_capped = _apa_max_y > _y_cap
+            _apa_plot = _apa_plot.with_columns(
+                pl.col("neg_log10_sig").clip(upper_bound=_y_cap).alias("neg_log10_plot"),
+            )
+
+            _apa_helpers = ["neg_log10_sig", "neg_log10_plot", "is_sig", "APA_Direction", "Point_Label", "_row_key"]
+            filtered_apa = select_display_df(
+                _apa_plot.filter(pl.col("is_sig")).sort(_a_sig_col),
+                _apa_priority,
+                drop_cols=_apa_helpers,
+            )
+            _capped_apa = _cap_points_apa(_apa_plot, "is_sig", _max_bg)
+            _scored_apa = (
+                _apa_plot.filter(pl.col("is_sig"))
+                .with_columns((pl.col(_a_eff_col).abs() * pl.col("neg_log10_plot")).alias("_vscore"))
+                .sort("_vscore", descending=True)
+            )
+            _auto_apa_lbls = pl.concat(
+                [
+                    _scored_apa.filter(pl.col(_a_eff_col) > 0).head(5),
+                    _scored_apa.filter(pl.col(_a_eff_col) < 0).head(5),
+                ],
+                how="vertical",
+            )
+            _apa_base = _apa_plot.filter(pl.col("is_sig")).sort(_a_sig_col).head(2000)
+            _apa_pick_seq, _ = get_apa_pick()
+            _apa_pick_keys = list(apa_active_pick_ref[0]) if _apa_pick_seq > 0 else []
+            _apa_init_sel = None
+            if _apa_pick_keys:
+                _pinned_apa = _apa_plot.filter(pl.col("_row_key").is_in(_apa_pick_keys))
+                if _pinned_apa.height > 0:
+                    _rest_apa = _apa_base.filter(~pl.col("_row_key").is_in(_apa_pick_keys))
+                    _apa_base = pl.concat([_pinned_apa, _rest_apa], how="vertical")
+                    _apa_init_sel = list(range(_pinned_apa.height))
+            _apa_disp = select_display_df(_apa_base, _apa_priority, drop_cols=_apa_helpers)
+            _apa_freeze = ["Gene_Name"] if "Gene_Name" in _apa_disp.columns else (["Gene"] if "Gene" in _apa_disp.columns else None)
+
+            def _on_apa_tbl_change(_val):
+                if _val is None:
+                    apa_active_pick_ref[0] = []
+                    return
+                _dfv = _val if isinstance(_val, pl.DataFrame) else (pl.DataFrame(_val) if isinstance(_val, list) and len(_val) > 0 else None)
+                if _dfv is None or _dfv.height == 0 or "Gene" not in _dfv.columns:
+                    apa_active_pick_ref[0] = []
+                    return
+                apa_active_pick_ref[0] = _dfv["Gene"].cast(pl.Utf8).fill_null("").to_list()
+
+            apa_table_ui = mo.ui.table(
+                _apa_disp,
+                selection="multi",
+                initial_selection=_apa_init_sel,
+                freeze_columns_left=_apa_freeze,
+                format_mapping=build_fmt_map(_apa_disp.columns),
+                on_change=_on_apa_tbl_change,
+            )
+            _n_len = int(_apa_plot.filter(pl.col("APA_Direction") == "Lengthening").height)
+            _n_short = int(_apa_plot.filter(pl.col("APA_Direction") == "Shortening").height)
+            apa_ctx = {
+                "mode": "volcano",
+                "sub_plot": _apa_plot,
+                "capped": _capped_apa,
+                "auto_lbls": _auto_apa_lbls,
+                "eff_col": _a_eff_col,
+                "sig_col": _a_sig_col,
+                "eff_cut": _dpsi_cut,
+                "sig_line_y": _sig_line_y,
+                "y_cap": _y_cap,
+                "is_capped": _apa_capped,
+                "n_sig": filtered_apa.height,
+                "n_tested": _apa_plot.height,
+                "n_len": _n_len,
+                "n_short": _n_short,
+            }
+        else:
+            filtered_apa = select_display_df(
+                df_apa.filter(pl.col("FDR").is_not_null() & (pl.col("FDR") <= _fdr_cut)).sort("FDR", nulls_last=True)
+                if "FDR" in df_apa.columns
+                else df_apa,
+                _apa_priority,
+            )
+            _apa_disp = select_display_df(
+                df_apa.sort("FDR", nulls_last=True).head(2000) if "FDR" in df_apa.columns else df_apa.head(2000),
+                _apa_priority,
+            )
+            _apa_freeze = ["Gene_Name"] if "Gene_Name" in _apa_disp.columns else (["Gene"] if "Gene" in _apa_disp.columns else None)
+            apa_table_ui = mo.ui.table(
+                _apa_disp,
+                selection=None,
+                freeze_columns_left=_apa_freeze,
+                format_mapping=build_fmt_map(_apa_disp.columns),
+            )
+            apa_ctx = {
+                "mode": "omnibus",
+                "n_sig": filtered_apa.height,
+                "fdr_cut": _fdr_cut,
+            }
+
+    return apa_ctx, apa_table_ui, filtered_apa
+
+
+@app.cell
+def _(
     alt,
+    apa_active_pick_ref,
+    apa_ctx,
+    apa_table_ui,
     controls_panel,
     dge_active_pick_ref,
     dge_ctx,
@@ -1737,6 +1968,7 @@ def _(
     padded_domain,
     pl,
     render_mini_sashimi_svg,
+    set_apa_pick,
     set_dge_pick,
     set_sp_pick,
     sp_active_pick_ref,
@@ -2042,6 +2274,113 @@ def _(
             )
             _discovery_blocks.append(dge_table_ui)
 
+    if apa_ctx is not None:
+        if apa_ctx["mode"] == "volcano":
+            _a_eff_col = apa_ctx["eff_col"]
+            _a_sig_col = apa_ctx["sig_col"]
+            _capped_apa = apa_ctx["capped"]
+            _apa_plot = apa_ctx["sub_plot"]
+            _sel_apa_pts, _auto_apa_lbls = _semi_and_anti(
+                _apa_plot,
+                apa_ctx["auto_lbls"],
+                _selected_rows(apa_table_ui),
+                ["Gene"],
+            )
+            _tip_apa = list(dict.fromkeys(c for c in ["Gene_Name", "Gene", "APA_Shift", _a_eff_col, _a_sig_col, "FDR", "Num_PAS", "UTR_Span_bp", "Coord"] if c in _capped_apa.columns))
+            _ay_title = f"-log10({_a_sig_col})" + (" [capped at 30]" if apa_ctx["is_capped"] else "")
+
+            _apa_x_dom = padded_domain(_capped_apa[_a_eff_col], pad_low=0.16, pad_high=0.16, min_span=0.2)
+            _apa_y_dom = padded_domain(_capped_apa["neg_log10_plot"], pad_low=0.04, pad_high=0.15, min_span=1.0)
+            _apa_pick = alt.selection_point(name="pick", on="click", fields=["_row_key"], empty=False)
+            _apa_layers = [
+                alt.Chart(_capped_apa)
+                .mark_circle(size=55, opacity=0.78, clip=True)
+                .encode(
+                    x=alt.X(f"{_a_eff_col}:Q", title=_a_eff_col, scale=alt.Scale(domain=_apa_x_dom) if _apa_x_dom else alt.Undefined),
+                    y=alt.Y("neg_log10_plot:Q", title=_ay_title, scale=alt.Scale(domain=_apa_y_dom) if _apa_y_dom else alt.Undefined),
+                    color=alt.Color(
+                        "APA_Direction:N",
+                        scale=alt.Scale(domain=["Shortening", "Background", "Lengthening"], range=["#dc2626", "#94a3b8", "#2563eb"]),
+                        legend=alt.Legend(title="3'-UTR Shift"),
+                    ),
+                    tooltip=_tip_apa,
+                )
+                .add_params(_apa_pick)
+            ]
+            if apa_ctx["eff_cut"] > 0:
+                _apa_layers.append(
+                    alt.Chart(pl.DataFrame({"x": [-apa_ctx["eff_cut"], apa_ctx["eff_cut"]]}))
+                    .mark_rule(strokeDash=[4, 4], color="#94a3b8", opacity=0.7, clip=True)
+                    .encode(x="x:Q")
+                )
+            if apa_ctx["sig_line_y"] <= apa_ctx["y_cap"]:
+                _apa_layers.append(
+                    alt.Chart(pl.DataFrame({"y": [apa_ctx["sig_line_y"]]}))
+                    .mark_rule(strokeDash=[4, 4], color="#94a3b8", opacity=0.7, clip=True)
+                    .encode(y="y:Q")
+                )
+            if apa_ctx["is_capped"]:
+                _apa_layers.append(
+                    alt.Chart(pl.DataFrame({"y": [apa_ctx["y_cap"]]}))
+                    .mark_rule(strokeDash=[2, 2], color="#ef4444", opacity=0.55, clip=True)
+                    .encode(y="y:Q")
+                )
+            _apa_layers.extend(
+                inward_label_layers(_auto_apa_lbls, _a_eff_col, "neg_log10_plot", "Point_Label", mid_x=0.0, dx=7, dy=-5, font_size=10, color="#334155")
+            )
+            if _sel_apa_pts is not None:
+                _apa_layers.append(
+                    alt.Chart(_sel_apa_pts)
+                    .mark_point(size=185, filled=False, stroke="#0f172a", strokeWidth=2.5, clip=True)
+                    .encode(x=alt.X(f"{_a_eff_col}:Q"), y=alt.Y("neg_log10_plot:Q"))
+                )
+                _apa_layers.extend(
+                    inward_label_layers(_sel_apa_pts, _a_eff_col, "neg_log10_plot", "Point_Label", mid_x=0.0, dx=9, dy=-7, font_size=11, color="#b91c1c")
+                )
+
+            _sel_apa_note = f" · {_sel_apa_pts.height} selected" if _sel_apa_pts is not None else ""
+            _apa_chart = (
+                alt.layer(*_apa_layers)
+                .properties(
+                    title=f"Alternative Polyadenylation (3'-UTR APA) Volcano ({apa_ctx['n_len']:,} lengthening, {apa_ctx['n_short']:,} shortening / {apa_ctx['n_tested']:,} tested{_sel_apa_note})",
+                    width=580,
+                    height=350,
+                )
+                .interactive()
+            )
+            _apa_ui_box = [None]
+
+            def _on_apa_pick(_val):
+                if _apa_ui_box[0] is None:
+                    return
+                _sel = _apa_ui_box[0].selections
+                if not isinstance(_sel, dict) or "pick" not in _sel:
+                    return
+                _keys = extract_pick_keys(_sel)
+                if _keys:
+                    apa_active_pick_ref[0] = list(_keys)
+                    set_apa_pick(lambda prev: (prev[0] + 1, _keys))
+
+            _apa_chart_ui = mo.ui.altair_chart(
+                _apa_chart,
+                chart_selection=False,
+                legend_selection=False,
+                on_change=_on_apa_pick,
+            )
+            _apa_ui_box[0] = _apa_chart_ui
+
+            _discovery_blocks.append(mo.md("### Alternative Polyadenylation (PAS-Anchored 3'-UTR APA)"))
+            _discovery_blocks.append(_apa_chart_ui)
+            _discovery_blocks.append(
+                mo.md("*Click any point on the APA volcano to pin & select it at Row 1 of the table; check/uncheck rows in the table to compare genes or clear.*")
+            )
+            _discovery_blocks.append(apa_table_ui)
+        else:
+            _discovery_blocks.append(
+                mo.md(f"### Alternative Polyadenylation (Omnibus Table — {apa_ctx['n_sig']:,} sig at FDR <= {apa_ctx['fdr_cut']})")
+            )
+            _discovery_blocks.append(apa_table_ui)
+
     tab_discovery = mo.vstack(_discovery_blocks, gap=0.75)
     return (tab_discovery,)
 
@@ -2049,6 +2388,7 @@ def _(
 @app.cell
 def _(
     alt,
+    df_apa,
     df_coupled,
     extract_pick_keys,
     fmt_int,
@@ -2057,6 +2397,7 @@ def _(
     gene_events_df,
     gene_events_table_ui,
     gene_inspector_ui,
+    has_apa,
     has_dge,
     has_diff,
     has_gene,
@@ -2315,6 +2656,28 @@ def _(
                 )
                 _coupling_blocks.append(_gene_cards)
 
+        if has_apa and df_apa is not None:
+            _ga = df_apa.filter(pl.col("Gene") == _sel_gid)
+            if _ga.height > 0:
+                _ar = _ga.row(0, named=True)
+                _a_dpsi = _ar.get("DeltaPsi_Distal")
+                _a_post = _ar.get("Post_DeltaPsi_Distal")
+                _a_cap_parts = [
+                    p for p in [
+                        f"ΔΨ_Distal {fmt_num(_a_dpsi, 3)}" if _a_dpsi is not None else "",
+                        f"EB {fmt_num(_a_post, 3)}" if _a_post is not None else "",
+                        f"FDR {fmt_sig(_ar.get('FDR'))}" if _ar.get("FDR") is not None else "",
+                        f"{fmt_int(_ar.get('Num_PAS'))} PAS ({fmt_int(_ar.get('UTR_Span_bp'))} bp)" if _ar.get("Num_PAS") is not None else "",
+                    ] if p
+                ]
+                _coupling_blocks.append(
+                    mo.stat(
+                        label="3'-UTR APA Shift",
+                        value=str(_ar.get("APA_Shift") or "N/A"),
+                        caption=" | ".join(_a_cap_parts) or None,
+                    )
+                )
+
         if has_diff and gene_events_df is not None:
             if gene_events_df.height > 0:
                 _sel_evt_row = None
@@ -2355,7 +2718,7 @@ def _(
 
 
 @app.cell
-def _(df_coupled, filtered_dge, filtered_diff, mo, pl):
+def _(df_coupled, filtered_apa, filtered_dge, filtered_diff, mo, pl):
     _downloads = []
     if filtered_diff is not None and filtered_diff.height > 0:
         _downloads.append(
@@ -2409,6 +2772,15 @@ def _(df_coupled, filtered_dge, filtered_diff, mo, pl):
                 filename="langur_filtered_dge.csv",
                 mimetype="text/csv",
                 label=f"DGE CSV ({filtered_dge.height:,})",
+            )
+        )
+    if filtered_apa is not None and filtered_apa.height > 0:
+        _downloads.append(
+            mo.download(
+                data=lambda _df=filtered_apa: _df.write_csv().encode("utf-8"),
+                filename="langur_filtered_apa.csv",
+                mimetype="text/csv",
+                label=f"APA CSV ({filtered_apa.height:,})",
             )
         )
 

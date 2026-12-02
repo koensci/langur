@@ -3,7 +3,7 @@ use langur_core::align::{AlignConfig, StrandMode};
 use langur_core::events::EventConfig;
 use langur_core::index::MmapIndex;
 use langur_core::io::{quantify_batch_manifest_with_qc, quantify_sample, QuantConfig};
-use langur_core::quant::VbemConfig;
+use langur_core::quant::{ApaConfig, VbemConfig};
 use langur_core::{LangurError, Result};
 use std::path::PathBuf;
 use std::time::Instant;
@@ -57,6 +57,22 @@ pub struct QuantArgs {
     /// Enable circular back-splicing (`BS`) detection and quantification
     #[arg(long = "circ")]
     pub circ: bool,
+
+    /// Enable PAS-anchored Alternative Polyadenylation (APA) quantification (emits `<out>.apa.gz`)
+    #[arg(long = "apa")]
+    pub apa: bool,
+
+    /// Curated PAS cleavage-site BED file (PolyASite 2.0 / PolyA_DB / BED3–12; plain or .gz; implies --apa)
+    #[arg(long = "pas")]
+    pub pas: Option<PathBuf>,
+
+    /// Minimum spacing (bp) between clustered PAS sites for APA quantification (default 100)
+    #[arg(long = "pas-min-sep", default_value_t = 100)]
+    pub pas_min_sep: u32,
+
+    /// Disable genomic downstream A-rich internal-priming tract masking for proximal PAS sites
+    #[arg(long = "no-apa-priming-mask")]
+    pub no_apa_priming_mask: bool,
 
     /// Stream SAM alignments to stdout
     #[arg(long = "sam")]
@@ -203,6 +219,20 @@ pub fn run(mut args: QuantArgs) -> Result<()> {
             "--max-frag-len must be >= 1".into(),
         ));
     }
+    if args.pas_min_sep < 10 {
+        return Err(LangurError::InvalidParam(format!(
+            "--pas-min-sep must be >= 10, got {}",
+            args.pas_min_sep
+        )));
+    }
+    if let Some(ref pas_path) = args.pas {
+        if !pas_path.exists() {
+            return Err(LangurError::InvalidParam(format!(
+                "--pas BED file not found: '{}'",
+                pas_path.display()
+            )));
+        }
+    }
 
     let t_load = Instant::now();
     let idx_path = {
@@ -248,6 +278,15 @@ pub fn run(mut args: QuantArgs) -> Result<()> {
         ..Default::default()
     };
 
+    let apa_cfg = ApaConfig {
+        enabled: args.apa || args.pas.is_some(),
+        pas_bed: args.pas.clone(),
+        min_sep_bp: args.pas_min_sep,
+        priming_mask: !args.no_apa_priming_mask,
+        seed: args.seed,
+        ..Default::default()
+    };
+
     let base_cfg = QuantConfig {
         r1: args.r1.clone().unwrap_or_default(),
         r2: args.r2.clone(),
@@ -259,6 +298,7 @@ pub fn run(mut args: QuantArgs) -> Result<()> {
         align: align_cfg,
         vbem: vbem_cfg,
         events: event_cfg,
+        apa: apa_cfg,
         ..Default::default()
     };
 
@@ -273,8 +313,13 @@ pub fn run(mut args: QuantArgs) -> Result<()> {
             qc_path.display()
         );
         for (sample, s) in results {
+            let apa_note = if base_cfg.apa.enabled {
+                format!(", {} APA genes", s.num_apa_genes)
+            } else {
+                String::new()
+            };
             eprintln!(
-                "  {sample}: {}/{} mapped ({:.1}%), {} decoy-filtered, {} events [align={:.2}s, vbem={:.2}s, events={:.2}s, write={:.2}s]",
+                "  {sample}: {}/{} mapped ({:.1}%), {} decoy-filtered, {} events{apa_note} [align={:.2}s, vbem={:.2}s, events={:.2}s, write={:.2}s]",
                 s.mapped_reads,
                 s.total_reads,
                 (s.mapped_reads as f64 / s.total_reads.max(1) as f64) * 100.0,
@@ -297,8 +342,13 @@ pub fn run(mut args: QuantArgs) -> Result<()> {
 
     let t0 = Instant::now();
     let s = quantify_sample(&idx, &base_cfg)?;
+    let apa_note = if base_cfg.apa.enabled {
+        format!(", {} APA genes", s.num_apa_genes)
+    } else {
+        String::new()
+    };
     eprintln!(
-        "langur quant: finished in {:.2}s [align={:.2}s, vbem={:.2}s, events={:.2}s, write={:.2}s] — {}/{} mapped ({:.1}%), {} multimap, {} decoy-filtered, {} events (VBEM: {} comps, pass1={} iters, pass2={} iters)",
+        "langur quant: finished in {:.2}s [align={:.2}s, vbem={:.2}s, events={:.2}s, write={:.2}s] — {}/{} mapped ({:.1}%), {} multimap, {} decoy-filtered, {} events{apa_note} (VBEM: {} comps, pass1={} iters, pass2={} iters)",
         t0.elapsed().as_secs_f64(),
         s.align_secs,
         s.vbem_secs,

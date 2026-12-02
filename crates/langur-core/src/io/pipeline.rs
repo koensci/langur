@@ -17,8 +17,9 @@ use crate::quant::bias::{BiasAccum, BiasModel};
 use crate::quant::fld::single_end_effective_length;
 use crate::quant::shard::ReadBiasObs;
 use crate::quant::{
-    compute_sample_qc, route_multimappers_to_stage2, sanitize_tsv_cell, write_cohort_qc_tsv,
-    CohortQcRow, QuantShard, SampleCounts, SampleQcMetrics, VbemCcGraph, VbemConfig,
+    build_apa_index, compute_sample_qc, quantify_all_apa, record_paired_apa, record_single_apa,
+    route_multimappers_to_stage2, sanitize_tsv_cell, write_apa_gz, write_cohort_qc_tsv, ApaConfig,
+    ApaIndex, CohortQcRow, QuantShard, SampleCounts, SampleQcMetrics, VbemCcGraph, VbemConfig,
     RESERVED_QC_HEADERS,
 };
 use rayon::prelude::*;
@@ -43,6 +44,8 @@ pub struct QuantConfig {
     pub align: AlignConfig,
     pub vbem: VbemConfig,
     pub events: EventConfig,
+    /// Optional PAS-anchored Alternative Polyadenylation (APA) quantification config.
+    pub apa: ApaConfig,
     /// Number of reads (or read pairs) per sub-chunk processed in parallel (default `4096`).
     pub chunk_size: usize,
     /// Number of parallel chunks per deterministic merge wave (default `32`).
@@ -62,6 +65,7 @@ impl Default for QuantConfig {
             align: AlignConfig::default(),
             vbem: VbemConfig::default(),
             events: EventConfig::default(),
+            apa: ApaConfig::default(),
             chunk_size: 16384,
             chunks_per_wave: 32,
         }
@@ -77,6 +81,7 @@ pub struct QuantSummary {
     pub mean_read_len: f64,
     pub mean_frag_len: Option<f64>,
     pub num_events: usize,
+    pub num_apa_genes: usize,
     pub num_vbem_components: usize,
     pub vbem_pass1_iters: usize,
     pub vbem_pass2_iters: usize,
@@ -974,6 +979,16 @@ where
 
 /// Run complete end-to-end short-read quantification for one sample against an open `MmapIndex`.
 pub fn quantify_sample(idx: &MmapIndex, cfg: &QuantConfig) -> Result<QuantSummary> {
+    quantify_sample_with_apa(idx, cfg, None)
+}
+
+/// Same as [`quantify_sample`], accepting an optional prebuilt [`ApaIndex`] (shared across samples
+/// in `--batch` mode to avoid re-parsing `--pas` BED files per sample).
+pub fn quantify_sample_with_apa(
+    idx: &MmapIndex,
+    cfg: &QuantConfig,
+    prebuilt_apa: Option<&ApaIndex>,
+) -> Result<QuantSummary> {
     // Ensure output parent directory exists upfront before spending time aligning reads
     if let Some(parent) = cfg.out_prefix.parent() {
         if !parent.as_os_str().is_empty() {
@@ -983,6 +998,24 @@ pub fn quantify_sample(idx: &MmapIndex, cfg: &QuantConfig) -> Result<QuantSummar
             })?;
         }
     }
+
+    let owned_apa = if cfg.apa.enabled && prebuilt_apa.is_none() {
+        let a = build_apa_index(idx, &cfg.apa)?;
+        eprintln!(
+            "langur quant: APA index built ({} multi-PAS genes, {} raw PAS, {} internal-priming masked)",
+            a.genes.len(),
+            a.total_raw_pas,
+            a.masked_priming_pas,
+        );
+        Some(a)
+    } else {
+        None
+    };
+    let apa_ref: Option<&ApaIndex> = if cfg.apa.enabled {
+        prebuilt_apa.or(owned_apa.as_ref())
+    } else {
+        None
+    };
 
     let t_align0 = Instant::now();
     let is_paired = cfg.r2.is_some();
@@ -1069,7 +1102,7 @@ pub fn quantify_sample(idx: &MmapIndex, cfg: &QuantConfig) -> Result<QuantSummar
             },
             |(c1, _)| c1.len(),
             |wave, qcfg, limit| probe_strand_paired_with_limit(idx, wave, qcfg, limit),
-            |(c1, c2), qcfg, pw, scratch| process_paired_chunk(idx, c1, c2, qcfg, pw, scratch),
+            |(c1, c2), qcfg, pw, scratch| process_paired_chunk(idx, c1, c2, qcfg, pw, apa_ref, scratch),
             |(c1, c2)| {
                 let _ = tx_free1.try_send(c1);
                 let _ = tx_free2.try_send(c2);
@@ -1129,7 +1162,7 @@ pub fn quantify_sample(idx: &MmapIndex, cfg: &QuantConfig) -> Result<QuantSummar
             || rx1.recv().ok(),
             FastqChunk::len,
             |wave, qcfg, limit| probe_strand_single_with_limit(idx, wave, qcfg, limit),
-            |chunk, qcfg, pw, scratch| process_single_chunk(idx, chunk, qcfg, pw, scratch),
+            |chunk, qcfg, pw, scratch| process_single_chunk(idx, chunk, qcfg, pw, apa_ref, scratch),
             |chunk| {
                 let _ = tx_free.try_send(chunk);
             },
@@ -1311,7 +1344,25 @@ pub fn quantify_sample(idx: &MmapIndex, cfg: &QuantConfig) -> Result<QuantSummar
         &events,
     );
 
-    // 8. Write all 5 parallel-gzip output files
+    // 7c. Optional Stage 2b: PAS-anchored Alternative Polyadenylation (APA)
+    let apa_rows = if let Some(apa) = apa_ref {
+        let eff_frag_len = qc
+            .fld_mean
+            .unwrap_or(mean_read_len)
+            .max(mean_read_len)
+            .max(1.0);
+        Some(quantify_all_apa(
+            idx,
+            apa,
+            &sample_counts.apa_counts,
+            eff_frag_len,
+            cfg.apa.seed,
+        ))
+    } else {
+        None
+    };
+
+    // 8. Write all 5 parallel-gzip output files (plus optional .apa.gz)
     let t_wr0 = Instant::now();
     let prefix = cfg.out_prefix.to_string_lossy();
     let psi_path = PathBuf::from(format!("{prefix}.psi.gz"));
@@ -1335,6 +1386,10 @@ pub fn quantify_sample(idx: &MmapIndex, cfg: &QuantConfig) -> Result<QuantSummar
         idx,
         &qc,
     )?;
+    if let Some(ref rows) = apa_rows {
+        let apa_path = PathBuf::from(format!("{prefix}.apa.gz"));
+        write_apa_gz(idx, rows, &apa_path)?;
+    }
     let write_secs = t_wr0.elapsed().as_secs_f64();
 
     Ok(QuantSummary {
@@ -1345,6 +1400,7 @@ pub fn quantify_sample(idx: &MmapIndex, cfg: &QuantConfig) -> Result<QuantSummar
         mean_read_len,
         mean_frag_len: qc.fld_mean,
         num_events: events.len(),
+        num_apa_genes: apa_rows.as_ref().map_or(0, Vec::len),
         num_vbem_components: vbem_final.num_components,
         vbem_pass1_iters: pass1_iters,
         vbem_pass2_iters: pass2_iters,
@@ -1362,6 +1418,7 @@ fn process_single_chunk(
     chunk: &FastqChunk,
     cfg: &QuantConfig,
     locked_primer: Option<&[f64]>,
+    apa_idx: Option<&ApaIndex>,
     scratch: &mut AlignScratch,
 ) -> (QuantShard, Vec<String>) {
     let mut shard = QuantShard::with_chunk_hint(locked_primer.is_some() || !cfg.bias_correct, chunk.len());
@@ -1407,6 +1464,9 @@ fn process_single_chunk(
                         shard.stats.unique_r1_anti += 1;
                     }
                     shard.record_single_unique(idx, &alns[0], bias_obs);
+                    if let Some(apa) = apa_idx {
+                        record_single_apa(apa, &alns[0], 1.0, &mut shard.apa_counts);
+                    }
                 } else {
                     shard.stats.multimap_reads += 1;
                     shard.record_single_multi(idx, &alns, bias_obs);
@@ -1441,6 +1501,7 @@ fn process_paired_chunk(
     c2: &FastqChunk,
     cfg: &QuantConfig,
     locked_primer: Option<&[f64]>,
+    apa_idx: Option<&ApaIndex>,
     scratch: &mut AlignScratch,
 ) -> (QuantShard, Vec<String>) {
     let mut shard = QuantShard::with_chunk_hint(locked_primer.is_some() || !cfg.bias_correct, c1.len());
@@ -1512,6 +1573,9 @@ fn process_paired_chunk(
                         shard.stats.unique_r1_anti += 1;
                     }
                     shard.record_paired_unique(idx, &pairs[0], bias_obs);
+                    if let Some(apa) = apa_idx {
+                        record_paired_apa(apa, &pairs[0], 1.0, &mut shard.apa_counts);
+                    }
                 } else {
                     shard.stats.multimap_reads += 1;
                     shard.record_paired_multi(&pairs, bias_obs);
@@ -1849,10 +1913,23 @@ pub fn quantify_batch_manifest_with_qc(
         let _ = std::fs::remove_file(&probe);
     }
 
+    let batch_apa = if base_cfg.apa.enabled {
+        let a = build_apa_index(idx, &base_cfg.apa)?;
+        eprintln!(
+            "langur quant --batch: APA index built once ({} multi-PAS genes, {} raw PAS, {} internal-priming masked)",
+            a.genes.len(),
+            a.total_raw_pas,
+            a.masked_priming_pas,
+        );
+        Some(a)
+    } else {
+        None
+    };
+
     let mut results = Vec::with_capacity(parsed_rows.len());
     let mut qc_rows = Vec::with_capacity(parsed_rows.len());
     for row in parsed_rows {
-        let summary = quantify_sample(idx, &row.cfg).map_err(|e| {
+        let summary = quantify_sample_with_apa(idx, &row.cfg, batch_apa.as_ref()).map_err(|e| {
             LangurError::InvalidParam(format!(
                 "batch manifest line {} (sample '{}'): {e}",
                 row.row_no, row.sample_name

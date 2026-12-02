@@ -1,10 +1,11 @@
 use clap::Args;
 use langur_core::delta::{
-    build_design_from_table_for_mode, build_two_group_design, process_dge_files_glm_with_names,
-    process_psi_files_glm_full, relative_path_string, resolve_glob_or_list,
-    resolve_glob_or_list_with_suffix, strip_delta_output_suffix, CohortReadOptions, DeltaManifest,
-    DesignSpec, DgeOptions, GlmOptions, ManifestDesign, ManifestFiles, ManifestModalities,
-    ManifestSample, ManifestSummary, MANIFEST_SCHEMA_VERSION,
+    build_design_from_table_with_exts, build_two_group_design, process_apa_files_glm,
+    process_dge_files_glm_with_names, process_psi_files_glm_full, relative_path_string,
+    resolve_glob_or_list, resolve_glob_or_list_with_suffix, strip_delta_output_suffix,
+    try_resolve_apa_paths, ApaDeltaOptions, CohortReadOptions, DeltaManifest, DesignSpec,
+    DgeOptions, GlmOptions, ManifestDesign, ManifestFiles, ManifestModalities, ManifestSample,
+    ManifestSummary, MANIFEST_SCHEMA_VERSION,
 };
 use langur_core::index::MmapIndex;
 use langur_core::{LangurError, Result};
@@ -47,8 +48,8 @@ pub struct DeltaArgs {
     #[arg(long = "qc")]
     pub qc: Option<PathBuf>,
 
-    /// Enable the complete multi-modal suite (--dge --eb-posterior --gene-summary)
-    #[arg(long = "all", conflicts_with = "dge_only")]
+    /// Enable the complete multi-modal suite (--dge --eb-posterior --gene-summary, plus --apa if sibling .apa.gz exist)
+    #[arg(long = "all", conflicts_with_all = ["dge_only", "apa_only"])]
     pub all: bool,
 
     /// Output file prefix (writes <out>.diff.gz and <out>.manifest.json)
@@ -100,15 +101,15 @@ pub struct DeltaArgs {
     pub delta_thresh: f64,
 
     /// Write companion gene-level Simes differential splicing summary (<out>.gene.diff.gz)
-    #[arg(long = "gene-summary", conflicts_with = "dge_only")]
+    #[arg(long = "gene-summary", conflicts_with_all = ["dge_only", "apa_only"])]
     pub gene_summary: bool,
 
     /// Run NB-QLF differential gene expression alongside splicing using sibling .gene.tpm.gz files (<out>.dge.diff.gz)
-    #[arg(long = "dge", conflicts_with = "dge_only")]
+    #[arg(long = "dge", conflicts_with_all = ["dge_only", "apa_only"])]
     pub dge: bool,
 
     /// Run NB-QLF differential gene expression only (skip splicing .diff.gz; writes <out>.dge.diff.gz)
-    #[arg(long = "dge-only", conflicts_with_all = ["dge", "fixed_dispersion", "all"])]
+    #[arg(long = "dge-only", conflicts_with_all = ["dge", "fixed_dispersion", "all", "apa", "apa_only"])]
     pub dge_only: bool,
 
     /// Minimum normalized count in >= min-samples for a gene to be tested in --dge / --dge-only
@@ -118,6 +119,18 @@ pub struct DeltaArgs {
     /// Effect-size threshold |Log2FC| >= thresh for Prob_LFC when combining --dge with --eb-posterior
     #[arg(long = "lfc-thresh", default_value_t = 0.5)]
     pub lfc_thresh: f64,
+
+    /// Run BB-QLF differential Alternative Polyadenylation alongside splicing using sibling .apa.gz files (<out>.apa.diff.gz)
+    #[arg(long = "apa", conflicts_with_all = ["dge_only", "apa_only"])]
+    pub apa: bool,
+
+    /// Run BB-QLF differential Alternative Polyadenylation only (skip splicing/DGE; writes <out>.apa.diff.gz)
+    #[arg(long = "apa-only", conflicts_with_all = ["apa", "dge", "dge_only", "gene_summary", "all"])]
+    pub apa_only: bool,
+
+    /// Minimum raw terminal-3'-UTR Total_Reads per sample for differential APA (--apa / --apa-only)
+    #[arg(long = "apa-min-reads", default_value_t = 20)]
+    pub apa_min_reads: u32,
 }
 
 fn file_looks_like_cohort_qc(path: &Path) -> bool {
@@ -232,13 +245,20 @@ pub fn run(args: DeltaArgs) -> Result<()> {
                 "--formula is required with --design (e.g. --formula '~ batch + condition')".into(),
             )
         })?;
-        let d = build_design_from_table_for_mode(
+        let prefix_exts: &[&str] = if args.dge_only {
+            &[".gene.tpm.gz", ".gene.tpm", ".psi.gz", ".psi"]
+        } else if args.apa_only {
+            &[".apa.gz", ".apa", ".psi.gz", ".psi"]
+        } else {
+            &[".psi.gz", ".psi"]
+        };
+        let d = build_design_from_table_with_exts(
             design_path,
             formula,
             &args.test,
             &args.directory,
             &args.file_col,
-            args.dge_only,
+            prefix_exts,
         )?;
         let tcols: Vec<&str> = d.test_cols.iter().map(|&c| d.col_names[c].as_str()).collect();
         eprintln!(
@@ -265,6 +285,11 @@ pub fn run(args: DeltaArgs) -> Result<()> {
                 if !tpm.is_empty() {
                     return Ok(tpm);
                 }
+            } else if args.apa_only {
+                let apa = resolve_glob_or_list_with_suffix(pat, &args.directory, ".apa")?;
+                if !apa.is_empty() {
+                    return Ok(apa);
+                }
             }
             resolve_glob_or_list(pat, &args.directory)
         };
@@ -273,6 +298,8 @@ pub fn run(args: DeltaArgs) -> Result<()> {
         if list_a.is_empty() || list_b.is_empty() {
             let kind = if args.dge_only {
                 "gene.tpm or PSI"
+            } else if args.apa_only {
+                "APA or PSI"
             } else {
                 "PSI"
             };
@@ -296,6 +323,7 @@ pub fn run(args: DeltaArgs) -> Result<()> {
     let outfile = PathBuf::from(format!("{base_prefix}.diff.gz"));
     let gene_outfile = PathBuf::from(format!("{base_prefix}.gene.diff.gz"));
     let dge_outfile = PathBuf::from(format!("{base_prefix}.dge.diff.gz"));
+    let apa_outfile = PathBuf::from(format!("{base_prefix}.apa.diff.gz"));
     let manifest_outfile = PathBuf::from(format!("{base_prefix}.manifest.json"));
 
     if let Some(parent) = outfile.parent() {
@@ -457,6 +485,98 @@ pub fn run(args: DeltaArgs) -> Result<()> {
         return Ok(());
     }
 
+    let enable_apa = args.apa
+        || args.apa_only
+        || (args.all && try_resolve_apa_paths(&design.files).is_some());
+
+    if enable_apa {
+        let t_apa = Instant::now();
+        let apa_opts = ApaDeltaOptions {
+            min_reads: args.apa_min_reads,
+            min_samples: args.min_samples,
+            ignore_inf_var: args.ignore_inf_var,
+            shrink_dispersion: !args.no_shrink,
+            fixed_phi: args.fixed_dispersion,
+            ridge: 1e-4,
+            eb_posterior: enable_eb,
+            delta_thresh: args.delta_thresh,
+        };
+        let (apa_metas, apa_res, apa_fdr, apa_prior, apa_eb) =
+            process_apa_files_glm(&apa_outfile, &design, &apa_opts, gene_names.as_ref())?;
+        let apa_tested = apa_res.iter().filter(|r| r.tested).count();
+        let apa_sig = apa_res
+            .iter()
+            .zip(apa_fdr.iter())
+            .filter(|(r, &q)| r.tested && q.is_finite() && q <= 0.05)
+            .count();
+        summary.apa_tested = apa_tested;
+        summary.apa_fdr_05 = apa_sig;
+        let prior_phi_str = if apa_prior.prior_mu.is_finite() && apa_prior.n_prior_events > 0 {
+            format!(
+                "median phi = {:.4}, d0 = {:.2}",
+                1.0 / (1.0 + apa_prior.prior_mu.exp()),
+                apa_prior.df_prior
+            )
+        } else {
+            "unshrunk".to_owned()
+        };
+        eprintln!(
+            "  BB-QLF APA ({} loaded, {} tested, {} significant at FDR <= 0.05; {prior_phi_str}) -> {} ({:.2}s)",
+            apa_metas.len(),
+            apa_tested,
+            apa_sig,
+            apa_outfile.display(),
+            t_apa.elapsed().as_secs_f64()
+        );
+        if let Some((ref posts, ref eff_prior)) = apa_eb {
+            let n_sval05 = posts
+                .iter()
+                .filter(|p| p.svalue.is_finite() && p.svalue <= 0.05)
+                .count();
+            eprintln!(
+                "  EB APA posterior (n={}): pi0 = {:.3} | Svalue<=0.05: {}",
+                eff_prior.n_events,
+                eff_prior.pi0(),
+                n_sval05
+            );
+        }
+    }
+
+    if args.apa_only {
+        let manifest = DeltaManifest {
+            schema_version: MANIFEST_SCHEMA_VERSION,
+            langur_version: env!("CARGO_PKG_VERSION").to_owned(),
+            design: build_manifest_design(&design, args.formula.as_deref(), manifest_dir),
+            files: ManifestFiles {
+                diff: None,
+                gene: None,
+                dge: None,
+                annotated: None,
+                qc: resolved_qc_path
+                    .as_ref()
+                    .map(|p| rel_to_manifest_dir(manifest_dir, p)),
+                apa: Some(rel_to_manifest_dir(manifest_dir, &apa_outfile)),
+            },
+            modalities: ManifestModalities {
+                splicing: false,
+                eb_posterior: enable_eb,
+                gene_summary: false,
+                dge: false,
+                annotated: false,
+                qc: resolved_qc_path.is_some(),
+                apa: true,
+            },
+            summary,
+        };
+        manifest.write_atomic(&manifest_outfile)?;
+        eprintln!(
+            "langur delta (--apa-only): completed in {:.2}s (manifest -> {}).",
+            t0.elapsed().as_secs_f64(),
+            manifest_outfile.display()
+        );
+        return Ok(());
+    }
+
     let opts = GlmOptions {
         cohort: CohortReadOptions {
             min_reads: args.min_reads,
@@ -512,7 +632,11 @@ pub fn run(args: DeltaArgs) -> Result<()> {
             qc: resolved_qc_path
                 .as_ref()
                 .map(|p| rel_to_manifest_dir(manifest_dir, p)),
-            apa: None,
+            apa: if enable_apa {
+                Some(rel_to_manifest_dir(manifest_dir, &apa_outfile))
+            } else {
+                None
+            },
         },
         modalities: ManifestModalities {
             splicing: true,
@@ -521,7 +645,7 @@ pub fn run(args: DeltaArgs) -> Result<()> {
             dge: enable_dge,
             annotated: false,
             qc: resolved_qc_path.is_some(),
-            apa: false,
+            apa: enable_apa,
         },
         summary,
     };

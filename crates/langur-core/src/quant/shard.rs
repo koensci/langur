@@ -232,6 +232,9 @@ pub struct QuantShard {
     pub multi_groups: FxHashMap<MultiGroupKey, FeatureCount>,
     /// Per-gene `(5'_quartile_reads, 3'_quartile_reads)` for expressed long (`>= 1000 bp`) genes.
     pub decay_quartiles: FxHashMap<u32, (u32, u32)>,
+    /// Optional PAS-anchored terminal 3'-UTR segment counts: `(apa_gene_idx, seg_idx) -> weight`.
+    /// Empty (zero allocation) unless `langur quant --apa` or `--pas` is enabled.
+    pub apa_counts: FxHashMap<(u32, u8), f64>,
 }
 
 impl QuantShard {
@@ -259,6 +262,7 @@ impl QuantShard {
             ec_counts: FxHashMap::with_capacity_and_hasher(est, Default::default()),
             multi_groups: FxHashMap::with_capacity_and_hasher(est / 8, Default::default()),
             decay_quartiles: FxHashMap::with_capacity_and_hasher((est / 4).clamp(32, 4096), Default::default()),
+            apa_counts: FxHashMap::default(),
         }
     }
 
@@ -271,6 +275,7 @@ impl QuantShard {
         self.ec_counts.clear();
         self.multi_groups.clear();
         self.decay_quartiles.clear();
+        self.apa_counts.clear();
     }
 
     /// Collapse Wave 0 exact hexamer vectors into scalar `(primer_weighted, primer_den)`
@@ -479,6 +484,9 @@ impl QuantShard {
             e.0 = e.0.saturating_add(q5);
             e.1 = e.1.saturating_add(q3);
         }
+        for (k, v) in other.apa_counts {
+            *self.apa_counts.entry(k).or_insert(0.0) += v;
+        }
     }
 }
 
@@ -493,6 +501,7 @@ pub struct SampleCounts {
     pub ec_counts: FxHashMap<SmallVec<[u32; 4]>, FeatureCount>,
     pub multi_groups: FxHashMap<MultiGroupKey, FeatureCount>,
     pub decay_quartiles: FxHashMap<u32, (u32, u32)>,
+    pub apa_counts: FxHashMap<(u32, u8), f64>,
 }
 
 impl SampleCounts {
@@ -517,6 +526,7 @@ impl SampleCounts {
                 (idx.genes().len() / 4).clamp(64, 32_768),
                 Default::default(),
             ),
+            apa_counts: FxHashMap::default(),
         }
     }
 
@@ -564,6 +574,9 @@ impl SampleCounts {
             let e = self.decay_quartiles.entry(gid).or_insert((0, 0));
             e.0 = e.0.saturating_add(q5);
             e.1 = e.1.saturating_add(q3);
+        }
+        for (k, v) in shard.apa_counts {
+            *self.apa_counts.entry(k).or_insert(0.0) += v;
         }
     }
 }

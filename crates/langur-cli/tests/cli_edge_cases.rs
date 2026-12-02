@@ -1201,3 +1201,172 @@ fn test_cli_delta_all_index_gene_names_manifest_and_marimo_report() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_cli_end_to_end_apa_quant_delta_manifest_and_report() {
+    use flate2::read::MultiGzDecoder;
+    use std::io::Read;
+
+    let dir = std::env::temp_dir().join(format!("langur_cli_apa_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    // Deterministic 5000 bp chromosome without accidental AAAAAA runs
+    let mut seq = vec![b'C'; 5000];
+    let bases = *b"ACGT";
+    let mut x = 0x1357_9BDF_2468_ACE0_u64;
+    for (i, b) in seq.iter_mut().enumerate() {
+        x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        let mut ch = bases[((x >> 32) & 3) as usize];
+        if i % 3 == 0 && ch == b'A' {
+            ch = b'G';
+        }
+        *b = ch;
+    }
+    let seq_str = String::from_utf8(seq).unwrap();
+    let fa = dir.join("g.fa");
+    let gtf = dir.join("g.gtf");
+    let idx = dir.join("g.lidx");
+    fs::write(&fa, format!(">chr1\n{seq_str}\n")).unwrap();
+    fs::write(
+        &gtf,
+        "chr1\tt\texon\t101\t300\t.\t+\t.\tgene_id \"G1\"; gene_name \"APA_ONE\"; transcript_id \"T1\";\n\
+         chr1\tt\texon\t601\t1100\t.\t+\t.\tgene_id \"G1\"; gene_name \"APA_ONE\"; transcript_id \"T1\";\n\
+         chr1\tt\texon\t101\t300\t.\t+\t.\tgene_id \"G1\"; gene_name \"APA_ONE\"; transcript_id \"T2\";\n\
+         chr1\tt\texon\t601\t2100\t.\t+\t.\tgene_id \"G1\"; gene_name \"APA_ONE\"; transcript_id \"T2\";\n",
+    )
+    .unwrap();
+
+    let st_i = Command::new(langur_bin())
+        .args(["index", "--fasta"])
+        .arg(&fa)
+        .args(["--gtf"])
+        .arg(&gtf)
+        .args(["-x"])
+        .arg(&idx)
+        .args(["-k", "13", "-w", "5", "--no-decoys"])
+        .output()
+        .expect("run langur index");
+    assert!(st_i.status.success(), "index failed: {}", String::from_utf8_lossy(&st_i.stderr));
+
+    // Group A (trt): distal 3'-UTR reads across 601..2100 -> high Psi_Distal (~1.0)
+    // Group B (ctrl): proximal 3'-UTR reads across 601..1100 -> low Psi_Distal (~0.0)
+    let q80 = "I".repeat(80);
+    let mut fq_a = String::new();
+    let mut fq_b = String::new();
+    let mut rid = 0usize;
+    for s in (600..=1980).step_by(15) {
+        fq_a.push_str(&format!("@a{rid}\n{}\n+\n{q80}\n", &seq_str[s..s + 80]));
+        rid += 1;
+    }
+    for s in (600..=1010).step_by(4) {
+        fq_b.push_str(&format!("@b{rid}\n{}\n+\n{q80}\n", &seq_str[s..s + 80]));
+        rid += 1;
+    }
+    let pa = dir.join("a.fq");
+    let pb = dir.join("b.fq");
+    fs::write(&pa, fq_a).unwrap();
+    fs::write(&pb, fq_b).unwrap();
+
+    let batch = dir.join("batch.csv");
+    fs::write(
+        &batch,
+        format!(
+            "sample,r1,out_prefix,condition\n\
+             A1,{},{},trt\n\
+             A2,{},{},trt\n\
+             B1,{},{},ctrl\n\
+             B2,{},{},ctrl\n",
+            pa.display(),
+            dir.join("q/a1").display(),
+            pa.display(),
+            dir.join("q/a2").display(),
+            pb.display(),
+            dir.join("q/b1").display(),
+            pb.display(),
+            dir.join("q/b2").display(),
+        ),
+    )
+    .unwrap();
+
+    let st_q = Command::new(langur_bin())
+        .args(["quant", "-x"])
+        .arg(&idx)
+        .args(["--batch"])
+        .arg(&batch)
+        .arg("--apa")
+        .output()
+        .expect("run langur quant --batch --apa");
+    assert!(st_q.status.success(), "quant --apa failed: {}", String::from_utf8_lossy(&st_q.stderr));
+    assert!(dir.join("q/a1.apa.gz").is_file());
+    assert!(dir.join("q/b2.apa.gz").is_file());
+
+    let cohort_qc = dir.join("cohort_qc.tsv");
+    assert!(cohort_qc.is_file());
+
+    // 1. `langur delta --all` auto-detects sibling `.apa.gz` files!
+    let out_all = dir.join("res/all_run");
+    let st_all = Command::new(langur_bin())
+        .args(["delta", "--design"])
+        .arg(&cohort_qc)
+        .args(["--file-col", "Out_Prefix", "--formula", "~ condition", "--all", "-s", "1", "-o"])
+        .arg(&out_all)
+        .output()
+        .expect("run langur delta --all with APA");
+    assert!(st_all.status.success(), "delta --all failed: {}", String::from_utf8_lossy(&st_all.stderr));
+    let apa_diff = dir.join("res/all_run.apa.diff.gz");
+    let manifest_p = dir.join("res/all_run.manifest.json");
+    assert!(apa_diff.is_file(), "expected all_run.apa.diff.gz");
+    assert!(manifest_p.is_file(), "expected all_run.manifest.json");
+
+    let mut apa_txt = String::new();
+    MultiGzDecoder::new(fs::File::open(&apa_diff).unwrap())
+        .read_to_string(&mut apa_txt)
+        .unwrap();
+    assert!(apa_txt.contains("APA_ONE\tchr1:601-2100\t+\t2\t1100\t2100\t1000"), "unexpected apa.diff.gz:\n{apa_txt}");
+    assert!(apa_txt.contains("Post_DeltaPsi_Distal"), "missing EB column in apa.diff.gz");
+
+    let man_txt = fs::read_to_string(&manifest_p).unwrap();
+    assert!(man_txt.contains("\"apa\": true"), "manifest missing modalities.apa=true:\n{man_txt}");
+    assert!(man_txt.contains("all_run.apa.diff.gz"), "manifest missing files.apa:\n{man_txt}");
+
+    // 2. `langur delta --apa-only` works directly from cohort_qc.tsv
+    let out_only = dir.join("res/apa_only");
+    let st_only = Command::new(langur_bin())
+        .args(["delta", "--design"])
+        .arg(&cohort_qc)
+        .args(["--file-col", "Out_Prefix", "--formula", "~ condition", "--apa-only", "-s", "1", "-o"])
+        .arg(&out_only)
+        .output()
+        .expect("run langur delta --apa-only");
+    assert!(st_only.status.success(), "delta --apa-only failed: {}", String::from_utf8_lossy(&st_only.stderr));
+    assert!(dir.join("res/apa_only.apa.diff.gz").is_file());
+    assert!(!dir.join("res/apa_only.diff.gz").is_file());
+
+    // 3. `langur report` generates a valid Marimo notebook with APA explorer
+    let rep = dir.join("res/report_apa.py");
+    let st_rep = Command::new(langur_bin())
+        .arg("report")
+        .arg(&manifest_p)
+        .args(["-o"])
+        .arg(&rep)
+        .output()
+        .expect("run langur report");
+    assert!(st_rep.status.success(), "report failed: {}", String::from_utf8_lossy(&st_rep.stderr));
+    let rep_txt = fs::read_to_string(&rep).unwrap();
+    assert!(rep_txt.contains("Alternative Polyadenylation"));
+    assert!(rep_txt.contains("langur_filtered_apa.csv"));
+    if let Ok(st_py) = Command::new("python3")
+        .args(["-m", "py_compile"])
+        .arg(&rep)
+        .output()
+    {
+        assert!(
+            st_py.status.success(),
+            "generated APA Marimo report failed py_compile: {}",
+            String::from_utf8_lossy(&st_py.stderr)
+        );
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}

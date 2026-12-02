@@ -310,6 +310,24 @@ pub fn build_design_from_table_for_mode(
     file_col: &str,
     prefer_dge: bool,
 ) -> Result<DesignSpec> {
+    let exts: &[&str] = if prefer_dge {
+        &[".gene.tpm.gz", ".gene.tpm", ".psi.gz", ".psi"]
+    } else {
+        &[".psi.gz", ".psi"]
+    };
+    build_design_from_table_with_exts(design_path, formula, test_spec, dir, file_col, exts)
+}
+
+/// Same as `build_design_from_table_for_mode`, accepting an explicit ordered list of suffix
+/// extensions to probe when resolving bare `Out_Prefix` entries (e.g. `.apa.gz` for `--apa-only`).
+pub fn build_design_from_table_with_exts(
+    design_path: &Path,
+    formula: &str,
+    test_spec: &str,
+    dir: &Path,
+    file_col: &str,
+    prefix_exts: &[&str],
+) -> Result<DesignSpec> {
     let f = File::open(design_path).map_err(|source| LangurError::IoPath {
         path: design_path.to_path_buf(),
         source,
@@ -484,13 +502,10 @@ pub fn build_design_from_table_for_mode(
                 && !s.ends_with(".psi")
                 && !s.ends_with(".gene.tpm.gz")
                 && !s.ends_with(".gene.tpm")
+                && !s.ends_with(".apa.gz")
+                && !s.ends_with(".apa")
             {
-                let exts: &[&str] = if prefer_dge {
-                    &[".gene.tpm.gz", ".gene.tpm", ".psi.gz", ".psi"]
-                } else {
-                    &[".psi.gz", ".psi"]
-                };
-                for ext in exts {
+                for ext in prefix_exts {
                     let mut os = base.as_os_str().to_os_string();
                     os.push(ext);
                     let cand = PathBuf::from(os);

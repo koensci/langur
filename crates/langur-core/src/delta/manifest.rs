@@ -63,6 +63,8 @@ pub struct ManifestSummary {
     pub genes_splicing_fdr_05: usize,
     pub events_nmd_inc: usize,
     pub events_nmd_exc: usize,
+    pub apa_tested: usize,
+    pub apa_fdr_05: usize,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -161,6 +163,8 @@ pub fn strip_delta_output_suffix(out: &Path) -> String {
         .or_else(|| raw.strip_suffix(".gene.diff"))
         .or_else(|| raw.strip_suffix(".dge.diff.gz"))
         .or_else(|| raw.strip_suffix(".dge.diff"))
+        .or_else(|| raw.strip_suffix(".apa.diff.gz"))
+        .or_else(|| raw.strip_suffix(".apa.diff"))
         .or_else(|| raw.strip_suffix(".manifest.json"))
         .or_else(|| raw.strip_suffix(".diff.gz"))
         .or_else(|| raw.strip_suffix(".diff"))
@@ -279,7 +283,9 @@ impl DeltaManifest {
             self.summary.genes_splicing_fdr_05
         );
         let _ = writeln!(s, "    \"events_nmd_inc\": {},", self.summary.events_nmd_inc);
-        let _ = writeln!(s, "    \"events_nmd_exc\": {}", self.summary.events_nmd_exc);
+        let _ = writeln!(s, "    \"events_nmd_exc\": {},", self.summary.events_nmd_exc);
+        let _ = writeln!(s, "    \"apa_tested\": {},", self.summary.apa_tested);
+        let _ = writeln!(s, "    \"apa_fdr_05\": {}", self.summary.apa_fdr_05);
         s.push_str("  }\n");
         s.push_str("}\n");
         s
@@ -518,6 +524,14 @@ impl DeltaManifest {
                 .unwrap_or(0) as usize,
             events_nmd_exc: sobj
                 .get("events_nmd_exc")
+                .and_then(JsonVal::as_u64)
+                .unwrap_or(0) as usize,
+            apa_tested: sobj
+                .get("apa_tested")
+                .and_then(JsonVal::as_u64)
+                .unwrap_or(0) as usize,
+            apa_fdr_05: sobj
+                .get("apa_fdr_05")
                 .and_then(JsonVal::as_u64)
                 .unwrap_or(0) as usize,
         };
@@ -896,6 +910,8 @@ mod tests {
                 genes_splicing_fdr_05: 8,
                 events_nmd_inc: 0,
                 events_nmd_exc: 0,
+                apa_tested: 30,
+                apa_fdr_05: 4,
             },
         };
         let j1 = m.to_json_pretty();

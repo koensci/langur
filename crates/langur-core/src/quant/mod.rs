@@ -2,12 +2,17 @@
 //! modeling, unified 5'-hexamer + 20-bin GC bias (2-pass feedback), Union-Find
 //! connected-component transcript VBEM + SQUAREM, and Stage 1 -> Stage 2 routing.
 
+pub mod apa;
 pub mod bias;
 pub mod fld;
 pub mod qc;
 pub mod shard;
 pub mod vbem;
 
+pub use apa::{
+    build_apa_index, is_internal_priming_tract, quantify_all_apa, record_paired_apa,
+    record_single_apa, solve_apa_em, write_apa_gz, ApaConfig, ApaGene, ApaIndex, ApaQuantRow,
+};
 pub use bias::{BiasAccum, BiasModel, FeatureBias};
 pub use fld::{FragLenAccum, FragLenDist};
 pub use qc::{
