@@ -299,11 +299,18 @@ chr1\tT\texon\t370\t409\t.\t+\t.\tgene_id \"G1\"; transcript_id \"tx_ri\";
     assert!(!mins.is_empty());
     let mut found_decoy_on_e1 = false;
     for m in &mins {
-        if let Some(MinimizerLookup::Postings { csg, decoys, .. }) = idx.lookup_minimizer(m.hash) {
-            if !csg.is_empty() && !decoys.is_empty() {
-                assert_eq!(decoys[0].kind(), SeedHitKind::Decoy);
+        match idx.lookup_minimizer(m.hash) {
+            Some(MinimizerLookup::Inline { decoys, .. }) if !decoys.is_empty() => {
+                assert_eq!(decoys.first().unwrap().kind(), SeedHitKind::Decoy);
                 found_decoy_on_e1 = true;
             }
+            Some(MinimizerLookup::Postings { csg, decoys, .. })
+                if !csg.is_empty() && !decoys.is_empty() =>
+            {
+                assert_eq!(decoys.first().unwrap().kind(), SeedHitKind::Decoy);
+                found_decoy_on_e1 = true;
+            }
+            _ => {}
         }
     }
     assert!(found_decoy_on_e1, "expected E1 minimizer to return both CSG and decoy hits");
@@ -312,7 +319,10 @@ chr1\tT\texon\t370\t409\t.\t+\t.\tgene_id \"G1\"; transcript_id \"tx_ri\";
     extract_minimizers(ri, k, w, idx.hash_bits(), &mut mins);
     for m in &mins {
         match idx.lookup_minimizer(m.hash) {
-            Some(MinimizerLookup::Inline(hit)) => assert_eq!(hit.kind(), SeedHitKind::CsgNode),
+            Some(MinimizerLookup::Inline { hit, decoys }) => {
+                assert_eq!(hit.kind(), SeedHitKind::CsgNode);
+                assert!(decoys.is_empty(), "RI minimizer must not have decoy hits");
+            }
             Some(MinimizerLookup::Postings { decoys, .. }) => {
                 assert!(decoys.is_empty(), "RI minimizer must not have decoy hits");
             }
@@ -488,7 +498,7 @@ chr1\tT\texon\t60\t75\t.\t+\t.\tgene_id \"short_src\"; transcript_id \"t1\";
             continue;
         };
         let hits: Vec<_> = match lookup {
-            MinimizerLookup::Inline(h) => vec![h],
+            MinimizerLookup::Inline { hit, .. } => vec![hit],
             MinimizerLookup::Postings { csg, .. } => csg.to_vec(),
         };
         for h in hits {
@@ -526,7 +536,7 @@ chr1\tT\texon\t60\t75\t.\t+\t.\tgene_id \"short_src\"; transcript_id \"t1\";
             continue;
         };
         let hits: Vec<_> = match lookup {
-            MinimizerLookup::Inline(h) => vec![h],
+            MinimizerLookup::Inline { hit, .. } => vec![hit],
             MinimizerLookup::Postings { csg, .. } => csg.to_vec(),
         };
         for h in hits {

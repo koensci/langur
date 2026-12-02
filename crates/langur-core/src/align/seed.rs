@@ -1,7 +1,8 @@
 //! Minimizer seeding and candidate `(gene_id, sense)` / decoy `(decoy_id, fwd, diag_bucket)` clustering.
 
 use crate::index::format::{
-    read_u32_from_u16, read_u64_from_u16, unpack_multi_slot, MinimizerTable,
+    read_u32_from_u16, read_u64_from_u16, unpack_csg_multi_slot, unpack_decoy_multi_slot,
+    MinimizerTable, SLOT_HAS_DECOY_BIT,
 };
 use crate::index::{MmapIndex, PackedSeedHit};
 use crate::seq::{extract_read_minimizers, extract_read_minimizers_clean, ReadMinimizer};
@@ -225,9 +226,9 @@ pub struct SeedScratch {
     pub decoy_candidates: Vec<DecoyCandidate>,
     /// True iff at least one minimizer from the read had a non-empty decoy posting list.
     pub has_any_decoy_posting: bool,
-    /// Cached `(minimizer, decoy_posting_start, decoy_posting_len)` from `collect_seeds` so
-    /// `collect_decoy_seeds` avoids a second round of random hash-table lookups into the `.lidx`.
-    pub decoy_ranges: Vec<(ReadMinimizer, usize, usize)>,
+    /// Minimizers from `collect_seeds` whose CSG slot carried `SLOT_HAS_DECOY_BIT`,
+    /// queried lazily against the decoupled `DecoyMinBuckets` table only when needed.
+    pub decoy_mins: Vec<ReadMinimizer>,
 }
 
 impl SeedScratch {
@@ -252,7 +253,7 @@ impl SeedScratch {
     fn clear_gene_state(&mut self) {
         self.gene_candidates.clear();
         self.has_any_decoy_posting = false;
-        self.decoy_ranges.clear();
+        self.decoy_mins.clear();
         if !self.touched_slots.is_empty() {
             for &slot in &self.touched_slots {
                 self.gene_table[slot as usize] = 0;
@@ -642,8 +643,12 @@ fn screen_batch_slots<'a>(
     for k in 0..raw_slots.len() {
         let m = scratch.mins[mins_offset + (hit_orig[k] as usize)];
         let slot = raw_slots[k];
+        if (slot & SLOT_HAS_DECOY_BIT) != 0 {
+            scratch.has_any_decoy_posting = true;
+            scratch.decoy_mins.push(m);
+        }
         if (slot >> 63) == 0 {
-            let hit = PackedSeedHit(slot);
+            let hit = PackedSeedHit(slot & !SLOT_HAS_DECOY_BIT);
             if both_strands || hit_strand_ok(hit, m.is_rc) {
                 *n_very_low_csg += 1;
                 *n_low_occ_csg += 1;
@@ -655,12 +660,8 @@ fn screen_batch_slots<'a>(
                 });
             }
         } else {
-            let (off, csg_cnt, decoy_cnt, _, _) = unpack_multi_slot(slot);
+            let (off, csg_cnt, _, _) = unpack_csg_multi_slot(slot);
             let csg = &postings[off..off + csg_cnt];
-            if decoy_cnt > 0 {
-                scratch.has_any_decoy_posting = true;
-                scratch.decoy_ranges.push((m, off + csg_cnt, decoy_cnt));
-            }
             let n_ok = if both_strands {
                 csg.len()
             } else {
@@ -1578,7 +1579,8 @@ const ZERO_DECOY_CAND: DecoyCandidate = DecoyCandidate {
     hit_count: 0,
 };
 
-/// Lazily collect and sort decoy candidates from the already-extracted `scratch.mins`.
+/// Lazily collect and sort decoy candidates from the decoupled `DecoyMinBuckets` table
+/// for the minimizers flagged with `SLOT_HAS_DECOY_BIT` in `scratch.decoy_mins`.
 /// Called ONLY when a read/pair has an imperfect CSG best score (`best_score < max_possible_score`)
 /// and `scratch.has_any_decoy_posting` is true.
 pub fn collect_decoy_seeds(
@@ -1591,25 +1593,55 @@ pub fn collect_decoy_seeds(
     if !scratch.has_any_decoy_posting
         || scratch.mins.is_empty()
         || max_decoy_candidates == 0
-        || scratch.decoy_ranges.is_empty()
+        || scratch.decoy_mins.is_empty()
     {
         return;
     }
 
-    let k = idx.header().minimizer_k as u32;
-    let postings = idx.min_postings();
-    let n_ranges = scratch.decoy_ranges.len();
+    let dtable = idx.decoy_minimizer_table();
+    if dtable.buckets.is_empty() {
+        return;
+    }
 
-    // MLP prefetch burst: issue the first `min_postings` load for every decoy range up front
-    // while computing `total_hits` so `active_cap`, `decoy_pool`, and `decoy_touched` are
-    // pre-sized once with zero inner-loop capacity checks or growth spills.
+    let k = idx.header().minimizer_k as u32;
+    let dpostings = dtable.postings;
+    let total_dmins = scratch.decoy_mins.len();
+
+    // Batched lookup into the decoupled decoy minimizer table (`LOOKUP_BATCH` MLP burst),
+    // overlapping bucket/slot loads and counting `total_hits` before clustering.
+    let mut matched: SmallVec<[(ReadMinimizer, u64); 32]> = SmallVec::with_capacity(total_dmins);
     let mut first_hits = [PackedSeedHit(0); 32];
     let mut total_hits = 0usize;
-    for (i, &(_, d_off, d_len)) in scratch.decoy_ranges.iter().enumerate() {
-        total_hits += d_len;
-        if i < 32 && d_len > 0 {
-            first_hits[i] = postings[d_off];
+    let mut raw_slots = [0u64; LOOKUP_BATCH];
+    let mut hit_orig = [0u8; LOOKUP_BATCH];
+
+    let mut chunk_start = 0usize;
+    while chunk_start < total_dmins {
+        let n = (total_dmins - chunk_start).min(LOOKUP_BATCH);
+        let chunk = &scratch.decoy_mins[chunk_start..chunk_start + n];
+        let (n_hits, _) = lookup_minimizer_batch(&dtable, chunk, &[], &mut raw_slots, &mut hit_orig);
+        for j in 0..n_hits {
+            let m = chunk[hit_orig[j] as usize];
+            let slot = raw_slots[j];
+            let midx = matched.len();
+            if (slot >> 63) == 0 {
+                total_hits += 1;
+                if midx < 32 {
+                    first_hits[midx] = PackedSeedHit(slot);
+                }
+                matched.push((m, slot));
+            } else {
+                let (d_off, d_len, _) = unpack_decoy_multi_slot(slot);
+                if d_len > 0 {
+                    total_hits += d_len;
+                    if midx < 32 {
+                        first_hits[midx] = dpostings[d_off];
+                    }
+                    matched.push((m, slot));
+                }
+            }
         }
+        chunk_start += n;
     }
     if total_hits == 0 {
         return;
@@ -1686,22 +1718,28 @@ pub fn collect_decoy_seeds(
         }};
     }
 
-    for i in 0..n_ranges {
-        let (m, d_off, d_len) = scratch.decoy_ranges[i];
-        if d_len == 0 {
-            continue;
-        }
+    for (i, &(m, slot)) in matched.iter().enumerate() {
         let fwd_pos = m.pos;
         let rc_pos = read_len - (fwd_pos + k);
         let m_is_rc = m.is_rc;
-        if i < 32 {
-            insert_decoy_hit!(first_hits[i], m_is_rc, fwd_pos, rc_pos);
-            for &dhit in &postings[d_off + 1..d_off + d_len] {
-                insert_decoy_hit!(dhit, m_is_rc, fwd_pos, rc_pos);
-            }
+        if (slot >> 63) == 0 {
+            let dhit = if i < 32 {
+                first_hits[i]
+            } else {
+                PackedSeedHit(slot)
+            };
+            insert_decoy_hit!(dhit, m_is_rc, fwd_pos, rc_pos);
         } else {
-            for &dhit in &postings[d_off..d_off + d_len] {
-                insert_decoy_hit!(dhit, m_is_rc, fwd_pos, rc_pos);
+            let (d_off, d_len, _) = unpack_decoy_multi_slot(slot);
+            if i < 32 {
+                insert_decoy_hit!(first_hits[i], m_is_rc, fwd_pos, rc_pos);
+                for &dhit in &dpostings[d_off + 1..d_off + d_len] {
+                    insert_decoy_hit!(dhit, m_is_rc, fwd_pos, rc_pos);
+                }
+            } else {
+                for &dhit in &dpostings[d_off..d_off + d_len] {
+                    insert_decoy_hit!(dhit, m_is_rc, fwd_pos, rc_pos);
+                }
             }
         }
     }

@@ -340,6 +340,7 @@ where
     }
     let gene_seq = idx.gene_seq(gene_id);
     let anno_jncs = idx.gene_anno_junctions(gene_id);
+    let anno_jncs_by_dst = idx.gene_anno_junctions_by_dst(gene_id);
     let is_pos_strand = idx.genes()[gene_id as usize].is_pos_strand();
 
     let gapped_drop = cfg.gap_open.max(-37);
@@ -371,6 +372,7 @@ where
                 nodes,
                 gene_seq,
                 anno_jncs,
+                anno_jncs_by_dst,
                 node_id,
                 node_offset,
                 oriented_read_pos,
@@ -392,6 +394,7 @@ where
                     nodes,
                     gene_seq,
                     anno_jncs,
+                    anno_jncs_by_dst,
                     jnc.src_node,
                     jnc.dst_node,
                     oriented_jnc_pos,
@@ -461,6 +464,7 @@ where
                     nodes,
                     gene_seq,
                     anno_jncs,
+                    anno_jncs_by_dst,
                     node_id,
                     node_offset,
                     oriented_read_pos,
@@ -507,6 +511,7 @@ where
                     nodes,
                     gene_seq,
                     anno_jncs,
+                    anno_jncs_by_dst,
                     jnc.src_node,
                     jnc.dst_node,
                     oriented_jnc_pos,
@@ -603,6 +608,7 @@ fn extend_from_node_anchor(
     nodes: &[NodeRecord],
     gene_seq: &[u8],
     anno_jncs: &[crate::index::AnnoJunctionRecord],
+    anno_jncs_by_dst: &[crate::index::AnnoJunctionRecord],
     anchor_node: u16,
     anchor_node_off: u32,
     anchor_rpos: u32,
@@ -622,7 +628,7 @@ fn extend_from_node_anchor(
             is_pos_strand,
             nodes,
             gene_seq,
-            anno_jncs,
+            anno_jncs_by_dst,
             anchor_node,
             anchor_node_off,
             anchor_rpos,
@@ -690,7 +696,7 @@ fn extend_from_node_anchor(
                 is_pos_strand,
                 nodes,
                 gene_seq,
-                anno_jncs,
+                anno_jncs_by_dst,
                 anchor_node,
                 anchor_node_off,
                 anchor_rpos,
@@ -758,6 +764,7 @@ fn extend_from_jnc_anchor(
     nodes: &[NodeRecord],
     gene_seq: &[u8],
     anno_jncs: &[crate::index::AnnoJunctionRecord],
+    anno_jncs_by_dst: &[crate::index::AnnoJunctionRecord],
     src_node: u16,
     dst_node: u16,
     jnc_rpos: u32,
@@ -789,7 +796,7 @@ fn extend_from_jnc_anchor(
         is_pos_strand,
         nodes,
         gene_seq,
-        anno_jncs,
+        anno_jncs_by_dst,
         src_node,
         src_len,
         jnc_rpos,
@@ -2702,13 +2709,14 @@ fn extend_backward(
         let (q_lsb, q_lsb_len) = encode_flank_lsb_from_end(rem_slice);
         let mut tried_anno: SmallVec<[u16; 8]> = SmallVec::new();
 
-        // Priority 1: Annotated incoming junctions (dst_node == node_id; sorted by src_node)
-        for j in anno_jncs {
-            if !cfg.allow_circ && j.src_node >= node_id {
+        // Priority 1: Annotated incoming junctions (`dst_node == node_id`, sorted by `(dst_node, src_node)`)
+        let j_start = anno_jncs.partition_point(|j| j.dst_node < node_id);
+        for j in &anno_jncs[j_start..] {
+            if j.dst_node != node_id {
                 break;
             }
-            if j.dst_node != node_id {
-                continue;
+            if !cfg.allow_circ && j.src_node >= node_id {
+                break;
             }
             let src = j.src_node;
             tried_anno.push(src);

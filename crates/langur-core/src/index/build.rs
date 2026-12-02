@@ -11,9 +11,9 @@ use crate::index::decoy::{
 };
 use crate::index::format::{
     write_index_file, AnnoJunctionRecord, ChromRecord, DecoyRecord, GeneRecord, IndexBuffers,
-    IndexHeader, MmapIndex, NodeRecord, PackedSeedHit, StringPoolBuilder, TranscriptRecord,
-    FLAG_HAS_BAM_NOVEL, FLAG_HAS_DECOYS, FLAG_HAS_JNC_SEEDS, FLAG_HASH_MAY_COLLIDE,
-    FLAG_KEY_LO_U16, LIDX_MAGIC, LIDX_VERSION,
+    IndexHeader, MmapIndex, NodeRecord, PackedSeedHit, SectionTag, StringPoolBuilder,
+    TranscriptRecord, FLAG_HAS_BAM_NOVEL, FLAG_HAS_DECOYS, FLAG_HAS_JNC_SEEDS,
+    FLAG_HASH_MAY_COLLIDE, FLAG_KEY_LO_U16, LIDX_MAGIC, LIDX_VERSION,
 };
 use crate::index::minimizer::{
     build_minimizer_table_from_sorted_csg, choose_bucket_bits, extract_csg_postings, PostingVec,
@@ -623,7 +623,9 @@ fn finalize_and_write_index(
     let mut genes = Vec::with_capacity(all_graphs.len());
     let mut gene_prefix_max_end = vec![0u32; all_graphs.len()];
     let mut nodes: Vec<NodeRecord> = Vec::with_capacity(tot_nodes);
+    let mut node_tx_mask: Vec<u64> = Vec::with_capacity(tot_nodes);
     let mut anno_junctions: Vec<AnnoJunctionRecord> = Vec::with_capacity(tot_jncs);
+    let mut anno_junctions_by_dst: Vec<AnnoJunctionRecord> = Vec::with_capacity(tot_jncs);
     let mut transcripts: Vec<TranscriptRecord> = Vec::with_capacity(tot_tx);
     let mut tx_nodes: Vec<u16> = Vec::with_capacity(tot_tx_nodes);
     let mut tx_node_prefix_len: Vec<u32> = Vec::with_capacity(tot_tx_nodes);
@@ -648,6 +650,7 @@ fn finalize_and_write_index(
             csg_seq.extend_from_slice(&sg.seq);
 
             let node_offset = nodes.len() as u32;
+            let num_nodes_g = sg.nodes.len();
             for nd in &sg.nodes {
                 let edges_packed = nd.left_edge.as_u8() | (nd.right_edge.as_u8() << 4);
                 let splice_meta = (nd.acc_dinuc as u8)
@@ -668,15 +671,33 @@ fn finalize_and_write_index(
                 });
             }
 
+            // Precompute per-node 64-bit transcript membership bitmask for genes with <= 64 transcripts
+            let mask_start = node_tx_mask.len();
+            node_tx_mask.resize(mask_start + num_nodes_g, 0u64);
+            if sg.transcripts.len() <= 64 {
+                let masks = &mut node_tx_mask[mask_start..mask_start + num_nodes_g];
+                for (rel_tx, tx) in sg.transcripts.iter().enumerate() {
+                    let bit = 1u64 << rel_tx;
+                    for &nid in &tx.nodes {
+                        masks[nid as usize] |= bit;
+                    }
+                }
+            }
+
             let anno_jnc_offset = anno_junctions.len() as u32;
+            let dst_jnc_start = anno_junctions_by_dst.len();
             for j in &sg.anno_junctions {
-                anno_junctions.push(AnnoJunctionRecord {
+                let rec = AnnoJunctionRecord {
                     src_node: j.src_node,
                     dst_node: j.dst_node,
                     flags: j.flags,
                     tx_support: j.tx_support,
-                });
+                };
+                anno_junctions.push(rec);
+                anno_junctions_by_dst.push(rec);
             }
+            anno_junctions_by_dst[dst_jnc_start..]
+                .sort_unstable_by_key(|j| (j.dst_node, j.src_node));
 
             let tx_offset = transcripts.len() as u32;
             for tx in &sg.transcripts {
@@ -759,7 +780,7 @@ fn finalize_and_write_index(
         gc_window_len: GC_WINDOW_LEN as u16,
         max_csg_occ: cfg.max_csg_occ as u16,
         max_decoy_occ: cfg.max_decoy_occ as u16,
-        section_count: 16,
+        section_count: SectionTag::COUNT as u16,
         num_chroms: chrom_records.len() as u32,
         num_genes: genes.len() as u32,
         num_nodes: nodes.len() as u32,
@@ -769,7 +790,7 @@ fn finalize_and_write_index(
         csg_seq_len: csg_seq.len() as u64,
         decoy_seq_bases,
         num_min_keys: min_table.num_min_keys,
-        num_min_postings: min_table.postings.len() as u64,
+        num_min_postings: (min_table.postings.len() + min_table.decoy_postings.len()) as u64,
         num_hash_collisions: min_table.num_hash_collisions,
         header_crc32: 0,
         _reserved: [0u32; 7],
@@ -783,6 +804,8 @@ fn finalize_and_write_index(
         gene_prefix_max_end,
         nodes,
         anno_junctions,
+        anno_junctions_by_dst,
+        node_tx_mask,
         transcripts,
         tx_nodes,
         tx_node_prefix_len,
@@ -791,6 +814,9 @@ fn finalize_and_write_index(
         min_bucket_offsets: min_table.bucket_offsets,
         min_buckets: min_table.min_buckets,
         min_postings: min_table.postings,
+        decoy_min_bucket_offsets: min_table.decoy_bucket_offsets,
+        decoy_min_buckets: min_table.decoy_min_buckets,
+        decoy_min_postings: min_table.decoy_postings,
         decoys,
         decoy_seq_2bit,
     };
@@ -807,7 +833,7 @@ fn finalize_and_write_index(
         csg_seq_len: buffers.csg_seq.len() as u64,
         decoy_seq_bases,
         num_min_keys: buffers.header.num_min_keys,
-        num_min_postings: buffers.min_postings.len() as u64,
+        num_min_postings: buffers.header.num_min_postings,
         num_hash_collisions: buffers.header.num_hash_collisions,
         bam_novel_ss,
         sj_novel_ss,

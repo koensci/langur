@@ -13,7 +13,8 @@ use crate::align::seed::{
 use crate::align::{
     AlignConfig, PairedAlignOutcome, PairedAlignment, ReadAlignment, StrandMode,
 };
-use crate::index::{MinimizerLookup, MmapIndex, SeedHitKind};
+use crate::index::format::SLOT_HAS_DECOY_BIT;
+use crate::index::{MmapIndex, PackedSeedHit, SeedHitKind};
 use crate::seq::{append_normalized, append_revcomp_normalized, ReadMinimizer};
 use smallvec::SmallVec;
 
@@ -127,20 +128,18 @@ fn try_fast_inline_pair(
         }
     };
 
-    // Helper to extract a unique (csg.len() == 1, non-truncated) CSG hit from the hoisted table,
-    // returning `(hit, has_zero_decoys)`.
+    // Helper to extract a unique (csg.len() == 1, non-truncated) CSG hit from the hoisted table
+    // via a single inline slot read (zero `min_postings` access), returning `(hit, has_zero_decoys)`.
     let min_table = idx.minimizer_table();
-    let lookup_unique_csg = |hash: u64| -> Option<(crate::index::PackedSeedHit, bool)> {
-        match min_table.lookup(hash)? {
-            MinimizerLookup::Inline(hit) => Some((hit, true)),
-            MinimizerLookup::Postings {
-                csg,
-                decoys,
-                csg_truncated: false,
-                decoy_truncated,
-                ..
-            } if csg.len() == 1 => Some((csg[0], decoys.is_empty() && !decoy_truncated)),
-            _ => None,
+    let lookup_unique_csg = |hash: u64| -> Option<(PackedSeedHit, bool)> {
+        let slot = min_table.lookup_raw_slot(hash)?;
+        if (slot >> 63) == 0 {
+            Some((
+                PackedSeedHit(slot & !SLOT_HAS_DECOY_BIT),
+                (slot & SLOT_HAS_DECOY_BIT) == 0,
+            ))
+        } else {
+            None
         }
     };
 
@@ -152,7 +151,8 @@ fn try_fast_inline_pair(
     let mut target_gene: Option<(u32, bool)> = None;
     let mut r1_anchors: SmallVec<[GeneAnchor; 8]> = SmallVec::new();
     let mut r1_nonov = 0usize;
-    let mut r1_interior_nonov = 0usize;
+    let mut r1_interior_csg = 0usize;
+    let mut r1_interior_zero_decoy = 0usize;
     let mut last_end = 0u32;
     let mut r1_misses = 0usize;
     for &m in m1 {
@@ -177,8 +177,11 @@ fn try_fast_inline_pair(
         }
         r1_anchors.push(anc);
         r1_nonov += 1;
-        if zero_decoy && (m.pos as usize) >= w && (m.pos as usize) + k + w <= r1_len {
-            r1_interior_nonov += 1;
+        if (m.pos as usize) >= w && (m.pos as usize) + k + w <= r1_len {
+            r1_interior_csg += 1;
+            if zero_decoy {
+                r1_interior_zero_decoy += 1;
+            }
         }
         last_end = m.pos + min_spacing;
         if r1_nonov >= target_per_mate {
@@ -190,7 +193,8 @@ fn try_fast_inline_pair(
 
     let mut r2_anchors: SmallVec<[GeneAnchor; 8]> = SmallVec::new();
     let mut r2_nonov = 0usize;
-    let mut r2_interior_nonov = 0usize;
+    let mut r2_interior_csg = 0usize;
+    let mut r2_interior_zero_decoy = 0usize;
     let mut last_end2 = 0u32;
     let mut r2_misses = 0usize;
     for &m in m2 {
@@ -211,8 +215,11 @@ fn try_fast_inline_pair(
         }
         r2_anchors.push(anc);
         r2_nonov += 1;
-        if zero_decoy && (m.pos as usize) >= w && (m.pos as usize) + k + w <= r2_len {
-            r2_interior_nonov += 1;
+        if (m.pos as usize) >= w && (m.pos as usize) + k + w <= r2_len {
+            r2_interior_csg += 1;
+            if zero_decoy {
+                r2_interior_zero_decoy += 1;
+            }
         }
         last_end2 = m.pos + min_spacing;
         if r2_nonov >= target_per_mate {
@@ -280,12 +287,14 @@ fn try_fast_inline_pair(
     let pair_score = aln1.score + aln2.score;
 
     // Certify exact pigeonhole optimality (zero missed paralogs AND zero missed decoys):
-    // Require interior (non-boundary) unique-CSG minimizers so boundary truncation or single-SNP
-    // paralogs cannot bypass full candidate evaluation.
+    // - At 0 mismatches (`pair_score >= max_possible_pair`), no decoy can strictly exceed
+    //   `max_possible_pair`, so interior unique-CSG minimizers suffice even if they have decoys.
+    // - At 1 mismatch (`pair_score >= max_possible_pair - mm_drop`), also require interior
+    //   0-decoy minimizers on both mates so no decoy can achieve a strictly higher score.
     let certified = if pair_score >= max_possible_pair {
-        total_nonov >= need_exact && r1_interior_nonov >= 1 && r2_interior_nonov >= 1
+        total_nonov >= need_exact && r1_interior_csg >= 1 && r2_interior_csg >= 1
     } else if pair_score >= max_possible_pair - mm_drop {
-        total_nonov >= need_1mm && r1_interior_nonov >= 1 && r2_interior_nonov >= 1
+        total_nonov >= need_1mm && r1_interior_zero_decoy >= 1 && r2_interior_zero_decoy >= 1
     } else {
         false
     };
@@ -1087,14 +1096,13 @@ pub fn compute_pair_fragment_length(
     let max_dovetail_left = mate_3p.soft_left.max(mate_5p.soft_right).max(10) + 5;
     let max_dovetail_right = mate_5p.soft_right.max(mate_3p.soft_left).max(10) + 5;
 
-    for rel in 0..num_tx {
-        let tid = tx_off + rel;
+    let mut check_tx = |tid: usize| {
         let tnodes = idx.transcript_nodes(tid);
         let Some((idx_5p_s, idx_5p_e)) = mate_tx_node_range(mate_5p, tnodes) else {
-            continue;
+            return;
         };
         let Some((idx_3p_s, idx_3p_e)) = mate_tx_node_range(mate_3p, tnodes) else {
-            continue;
+            return;
         };
         if idx_3p_e >= idx_5p_s {
             let prefix = idx.transcript_prefix_lens(tid);
@@ -1126,6 +1134,61 @@ pub fn compute_pair_fragment_length(
                     }
                 }
             }
+        }
+    };
+
+    if num_tx > 0 && num_tx <= 64 && !mate_5p.segs.is_empty() && !mate_3p.segs.is_empty() {
+        let node_masks = idx.gene_node_tx_masks(gene_id);
+        let mut mask = u64::MAX;
+        for seg in &mate_5p.segs {
+            mask &= node_masks[seg.node_id as usize];
+        }
+        for seg in &mate_3p.segs {
+            mask &= node_masks[seg.node_id as usize];
+        }
+        if mask != 0 {
+            if mate_5p.segs.len() == 1
+                && mate_3p.segs.len() == 1
+                && mate_5p.segs[0].node_id == mate_3p.segs[0].node_id
+            {
+                // Both mates reside in the same single CSG node: `prefix[idx]` cancels out,
+                // so fragment length is identical across all transcripts in `mask` (zero `tx_nodes` reads!).
+                if end_off_3p > start_off_5p {
+                    let left_over = start_off_5p.saturating_sub(start_off_3p);
+                    let right_over = end_off_5p_last.saturating_sub(end_off_3p);
+                    let orient_ok = if left_over == 0 {
+                        true
+                    } else {
+                        left_over <= max_dovetail_left && right_over <= max_dovetail_right
+                    };
+                    if orient_ok {
+                        let flen = if left_over == 0 {
+                            end_off_3p.max(end_off_5p_last) - start_off_5p
+                        } else {
+                            end_off_3p - start_off_5p
+                        };
+                        if flen <= max_frag_len {
+                            let mut m = mask;
+                            while m != 0 {
+                                let rel = m.trailing_zeros() as usize;
+                                m &= m - 1;
+                                compat_txs.push((tx_off + rel) as u32);
+                            }
+                            return Some((flen, compat_txs));
+                        }
+                    }
+                }
+            } else {
+                while mask != 0 {
+                    let rel = mask.trailing_zeros() as usize;
+                    mask &= mask - 1;
+                    check_tx(tx_off + rel);
+                }
+            }
+        }
+    } else {
+        for rel in 0..num_tx {
+            check_tx(tx_off + rel);
         }
     }
     if let Some(avg) = sum.checked_div(cnt) {

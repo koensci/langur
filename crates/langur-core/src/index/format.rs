@@ -45,9 +45,16 @@ pub enum SectionTag {
     MinPostings = 14,
     Decoys = 15,
     DecoySeq2Bit = 16,
+    AnnoJunctionsByDst = 17,
+    NodeTxMask = 18,
+    DecoyMinBucketOffsets = 19,
+    DecoyMinBuckets = 20,
+    DecoyMinPostings = 21,
 }
 
 impl SectionTag {
+    pub const COUNT: usize = 21;
+
     pub fn from_u32(v: u32) -> Option<Self> {
         match v {
             1 => Some(Self::StringPool),
@@ -66,8 +73,22 @@ impl SectionTag {
             14 => Some(Self::MinPostings),
             15 => Some(Self::Decoys),
             16 => Some(Self::DecoySeq2Bit),
+            17 => Some(Self::AnnoJunctionsByDst),
+            18 => Some(Self::NodeTxMask),
+            19 => Some(Self::DecoyMinBucketOffsets),
+            20 => Some(Self::DecoyMinBuckets),
+            21 => Some(Self::DecoyMinPostings),
             _ => None,
         }
+    }
+
+    #[inline]
+    pub const fn is_decoy_section(tag_u32: u32) -> bool {
+        tag_u32 == Self::Decoys as u32
+            || tag_u32 == Self::DecoySeq2Bit as u32
+            || tag_u32 == Self::DecoyMinBucketOffsets as u32
+            || tag_u32 == Self::DecoyMinBuckets as u32
+            || tag_u32 == Self::DecoyMinPostings as u32
     }
 }
 
@@ -389,45 +410,112 @@ impl PackedSeedHit {
     }
 }
 
-/// Multi-hit slot descriptor bit-packing (`bit 63 == 1`).
+/// Bit 62 on ANY CSG minimizer slot (both inline `bit 63 == 0` and multi `bit 63 == 1`)
+/// indicates that this minimizer hash has `>= 1` decoy hits in the lazy decoy minimizer table.
+pub const SLOT_HAS_DECOY_BIT: u64 = 1u64 << 62;
+
+/// Pack an inline CSG singleton slot (`bit 63 == 0`, `bit 62 == has_decoy`).
 #[inline]
-pub const fn pack_multi_slot(
+pub const fn pack_csg_inline_slot(hit: PackedSeedHit, has_decoy: bool) -> u64 {
+    debug_assert!((hit.0 >> 62) == 0);
+    hit.0 | ((has_decoy as u64) << 62)
+}
+
+/// Multi-hit CSG slot descriptor bit-packing (`bit 63 == 1`, `bit 62 == has_decoy`).
+#[inline]
+pub const fn pack_csg_multi_slot(
     posting_offset: u64,
     csg_count: u16,
-    decoy_count: u8,
     csg_truncated: bool,
+    has_decoy: bool,
+) -> u64 {
+    (1u64 << 63)
+        | ((has_decoy as u64) << 62)
+        | (posting_offset & 0xF_FFFF_FFFF) // 36 bits
+        | ((csg_count as u64) << 36)       // 16 bits
+        | ((csg_truncated as u64) << 60)
+}
+
+#[inline]
+pub const fn unpack_csg_multi_slot(slot: u64) -> (usize, usize, bool, bool) {
+    let offset = (slot & 0xF_FFFF_FFFF) as usize;
+    let csg_count = ((slot >> 36) & 0xFFFF) as usize;
+    let csg_trunc = ((slot >> 60) & 1) != 0;
+    let has_decoy = ((slot >> 62) & 1) != 0;
+    (offset, csg_count, csg_trunc, has_decoy)
+}
+
+/// Multi-hit decoy slot descriptor bit-packing (`bit 63 == 1`) in `DecoyMinBuckets`.
+/// Single-decoy keys are stored inline with `bit 63 == 0` (`PackedSeedHit` with `kind == Decoy`).
+#[inline]
+pub const fn pack_decoy_multi_slot(
+    posting_offset: u64,
+    decoy_count: u8,
     decoy_truncated: bool,
 ) -> u64 {
     (1u64 << 63)
         | (posting_offset & 0xF_FFFF_FFFF) // 36 bits
-        | ((csg_count as u64) << 36)       // 16 bits
         | ((decoy_count as u64) << 52)     // 8 bits
-        | ((csg_truncated as u64) << 60)
         | ((decoy_truncated as u64) << 61)
 }
 
 #[inline]
-pub const fn unpack_multi_slot(slot: u64) -> (usize, usize, usize, bool, bool) {
+pub const fn unpack_decoy_multi_slot(slot: u64) -> (usize, usize, bool) {
     let offset = (slot & 0xF_FFFF_FFFF) as usize;
-    let csg_count = ((slot >> 36) & 0xFFFF) as usize;
     let decoy_count = ((slot >> 52) & 0xFF) as usize;
-    let csg_trunc = ((slot >> 60) & 1) != 0;
     let decoy_trunc = ((slot >> 61) & 1) != 0;
-    (offset, csg_count, decoy_count, csg_trunc, decoy_trunc)
+    (offset, decoy_count, decoy_trunc)
+}
+
+/// Zero-copy decoy hit result from the lazy decoy minimizer table.
+#[derive(Copy, Clone, Debug)]
+pub enum DecoyLookup<'a> {
+    Empty,
+    Inline(PackedSeedHit),
+    Postings {
+        hits: &'a [PackedSeedHit],
+        truncated: bool,
+    },
+}
+
+impl<'a> DecoyLookup<'a> {
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        matches!(self, Self::Empty)
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        match self {
+            Self::Empty => 0,
+            Self::Inline(_) => 1,
+            Self::Postings { hits, .. } => hits.len(),
+        }
+    }
+
+    #[inline]
+    pub fn first(&self) -> Option<PackedSeedHit> {
+        match *self {
+            Self::Empty => None,
+            Self::Inline(h) => Some(h),
+            Self::Postings { hits, .. } => hits.first().copied(),
+        }
+    }
 }
 
 /// Zero-copy result of looking up a minimizer hash in `MmapIndex`.
 #[derive(Copy, Clone, Debug)]
 pub enum MinimizerLookup<'a> {
-    /// Singleton CSG hit stored inline (zero posting-array access).
-    Inline(PackedSeedHit),
-    /// Multi-hit and/or decoy-colliding minimizer backed by `min_postings[]`.
+    /// Singleton CSG hit stored inline (zero posting-array access; `has_decoy` in bit 62).
+    Inline {
+        hit: PackedSeedHit,
+        decoys: DecoyLookup<'a>,
+    },
+    /// Multi-CSG minimizer backed by CSG-only `min_postings[]`.
     Postings {
         csg: &'a [PackedSeedHit],
-        decoys: &'a [PackedSeedHit],
-        decoy_offset: usize,
+        decoys: DecoyLookup<'a>,
         csg_truncated: bool,
-        decoy_truncated: bool,
     },
 }
 
@@ -544,24 +632,12 @@ pub(crate) fn find_key_in_bucket_u32_words(
 }
 
 impl<'a> MinimizerTable<'a> {
+    /// Look up the raw 64-bit slot for `hash` in this bucket-packed table (CSG or Decoy).
     #[inline]
-    pub fn decode_slot(&self, slot: u64) -> MinimizerLookup<'a> {
-        if (slot >> 63) == 0 {
-            MinimizerLookup::Inline(PackedSeedHit(slot))
-        } else {
-            let (off, csg_cnt, decoy_cnt, csg_trunc, decoy_trunc) = unpack_multi_slot(slot);
-            MinimizerLookup::Postings {
-                csg: &self.postings[off..off + csg_cnt],
-                decoys: &self.postings[off + csg_cnt..off + csg_cnt + decoy_cnt],
-                decoy_offset: off + csg_cnt,
-                csg_truncated: csg_trunc,
-                decoy_truncated: decoy_trunc,
-            }
+    pub fn lookup_raw_slot(&self, hash: u64) -> Option<u64> {
+        if self.buckets.is_empty() {
+            return None;
         }
-    }
-
-    #[inline]
-    pub fn lookup(&self, hash: u64) -> Option<MinimizerLookup<'a>> {
         if self.key_lo_u16 {
             let bucket = (hash >> 16) as usize;
             let target = hash as u16;
@@ -576,8 +652,7 @@ impl<'a> MinimizerTable<'a> {
             }
             let base = lo * 5;
             let rel = find_key_in_bucket_u16(&self.buckets[base..base + n], target)?;
-            let slot = read_u64_from_u16(self.buckets, base + n + rel * 4);
-            Some(self.decode_slot(slot))
+            Some(read_u64_from_u16(self.buckets, base + n + rel * 4))
         } else {
             let bucket = (hash >> 32) as usize;
             let target = hash as u32;
@@ -592,8 +667,30 @@ impl<'a> MinimizerTable<'a> {
             }
             let base = lo * 6;
             let rel = find_key_in_bucket_u32_words(self.buckets, base, n, target)?;
-            let slot = read_u64_from_u16(self.buckets, base + n * 2 + rel * 4);
-            Some(self.decode_slot(slot))
+            Some(read_u64_from_u16(self.buckets, base + n * 2 + rel * 4))
+        }
+    }
+
+    /// Decode a raw decoy slot from `DecoyMinBuckets` into a zero-copy `DecoyLookup`.
+    #[inline]
+    pub fn decode_decoy_slot(&self, slot: u64) -> DecoyLookup<'a> {
+        if (slot >> 63) == 0 {
+            DecoyLookup::Inline(PackedSeedHit(slot))
+        } else {
+            let (off, dec_cnt, dec_trunc) = unpack_decoy_multi_slot(slot);
+            DecoyLookup::Postings {
+                hits: &self.postings[off..off + dec_cnt],
+                truncated: dec_trunc,
+            }
+        }
+    }
+
+    /// Look up decoy hits for `hash` in a decoy `MinimizerTable`.
+    #[inline]
+    pub fn lookup_decoy(&self, hash: u64) -> DecoyLookup<'a> {
+        match self.lookup_raw_slot(hash) {
+            Some(slot) => self.decode_decoy_slot(slot),
+            None => DecoyLookup::Empty,
         }
     }
 }
@@ -607,6 +704,8 @@ pub struct IndexBuffers {
     pub gene_prefix_max_end: Vec<u32>,
     pub nodes: Vec<NodeRecord>,
     pub anno_junctions: Vec<AnnoJunctionRecord>,
+    pub anno_junctions_by_dst: Vec<AnnoJunctionRecord>,
+    pub node_tx_mask: Vec<u64>,
     pub transcripts: Vec<TranscriptRecord>,
     pub tx_nodes: Vec<u16>,
     pub tx_node_prefix_len: Vec<u32>,
@@ -615,6 +714,9 @@ pub struct IndexBuffers {
     pub min_bucket_offsets: Vec<u32>,
     pub min_buckets: Vec<u16>,
     pub min_postings: Vec<PackedSeedHit>,
+    pub decoy_min_bucket_offsets: Vec<u32>,
+    pub decoy_min_buckets: Vec<u16>,
+    pub decoy_min_postings: Vec<PackedSeedHit>,
     pub decoys: Vec<DecoyRecord>,
     pub decoy_seq_2bit: Vec<u8>,
 }
@@ -627,7 +729,7 @@ pub fn write_index_file(path: &Path, buffers: &IndexBuffers) -> Result<u64> {
     })?;
     let mut w = BufWriter::with_capacity(4 * 1024 * 1024, file);
 
-    let sections_data: [(SectionTag, &[u8], u64); 16] = [
+    let sections_data: [(SectionTag, &[u8], u64); SectionTag::COUNT] = [
         (SectionTag::StringPool, &buffers.string_pool, buffers.string_pool.len() as u64),
         (SectionTag::Chroms, bytemuck::cast_slice(&buffers.chroms), buffers.chroms.len() as u64),
         (SectionTag::Genes, bytemuck::cast_slice(&buffers.genes), buffers.genes.len() as u64),
@@ -644,6 +746,11 @@ pub fn write_index_file(path: &Path, buffers: &IndexBuffers) -> Result<u64> {
         (SectionTag::MinPostings, bytemuck::cast_slice(&buffers.min_postings), buffers.min_postings.len() as u64),
         (SectionTag::Decoys, bytemuck::cast_slice(&buffers.decoys), buffers.decoys.len() as u64),
         (SectionTag::DecoySeq2Bit, &buffers.decoy_seq_2bit, buffers.decoy_seq_2bit.len() as u64),
+        (SectionTag::AnnoJunctionsByDst, bytemuck::cast_slice(&buffers.anno_junctions_by_dst), buffers.anno_junctions_by_dst.len() as u64),
+        (SectionTag::NodeTxMask, bytemuck::cast_slice(&buffers.node_tx_mask), buffers.node_tx_mask.len() as u64),
+        (SectionTag::DecoyMinBucketOffsets, bytemuck::cast_slice(&buffers.decoy_min_bucket_offsets), buffers.decoy_min_bucket_offsets.len() as u64),
+        (SectionTag::DecoyMinBuckets, bytemuck::cast_slice(&buffers.decoy_min_buckets), buffers.decoy_min_buckets.len() as u64),
+        (SectionTag::DecoyMinPostings, bytemuck::cast_slice(&buffers.decoy_min_postings), buffers.decoy_min_postings.len() as u64),
     ];
 
     // Compute per-section CRC32s concurrently across cores (hashes ~1 GB in ~15 ms).
@@ -715,7 +822,7 @@ const fn align_up(v: u64, align: u64) -> u64 {
 pub struct MmapIndex {
     mmap: Mmap,
     header: IndexHeader,
-    sections: [SectionEntry; 17], // indexed by SectionTag as usize (1..=16)
+    sections: [SectionEntry; SectionTag::COUNT + 1], // indexed by SectionTag as usize (1..=21)
 }
 
 impl MmapIndex {
@@ -807,8 +914,8 @@ impl MmapIndex {
         let min_section_off = align_up(hdr_and_table as u64, SECTION_ALIGN);
         let file_len_u64 = mmap.len() as u64;
         let mut max_section_end = min_section_off;
-        let mut sections = [SectionEntry::zeroed(); 17];
-        let mut seen_tags = [false; 17];
+        let mut sections = [SectionEntry::zeroed(); SectionTag::COUNT + 1];
+        let mut seen_tags = [false; SectionTag::COUNT + 1];
 
         for entry in table_slice {
             if entry.byte_offset % SECTION_ALIGN != 0 {
@@ -871,7 +978,7 @@ impl MmapIndex {
 
         // Verify all alignment padding bytes between header/table and sections are strictly zero
         // (catches single-byte bit-flips even in inter-section padding at ~20 ns cost).
-        let mut sorted_spans: [(u64, u64); 16] = [(0, 0); 16];
+        let mut sorted_spans: [(u64, u64); SectionTag::COUNT] = [(0, 0); SectionTag::COUNT];
         for (i, entry) in sections[1..].iter().enumerate() {
             sorted_spans[i] = (entry.byte_offset, entry.byte_offset + entry.byte_len);
         }
@@ -902,15 +1009,12 @@ impl MmapIndex {
             ));
         }
 
-        // Verify per-section CRC32s in parallel when recorded (skipping decoys if `!verify_decoys`)
+        // Verify per-section CRC32s in parallel when recorded (skipping all 5 decoy sections if `!verify_decoys`)
         if (header.flags & FLAG_HAS_SECTION_CRC32) != 0 {
             let crc_err: Option<(u32, u32, u32)> = sections[1..]
                 .par_iter()
                 .find_map_any(|entry| {
-                    if !verify_decoys
-                        && (entry.tag == SectionTag::Decoys as u32
-                            || entry.tag == SectionTag::DecoySeq2Bit as u32)
-                    {
+                    if !verify_decoys && SectionTag::is_decoy_section(entry.tag) {
                         return None;
                     }
                     let s = entry.byte_offset as usize;
@@ -962,6 +1066,9 @@ impl MmapIndex {
         let pmax = idx.try_slice_checked::<u32>(SectionTag::GenePrefixMaxEnd)?;
         let _nodes = idx.try_slice_checked::<NodeRecord>(SectionTag::Nodes)?;
         let _jncs = idx.try_slice_checked::<AnnoJunctionRecord>(SectionTag::AnnoJunctions)?;
+        let _jncs_dst =
+            idx.try_slice_checked::<AnnoJunctionRecord>(SectionTag::AnnoJunctionsByDst)?;
+        let node_tx_mask = idx.try_slice_checked::<u64>(SectionTag::NodeTxMask)?;
         let txs = idx.try_slice_checked::<TranscriptRecord>(SectionTag::Transcripts)?;
         let tx_nodes = idx.try_slice_checked::<u16>(SectionTag::TxNodes)?;
         let tx_pref = idx.try_slice_checked::<u32>(SectionTag::TxNodePrefixLen)?;
@@ -970,6 +1077,10 @@ impl MmapIndex {
         let min_buckets = idx.try_slice_checked::<u16>(SectionTag::MinBuckets)?;
         let _postings = idx.try_slice_checked::<PackedSeedHit>(SectionTag::MinPostings)?;
         let _decoys = idx.try_slice_checked::<DecoyRecord>(SectionTag::Decoys)?;
+        let decoy_bucket_offs =
+            idx.try_slice_checked::<u32>(SectionTag::DecoyMinBucketOffsets)?;
+        let decoy_min_buckets = idx.try_slice_checked::<u16>(SectionTag::DecoyMinBuckets)?;
+        let decoy_postings = idx.try_slice_checked::<PackedSeedHit>(SectionTag::DecoyMinPostings)?;
 
         let words_per_entry = if idx.key_lo_is_u16() { 5usize } else { 6usize };
         let expected_bucket_words = (header.num_min_keys as usize)
@@ -979,6 +1090,8 @@ impl MmapIndex {
         if chroms.len() != header.num_chroms as usize
             || genes.len() != header.num_genes as usize
             || genes.len() != pmax.len()
+            || _jncs.len() != _jncs_dst.len()
+            || _nodes.len() != node_tx_mask.len()
             || tx_nodes.len() != tx_pref.len()
             || min_buckets.len() != expected_bucket_words
         {
@@ -1072,6 +1185,13 @@ impl MmapIndex {
                     ));
                 }
             }
+            for j in &_jncs_dst[g.anno_jnc_offset as usize..jnc_end] {
+                if (j.src_node as u32) >= g.num_nodes || (j.dst_node as u32) >= g.num_nodes {
+                    return Err(LangurError::InvalidIndex(
+                        "AnnoJunctionsByDst node index OOB".into(),
+                    ));
+                }
+            }
         }
         for t in txs {
             check_str(t.tx_id)?;
@@ -1115,7 +1235,7 @@ impl MmapIndex {
                 "min_bucket_offsets final offset != num_min_keys".into(),
             ));
         }
-        // Validate every multi-hit minimizer slot posting range in parallel across bucket chunks
+        // Validate every multi-hit CSG minimizer slot posting range in parallel across bucket chunks
         let n_postings = _postings.len();
         let key_words = if idx.key_lo_is_u16() { 1usize } else { 2usize };
         let num_buckets = bucket_offs.len() - 1;
@@ -1134,11 +1254,8 @@ impl MmapIndex {
                     for rel in 0..n {
                         let slot = read_u64_from_u16(min_buckets, slot_base + rel * 4);
                         if (slot >> 63) != 0 {
-                            let (off, n_csg, n_dec, _, _) = unpack_multi_slot(slot);
-                            let Some(end) = off
-                                .checked_add(n_csg)
-                                .and_then(|x| x.checked_add(n_dec))
-                            else {
+                            let (off, n_csg, _, _) = unpack_csg_multi_slot(slot);
+                            let Some(end) = off.checked_add(n_csg) else {
                                 return true;
                             };
                             if end > n_postings {
@@ -1154,8 +1271,71 @@ impl MmapIndex {
                 "min_buckets posting range exceeds min_postings".into(),
             ));
         }
-        // Validate every DecoyRecord byte slice against decoy_seq_2bit (skipped when `!verify_decoys`)
+        // Validate decoy minimizer table and DecoyRecord byte slices (skipped when `!verify_decoys`)
         if verify_decoys {
+            if !decoy_bucket_offs.is_empty() {
+                if decoy_bucket_offs.len() != expected_buckets
+                    || decoy_bucket_offs[0] != 0
+                {
+                    return Err(LangurError::InvalidIndex(
+                        "invalid decoy_min_bucket_offsets length/start".into(),
+                    ));
+                }
+                for win in decoy_bucket_offs.windows(2) {
+                    if win[0] > win[1] {
+                        return Err(LangurError::InvalidIndex(
+                            "decoy_min_bucket_offsets is not monotonically non-decreasing".into(),
+                        ));
+                    }
+                }
+                let dec_keys = decoy_bucket_offs.last().copied().unwrap_or(0) as usize;
+                let expected_dec_words = dec_keys
+                    .checked_mul(words_per_entry)
+                    .ok_or_else(|| LangurError::InvalidIndex("decoy_min_buckets overflow".into()))?;
+                if decoy_min_buckets.len() != expected_dec_words {
+                    return Err(LangurError::InvalidIndex(
+                        "decoy_min_buckets length mismatch".into(),
+                    ));
+                }
+                let n_dec_post = decoy_postings.len();
+                let bad_dec_slot = (0..num_buckets)
+                    .into_par_iter()
+                    .chunks(16_384)
+                    .any(|chunk| {
+                        for b in chunk {
+                            let lo = decoy_bucket_offs[b] as usize;
+                            let hi = decoy_bucket_offs[b + 1] as usize;
+                            let n = hi - lo;
+                            if n == 0 {
+                                continue;
+                            }
+                            let slot_base = lo * words_per_entry + n * key_words;
+                            for rel in 0..n {
+                                let slot =
+                                    read_u64_from_u16(decoy_min_buckets, slot_base + rel * 4);
+                                if (slot >> 63) != 0 {
+                                    let (off, n_dec, _) = unpack_decoy_multi_slot(slot);
+                                    let Some(end) = off.checked_add(n_dec) else {
+                                        return true;
+                                    };
+                                    if end > n_dec_post {
+                                        return true;
+                                    }
+                                }
+                            }
+                        }
+                        false
+                    });
+                if bad_dec_slot {
+                    return Err(LangurError::InvalidIndex(
+                        "decoy_min_buckets posting range exceeds decoy_min_postings".into(),
+                    ));
+                }
+            } else if !decoy_min_buckets.is_empty() || !decoy_postings.is_empty() {
+                return Err(LangurError::InvalidIndex(
+                    "non-empty decoy minimizer data with empty decoy_min_bucket_offsets".into(),
+                ));
+            }
             let decoy_bytes_len = idx.decoy_seq_2bit().len();
             let bad_decoy = _decoys.par_chunks(16_384).any(|chunk| {
                 for d in chunk {
@@ -1298,6 +1478,16 @@ impl MmapIndex {
     }
 
     #[inline]
+    pub fn anno_junctions_by_dst(&self) -> &[AnnoJunctionRecord] {
+        self.slice(SectionTag::AnnoJunctionsByDst)
+    }
+
+    #[inline]
+    pub fn node_tx_mask(&self) -> &[u64] {
+        self.slice(SectionTag::NodeTxMask)
+    }
+
+    #[inline]
     pub fn transcripts(&self) -> &[TranscriptRecord] {
         self.slice(SectionTag::Transcripts)
     }
@@ -1335,6 +1525,21 @@ impl MmapIndex {
     #[inline]
     pub fn min_postings(&self) -> &[PackedSeedHit] {
         self.slice(SectionTag::MinPostings)
+    }
+
+    #[inline]
+    pub fn decoy_min_bucket_offsets(&self) -> &[u32] {
+        self.slice(SectionTag::DecoyMinBucketOffsets)
+    }
+
+    #[inline]
+    pub fn decoy_min_buckets(&self) -> &[u16] {
+        self.slice(SectionTag::DecoyMinBuckets)
+    }
+
+    #[inline]
+    pub fn decoy_min_postings(&self) -> &[PackedSeedHit] {
+        self.slice(SectionTag::DecoyMinPostings)
     }
 
     #[inline]
@@ -1378,6 +1583,20 @@ impl MmapIndex {
     }
 
     #[inline]
+    pub fn gene_anno_junctions_by_dst(&self, gene_id: u32) -> &[AnnoJunctionRecord] {
+        let g = &self.genes()[gene_id as usize];
+        let s = g.anno_jnc_offset as usize;
+        &self.anno_junctions_by_dst()[s..s + (g.num_anno_jnc as usize)]
+    }
+
+    #[inline]
+    pub fn gene_node_tx_masks(&self, gene_id: u32) -> &[u64] {
+        let g = &self.genes()[gene_id as usize];
+        let s = g.node_offset as usize;
+        &self.node_tx_mask()[s..s + (g.num_nodes as usize)]
+    }
+
+    #[inline]
     pub fn transcript_nodes(&self, tx_idx: usize) -> &[u16] {
         let t = &self.transcripts()[tx_idx];
         let s = t.tx_node_offset as usize;
@@ -1412,7 +1631,7 @@ impl MmapIndex {
         unpack_2bit(self.decoy_seq_2bit(), base_start, clamped_len, dst);
     }
 
-    /// Hoist all three minimizer-table section slices once for batched or repeated lookups.
+    /// Hoist all three CSG minimizer-table section slices once for batched or repeated lookups.
     #[inline]
     pub fn minimizer_table(&self) -> MinimizerTable<'_> {
         MinimizerTable {
@@ -1423,10 +1642,41 @@ impl MmapIndex {
         }
     }
 
-    /// O(1) bucket + branchless minimizer lookup returning inline or posting slices.
+    /// Hoist all three lazy decoy minimizer-table section slices once.
+    #[inline]
+    pub fn decoy_minimizer_table(&self) -> MinimizerTable<'_> {
+        MinimizerTable {
+            bucket_offsets: self.decoy_min_bucket_offsets(),
+            buckets: self.decoy_min_buckets(),
+            postings: self.decoy_min_postings(),
+            key_lo_u16: self.key_lo_is_u16(),
+        }
+    }
+
+    /// O(1) bucket + branchless minimizer lookup returning CSG hits plus lazy decoy lookup.
     #[inline]
     pub fn lookup_minimizer(&self, hash: u64) -> Option<MinimizerLookup<'_>> {
-        self.minimizer_table().lookup(hash)
+        let slot = self.minimizer_table().lookup_raw_slot(hash)?;
+        let has_decoy = (slot & SLOT_HAS_DECOY_BIT) != 0;
+        let decoys = if has_decoy {
+            self.decoy_minimizer_table().lookup_decoy(hash)
+        } else {
+            DecoyLookup::Empty
+        };
+        if (slot >> 63) == 0 {
+            Some(MinimizerLookup::Inline {
+                hit: PackedSeedHit(slot & !SLOT_HAS_DECOY_BIT),
+                decoys,
+            })
+        } else {
+            let (off, csg_cnt, csg_trunc, _) = unpack_csg_multi_slot(slot);
+            let postings = self.min_postings();
+            Some(MinimizerLookup::Postings {
+                csg: &postings[off..off + csg_cnt],
+                decoys,
+                csg_truncated: csg_trunc,
+            })
+        }
     }
 
     /// Find all gene indices on `chrom_id` whose genomic interval overlaps `[q_start, q_end]` (1-based).

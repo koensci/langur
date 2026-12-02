@@ -716,6 +716,33 @@ pub fn compatible_txs_for_single(idx: &MmapIndex, aln: &ReadAlignment) -> SmallV
     let tx_off = g.tx_offset as usize;
     let num_tx = g.num_tx as usize;
     let mut out = SmallVec::new();
+    if num_tx == 0 || aln.segs.is_empty() {
+        return out;
+    }
+    if num_tx <= 64 {
+        let node_masks = idx.gene_node_tx_masks(aln.gene_id);
+        let mut mask = u64::MAX;
+        for seg in &aln.segs {
+            mask &= node_masks[seg.node_id as usize];
+        }
+        if aln.segs.len() == 1 {
+            while mask != 0 {
+                let rel = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                out.push((tx_off + rel) as u32);
+            }
+        } else {
+            while mask != 0 {
+                let rel = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                let tid = tx_off + rel;
+                if is_mate_compatible_with_tx(aln, idx.transcript_nodes(tid)) {
+                    out.push(tid as u32);
+                }
+            }
+        }
+        return out;
+    }
     for rel in 0..num_tx {
         let tid = tx_off + rel;
         if is_mate_compatible_with_tx(aln, idx.transcript_nodes(tid)) {
@@ -731,6 +758,39 @@ pub fn compatible_txs_for_pair(idx: &MmapIndex, pa: &PairedAlignment) -> SmallVe
     let tx_off = g.tx_offset as usize;
     let num_tx = g.num_tx as usize;
     let mut out = SmallVec::new();
+    if num_tx == 0 || pa.mate_5p.segs.is_empty() || pa.mate_3p.segs.is_empty() {
+        return out;
+    }
+    if num_tx <= 64 {
+        let node_masks = idx.gene_node_tx_masks(pa.gene_id);
+        let mut mask = u64::MAX;
+        for seg in &pa.mate_5p.segs {
+            mask &= node_masks[seg.node_id as usize];
+        }
+        for seg in &pa.mate_3p.segs {
+            mask &= node_masks[seg.node_id as usize];
+        }
+        if pa.mate_5p.segs.len() == 1 && pa.mate_3p.segs.len() == 1 {
+            while mask != 0 {
+                let rel = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                out.push((tx_off + rel) as u32);
+            }
+        } else {
+            while mask != 0 {
+                let rel = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                let tid = tx_off + rel;
+                let tnodes = idx.transcript_nodes(tid);
+                if is_mate_compatible_with_tx(&pa.mate_5p, tnodes)
+                    && is_mate_compatible_with_tx(&pa.mate_3p, tnodes)
+                {
+                    out.push(tid as u32);
+                }
+            }
+        }
+        return out;
+    }
     for rel in 0..num_tx {
         let tid = tx_off + rel;
         let tnodes = idx.transcript_nodes(tid);
@@ -749,6 +809,39 @@ pub fn compatible_txs_for_candidate(idx: &MmapIndex, cand: &MultiAlignCandidate)
     let tx_off = g.tx_offset as usize;
     let num_tx = g.num_tx as usize;
     let mut out = SmallVec::new();
+    if num_tx == 0 || cand.path_5p.is_empty() {
+        return out;
+    }
+    if num_tx <= 64 {
+        let node_masks = idx.gene_node_tx_masks(cand.gene_id);
+        let mut mask = u64::MAX;
+        for &nid in &cand.path_5p {
+            mask &= node_masks[nid as usize];
+        }
+        for &nid in &cand.path_3p {
+            mask &= node_masks[nid as usize];
+        }
+        if cand.path_5p.len() == 1 && cand.path_3p.len() <= 1 {
+            while mask != 0 {
+                let rel = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                out.push((tx_off + rel) as u32);
+            }
+        } else {
+            while mask != 0 {
+                let rel = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                let tid = tx_off + rel;
+                let tnodes = idx.transcript_nodes(tid);
+                let ok5 = is_node_path_compatible(&cand.path_5p, tnodes);
+                let ok3 = cand.path_3p.is_empty() || is_node_path_compatible(&cand.path_3p, tnodes);
+                if ok5 && ok3 {
+                    out.push(tid as u32);
+                }
+            }
+        }
+        return out;
+    }
     for rel in 0..num_tx {
         let tid = tx_off + rel;
         let tnodes = idx.transcript_nodes(tid);
