@@ -74,6 +74,38 @@ pub const ASCII_COMPLEMENT: [u8; 256] = {
     lut
 };
 
+/// Single-table lookup mapping ASCII byte -> uppercase normalized reverse complement (`A/C/G/T`, else `N`).
+pub const ASCII_RC_NORM: [u8; 256] = {
+    let mut lut = [b'N'; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        lut[i] = ASCII_NORM[ASCII_COMPLEMENT[i] as usize];
+        i += 1;
+    }
+    lut
+};
+
+/// Lookup table: `0` for clean uppercase `A/C/G/T`, `1` for any lowercase/ambiguous/other byte.
+const NOT_CLEAN_UPPER_ACGT: [u8; 256] = {
+    let mut lut = [1u8; 256];
+    lut[b'A' as usize] = 0;
+    lut[b'C' as usize] = 0;
+    lut[b'G' as usize] = 0;
+    lut[b'T' as usize] = 0;
+    lut
+};
+
+/// Returns `true` iff every byte in `seq` is strictly uppercase `A`, `C`, `G`, or `T`
+/// (allowing callers to borrow `seq` directly without copying into a normalization buffer).
+#[inline]
+pub fn is_clean_upper_acgt(seq: &[u8]) -> bool {
+    let mut bad = 0u8;
+    for &b in seq {
+        bad |= NOT_CLEAN_UPPER_ACGT[b as usize];
+    }
+    bad == 0
+}
+
 #[inline]
 pub fn base_to_2bit(b: u8) -> u8 {
     ASCII_TO_2BIT[b as usize]
@@ -103,7 +135,7 @@ pub fn append_revcomp_normalized(seq: &[u8], dst: &mut Vec<u8>) -> bool {
     let mut has_ambig = false;
     dst.reserve(seq.len());
     for &b in seq.iter().rev() {
-        let cb = ASCII_NORM[ASCII_COMPLEMENT[b as usize] as usize];
+        let cb = ASCII_RC_NORM[b as usize];
         if cb == b'N' {
             has_ambig = true;
         }

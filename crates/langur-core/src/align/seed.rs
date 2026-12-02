@@ -1579,70 +1579,18 @@ const ZERO_DECOY_CAND: DecoyCandidate = DecoyCandidate {
     hit_count: 0,
 };
 
-/// Lazily collect and sort decoy candidates from the decoupled `DecoyMinBuckets` table
-/// for the minimizers flagged with `SLOT_HAS_DECOY_BIT` in `scratch.decoy_mins`.
-/// Called ONLY when a read/pair has an imperfect CSG best score (`best_score < max_possible_score`)
-/// and `scratch.has_any_decoy_posting` is true.
-pub fn collect_decoy_seeds(
-    idx: &MmapIndex,
+/// Cluster and select top-`max_decoy_candidates` from matched `(minimizer, raw_decoy_slot)` entries.
+#[allow(clippy::too_many_arguments)]
+fn finish_decoy_candidates(
+    dpostings: &[PackedSeedHit],
+    k: u32,
     read_len: u32,
     max_decoy_candidates: usize,
+    matched: &[(ReadMinimizer, u64)],
+    first_hits: &[PackedSeedHit; 32],
+    total_hits: usize,
     scratch: &mut SeedScratch,
 ) {
-    scratch.decoy_candidates.clear();
-    if !scratch.has_any_decoy_posting
-        || scratch.mins.is_empty()
-        || max_decoy_candidates == 0
-        || scratch.decoy_mins.is_empty()
-    {
-        return;
-    }
-
-    let dtable = idx.decoy_minimizer_table();
-    if dtable.buckets.is_empty() {
-        return;
-    }
-
-    let k = idx.header().minimizer_k as u32;
-    let dpostings = dtable.postings;
-    let total_dmins = scratch.decoy_mins.len();
-
-    // Batched lookup into the decoupled decoy minimizer table (`LOOKUP_BATCH` MLP burst),
-    // overlapping bucket/slot loads and counting `total_hits` before clustering.
-    let mut matched: SmallVec<[(ReadMinimizer, u64); 32]> = SmallVec::with_capacity(total_dmins);
-    let mut first_hits = [PackedSeedHit(0); 32];
-    let mut total_hits = 0usize;
-    let mut raw_slots = [0u64; LOOKUP_BATCH];
-    let mut hit_orig = [0u8; LOOKUP_BATCH];
-
-    let mut chunk_start = 0usize;
-    while chunk_start < total_dmins {
-        let n = (total_dmins - chunk_start).min(LOOKUP_BATCH);
-        let chunk = &scratch.decoy_mins[chunk_start..chunk_start + n];
-        let (n_hits, _) = lookup_minimizer_batch(&dtable, chunk, &[], &mut raw_slots, &mut hit_orig);
-        for j in 0..n_hits {
-            let m = chunk[hit_orig[j] as usize];
-            let slot = raw_slots[j];
-            let midx = matched.len();
-            if (slot >> 63) == 0 {
-                total_hits += 1;
-                if midx < 32 {
-                    first_hits[midx] = PackedSeedHit(slot);
-                }
-                matched.push((m, slot));
-            } else {
-                let (d_off, d_len, _) = unpack_decoy_multi_slot(slot);
-                if d_len > 0 {
-                    total_hits += d_len;
-                    if midx < 32 {
-                        first_hits[midx] = dpostings[d_off];
-                    }
-                    matched.push((m, slot));
-                }
-            }
-        }
-        chunk_start += n;
-    }
     if total_hits == 0 {
         return;
     }
@@ -1837,5 +1785,214 @@ pub fn collect_decoy_seeds(
         let top_slice = &mut active_pool[..max_decoy_candidates];
         top_slice.sort_unstable_by(cmp_decoy_candidate);
         scratch.decoy_candidates.extend_from_slice(top_slice);
+    }
+}
+
+/// Lazily collect and sort decoy candidates from the decoupled `DecoyMinBuckets` table
+/// for the minimizers flagged with `SLOT_HAS_DECOY_BIT` in `scratch.decoy_mins`.
+/// Called ONLY when a read/pair has an imperfect CSG best score (`best_score < max_possible_score`)
+/// and `scratch.has_any_decoy_posting` is true.
+pub fn collect_decoy_seeds(
+    idx: &MmapIndex,
+    read_len: u32,
+    max_decoy_candidates: usize,
+    scratch: &mut SeedScratch,
+) {
+    scratch.decoy_candidates.clear();
+    if !scratch.has_any_decoy_posting
+        || scratch.mins.is_empty()
+        || max_decoy_candidates == 0
+        || scratch.decoy_mins.is_empty()
+    {
+        return;
+    }
+
+    let dtable = idx.decoy_minimizer_table();
+    if dtable.buckets.is_empty() {
+        return;
+    }
+
+    let k = idx.header().minimizer_k as u32;
+    let dpostings = dtable.postings;
+    let total_dmins = scratch.decoy_mins.len();
+
+    let mut matched: SmallVec<[(ReadMinimizer, u64); 32]> = SmallVec::with_capacity(total_dmins);
+    let mut first_hits = [PackedSeedHit(0); 32];
+    let mut total_hits = 0usize;
+    let mut raw_slots = [0u64; LOOKUP_BATCH];
+    let mut hit_orig = [0u8; LOOKUP_BATCH];
+
+    let mut chunk_start = 0usize;
+    while chunk_start < total_dmins {
+        let n = (total_dmins - chunk_start).min(LOOKUP_BATCH);
+        let chunk = &scratch.decoy_mins[chunk_start..chunk_start + n];
+        let (n_hits, _) = lookup_minimizer_batch(&dtable, chunk, &[], &mut raw_slots, &mut hit_orig);
+        for j in 0..n_hits {
+            let m = chunk[hit_orig[j] as usize];
+            let slot = raw_slots[j];
+            let midx = matched.len();
+            if (slot >> 63) == 0 {
+                total_hits += 1;
+                if midx < 32 {
+                    first_hits[midx] = PackedSeedHit(slot);
+                }
+                matched.push((m, slot));
+            } else {
+                let (d_off, d_len, _) = unpack_decoy_multi_slot(slot);
+                if d_len > 0 {
+                    total_hits += d_len;
+                    if midx < 32 {
+                        first_hits[midx] = dpostings[d_off];
+                    }
+                    matched.push((m, slot));
+                }
+            }
+        }
+        chunk_start += n;
+    }
+
+    finish_decoy_candidates(
+        dpostings,
+        k,
+        read_len,
+        max_decoy_candidates,
+        &matched,
+        &first_hits,
+        total_hits,
+        scratch,
+    );
+}
+
+/// Pair-batched variant of [`collect_decoy_seeds`]: overlaps `DecoyMinBucketOffsets` and
+/// `DecoyMinBuckets` DRAM misses across R1 and R2 in a single lockstep batch lookup.
+pub fn collect_decoy_seeds_pair(
+    idx: &MmapIndex,
+    r1_len: u32,
+    r2_len: u32,
+    max_decoy_candidates: usize,
+    scratch1: &mut SeedScratch,
+    scratch2: &mut SeedScratch,
+) {
+    let n1 = scratch1.decoy_mins.len();
+    let n2 = scratch2.decoy_mins.len();
+    if max_decoy_candidates == 0
+        || !scratch1.has_any_decoy_posting
+        || !scratch2.has_any_decoy_posting
+        || n1 == 0
+        || n2 == 0
+    {
+        scratch1.decoy_candidates.clear();
+        scratch2.decoy_candidates.clear();
+        return;
+    }
+    if n1 + n2 > LOOKUP_BATCH {
+        collect_decoy_seeds(idx, r1_len, max_decoy_candidates, scratch1);
+        if !scratch1.decoy_candidates.is_empty() {
+            collect_decoy_seeds(idx, r2_len, max_decoy_candidates, scratch2);
+        } else {
+            scratch2.decoy_candidates.clear();
+        }
+        return;
+    }
+
+    scratch1.decoy_candidates.clear();
+    scratch2.decoy_candidates.clear();
+    let dtable = idx.decoy_minimizer_table();
+    if dtable.buckets.is_empty() {
+        return;
+    }
+
+    let mut raw_slots = [0u64; LOOKUP_BATCH];
+    let mut hit_orig = [0u8; LOOKUP_BATCH];
+    let (n_hits1, n_hits_tot) = lookup_minimizer_batch(
+        &dtable,
+        &scratch1.decoy_mins,
+        &scratch2.decoy_mins,
+        &mut raw_slots,
+        &mut hit_orig,
+    );
+    if n_hits1 == 0 || n_hits_tot == n_hits1 {
+        return;
+    }
+
+    let k = idx.header().minimizer_k as u32;
+    let dpostings = dtable.postings;
+
+    let mut matched1: SmallVec<[(ReadMinimizer, u64); 32]> = SmallVec::with_capacity(n_hits1);
+    let mut first1 = [PackedSeedHit(0); 32];
+    let mut tot1 = 0usize;
+    for j in 0..n_hits1 {
+        let m = scratch1.decoy_mins[hit_orig[j] as usize];
+        let slot = raw_slots[j];
+        let midx = matched1.len();
+        if (slot >> 63) == 0 {
+            tot1 += 1;
+            if midx < 32 {
+                first1[midx] = PackedSeedHit(slot);
+            }
+            matched1.push((m, slot));
+        } else {
+            let (d_off, d_len, _) = unpack_decoy_multi_slot(slot);
+            if d_len > 0 {
+                tot1 += d_len;
+                if midx < 32 {
+                    first1[midx] = dpostings[d_off];
+                }
+                matched1.push((m, slot));
+            }
+        }
+    }
+
+    let mut matched2: SmallVec<[(ReadMinimizer, u64); 32]> =
+        SmallVec::with_capacity(n_hits_tot - n_hits1);
+    let mut first2 = [PackedSeedHit(0); 32];
+    let mut tot2 = 0usize;
+    for j in n_hits1..n_hits_tot {
+        let m = scratch2.decoy_mins[hit_orig[j] as usize];
+        let slot = raw_slots[j];
+        let midx = matched2.len();
+        if (slot >> 63) == 0 {
+            tot2 += 1;
+            if midx < 32 {
+                first2[midx] = PackedSeedHit(slot);
+            }
+            matched2.push((m, slot));
+        } else {
+            let (d_off, d_len, _) = unpack_decoy_multi_slot(slot);
+            if d_len > 0 {
+                tot2 += d_len;
+                if midx < 32 {
+                    first2[midx] = dpostings[d_off];
+                }
+                matched2.push((m, slot));
+            }
+        }
+    }
+
+    if tot1 == 0 || tot2 == 0 {
+        return;
+    }
+
+    finish_decoy_candidates(
+        dpostings,
+        k,
+        r1_len,
+        max_decoy_candidates,
+        &matched1,
+        &first1,
+        tot1,
+        scratch1,
+    );
+    if !scratch1.decoy_candidates.is_empty() {
+        finish_decoy_candidates(
+            dpostings,
+            k,
+            r2_len,
+            max_decoy_candidates,
+            &matched2,
+            &first2,
+            tot2,
+            scratch2,
+        );
     }
 }

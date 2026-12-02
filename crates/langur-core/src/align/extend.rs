@@ -272,7 +272,7 @@ pub fn push_scored_alignment(
 /// Returns `true` iff any alignment of `L` query bases scores `<= L * match_score`
 /// and any alignment containing `>= 1` gap scores `<= L * match_score + gap_open`.
 #[inline]
-fn has_standard_score_bounds(cfg: &AlignConfig) -> bool {
+pub(crate) fn has_standard_score_bounds(cfg: &AlignConfig) -> bool {
     cfg.match_score >= 0
         && cfg.mismatch_penalty <= cfg.match_score
         && cfg.ambig_score <= cfg.match_score
@@ -345,22 +345,66 @@ where
 
     let gapped_drop = cfg.gap_open.max(-37);
     let mut cur_min_req = if std_bounds { min_req.max(0) } else { -1 };
-    let mut best: Option<ReadAlignment> = None;
-    let mut seen_diags: SmallVec<[(u16, i32); 16]> = SmallVec::new();
-    let mut seen_jncs: SmallVec<[(u16, u16, u32); 8]> = SmallVec::new();
-    let mut local_cfg = cfg.clone();
 
     let mut iter = anchors.into_iter();
     let first_anchor = iter.next()?;
-
-    // Fast path for single-anchor candidates (the common case for false-positive / trailing genes):
-    // no subsequent anchor can consult `seen_diags`/`seen_jncs`, so full `cur_min_req` pruning is exact.
     let second_anchor = iter.next();
-    if second_anchor.is_none() {
-        if std_bounds && cur_min_req > max_possible + gapped_drop {
-            local_cfg.enable_gapped = false;
+
+    // Fast path for single unique anchor:
+    // - If `second_anchor.is_none()`, avoid allocating/initializing `anc_list`, `seen_diags`, or `seen_jncs`.
+    // - Otherwise, pre-deduplicate anchors by exact `(node_id, diag)` and `(src_node, dst_node, jnc_pos)`
+    //   so collinear single-exon multi-anchor reads collapse directly to the single-anchor fast path!
+    let mut anc_list: SmallVec<[GeneAnchor; 16]> = SmallVec::new();
+    let mut seen_diags: SmallVec<[(u16, i32); 16]> = SmallVec::new();
+    let mut seen_jncs: SmallVec<[(u16, u16, u32); 8]> = SmallVec::new();
+
+    let single_anchor = if let Some(a2) = second_anchor {
+        for anc in [first_anchor, a2].into_iter().chain(iter) {
+            match anc {
+                GeneAnchor::CsgNode {
+                    node_id,
+                    node_offset,
+                    oriented_read_pos,
+                } => {
+                    let diag = (node_offset as i32) - (oriented_read_pos as i32);
+                    if !seen_diags.contains(&(node_id, diag)) {
+                        seen_diags.push((node_id, diag));
+                        anc_list.push(anc);
+                    }
+                }
+                GeneAnchor::AnnoJunction {
+                    local_jnc_idx,
+                    oriented_jnc_pos,
+                } => {
+                    let jnc = anno_jncs.get(local_jnc_idx as usize)?;
+                    let jkey = (jnc.src_node, jnc.dst_node, oriented_jnc_pos);
+                    if !seen_jncs.contains(&jkey) {
+                        seen_jncs.push(jkey);
+                        anc_list.push(anc);
+                    }
+                }
+            }
         }
-        let aln_opt = match first_anchor {
+        if anc_list.len() == 1 {
+            Some(anc_list[0])
+        } else {
+            None
+        }
+    } else {
+        Some(first_anchor)
+    };
+
+    if let Some(only_anchor) = single_anchor {
+        let disable_gap = std_bounds && cur_min_req > max_possible + gapped_drop && cfg.enable_gapped;
+        let mut no_gap_cfg;
+        let eff_cfg: &AlignConfig = if disable_gap {
+            no_gap_cfg = cfg.clone();
+            no_gap_cfg.enable_gapped = false;
+            &no_gap_cfg
+        } else {
+            cfg
+        };
+        let aln_opt = match only_anchor {
             GeneAnchor::CsgNode {
                 node_id,
                 node_offset,
@@ -379,7 +423,7 @@ where
                 q,
                 q_has_n,
                 cur_min_req,
-                &local_cfg,
+                eff_cfg,
                 work,
             ),
             GeneAnchor::AnnoJunction {
@@ -401,7 +445,7 @@ where
                     q,
                     q_has_n,
                     cur_min_req,
-                    &local_cfg,
+                    eff_cfg,
                     work,
                 )
             }
@@ -409,12 +453,10 @@ where
         return aln_opt.filter(|aln| aln.score >= min_req);
     }
 
-    let mut anc_list: SmallVec<[GeneAnchor; 16]> = SmallVec::new();
-    anc_list.push(first_anchor);
-    if let Some(a2) = second_anchor {
-        anc_list.push(a2);
-    }
-    anc_list.extend(iter);
+    seen_diags.clear();
+    seen_jncs.clear();
+    let mut best: Option<ReadAlignment> = None;
+    let mut local_cfg = cfg.clone();
 
     for (ai, &anchor) in anc_list.iter().enumerate() {
         let aln_opt = match anchor {
@@ -618,7 +660,55 @@ fn extend_from_node_anchor(
     cfg: &AlignConfig,
     work: &mut AlignWorkBuf,
 ) -> Option<ReadAlignment> {
-    let rem_fwd = (q.len() as u32) - anchor_rpos;
+    let q_len = q.len() as u32;
+    // Single-exon contiguous exact-match fast path: when the full read fits inside `anchor_node`
+    // and `!q_has_n`, one SIMD memcmp avoids splitting into `extend_forward` + `extend_backward`,
+    // two 144-byte `ExtBranch` moves, and segment merging.
+    if !q_has_n && anchor_node_off >= anchor_rpos {
+        let start_off = anchor_node_off - anchor_rpos;
+        let nd = &nodes[anchor_node as usize];
+        if start_off + q_len <= nd.len {
+            let s0 = (nd.gene_seq_offset as usize) + (start_off as usize);
+            let max_total = (q_len as i32) * cfg.match_score;
+            if q == &gene_seq[s0..s0 + (q_len as usize)] {
+                if min_req >= 0 && max_total < min_req {
+                    return None;
+                }
+                let mut segs: SmallVec<[AlignedNodeSeg; 4]> = SmallVec::new();
+                segs.push(AlignedNodeSeg {
+                    node_id: anchor_node,
+                    node_offset: start_off,
+                    ref_len: q_len,
+                    read_len: q_len,
+                    matches: q_len,
+                    mismatches: 0,
+                    indels: 0,
+                });
+                return Some(ReadAlignment {
+                    gene_id,
+                    read_is_sense,
+                    soft_left: 0,
+                    soft_right: 0,
+                    score: max_total,
+                    segs,
+                    has_circ: false,
+                });
+            }
+            if min_req >= max_total
+                && cfg.match_score > 0
+                && cfg.mismatch_penalty < cfg.match_score
+                && cfg.ambig_score < cfg.match_score
+                && cfg.gap_open < 0
+                && cfg.gap_extend <= 0
+                && cfg.novel_canonical_penalty <= 0
+                && cfg.novel_noncanonical_penalty <= 0
+            {
+                return None;
+            }
+        }
+    }
+
+    let rem_fwd = q_len - anchor_rpos;
     let max_fwd = (rem_fwd as i32) * cfg.match_score;
     let max_rev = (anchor_rpos as i32) * cfg.match_score;
 

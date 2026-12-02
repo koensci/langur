@@ -252,12 +252,34 @@ impl BiasAccum {
         let len = seq.len();
         let mut w_sum = 0.0f64;
         let mut n_hex = 0u32;
-        for start in 0..2 {
-            if start + HEXAMER_K <= len {
-                if let Some(h) = encode_hexamer(&seq[start..start + HEXAMER_K]) {
-                    w_sum += primer_weight[h as usize];
+        if len > HEXAMER_K {
+            // Decode bytes 0..7 once for both overlapping foreground 5'-hexamers (0..6 and 1..7).
+            let c0 = ASCII_TO_2BIT[seq[0] as usize];
+            let c1 = ASCII_TO_2BIT[seq[1] as usize];
+            let c2 = ASCII_TO_2BIT[seq[2] as usize];
+            let c3 = ASCII_TO_2BIT[seq[3] as usize];
+            let c4 = ASCII_TO_2BIT[seq[4] as usize];
+            let c5 = ASCII_TO_2BIT[seq[5] as usize];
+            let c6 = ASCII_TO_2BIT[seq[6] as usize];
+            if (c1 | c2 | c3 | c4 | c5) != 0xFF {
+                let mid = ((c1 as u16) << 8)
+                    | ((c2 as u16) << 6)
+                    | ((c3 as u16) << 4)
+                    | ((c4 as u16) << 2)
+                    | (c5 as u16);
+                if c0 != 0xFF {
+                    w_sum += primer_weight[(((c0 as u16) << 10) | mid) as usize];
                     n_hex += 1;
                 }
+                if c6 != 0xFF {
+                    w_sum += primer_weight[((mid << 2) | (c6 as u16)) as usize];
+                    n_hex += 1;
+                }
+            }
+        } else if len >= HEXAMER_K {
+            if let Some(h) = encode_hexamer(&seq[0..HEXAMER_K]) {
+                w_sum += primer_weight[h as usize];
+                n_hex += 1;
             }
         }
         let gc_bin = compute_read_gc_bin(seq);
@@ -438,9 +460,8 @@ pub fn compute_read_gc_bin(seq: &[u8]) -> Option<usize> {
     }
     let mut gc = 0usize;
     for &b in &seq[start..start + win_len] {
-        if matches!(b, b'G' | b'g' | b'C' | b'c') {
-            gc += 1;
-        }
+        // Exact across all 256 bytes: (b & 0xDB) == 0x43 iff b in {'C', 'G', 'c', 'g'} (auto-vectorizes).
+        gc += ((b & 0xDB) == 0x43) as usize;
     }
     let bin = (gc * GC_BINS / win_len).min(GC_BINS - 1);
     Some(bin)

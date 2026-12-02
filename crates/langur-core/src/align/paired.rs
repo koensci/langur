@@ -4,18 +4,21 @@
 //! zero per-pair scratch clones, and strict-inequality paired decoy validation.
 
 use crate::align::extend::{
-    extend_gene_candidate_min_score, min_valid_score, score_single_decoy_min_score, score_tolerance,
-    AlignScratch,
+    extend_gene_candidate_min_score, has_standard_score_bounds, min_valid_score,
+    score_single_decoy_min_score, score_tolerance, AlignScratch,
 };
 use crate::align::seed::{
-    collect_decoy_seeds, collect_seeds_from_mins_pair, collect_seeds_normalized, GeneAnchor,
+    collect_decoy_seeds, collect_decoy_seeds_pair, collect_seeds_from_mins_pair,
+    collect_seeds_normalized, GeneAnchor,
 };
 use crate::align::{
     AlignConfig, PairedAlignOutcome, PairedAlignment, ReadAlignment, StrandMode,
 };
 use crate::index::format::SLOT_HAS_DECOY_BIT;
 use crate::index::{MmapIndex, PackedSeedHit, SeedHitKind};
-use crate::seq::{append_normalized, append_revcomp_normalized, ReadMinimizer};
+use crate::seq::{
+    append_normalized, append_revcomp_normalized, is_clean_upper_acgt, ReadMinimizer,
+};
 use smallvec::SmallVec;
 
 /// Pigeonhole-exact fast path for uniquely-mapped paired-end reads (`read_len >= 80`):
@@ -30,6 +33,8 @@ fn try_fast_inline_pair(
     idx: &MmapIndex,
     r1_raw: &[u8],
     r2_raw: &[u8],
+    r1_clean: bool,
+    r2_clean: bool,
     r1_has_n: bool,
     r2_has_n: bool,
     r1_allow_sense: bool,
@@ -42,19 +47,21 @@ fn try_fast_inline_pair(
     let h = idx.header();
     let k = h.minimizer_k as usize;
     let w = h.minimizer_w as usize;
-    let r1_len = scratch.fwd_norm.len();
-    let r2_len = scratch.r2_fwd_norm.len();
+    let r1_len = if r1_clean { r1_raw.len() } else { scratch.fwd_norm.len() };
+    let r2_len = if r2_clean { r2_raw.len() } else { scratch.r2_fwd_norm.len() };
     if r1_len < 80 || r2_len < 80 {
         return None;
     }
 
     let hash_bits = idx.hash_bits();
+    let r1_seq = if r1_clean { r1_raw } else { &scratch.fwd_norm };
+    let r2_seq = if r2_clean { r2_raw } else { &scratch.r2_fwd_norm };
     scratch
         .seed
-        .extract_minimizers(&scratch.fwd_norm, k, w, hash_bits, r1_has_n);
+        .extract_minimizers(r1_seq, k, w, hash_bits, r1_has_n);
     scratch
         .seed_r2
-        .extract_minimizers(&scratch.r2_fwd_norm, k, w, hash_bits, r2_has_n);
+        .extract_minimizers(r2_seq, k, w, hash_bits, r2_has_n);
 
     let m1 = &scratch.seed.mins;
     let m2 = &scratch.seed_r2.mins;
@@ -232,7 +239,7 @@ fn try_fast_inline_pair(
     }
 
     let q1: &[u8] = if r1_sense {
-        &scratch.fwd_norm
+        if r1_clean { r1_raw } else { &scratch.fwd_norm }
     } else {
         scratch.rc_norm.clear();
         append_revcomp_normalized(r1_raw, &mut scratch.rc_norm);
@@ -257,7 +264,7 @@ fn try_fast_inline_pair(
     }
 
     let q2: &[u8] = if expected_r2_sense {
-        &scratch.r2_fwd_norm
+        if r2_clean { r2_raw } else { &scratch.r2_fwd_norm }
     } else {
         scratch.r2_rc_norm.clear();
         append_revcomp_normalized(r2_raw, &mut scratch.r2_rc_norm);
@@ -349,10 +356,20 @@ pub fn align_paired_reads(
         return PairedAlignOutcome::Unmapped;
     }
 
-    scratch.fwd_norm.clear();
-    let r1_has_n = append_normalized(r1_raw, &mut scratch.fwd_norm);
-    scratch.r2_fwd_norm.clear();
-    let r2_has_n = append_normalized(r2_raw, &mut scratch.r2_fwd_norm);
+    let (r1_clean, r1_has_n) = if is_clean_upper_acgt(r1_raw) {
+        (true, false)
+    } else {
+        scratch.fwd_norm.clear();
+        (false, append_normalized(r1_raw, &mut scratch.fwd_norm))
+    };
+    let (r2_clean, r2_has_n) = if is_clean_upper_acgt(r2_raw) {
+        (true, false)
+    } else {
+        scratch.r2_fwd_norm.clear();
+        (false, append_normalized(r2_raw, &mut scratch.r2_fwd_norm))
+    };
+    let r1_len = if r1_clean { r1_raw.len() } else { scratch.fwd_norm.len() };
+    let r2_len = if r2_clean { r2_raw.len() } else { scratch.r2_fwd_norm.len() };
 
     let (r1_allow_sense, r1_allow_anti, r2_allow_sense, r2_allow_anti) = match cfg.strand_mode {
         StrandMode::ForwardFR => {
@@ -372,12 +389,14 @@ pub fn align_paired_reads(
         StrandMode::Unstranded | StrandMode::Auto => (true, true, true, true),
     };
 
-    let probed = scratch.fwd_norm.len() >= 80 && scratch.r2_fwd_norm.len() >= 80;
+    let probed = r1_len >= 80 && r2_len >= 80;
     if probed {
         if let Some(fast) = try_fast_inline_pair(
             idx,
             r1_raw,
             r2_raw,
+            r1_clean,
+            r2_clean,
             r1_has_n,
             r2_has_n,
             r1_allow_sense,
@@ -391,10 +410,10 @@ pub fn align_paired_reads(
         }
         collect_seeds_from_mins_pair(
             idx,
-            scratch.fwd_norm.len() as u32,
+            r1_len as u32,
             r1_allow_sense,
             r1_allow_anti,
-            scratch.r2_fwd_norm.len() as u32,
+            r2_len as u32,
             r2_allow_sense,
             r2_allow_anti,
             cfg.max_gene_candidates,
@@ -404,19 +423,21 @@ pub fn align_paired_reads(
     } else {
         let w = idx.header().minimizer_w as usize;
         let hash_bits = idx.hash_bits();
-        if scratch.fwd_norm.len() >= k && scratch.r2_fwd_norm.len() >= k {
+        if r1_len >= k && r2_len >= k {
+            let r1_seq = if r1_clean { r1_raw } else { &scratch.fwd_norm };
+            let r2_seq = if r2_clean { r2_raw } else { &scratch.r2_fwd_norm };
             scratch
                 .seed
-                .extract_minimizers(&scratch.fwd_norm, k, w, hash_bits, r1_has_n);
+                .extract_minimizers(r1_seq, k, w, hash_bits, r1_has_n);
             scratch
                 .seed_r2
-                .extract_minimizers(&scratch.r2_fwd_norm, k, w, hash_bits, r2_has_n);
+                .extract_minimizers(r2_seq, k, w, hash_bits, r2_has_n);
             collect_seeds_from_mins_pair(
                 idx,
-                scratch.fwd_norm.len() as u32,
+                r1_len as u32,
                 r1_allow_sense,
                 r1_allow_anti,
-                scratch.r2_fwd_norm.len() as u32,
+                r2_len as u32,
                 r2_allow_sense,
                 r2_allow_anti,
                 cfg.max_gene_candidates,
@@ -424,10 +445,11 @@ pub fn align_paired_reads(
                 &mut scratch.seed_r2,
             );
         } else {
-            if scratch.fwd_norm.len() >= k {
+            if r1_len >= k {
+                let r1_seq = if r1_clean { r1_raw } else { &scratch.fwd_norm };
                 collect_seeds_normalized(
                     idx,
-                    &scratch.fwd_norm,
+                    r1_seq,
                     r1_has_n,
                     r1_allow_sense,
                     r1_allow_anti,
@@ -437,10 +459,11 @@ pub fn align_paired_reads(
             } else {
                 scratch.seed.clear();
             }
-            if scratch.r2_fwd_norm.len() >= k {
+            if r2_len >= k {
+                let r2_seq = if r2_clean { r2_raw } else { &scratch.r2_fwd_norm };
                 collect_seeds_normalized(
                     idx,
-                    &scratch.r2_fwd_norm,
+                    r2_seq,
                     r2_has_n,
                     r2_allow_sense,
                     r2_allow_anti,
@@ -456,17 +479,32 @@ pub fn align_paired_reads(
         return PairedAlignOutcome::Unmapped;
     }
 
-    // For the common case (<= 12 R2 candidates), linear-scan in L1 cache instead of building FxHashMap
-    let use_r2_map = scratch.seed_r2.gene_candidates.len() > 12;
-    if use_r2_map {
+    // Lookup R2 candidate index by packed key:
+    // - <= 12 candidates: linear scan in L1 cache
+    // - 13..=32 candidates: 256-byte stack-allocated 64-slot open-addressing table (zero FxHashMap!)
+    // - > 32 candidates: fallback to `scratch.r2_lookup` FxHashMap
+    let n_r2 = scratch.seed_r2.gene_candidates.len();
+    let mut r2_stack = [0u64; 64];
+    let use_r2_stack = n_r2 > 12 && n_r2 <= 32;
+    let use_r2_map = n_r2 > 32;
+    if use_r2_stack {
+        for (i, c) in scratch.seed_r2.gene_candidates.iter().enumerate() {
+            let key = c.key();
+            let mut slot = ((key.wrapping_mul(0x9E37_79B1) >> 26) as usize) & 63;
+            while r2_stack[slot] != 0 {
+                slot = (slot + 1) & 63;
+            }
+            r2_stack[slot] = (((i as u64) + 1) << 32) | (key as u64);
+        }
+    } else if use_r2_map {
         scratch.r2_lookup.clear();
         for (i, c) in scratch.seed_r2.gene_candidates.iter().enumerate() {
             scratch.r2_lookup.insert(c.key(), i);
         }
     }
 
-    let r1_len = scratch.fwd_norm.len();
-    let r2_len = scratch.r2_fwd_norm.len();
+    let std_bounds = has_standard_score_bounds(cfg);
+    let max_r1 = (r1_len as i32) * cfg.match_score;
     let max_r2 = (r2_len as i32) * cfg.match_score;
     let max_possible_pair = ((r1_len + r2_len) as i32) * cfg.match_score;
     let min_r1 = min_valid_score(r1_len, cfg);
@@ -488,7 +526,25 @@ pub fn align_paired_reads(
         }
         let c1_key = c1.key();
         let expected_r2_key = if cfg.pair_is_rc { c1_key ^ 1 } else { c1_key };
-        let i2 = if use_r2_map {
+        let i2 = if use_r2_stack {
+            let mut slot = ((expected_r2_key.wrapping_mul(0x9E37_79B1) >> 26) as usize) & 63;
+            let mut found = None;
+            loop {
+                let te = r2_stack[slot];
+                if te == 0 {
+                    break;
+                }
+                if (te as u32) == expected_r2_key {
+                    found = Some(((te >> 32) as usize) - 1);
+                    break;
+                }
+                slot = (slot + 1) & 63;
+            }
+            let Some(idx2) = found else {
+                continue;
+            };
+            idx2
+        } else if use_r2_map {
             let Some(&idx2) = scratch.r2_lookup.get(&expected_r2_key) else {
                 continue;
             };
@@ -505,102 +561,193 @@ pub fn align_paired_reads(
             idx2
         };
         let c2 = &scratch.seed_r2.gene_candidates[i2];
+        let c2_hits = c2.hit_count();
         // If we already have a near-exact pair (<= 2 mismatches across 200 bp) supported by >= 5 R1
         // minimizers, skip trailing noise candidates where BOTH mates have only 1 minimizer hit.
         if best_pair_score >= max_possible_pair - 12
             && best_c1_hits >= 5
             && c1_hits <= 1
-            && c2.hit_count() <= 1
+            && c2_hits <= 1
         {
             continue;
         }
 
         // Disable expensive gapped DP on low-support trailing candidates once we already found
         // a high-confidence concordant pair (<= 2 mismatches across both mates with >= 5 R1 hits).
-        let mut cand_cfg = cfg.clone();
-        if best_pair_score >= max_possible_pair - 12 && best_c1_hits >= 5 && c1_hits <= 2 {
-            cand_cfg.enable_gapped = false;
-        }
+        let disable_gap = cfg.enable_gapped
+            && best_pair_score >= max_possible_pair - 12
+            && best_c1_hits >= 5
+            && c1_hits <= 2;
+        let mut no_gap_cfg;
+        let cand_cfg: &AlignConfig = if disable_gap {
+            no_gap_cfg = cfg.clone();
+            no_gap_cfg.enable_gapped = false;
+            &no_gap_cfg
+        } else {
+            cfg
+        };
 
         let c1_gene_id = c1.gene_id();
         let c1_is_sense = c1.read_is_sense();
-        let q1: &[u8] = if c1_is_sense {
-            &scratch.fwd_norm
-        } else {
-            if !r1_rc_ready {
-                scratch.rc_norm.clear();
-                append_revcomp_normalized(r1_raw, &mut scratch.rc_norm);
-                r1_rc_ready = true;
-            }
-            &scratch.rc_norm
-        };
-        let min_req_r1 = if best_pair_score == i32::MIN {
-            min_r1
-        } else {
-            min_r1.max(
-                best_pair_score
-                    .saturating_sub(pair_tol)
-                    .saturating_sub(max_r2),
-            )
-        };
-        let Some(aln1) = extend_gene_candidate_min_score(
-            idx,
-            c1_gene_id,
-            c1_is_sense,
-            scratch.seed.candidate_anchors(c1),
-            q1,
-            r1_has_n,
-            min_req_r1,
-            &cand_cfg,
-            &mut scratch.work,
-        ) else {
-            continue;
-        };
-        if aln1.score < min_r1 {
-            continue;
-        }
-        // Exact mathematical upper-bound pruning: if even a perfect R2 alignment cannot reach
-        // `best_pair_score - pair_tol`, skip extending R2 completely (zero output change).
-        if best_pair_score != i32::MIN && aln1.score + max_r2 < best_pair_score - pair_tol {
-            continue;
-        }
-
         let c2_is_sense = c2.read_is_sense();
-        let q2: &[u8] = if c2_is_sense {
-            &scratch.r2_fwd_norm
-        } else {
-            if !r2_rc_ready {
-                scratch.r2_rc_norm.clear();
-                append_revcomp_normalized(r2_raw, &mut scratch.r2_rc_norm);
-                r2_rc_ready = true;
+
+        // When R2 has strictly fewer seed hits than R1 under standard score bounds, extend R2 first
+        // so false-positive paralogs with a single noise hit on R2 fail before paying for R1 extension.
+        let (aln1, aln2) = if std_bounds && c2_hits < c1_hits {
+            let q2: &[u8] = if c2_is_sense {
+                if r2_clean { r2_raw } else { &scratch.r2_fwd_norm }
+            } else {
+                if !r2_rc_ready {
+                    scratch.r2_rc_norm.clear();
+                    append_revcomp_normalized(r2_raw, &mut scratch.r2_rc_norm);
+                    r2_rc_ready = true;
+                }
+                &scratch.r2_rc_norm
+            };
+            let min_req_r2 = if best_pair_score == i32::MIN {
+                min_r2
+            } else {
+                min_r2.max(
+                    best_pair_score
+                        .saturating_sub(pair_tol)
+                        .saturating_sub(max_r1),
+                )
+            };
+            let Some(aln2) = extend_gene_candidate_min_score(
+                idx,
+                c2.gene_id(),
+                c2_is_sense,
+                scratch.seed_r2.candidate_anchors(c2),
+                q2,
+                r2_has_n,
+                min_req_r2,
+                cand_cfg,
+                &mut scratch.work,
+            ) else {
+                continue;
+            };
+            if aln2.score < min_r2 {
+                continue;
             }
-            &scratch.r2_rc_norm
-        };
-        let min_req_r2 = if best_pair_score == i32::MIN {
-            min_r2
+            if best_pair_score != i32::MIN && aln2.score + max_r1 < best_pair_score - pair_tol {
+                continue;
+            }
+
+            let q1: &[u8] = if c1_is_sense {
+                if r1_clean { r1_raw } else { &scratch.fwd_norm }
+            } else {
+                if !r1_rc_ready {
+                    scratch.rc_norm.clear();
+                    append_revcomp_normalized(r1_raw, &mut scratch.rc_norm);
+                    r1_rc_ready = true;
+                }
+                &scratch.rc_norm
+            };
+            let min_req_r1 = if best_pair_score == i32::MIN {
+                min_r1
+            } else {
+                min_r1.max(
+                    best_pair_score
+                        .saturating_sub(pair_tol)
+                        .saturating_sub(aln2.score),
+                )
+            };
+            let Some(aln1) = extend_gene_candidate_min_score(
+                idx,
+                c1_gene_id,
+                c1_is_sense,
+                scratch.seed.candidate_anchors(c1),
+                q1,
+                r1_has_n,
+                min_req_r1,
+                cand_cfg,
+                &mut scratch.work,
+            ) else {
+                continue;
+            };
+            if aln1.score < min_r1 {
+                continue;
+            }
+            (aln1, aln2)
         } else {
-            min_r2.max(
-                best_pair_score
-                    .saturating_sub(pair_tol)
-                    .saturating_sub(aln1.score),
-            )
+            let q1: &[u8] = if c1_is_sense {
+                if r1_clean { r1_raw } else { &scratch.fwd_norm }
+            } else {
+                if !r1_rc_ready {
+                    scratch.rc_norm.clear();
+                    append_revcomp_normalized(r1_raw, &mut scratch.rc_norm);
+                    r1_rc_ready = true;
+                }
+                &scratch.rc_norm
+            };
+            let min_req_r1 = if best_pair_score == i32::MIN {
+                min_r1
+            } else {
+                min_r1.max(
+                    best_pair_score
+                        .saturating_sub(pair_tol)
+                        .saturating_sub(max_r2),
+                )
+            };
+            let Some(aln1) = extend_gene_candidate_min_score(
+                idx,
+                c1_gene_id,
+                c1_is_sense,
+                scratch.seed.candidate_anchors(c1),
+                q1,
+                r1_has_n,
+                min_req_r1,
+                cand_cfg,
+                &mut scratch.work,
+            ) else {
+                continue;
+            };
+            if aln1.score < min_r1 {
+                continue;
+            }
+            // Exact mathematical upper-bound pruning: if even a perfect R2 alignment cannot reach
+            // `best_pair_score - pair_tol`, skip extending R2 completely (zero output change).
+            if best_pair_score != i32::MIN && aln1.score + max_r2 < best_pair_score - pair_tol {
+                continue;
+            }
+
+            let q2: &[u8] = if c2_is_sense {
+                if r2_clean { r2_raw } else { &scratch.r2_fwd_norm }
+            } else {
+                if !r2_rc_ready {
+                    scratch.r2_rc_norm.clear();
+                    append_revcomp_normalized(r2_raw, &mut scratch.r2_rc_norm);
+                    r2_rc_ready = true;
+                }
+                &scratch.r2_rc_norm
+            };
+            let min_req_r2 = if best_pair_score == i32::MIN {
+                min_r2
+            } else {
+                min_r2.max(
+                    best_pair_score
+                        .saturating_sub(pair_tol)
+                        .saturating_sub(aln1.score),
+                )
+            };
+            let Some(aln2) = extend_gene_candidate_min_score(
+                idx,
+                c2.gene_id(),
+                c2_is_sense,
+                scratch.seed_r2.candidate_anchors(c2),
+                q2,
+                r2_has_n,
+                min_req_r2,
+                cand_cfg,
+                &mut scratch.work,
+            ) else {
+                continue;
+            };
+            if aln2.score < min_r2 {
+                continue;
+            }
+            (aln1, aln2)
         };
-        let Some(aln2) = extend_gene_candidate_min_score(
-            idx,
-            c2.gene_id(),
-            c2_is_sense,
-            scratch.seed_r2.candidate_anchors(c2),
-            q2,
-            r2_has_n,
-            min_req_r2,
-            &cand_cfg,
-            &mut scratch.work,
-        ) else {
-            continue;
-        };
-        if aln2.score < min_r2 {
-            continue;
-        }
 
         let (mate_5p, mate_3p, r1_is_5p) = if cfg.pair_is_rc {
             if c1_is_sense {
@@ -656,6 +803,8 @@ pub fn align_paired_reads(
             idx,
             r1_raw,
             r2_raw,
+            r1_clean,
+            r2_clean,
             r1_has_n,
             r2_has_n,
             r1_allow_sense,
@@ -700,107 +849,101 @@ pub fn align_paired_reads(
         let min_r1_req = best_pair_score.saturating_add(1).saturating_sub(max_r2);
 
         if scratch.seed.has_any_decoy_posting && scratch.seed_r2.has_any_decoy_posting {
-            collect_decoy_seeds(
+            collect_decoy_seeds_pair(
                 idx,
                 r1_len as u32,
+                r2_len as u32,
                 cfg.max_decoy_candidates,
                 &mut scratch.seed,
+                &mut scratch.seed_r2,
             );
             r1_decoys_collected = true;
-            if !scratch.seed.decoy_candidates.is_empty() {
-                collect_decoy_seeds(
-                    idx,
-                    r2_len as u32,
-                    cfg.max_decoy_candidates,
-                    &mut scratch.seed_r2,
-                );
-                r2_decoys_collected = true;
-                if !scratch.seed_r2.decoy_candidates.is_empty() {
-                    let max_read_len = r1_len.max(r2_len) as u32;
-                    for d1 in &scratch.seed.decoy_candidates {
-                        let want_d2_fwd = if cfg.pair_is_rc {
-                            !d1.read_is_fwd_on_decoy
-                        } else {
-                            d1.read_is_fwd_on_decoy
-                        };
-                        let mut sc1_cached: Option<i32> = None;
-                        for d2 in &scratch.seed_r2.decoy_candidates {
-                            if d2.decoy_id != d1.decoy_id
-                                || d2.read_is_fwd_on_decoy != want_d2_fwd
+            r2_decoys_collected = true;
+            if !scratch.seed.decoy_candidates.is_empty()
+                && !scratch.seed_r2.decoy_candidates.is_empty()
+            {
+                let max_read_len = r1_len.max(r2_len) as u32;
+                for d1 in &scratch.seed.decoy_candidates {
+                    let want_d2_fwd = if cfg.pair_is_rc {
+                        !d1.read_is_fwd_on_decoy
+                    } else {
+                        d1.read_is_fwd_on_decoy
+                    };
+                    let mut sc1_cached: Option<i32> = None;
+                    for d2 in &scratch.seed_r2.decoy_candidates {
+                        if d2.decoy_id != d1.decoy_id || d2.read_is_fwd_on_decoy != want_d2_fwd {
+                            continue;
+                        }
+                        if cfg.pair_is_rc {
+                            // Require inward FR/RF decoy orientation (forward mate upstream of reverse mate)
+                            let (fwd_off, rev_off) = if d1.read_is_fwd_on_decoy {
+                                (d1.decoy_offset, d2.decoy_offset)
+                            } else {
+                                (d2.decoy_offset, d1.decoy_offset)
+                            };
+                            if rev_off.saturating_add(max_read_len) < fwd_off
+                                || rev_off.saturating_sub(fwd_off) > cfg.max_frag_len
                             {
                                 continue;
                             }
-                            if cfg.pair_is_rc {
-                                // Require inward FR/RF decoy orientation (forward mate upstream of reverse mate)
-                                let (fwd_off, rev_off) = if d1.read_is_fwd_on_decoy {
-                                    (d1.decoy_offset, d2.decoy_offset)
-                                } else {
-                                    (d2.decoy_offset, d1.decoy_offset)
-                                };
-                                if rev_off.saturating_add(max_read_len) < fwd_off
-                                    || rev_off.saturating_sub(fwd_off) > cfg.max_frag_len
-                                {
-                                    continue;
-                                }
-                            } else {
-                                let dist = d1.decoy_offset.abs_diff(d2.decoy_offset);
-                                if dist > cfg.max_frag_len {
-                                    continue;
-                                }
+                        } else {
+                            let dist = d1.decoy_offset.abs_diff(d2.decoy_offset);
+                            if dist > cfg.max_frag_len {
+                                continue;
                             }
-                            let sc1 = if let Some(cached) = sc1_cached {
-                                cached
+                        }
+                        let sc1 = if let Some(cached) = sc1_cached {
+                            cached
+                        } else {
+                            let q1: &[u8] = if d1.read_is_fwd_on_decoy {
+                                if r1_clean { r1_raw } else { &scratch.fwd_norm }
                             } else {
-                                let q1: &[u8] = if d1.read_is_fwd_on_decoy {
-                                    &scratch.fwd_norm
-                                } else {
-                                    if !r1_rc_ready {
-                                        scratch.rc_norm.clear();
-                                        append_revcomp_normalized(r1_raw, &mut scratch.rc_norm);
-                                        r1_rc_ready = true;
-                                    }
-                                    &scratch.rc_norm
-                                };
-                                let s1 = score_single_decoy_min_score(
-                                    idx,
-                                    *d1,
-                                    q1,
-                                    r1_has_n,
-                                    decoy_gapped,
-                                    min_r1_req,
-                                    cfg,
-                                    &mut scratch.work,
-                                );
-                                if s1.saturating_add(max_r2) <= best_pair_score {
-                                    break;
+                                if !r1_rc_ready {
+                                    scratch.rc_norm.clear();
+                                    append_revcomp_normalized(r1_raw, &mut scratch.rc_norm);
+                                    r1_rc_ready = true;
                                 }
-                                sc1_cached = Some(s1);
-                                s1
+                                &scratch.rc_norm
                             };
-                            let q2: &[u8] = if d2.read_is_fwd_on_decoy {
-                                &scratch.r2_fwd_norm
-                            } else {
-                                if !r2_rc_ready {
-                                    scratch.r2_rc_norm.clear();
-                                    append_revcomp_normalized(r2_raw, &mut scratch.r2_rc_norm);
-                                    r2_rc_ready = true;
-                                }
-                                &scratch.r2_rc_norm
-                            };
-                            let min_r2_req = best_pair_score.saturating_add(1).saturating_sub(sc1);
-                            let sc2 = score_single_decoy_min_score(
+                            let s1 = score_single_decoy_min_score(
                                 idx,
-                                *d2,
-                                q2,
-                                r2_has_n,
+                                *d1,
+                                q1,
+                                r1_has_n,
                                 decoy_gapped,
-                                min_r2_req,
+                                min_r1_req,
                                 cfg,
                                 &mut scratch.work,
                             );
-                            if sc1.saturating_add(sc2) > best_pair_score {
-                                return PairedAlignOutcome::DecoyFiltered;
+                            if s1.saturating_add(max_r2) <= best_pair_score {
+                                break;
                             }
+                            sc1_cached = Some(s1);
+                            s1
+                        };
+                        let q2: &[u8] = if d2.read_is_fwd_on_decoy {
+                            if r2_clean { r2_raw } else { &scratch.r2_fwd_norm }
+                        } else {
+                            if !r2_rc_ready {
+                                scratch.r2_rc_norm.clear();
+                                append_revcomp_normalized(r2_raw, &mut scratch.r2_rc_norm);
+                                r2_rc_ready = true;
+                            }
+                            &scratch.r2_rc_norm
+                        };
+                        let min_r2_req = best_pair_score.saturating_add(1).saturating_sub(sc1);
+                        let sc2 = score_single_decoy_min_score(
+                            idx,
+                            *d2,
+                            q2,
+                            r2_has_n,
+                            decoy_gapped,
+                            min_r2_req,
+                            cfg,
+                            &mut scratch.work,
+                        );
+                        if sc1.saturating_add(sc2) > best_pair_score {
+                            return PairedAlignOutcome::DecoyFiltered;
                         }
                     }
                 }
@@ -821,7 +964,7 @@ pub fn align_paired_reads(
                 }
                 for &dc in &scratch.seed.decoy_candidates {
                     let q1: &[u8] = if dc.read_is_fwd_on_decoy {
-                        &scratch.fwd_norm
+                        if r1_clean { r1_raw } else { &scratch.fwd_norm }
                     } else {
                         if !r1_rc_ready {
                             scratch.rc_norm.clear();
@@ -849,7 +992,7 @@ pub fn align_paired_reads(
                         dc.read_is_fwd_on_decoy
                     };
                     let q2: &[u8] = if want_r2_fwd {
-                        &scratch.r2_fwd_norm
+                        if r2_clean { r2_raw } else { &scratch.r2_fwd_norm }
                     } else {
                         if !r2_rc_ready {
                             scratch.r2_rc_norm.clear();
@@ -880,11 +1023,10 @@ pub fn align_paired_reads(
                         &mut scratch.seed_r2,
                     );
                 }
-                let max_r1 = (r1_len as i32) * cfg.match_score;
                 let min_r2_req = best_pair_score.saturating_add(1).saturating_sub(max_r1);
                 for &dc in &scratch.seed_r2.decoy_candidates {
                     let q2: &[u8] = if dc.read_is_fwd_on_decoy {
-                        &scratch.r2_fwd_norm
+                        if r2_clean { r2_raw } else { &scratch.r2_fwd_norm }
                     } else {
                         if !r2_rc_ready {
                             scratch.r2_rc_norm.clear();
@@ -912,7 +1054,7 @@ pub fn align_paired_reads(
                         dc.read_is_fwd_on_decoy
                     };
                     let q1: &[u8] = if want_r1_fwd {
-                        &scratch.fwd_norm
+                        if r1_clean { r1_raw } else { &scratch.fwd_norm }
                     } else {
                         if !r1_rc_ready {
                             scratch.rc_norm.clear();
@@ -1715,6 +1857,8 @@ fn try_rescue_unseeded_mate(
     idx: &MmapIndex,
     r1_raw: &[u8],
     r2_raw: &[u8],
+    r1_clean: bool,
+    r2_clean: bool,
     r1_has_n: bool,
     r2_has_n: bool,
     r1_allow_sense: bool,
@@ -1727,8 +1871,8 @@ fn try_rescue_unseeded_mate(
     scratch: &mut AlignScratch,
 ) -> SmallVec<[PairedAlignment; 2]> {
     let mut out: SmallVec<[PairedAlignment; 2]> = SmallVec::new();
-    let r1_len = scratch.fwd_norm.len();
-    let r2_len = scratch.r2_fwd_norm.len();
+    let r1_len = if r1_clean { r1_raw.len() } else { scratch.fwd_norm.len() };
+    let r2_len = if r2_clean { r2_raw.len() } else { scratch.r2_fwd_norm.len() };
     let max_r1 = (r1_len as i32) * cfg.match_score;
     let max_r2 = (r2_len as i32) * cfg.match_score;
     let min_r1 = min_valid_score(r1_len, cfg);
@@ -1785,7 +1929,7 @@ fn try_rescue_unseeded_mate(
             continue;
         }
         let q1: &[u8] = if c1_is_sense {
-            &scratch.fwd_norm
+            if r1_clean { r1_raw } else { &scratch.fwd_norm }
         } else {
             if !*r1_rc_ready {
                 scratch.rc_norm.clear();
@@ -1812,7 +1956,7 @@ fn try_rescue_unseeded_mate(
             continue;
         }
         let q2: &[u8] = if exp_r2_sense {
-            &scratch.r2_fwd_norm
+            if r2_clean { r2_raw } else { &scratch.r2_fwd_norm }
         } else {
             if !*r2_rc_ready {
                 scratch.r2_rc_norm.clear();
@@ -1899,7 +2043,7 @@ fn try_rescue_unseeded_mate(
             continue;
         }
         let q2: &[u8] = if c2_is_sense {
-            &scratch.r2_fwd_norm
+            if r2_clean { r2_raw } else { &scratch.r2_fwd_norm }
         } else {
             if !*r2_rc_ready {
                 scratch.r2_rc_norm.clear();
@@ -1926,7 +2070,7 @@ fn try_rescue_unseeded_mate(
             continue;
         }
         let q1: &[u8] = if exp_r1_sense {
-            &scratch.fwd_norm
+            if r1_clean { r1_raw } else { &scratch.fwd_norm }
         } else {
             if !*r1_rc_ready {
                 scratch.rc_norm.clear();
