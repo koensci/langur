@@ -3,7 +3,7 @@
 //! strict-inequality selective decoy validation, and zero-clone reusable scratch buffers.
 
 use crate::align::seed::{
-    collect_decoy_seeds, collect_seeds, DecoyCandidate, GeneAnchor, SeedScratch,
+    collect_decoy_seeds, collect_seeds_normalized, DecoyCandidate, GeneAnchor, SeedScratch,
 };
 use crate::align::{AlignConfig, AlignedNodeSeg, ReadAlignment, SingleAlignOutcome, StrandMode};
 use crate::index::{MmapIndex, NodeRecord};
@@ -78,9 +78,10 @@ pub fn align_single_read(
     };
 
     // Disjoint field borrows: zero `.clone()` allocations; compute `rc_norm` & decoy seeds lazily!
-    collect_seeds(
+    collect_seeds_normalized(
         idx,
         &scratch.fwd_norm,
+        q_has_n,
         allow_sense,
         allow_antisense,
         cfg.max_gene_candidates,

@@ -7,13 +7,13 @@ use crate::align::extend::{
     extend_gene_candidate, min_valid_score, score_single_decoy, score_tolerance, AlignScratch,
 };
 use crate::align::seed::{
-    collect_decoy_seeds, collect_seeds, collect_seeds_from_mins_pair, GeneAnchor,
+    collect_decoy_seeds, collect_seeds_from_mins_pair, collect_seeds_normalized, GeneAnchor,
 };
 use crate::align::{
     AlignConfig, PairedAlignOutcome, PairedAlignment, ReadAlignment, StrandMode,
 };
 use crate::index::{MinimizerLookup, MmapIndex, SeedHitKind};
-use crate::seq::{append_normalized, append_revcomp_normalized, extract_minimizers};
+use crate::seq::{append_normalized, append_revcomp_normalized, ReadMinimizer};
 use smallvec::SmallVec;
 
 /// Pigeonhole-exact fast path for uniquely-mapped paired-end reads (`read_len >= 80`):
@@ -46,10 +46,13 @@ fn try_fast_inline_pair(
         return None;
     }
 
-    scratch.seed.mins.clear();
-    extract_minimizers(&scratch.fwd_norm, k, w, idx.hash_bits(), &mut scratch.seed.mins);
-    scratch.seed_r2.mins.clear();
-    extract_minimizers(&scratch.r2_fwd_norm, k, w, idx.hash_bits(), &mut scratch.seed_r2.mins);
+    let hash_bits = idx.hash_bits();
+    scratch
+        .seed
+        .extract_minimizers(&scratch.fwd_norm, k, w, hash_bits, r1_has_n);
+    scratch
+        .seed_r2
+        .extract_minimizers(&scratch.r2_fwd_norm, k, w, hash_bits, r2_has_n);
 
     let m1 = &scratch.seed.mins;
     let m2 = &scratch.seed_r2.mins;
@@ -68,7 +71,7 @@ fn try_fast_inline_pair(
 
     // Helper to unpack an Inline hit into `(gene_id, read_is_sense, GeneAnchor)`
     let decode_inline = |hit: crate::index::PackedSeedHit,
-                         m: crate::seq::Minimizer,
+                         m: ReadMinimizer,
                          read_len: u32,
                          allow_s: bool,
                          allow_a: bool|
@@ -383,10 +386,12 @@ pub fn align_paired_reads(
         let w = idx.header().minimizer_w as usize;
         let hash_bits = idx.hash_bits();
         if scratch.fwd_norm.len() >= k && scratch.r2_fwd_norm.len() >= k {
-            scratch.seed.mins.clear();
-            extract_minimizers(&scratch.fwd_norm, k, w, hash_bits, &mut scratch.seed.mins);
-            scratch.seed_r2.mins.clear();
-            extract_minimizers(&scratch.r2_fwd_norm, k, w, hash_bits, &mut scratch.seed_r2.mins);
+            scratch
+                .seed
+                .extract_minimizers(&scratch.fwd_norm, k, w, hash_bits, r1_has_n);
+            scratch
+                .seed_r2
+                .extract_minimizers(&scratch.r2_fwd_norm, k, w, hash_bits, r2_has_n);
             collect_seeds_from_mins_pair(
                 idx,
                 scratch.fwd_norm.len() as u32,
@@ -401,9 +406,10 @@ pub fn align_paired_reads(
             );
         } else {
             if scratch.fwd_norm.len() >= k {
-                collect_seeds(
+                collect_seeds_normalized(
                     idx,
                     &scratch.fwd_norm,
+                    r1_has_n,
                     r1_allow_sense,
                     r1_allow_anti,
                     cfg.max_gene_candidates,
@@ -413,9 +419,10 @@ pub fn align_paired_reads(
                 scratch.seed.clear();
             }
             if scratch.r2_fwd_norm.len() >= k {
-                collect_seeds(
+                collect_seeds_normalized(
                     idx,
                     &scratch.r2_fwd_norm,
+                    r2_has_n,
                     r2_allow_sense,
                     r2_allow_anti,
                     cfg.max_gene_candidates,

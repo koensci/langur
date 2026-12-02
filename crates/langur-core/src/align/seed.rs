@@ -2,7 +2,7 @@
 
 use crate::index::format::{unpack_multi_slot, MinimizerTable};
 use crate::index::{MmapIndex, PackedSeedHit, SeedHitKind};
-use crate::seq::{extract_minimizers, Minimizer};
+use crate::seq::{extract_read_minimizers, extract_read_minimizers_clean, ReadMinimizer};
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 
@@ -191,7 +191,9 @@ pub struct DecoyCandidate {
 /// Reusable thread-local scratch buffers for seeding (zero per-read heap allocations).
 #[derive(Default)]
 pub struct SeedScratch {
-    pub mins: Vec<Minimizer>,
+    pub mins: Vec<ReadMinimizer>,
+    /// Reusable buffer for branchless minimizer key compaction (zero per-read allocation/zeroing).
+    min_keys: Vec<u64>,
     /// Accumulation SoA: packed keys `(gene_id << 1) | (!read_is_sense as u32)` in insertion order.
     cand_keys: Vec<u32>,
     /// Accumulation SoA: per-candidate hit count and linked anchor list pointers.
@@ -212,10 +214,27 @@ pub struct SeedScratch {
     pub has_any_decoy_posting: bool,
     /// Cached `(minimizer, decoy_posting_start, decoy_posting_len)` from `collect_seeds` so
     /// `collect_decoy_seeds` avoids a second round of random hash-table lookups into the `.lidx`.
-    pub decoy_ranges: Vec<(Minimizer, usize, usize)>,
+    pub decoy_ranges: Vec<(ReadMinimizer, usize, usize)>,
 }
 
 impl SeedScratch {
+    /// Extract compact read minimizers into `self.mins`, using the no-`'N'` fast path when `!has_n`.
+    #[inline]
+    pub fn extract_minimizers(
+        &mut self,
+        seq: &[u8],
+        k: usize,
+        w: usize,
+        hash_bits: u32,
+        has_n: bool,
+    ) {
+        if has_n {
+            extract_read_minimizers(seq, k, w, hash_bits, &mut self.min_keys, &mut self.mins);
+        } else {
+            extract_read_minimizers_clean(seq, k, w, hash_bits, &mut self.min_keys, &mut self.mins);
+        }
+    }
+
     #[inline]
     fn clear_gene_state(&mut self) {
         self.cand_keys.clear();
@@ -383,6 +402,27 @@ pub fn collect_seeds(
     max_gene_candidates: usize,
     scratch: &mut SeedScratch,
 ) {
+    collect_seeds_normalized(
+        idx,
+        read_seq,
+        true,
+        allow_sense,
+        allow_antisense,
+        max_gene_candidates,
+        scratch,
+    );
+}
+
+/// Same as [`collect_seeds`], taking `has_n` from prior normalization so clean reads skip `'N'` checks.
+pub fn collect_seeds_normalized(
+    idx: &MmapIndex,
+    read_seq: &[u8],
+    has_n: bool,
+    allow_sense: bool,
+    allow_antisense: bool,
+    max_gene_candidates: usize,
+    scratch: &mut SeedScratch,
+) {
     scratch.clear();
     let h = idx.header();
     let k = h.minimizer_k as usize;
@@ -390,7 +430,7 @@ pub fn collect_seeds(
     if read_seq.len() < k {
         return;
     }
-    extract_minimizers(read_seq, k, w, idx.hash_bits(), &mut scratch.mins);
+    scratch.extract_minimizers(read_seq, k, w, idx.hash_bits(), has_n);
     collect_seeds_from_mins(
         idx,
         read_seq.len() as u32,
@@ -427,8 +467,8 @@ struct CachedCsgLookup<'a> {
 #[inline]
 fn lookup_minimizer_batch(
     table: &MinimizerTable<'_>,
-    mins_a: &[Minimizer],
-    mins_b: &[Minimizer],
+    mins_a: &[ReadMinimizer],
+    mins_b: &[ReadMinimizer],
     raw_slots: &mut [u64; LOOKUP_BATCH],
 ) -> u64 {
     let max_bucket = table.bucket_offsets.len().saturating_sub(1);
@@ -951,7 +991,7 @@ fn record_csg_hit(
 #[inline]
 fn record_decoy_hit(
     hit: PackedSeedHit,
-    m: Minimizer,
+    m: ReadMinimizer,
     k: u32,
     read_len: u32,
     decoy_map: &mut FxHashMap<(u32, bool, i32), usize>,
