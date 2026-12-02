@@ -4,7 +4,8 @@
 //! zero per-pair scratch clones, and strict-inequality paired decoy validation.
 
 use crate::align::extend::{
-    extend_gene_candidate, min_valid_score, score_single_decoy, score_tolerance, AlignScratch,
+    extend_gene_candidate_min_score, min_valid_score, score_single_decoy, score_tolerance,
+    AlignScratch,
 };
 use crate::align::seed::{
     collect_decoy_seeds, collect_seeds_from_mins_pair, collect_seeds_normalized, GeneAnchor,
@@ -230,19 +231,21 @@ fn try_fast_inline_pair(
         append_revcomp_normalized(r1_raw, &mut scratch.rc_norm);
         &scratch.rc_norm
     };
-    let aln1 = extend_gene_candidate(
+    let max_r1 = (r1_len as i32) * cfg.match_score;
+    let min_r1 = min_valid_score(r1_len, cfg);
+    let min_req_r1 = min_r1.max(max_r1 - mm_drop);
+    let aln1 = extend_gene_candidate_min_score(
         idx,
         gene_id,
         r1_sense,
         r1_anchors.iter().copied(),
         q1,
         r1_has_n,
+        min_req_r1,
         cfg,
         &mut scratch.work,
     )?;
-    let max_r1 = (r1_len as i32) * cfg.match_score;
-    let min_r1 = min_valid_score(r1_len, cfg);
-    if aln1.score < min_r1 || aln1.score < max_r1 - mm_drop {
+    if aln1.score < min_req_r1 {
         return None;
     }
 
@@ -253,17 +256,24 @@ fn try_fast_inline_pair(
         append_revcomp_normalized(r2_raw, &mut scratch.r2_rc_norm);
         &scratch.r2_rc_norm
     };
-    let aln2 = extend_gene_candidate(
+    let min_r2 = min_valid_score(r2_len, cfg);
+    let pair_floor = if total_nonov >= need_1mm {
+        max_possible_pair - mm_drop
+    } else {
+        max_possible_pair
+    };
+    let min_req_r2 = min_r2.max(pair_floor.saturating_sub(aln1.score));
+    let aln2 = extend_gene_candidate_min_score(
         idx,
         gene_id,
         expected_r2_sense,
         r2_anchors.iter().copied(),
         q2,
         r2_has_n,
+        min_req_r2,
         cfg,
         &mut scratch.work,
     )?;
-    let min_r2 = min_valid_score(r2_len, cfg);
     if aln2.score < min_r2 {
         return None;
     }
@@ -515,13 +525,23 @@ pub fn align_paired_reads(
             }
             &scratch.rc_norm
         };
-        let Some(aln1) = extend_gene_candidate(
+        let min_req_r1 = if best_pair_score == i32::MIN {
+            min_r1
+        } else {
+            min_r1.max(
+                best_pair_score
+                    .saturating_sub(pair_tol)
+                    .saturating_sub(max_r2),
+            )
+        };
+        let Some(aln1) = extend_gene_candidate_min_score(
             idx,
             c1_gene_id,
             c1_is_sense,
             scratch.seed.candidate_anchors(c1),
             q1,
             r1_has_n,
+            min_req_r1,
             &cand_cfg,
             &mut scratch.work,
         ) else {
@@ -547,13 +567,23 @@ pub fn align_paired_reads(
             }
             &scratch.r2_rc_norm
         };
-        let Some(aln2) = extend_gene_candidate(
+        let min_req_r2 = if best_pair_score == i32::MIN {
+            min_r2
+        } else {
+            min_r2.max(
+                best_pair_score
+                    .saturating_sub(pair_tol)
+                    .saturating_sub(aln1.score),
+            )
+        };
+        let Some(aln2) = extend_gene_candidate_min_score(
             idx,
             c2.gene_id(),
             c2_is_sense,
             scratch.seed_r2.candidate_anchors(c2),
             q2,
             r2_has_n,
+            min_req_r2,
             &cand_cfg,
             &mut scratch.work,
         ) else {
@@ -1590,17 +1620,18 @@ fn rescue_partner_in_gene(
         return None;
     }
 
-    let aln = extend_gene_candidate(
+    let min_sc = min_valid_score(qlen, cfg);
+    let aln = extend_gene_candidate_min_score(
         idx,
         gene_id,
         partner_is_sense,
         anchors.iter().copied(),
         partner_q,
         partner_has_n,
+        min_sc,
         cfg,
         work,
     )?;
-    let min_sc = min_valid_score(qlen, cfg);
     if aln.score >= min_sc {
         Some(aln)
     } else {
@@ -1692,19 +1723,21 @@ fn try_rescue_unseeded_mate(
             }
             &scratch.rc_norm
         };
-        let Some(aln1) = extend_gene_candidate(
+        let min_req_r1 = min_r1.max(max_r1 - 2 * mm_drop);
+        let Some(aln1) = extend_gene_candidate_min_score(
             idx,
             c1_gene_id,
             c1_is_sense,
             scratch.seed.candidate_anchors(&c1),
             q1,
             r1_has_n,
+            min_req_r1,
             cfg,
             &mut scratch.work,
         ) else {
             continue;
         };
-        if aln1.score < min_r1 || aln1.score < max_r1 - 2 * mm_drop {
+        if aln1.score < min_req_r1 {
             continue;
         }
         let q2: &[u8] = if exp_r2_sense {
@@ -1804,19 +1837,21 @@ fn try_rescue_unseeded_mate(
             }
             &scratch.r2_rc_norm
         };
-        let Some(aln2) = extend_gene_candidate(
+        let min_req_r2 = min_r2.max(max_r2 - 2 * mm_drop);
+        let Some(aln2) = extend_gene_candidate_min_score(
             idx,
             c2_gene_id,
             c2_is_sense,
             scratch.seed_r2.candidate_anchors(&c2),
             q2,
             r2_has_n,
+            min_req_r2,
             cfg,
             &mut scratch.work,
         ) else {
             continue;
         };
-        if aln2.score < min_r2 || aln2.score < max_r2 - 2 * mm_drop {
+        if aln2.score < min_req_r2 {
             continue;
         }
         let q1: &[u8] = if exp_r1_sense {

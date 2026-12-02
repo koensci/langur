@@ -120,13 +120,19 @@ pub fn align_single_read(
             }
             &scratch.rc_norm
         };
-        if let Some(aln) = extend_gene_candidate(
+        let min_req = if best_score == i32::MIN {
+            min_score
+        } else {
+            min_score.max(best_score.saturating_sub(score_tol))
+        };
+        if let Some(aln) = extend_gene_candidate_min_score(
             idx,
             cand.gene_id(),
             read_is_sense,
             scratch.seed.candidate_anchors(cand),
             q,
             q_has_n,
+            min_req,
             cfg,
             &mut scratch.work,
         ) {
@@ -256,6 +262,19 @@ pub fn push_scored_alignment(
     }
 }
 
+/// Returns `true` iff any alignment of `L` query bases scores `<= L * match_score`
+/// and any alignment containing `>= 1` gap scores `<= L * match_score + gap_open`.
+#[inline]
+fn has_standard_score_bounds(cfg: &AlignConfig) -> bool {
+    cfg.match_score >= 0
+        && cfg.mismatch_penalty <= cfg.match_score
+        && cfg.ambig_score <= cfg.match_score
+        && cfg.gap_open <= 0
+        && cfg.gap_extend <= 0
+        && cfg.novel_canonical_penalty <= 0
+        && cfg.novel_noncanonical_penalty <= 0
+}
+
 /// Extend all seed anchors belonging to one `(gene_id, read_is_sense)` candidate and return
 /// the highest-scoring alignment on that gene.
 #[allow(clippy::too_many_arguments)]
@@ -272,6 +291,42 @@ pub fn extend_gene_candidate<I>(
 where
     I: IntoIterator<Item = GeneAnchor>,
 {
+    extend_gene_candidate_min_score(
+        idx,
+        gene_id,
+        read_is_sense,
+        anchors,
+        q,
+        q_has_n,
+        i32::MIN,
+        cfg,
+        work,
+    )
+}
+
+/// Extend all seed anchors belonging to one `(gene_id, read_is_sense)` candidate and return
+/// the highest-scoring alignment achieving at least `min_req`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn extend_gene_candidate_min_score<I>(
+    idx: &MmapIndex,
+    gene_id: u32,
+    read_is_sense: bool,
+    anchors: I,
+    q: &[u8],
+    q_has_n: bool,
+    min_req: i32,
+    cfg: &AlignConfig,
+    work: &mut AlignWorkBuf,
+) -> Option<ReadAlignment>
+where
+    I: IntoIterator<Item = GeneAnchor>,
+{
+    let std_bounds = has_standard_score_bounds(cfg);
+    let max_possible = (q.len() as i32) * cfg.match_score;
+    if std_bounds && min_req > max_possible {
+        return None;
+    }
+
     let nodes = idx.gene_nodes(gene_id);
     if nodes.is_empty() {
         return None;
@@ -280,49 +335,49 @@ where
     let anno_jncs = idx.gene_anno_junctions(gene_id);
     let is_pos_strand = idx.genes()[gene_id as usize].is_pos_strand();
 
-    let max_possible = (q.len() as i32) * cfg.match_score;
+    let gapped_drop = cfg.gap_open.max(-37);
+    let mut cur_min_req = if std_bounds { min_req.max(0) } else { -1 };
     let mut best: Option<ReadAlignment> = None;
     let mut seen_diags: SmallVec<[(u16, i32); 16]> = SmallVec::new();
     let mut seen_jncs: SmallVec<[(u16, u16, u32); 8]> = SmallVec::new();
     let mut local_cfg = cfg.clone();
 
-    for anchor in anchors {
-        let aln_opt = match anchor {
+    let mut iter = anchors.into_iter();
+    let first_anchor = iter.next()?;
+
+    // Fast path for single-anchor candidates (the common case for false-positive / trailing genes):
+    // no subsequent anchor can consult `seen_diags`/`seen_jncs`, so full `cur_min_req` pruning is exact.
+    let second_anchor = iter.next();
+    if second_anchor.is_none() {
+        if std_bounds && cur_min_req > max_possible + gapped_drop {
+            local_cfg.enable_gapped = false;
+        }
+        let aln_opt = match first_anchor {
             GeneAnchor::CsgNode {
                 node_id,
                 node_offset,
                 oriented_read_pos,
-            } => {
-                let diag = (node_offset as i32) - (oriented_read_pos as i32);
-                if seen_diags.contains(&(node_id, diag)) {
-                    continue;
-                }
-                seen_diags.push((node_id, diag));
-                extend_from_node_anchor(
-                    gene_id,
-                    read_is_sense,
-                    is_pos_strand,
-                    nodes,
-                    gene_seq,
-                    anno_jncs,
-                    node_id,
-                    node_offset,
-                    oriented_read_pos,
-                    q,
-                    q_has_n,
-                    &local_cfg,
-                    work,
-                )
-            }
+            } => extend_from_node_anchor(
+                gene_id,
+                read_is_sense,
+                is_pos_strand,
+                nodes,
+                gene_seq,
+                anno_jncs,
+                node_id,
+                node_offset,
+                oriented_read_pos,
+                q,
+                q_has_n,
+                cur_min_req,
+                &local_cfg,
+                work,
+            ),
             GeneAnchor::AnnoJunction {
                 local_jnc_idx,
                 oriented_jnc_pos,
             } => {
                 let jnc = anno_jncs.get(local_jnc_idx as usize)?;
-                if seen_jncs.contains(&(jnc.src_node, jnc.dst_node, oriented_jnc_pos)) {
-                    continue;
-                }
-                seen_jncs.push((jnc.src_node, jnc.dst_node, oriented_jnc_pos));
                 extend_from_jnc_anchor(
                     gene_id,
                     read_is_sense,
@@ -335,9 +390,127 @@ where
                     oriented_jnc_pos,
                     q,
                     q_has_n,
+                    cur_min_req,
                     &local_cfg,
                     work,
                 )
+            }
+        };
+        return aln_opt.filter(|aln| aln.score >= min_req);
+    }
+
+    let mut anc_list: SmallVec<[GeneAnchor; 16]> = SmallVec::new();
+    anc_list.push(first_anchor);
+    if let Some(a2) = second_anchor {
+        anc_list.push(a2);
+    }
+    anc_list.extend(iter);
+
+    for (ai, &anchor) in anc_list.iter().enumerate() {
+        let aln_opt = match anchor {
+            GeneAnchor::CsgNode {
+                node_id,
+                node_offset,
+                oriented_read_pos,
+            } => {
+                let diag = (node_offset as i32) - (oriented_read_pos as i32);
+                if seen_diags.contains(&(node_id, diag)) {
+                    continue;
+                }
+                seen_diags.push((node_id, diag));
+                let has_more_unseen = anc_list[ai + 1..].iter().any(|&rem| match rem {
+                    GeneAnchor::CsgNode {
+                        node_id: rn,
+                        node_offset: ro,
+                        oriented_read_pos: rp,
+                    } => !seen_diags.contains(&(rn, (ro as i32) - (rp as i32))),
+                    GeneAnchor::AnnoJunction {
+                        local_jnc_idx,
+                        oriented_jnc_pos,
+                    } => anno_jncs.get(local_jnc_idx as usize).is_some_and(|j| {
+                        !seen_jncs.contains(&(j.src_node, j.dst_node, oriented_jnc_pos))
+                    }),
+                });
+                let can_prune = if !has_more_unseen {
+                    true
+                } else {
+                    let nd_len = nodes[node_id as usize].len;
+                    let rem_fwd = (q.len() as u32) - oriented_read_pos;
+                    let fwd_confined =
+                        nd_len.saturating_sub(node_offset) > rem_fwd + (BANDED_HALF_BAND as u32);
+                    let rev_confined =
+                        node_offset > oriented_read_pos + (BANDED_HALF_BAND as u32);
+                    fwd_confined && rev_confined
+                };
+                let eff_min_req = if can_prune { cur_min_req } else { -1 };
+                let prev_gapped = local_cfg.enable_gapped;
+                if can_prune && std_bounds && cur_min_req > max_possible + gapped_drop {
+                    local_cfg.enable_gapped = false;
+                }
+                let res = extend_from_node_anchor(
+                    gene_id,
+                    read_is_sense,
+                    is_pos_strand,
+                    nodes,
+                    gene_seq,
+                    anno_jncs,
+                    node_id,
+                    node_offset,
+                    oriented_read_pos,
+                    q,
+                    q_has_n,
+                    eff_min_req,
+                    &local_cfg,
+                    work,
+                );
+                local_cfg.enable_gapped = prev_gapped;
+                res
+            }
+            GeneAnchor::AnnoJunction {
+                local_jnc_idx,
+                oriented_jnc_pos,
+            } => {
+                let jnc = anno_jncs.get(local_jnc_idx as usize)?;
+                if seen_jncs.contains(&(jnc.src_node, jnc.dst_node, oriented_jnc_pos)) {
+                    continue;
+                }
+                seen_jncs.push((jnc.src_node, jnc.dst_node, oriented_jnc_pos));
+                let has_more_unseen = anc_list[ai + 1..].iter().any(|&rem| match rem {
+                    GeneAnchor::CsgNode {
+                        node_id: rn,
+                        node_offset: ro,
+                        oriented_read_pos: rp,
+                    } => !seen_diags.contains(&(rn, (ro as i32) - (rp as i32))),
+                    GeneAnchor::AnnoJunction {
+                        local_jnc_idx: rj,
+                        oriented_jnc_pos: rp,
+                    } => anno_jncs.get(rj as usize).is_some_and(|j2| {
+                        !seen_jncs.contains(&(j2.src_node, j2.dst_node, rp))
+                    }),
+                });
+                let eff_min_req = if !has_more_unseen { cur_min_req } else { -1 };
+                let prev_gapped = local_cfg.enable_gapped;
+                if !has_more_unseen && std_bounds && cur_min_req > max_possible + gapped_drop {
+                    local_cfg.enable_gapped = false;
+                }
+                let res = extend_from_jnc_anchor(
+                    gene_id,
+                    read_is_sense,
+                    is_pos_strand,
+                    nodes,
+                    gene_seq,
+                    anno_jncs,
+                    jnc.src_node,
+                    jnc.dst_node,
+                    oriented_jnc_pos,
+                    q,
+                    q_has_n,
+                    eff_min_req,
+                    &local_cfg,
+                    work,
+                );
+                local_cfg.enable_gapped = prev_gapped;
+                res
             }
         };
 
@@ -363,13 +536,20 @@ where
             }
 
             let is_perfect = aln.score >= max_possible;
-            if best.as_ref().is_none_or(|b| aln.score > b.score) {
+            if aln.score >= min_req && best.as_ref().is_none_or(|b| aln.score > b.score) {
                 if aln.score >= max_possible + cfg.gap_open {
                     // Exact guard: any alignment with >= 1 gap scores <= max_possible + gap_open,
                     // so gapped DP cannot strictly beat `aln.score` on remaining anchors.
                     local_cfg.enable_gapped = false;
                 }
+                if std_bounds {
+                    cur_min_req = cur_min_req.max(aln.score.saturating_add(1));
+                }
                 best = Some(aln);
+            } else if best.as_ref().is_none_or(|b| aln.score > b.score)
+                && aln.score >= max_possible + cfg.gap_open
+            {
+                local_cfg.enable_gapped = false;
             }
             if is_perfect {
                 break;
@@ -420,26 +600,17 @@ fn extend_from_node_anchor(
     anchor_rpos: u32,
     q: &[u8],
     q_has_n: bool,
+    min_req: i32,
     cfg: &AlignConfig,
     work: &mut AlignWorkBuf,
 ) -> Option<ReadAlignment> {
-    let fwd = extend_forward(
-        is_pos_strand,
-        nodes,
-        gene_seq,
-        anno_jncs,
-        anchor_node,
-        anchor_node_off,
-        anchor_rpos,
-        q,
-        q_has_n,
-        cfg,
-        work,
-        0,
-    );
+    let rem_fwd = (q.len() as u32) - anchor_rpos;
+    let max_fwd = (rem_fwd as i32) * cfg.match_score;
+    let max_rev = (anchor_rpos as i32) * cfg.match_score;
 
-    let rev = if anchor_rpos > 0 {
-        extend_backward(
+    let (fwd, rev) = if min_req > 0 && anchor_rpos > 0 && max_fwd < min_req {
+        let min_rev = min_req.saturating_sub(max_fwd).max(0);
+        let rev = extend_backward(
             is_pos_strand,
             nodes,
             gene_seq,
@@ -449,18 +620,94 @@ fn extend_from_node_anchor(
             anchor_rpos,
             q,
             q_has_n,
+            min_rev,
             cfg,
             work,
             0,
-        )
-    } else {
-        ExtBranch {
-            score: 0,
-            segs: SmallVec::new(),
-            soft_clip: 0,
-            has_circ: false,
+        );
+        if rev.score + max_fwd < min_req {
+            return None;
         }
+        let min_fwd = min_req.saturating_sub(rev.score).max(0);
+        let fwd = extend_forward(
+            is_pos_strand,
+            nodes,
+            gene_seq,
+            anno_jncs,
+            anchor_node,
+            anchor_node_off,
+            anchor_rpos,
+            q,
+            q_has_n,
+            min_fwd,
+            cfg,
+            work,
+            0,
+        );
+        (fwd, rev)
+    } else {
+        let min_fwd = if min_req >= 0 {
+            min_req.saturating_sub(max_rev).max(0)
+        } else {
+            -1
+        };
+
+        let fwd = extend_forward(
+            is_pos_strand,
+            nodes,
+            gene_seq,
+            anno_jncs,
+            anchor_node,
+            anchor_node_off,
+            anchor_rpos,
+            q,
+            q_has_n,
+            min_fwd,
+            cfg,
+            work,
+            0,
+        );
+
+        if min_req >= 0 && fwd.score + max_rev < min_req {
+            return None;
+        }
+
+        let rev = if anchor_rpos > 0 {
+            let min_rev = if min_req >= 0 {
+                min_req.saturating_sub(fwd.score).max(0)
+            } else {
+                -1
+            };
+            extend_backward(
+                is_pos_strand,
+                nodes,
+                gene_seq,
+                anno_jncs,
+                anchor_node,
+                anchor_node_off,
+                anchor_rpos,
+                q,
+                q_has_n,
+                min_rev,
+                cfg,
+                work,
+                0,
+            )
+        } else {
+            ExtBranch {
+                score: 0,
+                segs: SmallVec::new(),
+                soft_clip: 0,
+                has_circ: false,
+            }
+        };
+        (fwd, rev)
     };
+
+    let total_score = rev.score + fwd.score;
+    if min_req >= 0 && total_score < min_req {
+        return None;
+    }
 
     let mut segs: SmallVec<[AlignedNodeSeg; 4]> = SmallVec::new();
     for s in rev.segs.into_iter().rev() {
@@ -489,7 +736,7 @@ fn extend_from_node_anchor(
         read_is_sense,
         soft_left: rev.soft_clip,
         soft_right: fwd.soft_clip,
-        score: rev.score + fwd.score,
+        score: total_score,
         segs,
         has_circ: rev.has_circ || fwd.has_circ,
     })
@@ -508,6 +755,7 @@ fn extend_from_jnc_anchor(
     jnc_rpos: u32,
     q: &[u8],
     q_has_n: bool,
+    min_req: i32,
     cfg: &AlignConfig,
     work: &mut AlignWorkBuf,
 ) -> Option<ReadAlignment> {
@@ -521,6 +769,13 @@ fn extend_from_jnc_anchor(
         return None;
     }
 
+    let max_fwd = (rem_right as i32) * cfg.match_score;
+    let min_rev = if min_req >= 0 {
+        min_req.saturating_sub(max_fwd).max(0)
+    } else {
+        -1
+    };
+
     let src_len = nodes[src_node as usize].len;
     let rev = extend_backward(
         is_pos_strand,
@@ -532,10 +787,24 @@ fn extend_from_jnc_anchor(
         jnc_rpos,
         q,
         q_has_n,
+        min_rev,
         cfg,
         work,
         0,
     );
+    if rev.segs.is_empty() {
+        return None;
+    }
+    let left_used: u32 = rev.segs.iter().map(|s| s.read_len).sum();
+    if left_used < min_ov || (min_req >= 0 && rev.score + max_fwd < min_req) {
+        return None;
+    }
+
+    let min_fwd = if min_req >= 0 {
+        min_req.saturating_sub(rev.score).max(0)
+    } else {
+        -1
+    };
     let fwd = extend_forward(
         is_pos_strand,
         nodes,
@@ -546,18 +815,19 @@ fn extend_from_jnc_anchor(
         jnc_rpos,
         q,
         q_has_n,
+        min_fwd,
         cfg,
         work,
         0,
     );
 
-    if rev.segs.is_empty() || fwd.segs.is_empty() {
+    if fwd.segs.is_empty() {
         return None;
     }
     // Enforce minimum overhang on BOTH sides of the anchored junction
-    let left_used: u32 = rev.segs.iter().map(|s| s.read_len).sum();
     let right_used: u32 = fwd.segs.iter().map(|s| s.read_len).sum();
-    if left_used < min_ov || right_used < min_ov {
+    let total_score = rev.score + fwd.score;
+    if right_used < min_ov || (min_req >= 0 && total_score < min_req) {
         return None;
     }
 
@@ -574,7 +844,7 @@ fn extend_from_jnc_anchor(
         read_is_sense,
         soft_left: rev.soft_clip,
         soft_right: fwd.soft_clip,
-        score: rev.score + fwd.score,
+        score: total_score,
         segs,
         has_circ: rev.has_circ || fwd.has_circ || dst_node <= src_node,
     })
@@ -868,12 +1138,14 @@ fn has_small_shift_support_rev(q_slice: &[u8], r_slice: &[u8]) -> bool {
 /// When `r_slice.len() <= q_slice.len()` and a SNP 1–3 bp before the exon boundary caused
 /// `peak_prefix.ref_used < r_slice.len()` (with boundary score within 12 of peak), `optional_to_boundary`
 /// provides the full-to-boundary segment so the caller can evaluate crossing the splice junction!
+#[allow(clippy::too_many_arguments)]
 fn align_node_segment_fwd(
     q_slice: &[u8],
     r_slice: &[u8],
     q_has_n: bool,
     need_counts: bool,
     allow_gapped: bool,
+    min_branch: i32,
     cfg: &AlignConfig,
     dp_trace: &mut Vec<u8>,
 ) -> (SegResult, Option<SegResult>) {
@@ -894,6 +1166,15 @@ fn align_node_segment_fwd(
             None,
         );
     }
+    let gapped_drop = cfg.gap_open.max(-37);
+    let max_q_score = (q_slice.len() as i32) * cfg.match_score;
+    let gapped_possible = cfg.enable_gapped
+        && allow_gapped
+        && q_slice.len() >= 10
+        && r_slice.len() >= 10
+        && (min_branch <= 0 || max_q_score + gapped_drop >= min_branch);
+    let ungapped_loss_prune = !gapped_possible && min_branch > 0;
+
     let mut score: i32 = 0;
     let mut best_score: i32 = 0;
     let mut best_len: usize = 0;
@@ -916,6 +1197,12 @@ fn align_node_segment_fwd(
             if first_non_match.is_none() {
                 first_non_match = Some(i);
             }
+            if ungapped_loss_prune
+                && score + ((q_slice.len() - 1 - i) as i32) * cfg.match_score < min_branch
+            {
+                stopped_early = true;
+                break;
+            }
         } else if qb == rb {
             score += cfg.match_score;
             matches += 1;
@@ -935,7 +1222,10 @@ fn align_node_segment_fwd(
             }
             // X-drop on hopelessly diverging ungapped extensions (e.g. decoy/random 17-mer hits).
             // Requires score <= best_score - 36 (so `to_boundary` within -12 of peak is unaffected).
-            if score < best_score - 36 {
+            if score < best_score - 36
+                || (ungapped_loss_prune
+                    && score + ((q_slice.len() - 1 - i) as i32) * cfg.match_score < min_branch)
+            {
                 stopped_early = true;
                 break;
             }
@@ -979,10 +1269,7 @@ fn align_node_segment_fwd(
 
     // Trigger zero-allocation banded Gotoh gapped fallback only when a genuine small-indel shift is supported
     let reached_end = best_len == max_n;
-    let needs_gapped = cfg.enable_gapped
-        && allow_gapped
-        && q_slice.len() >= 10
-        && r_slice.len() >= 10
+    let needs_gapped = gapped_possible
         && ((!reached_end && to_boundary.is_none()) || max_consec_mm >= 2 || mismatches >= 3);
 
     if needs_gapped {
@@ -995,20 +1282,48 @@ fn align_node_segment_fwd(
             // Skip exact-matching prefix (minus 4 bp margin) so Gotoh DP only runs around the indel!
             let prefix = first_non_match.unwrap_or(max_n).min(div).saturating_sub(4);
             let pref_score = (prefix as i32) * cfg.match_score;
+            let q_sub = &q_slice[prefix..];
+            let r_sub = &r_slice[prefix..];
+            let ungapped_peak = peak.score - pref_score;
+            let (min_beat, min_branch_rem) = if min_branch > 0 {
+                let min_needed = min_branch - pref_score;
+                if r_sub.len() > q_sub.len() + BANDED_HALF_BAND {
+                    (ungapped_peak.max(min_needed - 1), 0)
+                } else {
+                    let ungapped_max_branch = if (peak.ref_used as usize) == r_slice.len() {
+                        peak.score
+                            + ((q_slice.len() - peak.read_used as usize) as i32) * cfg.match_score
+                    } else if let Some(tb) = to_boundary {
+                        tb.score
+                            + ((q_slice.len() - tb.read_used as usize) as i32) * cfg.match_score
+                    } else {
+                        peak.score
+                    };
+                    if ungapped_max_branch < min_branch && min_needed > 0 {
+                        (ungapped_peak, min_needed)
+                    } else {
+                        (ungapped_peak, 0)
+                    }
+                }
+            } else {
+                (ungapped_peak, 0)
+            };
             let g_opt = if need_counts {
                 banded_gapped_prefix::<true>(
-                    &q_slice[prefix..],
-                    &r_slice[prefix..],
+                    q_sub,
+                    r_sub,
                     cfg,
-                    peak.score - pref_score,
+                    min_beat,
+                    min_branch_rem,
                     dp_trace,
                 )
             } else {
                 banded_gapped_prefix::<false>(
-                    &q_slice[prefix..],
-                    &r_slice[prefix..],
+                    q_sub,
+                    r_sub,
                     cfg,
-                    peak.score - pref_score,
+                    min_beat,
+                    min_branch_rem,
                     dp_trace,
                 )
             };
@@ -1182,7 +1497,8 @@ fn banded_gapped_prefix_i32<const NEED_COUNTS: bool>(
     q_slice: &[u8],
     r_slice: &[u8],
     cfg: &AlignConfig,
-    ungapped_peak_score: i32,
+    min_beat: i32,
+    min_branch_rem: i32,
     dp_trace: &mut Vec<u8>,
 ) -> Option<SegResult> {
     let qlen = q_slice.len();
@@ -1358,14 +1674,34 @@ fn banded_gapped_prefix_i32<const NEED_COUNTS: bool>(
 
         let rem_max = ((qlen - i) as i32) * match_sc;
         if row_max < best_score - BANDED_X_DROP
-            || (best_score <= ungapped_peak_score && row_max + rem_max <= ungapped_peak_score)
+            || (best_score <= min_beat && row_max + rem_max <= min_beat)
         {
             break;
         }
+        if min_branch_rem > 0 && row_max + rem_max < min_branch_rem {
+            let best_pot = if best_j == r_slice.len() {
+                best_score + ((qlen - best_i) as i32) * match_sc
+            } else {
+                best_score
+            };
+            if best_pot < min_branch_rem {
+                return None;
+            }
+        }
     }
 
-    if best_score <= ungapped_peak_score || best_i == 0 || best_j == 0 {
+    if best_score <= min_beat || best_i == 0 || best_j == 0 {
         return None;
+    }
+    if min_branch_rem > 0 {
+        let best_pot = if best_j == r_slice.len() {
+            best_score + ((qlen - best_i) as i32) * match_sc
+        } else {
+            best_score
+        };
+        if best_pot < min_branch_rem {
+            return None;
+        }
     }
     if !NEED_COUNTS {
         return Some(SegResult {
@@ -1384,12 +1720,13 @@ fn banded_gapped_prefix_i32<const NEED_COUNTS: bool>(
 
 /// Zero-allocation stack-banded Gotoh affine-gap X-drop prefix aligner (`HALF_BAND = 12`,
 /// band width `25`, X-drop `24`). Uses the exact `open + (len - 1) * extend` affine gap penalty.
-/// Runs traceback ONLY when `NEED_COUNTS` is true AND `best_score > ungapped_peak_score`.
+/// Runs traceback ONLY when `NEED_COUNTS` is true AND `best_score > min_beat`.
 fn banded_gapped_prefix<const NEED_COUNTS: bool>(
     q_slice: &[u8],
     r_slice: &[u8],
     cfg: &AlignConfig,
-    ungapped_peak_score: i32,
+    min_beat: i32,
+    min_branch_rem: i32,
     dp_trace: &mut Vec<u8>,
 ) -> Option<SegResult> {
     let qlen = q_slice.len();
@@ -1402,7 +1739,8 @@ fn banded_gapped_prefix<const NEED_COUNTS: bool>(
             q_slice,
             r_slice,
             cfg,
-            ungapped_peak_score,
+            min_beat,
+            min_branch_rem,
             dp_trace,
         );
     }
@@ -1627,18 +1965,37 @@ fn banded_gapped_prefix<const NEED_COUNTS: bool>(
         }
 
         // Exact mathematical upper-bound pruning: if even matching every remaining query base
-        // from `row_max` cannot strictly beat `ungapped_peak_score`, terminate DP immediately.
+        // from `row_max` cannot strictly beat `min_beat` (or reach `min_branch_rem`), terminate DP immediately.
         let rem_max = ((qlen - i) as i32) * cfg.match_score;
         if (row_max as i32) < best_score - BANDED_X_DROP
-            || (best_score <= ungapped_peak_score
-                && (row_max as i32) + rem_max <= ungapped_peak_score)
+            || (best_score <= min_beat && (row_max as i32) + rem_max <= min_beat)
         {
             break;
         }
+        if min_branch_rem > 0 && (row_max as i32) + rem_max < min_branch_rem {
+            let best_pot = if best_j == r_slice.len() {
+                best_score + ((qlen - best_i) as i32) * cfg.match_score
+            } else {
+                best_score
+            };
+            if best_pot < min_branch_rem {
+                return None;
+            }
+        }
     }
 
-    if best_score <= ungapped_peak_score || best_i == 0 || best_j == 0 {
+    if best_score <= min_beat || best_i == 0 || best_j == 0 {
         return None;
+    }
+    if min_branch_rem > 0 {
+        let best_pot = if best_j == r_slice.len() {
+            best_score + ((qlen - best_i) as i32) * cfg.match_score
+        } else {
+            best_score
+        };
+        if best_pot < min_branch_rem {
+            return None;
+        }
     }
 
     if !NEED_COUNTS {
@@ -1668,6 +2025,7 @@ fn extend_forward(
     rpos: u32,
     q: &[u8],
     q_has_n: bool,
+    min_branch: i32,
     cfg: &AlignConfig,
     work: &mut AlignWorkBuf,
     depth: usize,
@@ -1681,6 +2039,14 @@ fn extend_forward(
             has_circ: false,
         };
     }
+    if min_branch > 0 && (rem_q as i32) * cfg.match_score < min_branch {
+        return ExtBranch {
+            score: 0,
+            segs: SmallVec::new(),
+            soft_clip: rem_q as u32,
+            has_circ: false,
+        };
+    }
 
     let nd = &nodes[node_id as usize];
     let avail_ref = (nd.len.saturating_sub(node_off)) as usize;
@@ -1689,7 +2055,16 @@ fn extend_forward(
     let (peak, to_boundary) = if avail_ref > 0 {
         let s0 = (nd.gene_seq_offset + node_off) as usize;
         let r_slice = &gene_seq[s0..s0 + avail_ref];
-        align_node_segment_fwd(q_slice, r_slice, q_has_n, true, true, cfg, &mut work.dp_trace)
+        align_node_segment_fwd(
+            q_slice,
+            r_slice,
+            q_has_n,
+            true,
+            true,
+            min_branch,
+            cfg,
+            &mut work.dp_trace,
+        )
     } else {
         (
             SegResult {
@@ -1741,6 +2116,12 @@ fn extend_forward(
         return best;
     }
 
+    let seg_score = bseg.score;
+    let max_rem_score = (rem_after as i32) * cfg.match_score;
+    if min_branch >= 0 && seg_score + max_rem_score < min_branch.max(best.score.saturating_add(1)) {
+        return best;
+    }
+
     let mut base_segs: SmallVec<[AlignedNodeSeg; 4]> = SmallVec::new();
     if bseg.ref_used > 0 || bseg.read_used > 0 {
         base_segs.push(AlignedNodeSeg {
@@ -1753,13 +2134,19 @@ fn extend_forward(
             indels: bseg.indels,
         });
     }
-    let seg_score = bseg.score;
     let rem_slice = &q[next_rpos as usize..];
-    let max_rem_score = (rem_after as i32) * cfg.match_score;
 
     // 1. Contiguous soft-edge continuation into `node_id + 1` (e.g. AA/AD/RI)
     let next_idx = (node_id as usize) + 1;
     if next_idx < nodes.len() && nodes_contiguous_rec(nd, &nodes[next_idx], is_pos_strand) {
+        let sub_min = if min_branch >= 0 {
+            min_branch
+                .max(best.score.saturating_add(1))
+                .saturating_sub(seg_score)
+                .max(0)
+        } else {
+            -1
+        };
         let sub = extend_forward(
             is_pos_strand,
             nodes,
@@ -1770,6 +2157,7 @@ fn extend_forward(
             next_rpos,
             q,
             q_has_n,
+            sub_min,
             cfg,
             work,
             depth,
@@ -1786,6 +2174,11 @@ fn extend_forward(
         }
         // Short-circuit: a perfect contiguous continuation cannot be beaten by any splice jump
         if sub.score >= max_rem_score {
+            return best;
+        }
+        if min_branch >= 0
+            && seg_score + max_rem_score < min_branch.max(best.score.saturating_add(1))
+        {
             return best;
         }
     }
@@ -1816,6 +2209,14 @@ fn extend_forward(
             ) {
                 continue;
             }
+            let sub_min = if min_branch >= 0 {
+                min_branch
+                    .max(best.score.saturating_add(1))
+                    .saturating_sub(seg_score)
+                    .max(0)
+            } else {
+                -1
+            };
             let sub = extend_forward(
                 is_pos_strand,
                 nodes,
@@ -1826,6 +2227,7 @@ fn extend_forward(
                 next_rpos,
                 q,
                 q_has_n,
+                sub_min,
                 cfg,
                 work,
                 depth + 1,
@@ -1852,8 +2254,13 @@ fn extend_forward(
         // Priority 2: Novel / combinatorial acceptor nodes in the same gene (1-SNP tolerant!)
         // Skip full-gene novel scan ONLY when Priority 1 / contiguous already reached or exceeded
         // the maximum algebraically possible novel canonical score (preserving 0-MM novel MXEs!).
+        let novel_floor = if min_branch >= 0 {
+            min_branch.max(best.score.saturating_add(1))
+        } else {
+            best.score.saturating_add(1)
+        };
         if rem_after >= cfg.min_novel_overhang
-            && best.score < seg_score + max_rem_score + cfg.novel_canonical_penalty
+            && seg_score + max_rem_score + cfg.novel_canonical_penalty >= novel_floor
         {
             let start_v = if cfg.allow_circ { 0 } else { (node_id as usize) + 1 };
             for (v_idx, v_nd) in nodes.iter().enumerate().skip(start_v) {
@@ -1885,6 +2292,15 @@ fn extend_forward(
                 } else {
                     cfg.novel_noncanonical_penalty
                 };
+                let sub_min = if min_branch >= 0 {
+                    let need_total = min_branch.max(best.score.saturating_add(1));
+                    if seg_score + max_rem_score + jnc_pen < need_total {
+                        continue;
+                    }
+                    need_total.saturating_sub(seg_score + jnc_pen).max(0)
+                } else {
+                    -1
+                };
                 let sub = extend_forward(
                     is_pos_strand,
                     nodes,
@@ -1895,6 +2311,7 @@ fn extend_forward(
                     next_rpos,
                     q,
                     q_has_n,
+                    sub_min,
                     cfg,
                     work,
                     depth + 1,
@@ -1932,6 +2349,7 @@ fn extend_backward(
     rpos_end: u32,
     q: &[u8],
     q_has_n: bool,
+    min_branch: i32,
     cfg: &AlignConfig,
     work: &mut AlignWorkBuf,
     depth: usize,
@@ -1941,6 +2359,14 @@ fn extend_backward(
             score: 0,
             segs: SmallVec::new(),
             soft_clip: 0,
+            has_circ: false,
+        };
+    }
+    if min_branch > 0 && (rpos_end as i32) * cfg.match_score < min_branch {
+        return ExtBranch {
+            score: 0,
+            segs: SmallVec::new(),
+            soft_clip: rpos_end,
             has_circ: false,
         };
     }
@@ -1970,6 +2396,14 @@ fn extend_backward(
         } else {
             // Direct zero-copy backward ungapped scan (avoids reversing 150+ bp into rev_q_buf /
             // rev_r_buf on ordinary SNP reads; only reverses when Gotoh gapped DP is actually needed!).
+            let gapped_drop = cfg.gap_open.max(-37);
+            let max_q_score = (r_end as i32) * cfg.match_score;
+            let gapped_possible = cfg.enable_gapped
+                && r_end >= 10
+                && avail_ref >= 10
+                && (min_branch <= 0 || max_q_score + gapped_drop >= min_branch);
+            let ungapped_loss_prune = !gapped_possible && min_branch > 0;
+
             let q_seg = &q[r_end - max_n..r_end];
             let r_seg = &gene_seq[s0 + avail_ref - max_n..s0 + avail_ref];
             let mut sc: i32 = 0;
@@ -1995,6 +2429,12 @@ fn extend_backward(
                     if first_non_match_dist.is_none() {
                         first_non_match_dist = Some(d);
                     }
+                    if ungapped_loss_prune
+                        && sc + ((r_end - 1 - d) as i32) * cfg.match_score < min_branch
+                    {
+                        stopped_early = true;
+                        break;
+                    }
                 } else if qb == rb {
                     sc += cfg.match_score;
                     m_cnt += 1;
@@ -2012,7 +2452,10 @@ fn extend_backward(
                     if consec_mm > max_consec_mm {
                         max_consec_mm = consec_mm;
                     }
-                    if sc < best_sc - 36 {
+                    if sc < best_sc - 36
+                        || (ungapped_loss_prune
+                            && sc + ((r_end - 1 - d) as i32) * cfg.match_score < min_branch)
+                    {
                         stopped_early = true;
                         break;
                     }
@@ -2052,9 +2495,7 @@ fn extend_backward(
             };
 
             let reached_end = best_l == max_n;
-            let needs_gapped = cfg.enable_gapped
-                && r_end >= 10
-                && avail_ref >= 10
+            let needs_gapped = gapped_possible
                 && ((!reached_end && tb.is_none()) || max_consec_mm >= 2 || mm_cnt >= 3);
 
             if needs_gapped {
@@ -2084,11 +2525,35 @@ fn extend_backward(
                             .copied(),
                     );
                     let pref_score = (prefix as i32) * cfg.match_score;
+                    let ungapped_peak = pk.score - pref_score;
+                    let (min_beat, min_branch_rem) = if min_branch > 0 {
+                        let min_needed = min_branch - pref_score;
+                        if r_rem > q_rem + BANDED_HALF_BAND {
+                            (ungapped_peak.max(min_needed - 1), 0)
+                        } else {
+                            let ungapped_max_branch = if (pk.ref_used as usize) == avail_ref {
+                                pk.score
+                                    + ((r_end - pk.read_used as usize) as i32) * cfg.match_score
+                            } else if let Some(t) = tb {
+                                t.score + ((r_end - t.read_used as usize) as i32) * cfg.match_score
+                            } else {
+                                pk.score
+                            };
+                            if ungapped_max_branch < min_branch && min_needed > 0 {
+                                (ungapped_peak, min_needed)
+                            } else {
+                                (ungapped_peak, 0)
+                            }
+                        }
+                    } else {
+                        (ungapped_peak, 0)
+                    };
                     if let Some(mut g) = banded_gapped_prefix::<true>(
                         &work.rev_q_buf,
                         &work.rev_r_buf,
                         cfg,
-                        pk.score - pref_score,
+                        min_beat,
+                        min_branch_rem,
                         &mut work.dp_trace,
                     ) {
                         g.score += pref_score;
@@ -2155,6 +2620,12 @@ fn extend_backward(
         return best;
     }
 
+    let seg_score = bseg.score;
+    let max_rem_score = (rem_left as i32) * cfg.match_score;
+    if min_branch >= 0 && seg_score + max_rem_score < min_branch.max(best.score.saturating_add(1)) {
+        return best;
+    }
+
     let mut base_segs: SmallVec<[AlignedNodeSeg; 4]> = SmallVec::new();
     if bseg.ref_used > 0 || bseg.read_used > 0 {
         base_segs.push(AlignedNodeSeg {
@@ -2167,14 +2638,20 @@ fn extend_backward(
             indels: bseg.indels,
         });
     }
-    let seg_score = bseg.score;
     let rem_slice = &q[..rem_left as usize];
-    let max_rem_score = (rem_left as i32) * cfg.match_score;
 
     // 1. Contiguous soft-edge continuation backward into `node_id - 1`
     if node_id > 0 {
         let prev_id = node_id - 1;
         if nodes_contiguous_rec(&nodes[prev_id as usize], nd, is_pos_strand) {
+            let sub_min = if min_branch >= 0 {
+                min_branch
+                    .max(best.score.saturating_add(1))
+                    .saturating_sub(seg_score)
+                    .max(0)
+            } else {
+                -1
+            };
             let sub = extend_backward(
                 is_pos_strand,
                 nodes,
@@ -2185,6 +2662,7 @@ fn extend_backward(
                 rem_left,
                 q,
                 q_has_n,
+                sub_min,
                 cfg,
                 work,
                 depth,
@@ -2200,6 +2678,11 @@ fn extend_backward(
                 };
             }
             if sub.score >= max_rem_score {
+                return best;
+            }
+            if min_branch >= 0
+                && seg_score + max_rem_score < min_branch.max(best.score.saturating_add(1))
+            {
                 return best;
             }
         }
@@ -2233,6 +2716,14 @@ fn extend_backward(
             ) {
                 continue;
             }
+            let sub_min = if min_branch >= 0 {
+                min_branch
+                    .max(best.score.saturating_add(1))
+                    .saturating_sub(seg_score)
+                    .max(0)
+            } else {
+                -1
+            };
             let sub = extend_backward(
                 is_pos_strand,
                 nodes,
@@ -2243,6 +2734,7 @@ fn extend_backward(
                 rem_left,
                 q,
                 q_has_n,
+                sub_min,
                 cfg,
                 work,
                 depth + 1,
@@ -2267,8 +2759,13 @@ fn extend_backward(
         }
 
         // Priority 2: Novel / combinatorial donor nodes (1-SNP tolerant!)
+        let novel_floor = if min_branch >= 0 {
+            min_branch.max(best.score.saturating_add(1))
+        } else {
+            best.score.saturating_add(1)
+        };
         if rem_left >= cfg.min_novel_overhang
-            && best.score < seg_score + max_rem_score + cfg.novel_canonical_penalty
+            && seg_score + max_rem_score + cfg.novel_canonical_penalty >= novel_floor
         {
             let end_u = if cfg.allow_circ {
                 nodes.len()
@@ -2304,6 +2801,15 @@ fn extend_backward(
                 } else {
                     cfg.novel_noncanonical_penalty
                 };
+                let sub_min = if min_branch >= 0 {
+                    let need_total = min_branch.max(best.score.saturating_add(1));
+                    if seg_score + max_rem_score + jnc_pen < need_total {
+                        continue;
+                    }
+                    need_total.saturating_sub(seg_score + jnc_pen).max(0)
+                } else {
+                    -1
+                };
                 let sub = extend_backward(
                     is_pos_strand,
                     nodes,
@@ -2314,6 +2820,7 @@ fn extend_backward(
                     rem_left,
                     q,
                     q_has_n,
+                    sub_min,
                     cfg,
                     work,
                     depth + 1,
@@ -2463,6 +2970,7 @@ pub fn score_single_decoy(
         q_has_n,
         false,
         allow_gapped,
+        -1,
         cfg,
         &mut work.dp_trace,
     )
@@ -2481,6 +2989,7 @@ pub fn score_single_decoy(
             q_has_n,
             false,
             allow_gapped,
+            -1,
             cfg,
             &mut work.dp_trace,
         )
