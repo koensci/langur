@@ -13,7 +13,7 @@ use crate::io::writers::{
     format_sam_line, write_gene_tpm_gz, write_isoform_tpm_gz, write_jnc_gz, write_map_gz,
     write_psi_gz, write_sam_header,
 };
-use crate::quant::bias::BiasModel;
+use crate::quant::bias::{BiasAccum, BiasModel};
 use crate::quant::fld::single_end_effective_length;
 use crate::quant::shard::ReadBiasObs;
 use crate::quant::{
@@ -23,10 +23,13 @@ use crate::quant::{
 };
 use rayon::prelude::*;
 use smallvec::SmallVec;
+use std::collections::{BTreeMap, VecDeque};
 use std::fs::File;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug)]
 pub struct QuantConfig {
@@ -104,14 +107,6 @@ fn classify_auto_strand(n_sense: u64, n_anti: u64) -> StrandMode {
     }
 }
 
-fn probe_strand_paired(
-    idx: &MmapIndex,
-    wave: &[(FastqChunk, FastqChunk)],
-    cfg: &QuantConfig,
-) -> (StrandMode, u64, u64) {
-    probe_strand_paired_with_limit(idx, wave, cfg, AUTO_STRAND_MAX_PROBE_READS)
-}
-
 fn probe_strand_paired_with_limit(
     idx: &MmapIndex,
     wave: &[(FastqChunk, FastqChunk)],
@@ -167,14 +162,6 @@ fn probe_strand_paired_with_limit(
     (classify_auto_strand(tot_s, tot_a), tot_s, tot_a)
 }
 
-fn probe_strand_single(
-    idx: &MmapIndex,
-    wave: &[FastqChunk],
-    cfg: &QuantConfig,
-) -> (StrandMode, u64, u64) {
-    probe_strand_single_with_limit(idx, wave, cfg, AUTO_STRAND_MAX_PROBE_READS)
-}
-
 fn probe_strand_single_with_limit(
     idx: &MmapIndex,
     wave: &[FastqChunk],
@@ -223,6 +210,768 @@ fn probe_strand_single_with_limit(
     (classify_auto_strand(tot_s, tot_a), tot_s, tot_a)
 }
 
+type ShardResult = (QuantShard, Vec<String>);
+type MergerOut = Result<(SampleCounts, Option<std::io::BufWriter<std::io::Stdout>>)>;
+
+struct MergedWaveMsg {
+    wave_id: usize,
+    shard: QuantShard,
+    sam_lines: Vec<String>,
+    collapse_pw: Option<Arc<Vec<f64>>>,
+}
+
+enum TreeAction {
+    Stored,
+    Merge {
+        lvl: usize,
+        parent_idx: usize,
+        left: Box<ShardResult>,
+        right: Box<ShardResult>,
+    },
+    WaveDone(Box<ShardResult>),
+}
+
+/// Incremental deterministic left-aligned binary-tree reducer matching `reduce_wave_shards`
+/// (`(0+1), (2+3), ...` pairwise at each level, promoting any odd rightmost orphan unchanged)
+/// regardless of chunk completion order or when `seal(m)` is called.
+struct WaveTree {
+    levels: Vec<Vec<Option<ShardResult>>>,
+    final_count: Option<usize>,
+}
+
+impl WaveTree {
+    fn new(max_slots: usize) -> Self {
+        let cap = max_slots.max(1);
+        let mut levels = Vec::new();
+        let mut n = cap;
+        loop {
+            let mut row = Vec::with_capacity(n);
+            row.resize_with(n, || None);
+            levels.push(row);
+            if n == 1 {
+                break;
+            }
+            n = n.div_ceil(2);
+        }
+        Self {
+            levels,
+            final_count: None,
+        }
+    }
+
+    #[inline]
+    fn count_at_level(m: usize, lvl: usize) -> usize {
+        let mut c = m;
+        for _ in 0..lvl {
+            c = c.div_ceil(2);
+        }
+        c
+    }
+
+    fn insert(&mut self, mut lvl: usize, mut idx: usize, val: ShardResult) -> TreeAction {
+        loop {
+            if let Some(m) = self.final_count {
+                let c = Self::count_at_level(m, lvl);
+                if c == 1 {
+                    debug_assert_eq!(idx, 0);
+                    return TreeAction::WaveDone(Box::new(val));
+                }
+                if c % 2 == 1 && idx == c - 1 {
+                    lvl += 1;
+                    idx /= 2;
+                    continue;
+                }
+            } else {
+                let sib = idx ^ 1;
+                if sib >= self.levels[lvl].len() {
+                    self.levels[lvl][idx] = Some(val);
+                    return TreeAction::Stored;
+                }
+            }
+            let sib = idx ^ 1;
+            if let Some(other) = self.levels[lvl][sib].take() {
+                let (left, right) = if idx.is_multiple_of(2) {
+                    (val, other)
+                } else {
+                    (other, val)
+                };
+                return TreeAction::Merge {
+                    lvl: lvl + 1,
+                    parent_idx: idx / 2,
+                    left: Box::new(left),
+                    right: Box::new(right),
+                };
+            }
+            self.levels[lvl][idx] = Some(val);
+            return TreeAction::Stored;
+        }
+    }
+
+    fn seal(&mut self, m: usize) -> SmallVec<[TreeAction; 4]> {
+        debug_assert!(m >= 1 && m <= self.levels[0].len());
+        self.final_count = Some(m);
+        let mut actions = SmallVec::new();
+        let mut lvl = 0usize;
+        let mut c = m;
+        loop {
+            if c == 1 {
+                if let Some(root) = self.levels[lvl][0].take() {
+                    actions.push(TreeAction::WaveDone(Box::new(root)));
+                }
+                break;
+            }
+            if c % 2 == 1 {
+                let last = c - 1;
+                if let Some(orphan) = self.levels[lvl][last].take() {
+                    let act = self.insert(lvl + 1, last / 2, orphan);
+                    if !matches!(act, TreeAction::Stored) {
+                        actions.push(act);
+                    }
+                }
+            }
+            c = c.div_ceil(2);
+            lvl += 1;
+        }
+        actions
+    }
+}
+
+/// Exact integer accumulator for Wave-0 5'-hexamer primer weights so Wave 1..N alignment
+/// can unlock the moment Wave 0's chunks finish aligning, without waiting for Wave 0's
+/// HashMap binary-tree reduction or `collapse_wave0_hexamers`.
+struct PrimerWaveState {
+    aligned_count: usize,
+    sealed_count: Option<usize>,
+    accum: BiasAccum,
+    result: Option<Option<Arc<Vec<f64>>>>,
+}
+
+impl PrimerWaveState {
+    fn new() -> Self {
+        Self {
+            aligned_count: 0,
+            sealed_count: None,
+            accum: BiasAccum::default(),
+            result: None,
+        }
+    }
+
+    fn record_chunk(&mut self, bias: &BiasAccum) -> bool {
+        if !bias.primer_fore.is_empty() {
+            for (a, &b) in self
+                .accum
+                .primer_fore
+                .iter_mut()
+                .zip(bias.primer_fore.iter())
+            {
+                *a += b;
+            }
+            for (a, &b) in self
+                .accum
+                .primer_back
+                .iter_mut()
+                .zip(bias.primer_back.iter())
+            {
+                *a += b;
+            }
+        }
+        self.aligned_count += 1;
+        self.try_finalize()
+    }
+
+    fn seal(&mut self, m: usize) -> bool {
+        self.sealed_count = Some(m);
+        self.try_finalize()
+    }
+
+    fn try_finalize(&mut self) -> bool {
+        if self.result.is_none() && self.sealed_count == Some(self.aligned_count) {
+            let pw = if self.accum.has_primer_obs() {
+                Some(Arc::new(self.accum.finalize_primer().primer_weight))
+            } else {
+                None
+            };
+            self.result = Some(pw);
+            return true;
+        }
+        false
+    }
+}
+
+struct WaveContext {
+    wave_id: usize,
+    tree: Mutex<WaveTree>,
+    primer: Option<(Mutex<PrimerWaveState>, Condvar)>,
+}
+
+struct InFlightGate {
+    count: Mutex<usize>,
+    cv: Condvar,
+    limit: usize,
+}
+
+impl InFlightGate {
+    fn new(limit: usize) -> Self {
+        Self {
+            count: Mutex::new(0),
+            cv: Condvar::new(),
+            limit: limit.max(1),
+        }
+    }
+
+    fn acquire(&self, in_rayon_pool: bool) {
+        let mut g = self.count.lock().unwrap();
+        while *g >= self.limit {
+            if in_rayon_pool {
+                drop(g);
+                if rayon::yield_now() != Some(rayon::Yield::Executed) {
+                    let g2 = self.count.lock().unwrap();
+                    if *g2 >= self.limit {
+                        let (g3, _) = self
+                            .cv
+                            .wait_timeout(g2, Duration::from_micros(100))
+                            .unwrap();
+                        g = g3;
+                    } else {
+                        g = g2;
+                    }
+                } else {
+                    g = self.count.lock().unwrap();
+                }
+            } else {
+                g = self.cv.wait(g).unwrap();
+            }
+        }
+        *g += 1;
+    }
+
+    fn release(&self) {
+        let mut g = self.count.lock().unwrap();
+        *g -= 1;
+        self.cv.notify_one();
+    }
+}
+
+fn wait_primer_ready(
+    pm: &Mutex<PrimerWaveState>,
+    pcv: &Condvar,
+    in_rayon_pool: bool,
+) -> Option<Arc<Vec<f64>>> {
+    let mut g = pm.lock().unwrap();
+    while g.result.is_none() {
+        if in_rayon_pool {
+            drop(g);
+            if rayon::yield_now() != Some(rayon::Yield::Executed) {
+                let g2 = pm.lock().unwrap();
+                if g2.result.is_none() {
+                    let (g3, _) = pcv
+                        .wait_timeout(g2, Duration::from_micros(100))
+                        .unwrap();
+                    g = g3;
+                } else {
+                    g = g2;
+                }
+            } else {
+                g = pm.lock().unwrap();
+            }
+        } else {
+            g = pcv.wait(g).unwrap();
+        }
+    }
+    g.result.clone().unwrap()
+}
+
+fn complete_tree_action(
+    wave_ctx: &WaveContext,
+    mut action: TreeAction,
+    tx_merge: &mpsc::Sender<MergedWaveMsg>,
+    merge_closed: &AtomicBool,
+) {
+    loop {
+        match action {
+            TreeAction::Stored => break,
+            TreeAction::Merge {
+                lvl,
+                parent_idx,
+                mut left,
+                right,
+            } => {
+                let (b_sh, b_sam) = *right;
+                left.0.merge_from(b_sh);
+                if !b_sam.is_empty() {
+                    left.1.extend(b_sam);
+                }
+                action = wave_ctx.tree.lock().unwrap().insert(lvl, parent_idx, *left);
+            }
+            TreeAction::WaveDone(root) => {
+                let (shard, sam_lines) = *root;
+                let collapse_pw = wave_ctx
+                    .primer
+                    .as_ref()
+                    .and_then(|(m, _)| m.lock().unwrap().result.clone().flatten());
+                if tx_merge
+                    .send(MergedWaveMsg {
+                        wave_id: wave_ctx.wave_id,
+                        shard,
+                        sam_lines,
+                        collapse_pw,
+                    })
+                    .is_err()
+                {
+                    merge_closed.store(true, Ordering::Relaxed);
+                }
+                break;
+            }
+        }
+    }
+}
+
+fn spawn_merger_thread(
+    mut init_sc: SampleCounts,
+    mut stdout_handle: Option<std::io::BufWriter<std::io::Stdout>>,
+    rx_merge: mpsc::Receiver<MergedWaveMsg>,
+) -> std::thread::JoinHandle<MergerOut> {
+    std::thread::spawn(move || -> MergerOut {
+        let mut pending: BTreeMap<usize, MergedWaveMsg> = BTreeMap::new();
+        let mut next_wave_id = 0usize;
+        for msg in rx_merge {
+            pending.insert(msg.wave_id, msg);
+            while let Some(mut ready) = pending.remove(&next_wave_id) {
+                if let Some(ref pw) = ready.collapse_pw {
+                    ready.shard.collapse_wave0_hexamers(pw);
+                }
+                init_sc.merge_shard(ready.shard);
+                if let Some(ref mut out) = stdout_handle {
+                    for line in ready.sam_lines {
+                        out.write_all(line.as_bytes())?;
+                    }
+                }
+                next_wave_id += 1;
+            }
+        }
+        Ok((init_sc, stdout_handle))
+    })
+}
+
+fn spawn_fastq_reader(
+    path: PathBuf,
+    force_gz: bool,
+    emit_sam: bool,
+    chunk_size: usize,
+    tx_chunk: mpsc::SyncSender<Result<FastqChunk>>,
+    rx_free: mpsc::Receiver<FastqChunk>,
+) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        let mut reader = match FastqBatchReader::open(&path, force_gz, emit_sam) {
+            Ok(r) => r,
+            Err(e) => {
+                let _ = tx_chunk.send(Err(e));
+                return;
+            }
+        };
+        loop {
+            let mut chunk = rx_free
+                .try_recv()
+                .unwrap_or_else(|_| FastqChunk::with_capacity(chunk_size, emit_sam));
+            match reader.fill_chunk(&mut chunk, chunk_size) {
+                Ok(()) if chunk.is_empty() => break,
+                Ok(()) => {
+                    if tx_chunk.send(Ok(chunk)).is_err() {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    let _ = tx_chunk.send(Err(e));
+                    break;
+                }
+            }
+        }
+    })
+}
+
+struct StreamState<'a> {
+    active_cfg: &'a mut QuantConfig,
+    strand_resolved: &'a mut bool,
+    strand_probe_counts: &'a mut Option<(u64, u64)>,
+    locked_primer: &'a mut Option<Arc<Vec<f64>>>,
+    chunks_per_wave: usize,
+    n_threads: usize,
+    max_in_flight: usize,
+    is_paired: bool,
+}
+
+fn stream_chunks_into_merger<T, FNext, FLen, FProbe, FProc, FRec>(
+    state: &mut StreamState<'_>,
+    tx_merge: &mpsc::Sender<MergedWaveMsg>,
+    mut next_chunk: FNext,
+    chunk_len: FLen,
+    probe_strand: FProbe,
+    process_chunk: FProc,
+    recycle_chunk: FRec,
+) -> Option<LangurError>
+where
+    T: Send,
+    FNext: FnMut() -> Option<Result<T>>,
+    FLen: Fn(&T) -> usize,
+    FProbe: Fn(&[T], &QuantConfig, usize) -> (StrandMode, u64, u64),
+    FProc: Fn(&T, &QuantConfig, Option<&[f64]>, &mut AlignScratch) -> ShardResult + Sync,
+    FRec: Fn(T) + Sync,
+{
+    let chunks_per_wave = state.chunks_per_wave;
+    let mut initial_buf: Vec<T> = Vec::new();
+    let mut initial_eof = false;
+
+    if !*state.strand_resolved {
+        let mut probed_reads = 0usize;
+        while initial_buf.len() < chunks_per_wave && probed_reads < AUTO_STRAND_MAX_PROBE_READS {
+            match next_chunk() {
+                Some(Ok(item)) => {
+                    probed_reads += chunk_len(&item);
+                    initial_buf.push(item);
+                }
+                Some(Err(e)) => {
+                    for item in initial_buf {
+                        recycle_chunk(item);
+                    }
+                    return Some(e);
+                }
+                None => {
+                    initial_eof = true;
+                    break;
+                }
+            }
+        }
+        if initial_buf.is_empty() {
+            return None;
+        }
+        let (mut detected, mut ns, mut na) =
+            probe_strand(&initial_buf, state.active_cfg, AUTO_STRAND_MAX_PROBE_READS);
+        if ns + na < 20 {
+            while !initial_eof && initial_buf.len() < chunks_per_wave {
+                match next_chunk() {
+                    Some(Ok(item)) => initial_buf.push(item),
+                    Some(Err(e)) => {
+                        for item in initial_buf {
+                            recycle_chunk(item);
+                        }
+                        return Some(e);
+                    }
+                    None => {
+                        initial_eof = true;
+                        break;
+                    }
+                }
+            }
+            let (d_full, ns_full, na_full) = probe_strand(&initial_buf, state.active_cfg, usize::MAX);
+            detected = d_full;
+            ns = ns_full;
+            na = na_full;
+        }
+        let tot = ns + na;
+        *state.strand_probe_counts = Some((ns, na));
+        state.active_cfg.align.strand_mode = if tot >= 20 {
+            detected
+        } else {
+            StrandMode::Unstranded
+        };
+        *state.strand_resolved = true;
+        let noun = if state.is_paired {
+            "R1 sense over"
+        } else {
+            "sense over"
+        };
+        let unit = if state.is_paired { "pairs" } else { "reads" };
+        if tot >= 20 {
+            let pct = (ns as f64 / tot as f64) * 100.0;
+            eprintln!(
+                "langur quant: --stranded auto detected {} ({pct:.1}% {noun} {tot} unique probe {unit})",
+                detected.as_str()
+            );
+        } else {
+            eprintln!(
+                "langur quant: --stranded auto found only {tot} unique probe {unit} in Wave 0; locking unstranded"
+            );
+        }
+    }
+
+    let mut queued: VecDeque<T> = VecDeque::from(initial_buf);
+    let mut eof = initial_eof;
+    let mut pull = || -> Option<Result<T>> {
+        if let Some(item) = queued.pop_front() {
+            return Some(Ok(item));
+        }
+        if eof {
+            return None;
+        }
+        match next_chunk() {
+            Some(res) => Some(res),
+            None => {
+                eof = true;
+                None
+            }
+        }
+    };
+
+    let wave_cfg: &QuantConfig = state.active_cfg;
+
+    if state.n_threads <= 1 {
+        let mut scratch = AlignScratch::new(&wave_cfg.align);
+        let mut wave_id = 0usize;
+        loop {
+            let mut tree = WaveTree::new(chunks_per_wave);
+            let mut wave_count = 0usize;
+            let mut hit_eof = false;
+            let need_primer = wave_cfg.bias_correct && state.locked_primer.is_none();
+            let mut primer_accum = if need_primer {
+                Some(BiasAccum::default())
+            } else {
+                None
+            };
+            for slot in 0..chunks_per_wave {
+                let item = match pull() {
+                    Some(Ok(it)) => it,
+                    Some(Err(e)) => return Some(e),
+                    None => {
+                        hit_eof = true;
+                        break;
+                    }
+                };
+                let pw_slice = state.locked_primer.as_deref().map(|v| v.as_slice());
+                let res = process_chunk(&item, wave_cfg, pw_slice, &mut scratch);
+                recycle_chunk(item);
+                if let Some(ref mut pa) = primer_accum {
+                    if !res.0.bias.primer_fore.is_empty() {
+                        for (a, &b) in pa.primer_fore.iter_mut().zip(res.0.bias.primer_fore.iter()) {
+                            *a += b;
+                        }
+                        for (a, &b) in pa.primer_back.iter_mut().zip(res.0.bias.primer_back.iter()) {
+                            *a += b;
+                        }
+                    }
+                }
+                wave_count += 1;
+                let mut act = tree.insert(0, slot, res);
+                while let TreeAction::Merge {
+                    lvl,
+                    parent_idx,
+                    mut left,
+                    right,
+                } = act
+                {
+                    let (b_sh, b_sam) = *right;
+                    left.0.merge_from(b_sh);
+                    if !b_sam.is_empty() {
+                        left.1.extend(b_sam);
+                    }
+                    act = tree.insert(lvl, parent_idx, *left);
+                }
+            }
+            if wave_count == 0 {
+                break;
+            }
+            let collapse_pw = if let Some(pa) = primer_accum {
+                if pa.has_primer_obs() {
+                    let pw = Arc::new(pa.finalize_primer().primer_weight);
+                    *state.locked_primer = Some(Arc::clone(&pw));
+                    Some(pw)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let mut wave_done: Option<ShardResult> = None;
+            for mut act in tree.seal(wave_count) {
+                loop {
+                    match act {
+                        TreeAction::Stored => break,
+                        TreeAction::Merge {
+                            lvl,
+                            parent_idx,
+                            mut left,
+                            right,
+                        } => {
+                            let (b_sh, b_sam) = *right;
+                            left.0.merge_from(b_sh);
+                            if !b_sam.is_empty() {
+                                left.1.extend(b_sam);
+                            }
+                            act = tree.insert(lvl, parent_idx, *left);
+                        }
+                        TreeAction::WaveDone(root) => {
+                            wave_done = Some(*root);
+                            break;
+                        }
+                    }
+                }
+            }
+            if let Some((shard, sam_lines)) = wave_done {
+                if tx_merge
+                    .send(MergedWaveMsg {
+                        wave_id,
+                        shard,
+                        sam_lines,
+                        collapse_pw,
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            wave_id += 1;
+            if hit_eof {
+                break;
+            }
+        }
+        return None;
+    }
+
+    let scratch_pool: Mutex<Vec<AlignScratch>> = Mutex::new(Vec::with_capacity(state.n_threads));
+    let gate = InFlightGate::new(state.max_in_flight);
+    let in_rayon_pool = rayon::current_thread_index().is_some();
+    let merge_closed = AtomicBool::new(false);
+    let mut wave_err: Option<LangurError> = None;
+
+    let scratch_pool_ref = &scratch_pool;
+    let gate_ref = &gate;
+    let merge_closed_ref = &merge_closed;
+    let process_ref = &process_chunk;
+    let recycle_ref = &recycle_chunk;
+
+    rayon::in_place_scope(|s| {
+        let mut wave_id = 0usize;
+        loop {
+            if merge_closed_ref.load(Ordering::Relaxed) {
+                break;
+            }
+            let need_primer = wave_cfg.bias_correct && state.locked_primer.is_none();
+            let mut wave_ctx: Option<Arc<WaveContext>> = None;
+            let mut wave_count = 0usize;
+            let mut hit_eof = false;
+
+            for slot in 0..chunks_per_wave {
+                if merge_closed_ref.load(Ordering::Relaxed) {
+                    break;
+                }
+                let item = match pull() {
+                    Some(Ok(it)) => it,
+                    Some(Err(e)) => {
+                        wave_err = Some(e);
+                        break;
+                    }
+                    None => {
+                        hit_eof = true;
+                        break;
+                    }
+                };
+                let wctx = wave_ctx.get_or_insert_with(|| {
+                    Arc::new(WaveContext {
+                        wave_id,
+                        tree: Mutex::new(WaveTree::new(chunks_per_wave)),
+                        primer: if need_primer {
+                            Some((Mutex::new(PrimerWaveState::new()), Condvar::new()))
+                        } else {
+                            None
+                        },
+                    })
+                });
+                gate_ref.acquire(in_rayon_pool);
+                if merge_closed_ref.load(Ordering::Relaxed) {
+                    recycle_ref(item);
+                    gate_ref.release();
+                    break;
+                }
+                let wctx_task = Arc::clone(wctx);
+                let pw_task = state.locked_primer.clone();
+                let tx_m = tx_merge.clone();
+                s.spawn(move |_| {
+                    let mut scratch = scratch_pool_ref
+                        .lock()
+                        .unwrap()
+                        .pop()
+                        .unwrap_or_else(|| AlignScratch::new(&wave_cfg.align));
+                    let res = process_ref(
+                        &item,
+                        wave_cfg,
+                        pw_task.as_deref().map(|v| v.as_slice()),
+                        &mut scratch,
+                    );
+                    scratch_pool_ref.lock().unwrap().push(scratch);
+                    recycle_ref(item);
+                    gate_ref.release();
+
+                    if let Some((ref pm, ref pcv)) = wctx_task.primer {
+                        let finalized = pm.lock().unwrap().record_chunk(&res.0.bias);
+                        if finalized {
+                            pcv.notify_all();
+                        }
+                    }
+                    let action = wctx_task.tree.lock().unwrap().insert(0, slot, res);
+                    complete_tree_action(&wctx_task, action, &tx_m, merge_closed_ref);
+                });
+                wave_count += 1;
+            }
+
+            if wave_err.is_some() || merge_closed_ref.load(Ordering::Relaxed) {
+                break;
+            }
+            let Some(wctx) = wave_ctx else {
+                break;
+            };
+            debug_assert!(wave_count > 0);
+
+            if let Some((ref pm, ref pcv)) = wctx.primer {
+                let finalized = pm.lock().unwrap().seal(wave_count);
+                if finalized {
+                    pcv.notify_all();
+                }
+            }
+            let actions = wctx.tree.lock().unwrap().seal(wave_count);
+            for action in actions {
+                match action {
+                    TreeAction::WaveDone(root) => {
+                        let (shard, sam_lines) = *root;
+                        let collapse_pw = wctx
+                            .primer
+                            .as_ref()
+                            .and_then(|(m, _)| m.lock().unwrap().result.clone().flatten());
+                        if tx_merge
+                            .send(MergedWaveMsg {
+                                wave_id,
+                                shard,
+                                sam_lines,
+                                collapse_pw,
+                            })
+                            .is_err()
+                        {
+                            merge_closed_ref.store(true, Ordering::Relaxed);
+                        }
+                    }
+                    TreeAction::Merge { .. } => {
+                        let wctx_m = Arc::clone(&wctx);
+                        let tx_m = tx_merge.clone();
+                        s.spawn(move |_| {
+                            complete_tree_action(&wctx_m, action, &tx_m, merge_closed_ref);
+                        });
+                    }
+                    TreeAction::Stored => {}
+                }
+            }
+
+            if let Some((ref pm, ref pcv)) = wctx.primer {
+                *state.locked_primer = wait_primer_ready(pm, pcv, in_rayon_pool);
+            }
+
+            wave_id += 1;
+            if hit_eof {
+                break;
+            }
+        }
+    });
+
+    wave_err
+}
+
 /// Run complete end-to-end short-read quantification for one sample against an open `MmapIndex`.
 pub fn quantify_sample(idx: &MmapIndex, cfg: &QuantConfig) -> Result<QuantSummary> {
     // Ensure output parent directory exists upfront before spending time aligning reads
@@ -241,8 +990,7 @@ pub fn quantify_sample(idx: &MmapIndex, cfg: &QuantConfig) -> Result<QuantSummar
     let mut strand_resolved = cfg.align.strand_mode != StrandMode::Auto;
     let mut strand_probe_counts: Option<(u64, u64)> = None;
     let sample_counts;
-    let mut locked_primer: Option<Vec<f64>> = None;
-    let mut init_sc = SampleCounts::with_index_capacity(idx);
+    let mut locked_primer: Option<Arc<Vec<f64>>> = None;
 
     let mut stdout_handle = if cfg.emit_sam {
         let mut h = std::io::BufWriter::new(std::io::stdout());
@@ -252,220 +1000,97 @@ pub fn quantify_sample(idx: &MmapIndex, cfg: &QuantConfig) -> Result<QuantSummar
         None
     };
 
-    // 1. 3-stage overlapped pipeline:
-    //    - Stage A: Concurrent flat-buffer R1/R2 `zlib-ng` decompression -> bounded `sync_channel(1)`
-    //    - Stage B: `rayon` parallel alignment + deterministic binary-tree shard reduction (32 -> 1)
-    //    - Stage C: Dedicated merger thread merges 1 reduced wave shard into `SampleCounts`
+    let chunks_per_wave = cfg.chunks_per_wave.max(1);
+    let n_threads = rayon::current_num_threads().max(1);
+    let max_in_flight = n_threads + (n_threads / 2).max(2);
+    let chan_cap = n_threads.clamp(4, chunks_per_wave.max(4));
+    let free_cap = chan_cap + max_in_flight + chunks_per_wave;
+
+    // 1. 3-stage streaming overlapped pipeline:
+    //    - Stage A: Concurrent flat-buffer R1/R2 `zlib-ng` decompression streaming individual chunks
+    //    - Stage B: Immediate `rayon` chunk dispatch + incremental deterministic binary-tree reduction
+    //               with early Wave-0 primer unlock and overlapped Wave k reduction / Wave k+1 alignment
+    //    - Stage C: Dedicated merger thread collapses Wave 0 hexamers and merges waves in strict order
     if let Some(ref r2_path) = cfg.r2 {
-        let r1_p = cfg.r1.clone();
-        let r2_p = r2_path.clone();
-        let force_gz = cfg.force_gz;
-        let emit_sam = cfg.emit_sam;
-        let chunk_size = cfg.chunk_size;
-        let chunks_per_wave = cfg.chunks_per_wave;
+        let (tx1, rx1) = mpsc::sync_channel::<Result<FastqChunk>>(chan_cap);
+        let (tx2, rx2) = mpsc::sync_channel::<Result<FastqChunk>>(chan_cap);
+        let (tx_free1, rx_free1) = mpsc::sync_channel::<FastqChunk>(free_cap);
+        let (tx_free2, rx_free2) = mpsc::sync_channel::<FastqChunk>(free_cap);
 
-        let (tx_wave, rx_wave) =
-            std::sync::mpsc::sync_channel::<Result<Vec<(FastqChunk, FastqChunk)>>>(2);
-        let pool_cap = chunks_per_wave * 4;
-        let (tx_free1, rx_free1) = std::sync::mpsc::sync_channel::<FastqChunk>(pool_cap);
-        let (tx_free2, rx_free2) = std::sync::mpsc::sync_channel::<FastqChunk>(pool_cap);
+        let t1 = spawn_fastq_reader(
+            cfg.r1.clone(),
+            cfg.force_gz,
+            cfg.emit_sam,
+            cfg.chunk_size,
+            tx1,
+            rx_free1,
+        );
+        let t2 = spawn_fastq_reader(
+            r2_path.clone(),
+            cfg.force_gz,
+            cfg.emit_sam,
+            cfg.chunk_size,
+            tx2,
+            rx_free2,
+        );
 
-        let producer = std::thread::spawn(move || -> Result<()> {
-            let (tx1, rx1) = std::sync::mpsc::sync_channel::<Result<FastqChunk>>(chunks_per_wave);
-            let (tx2, rx2) = std::sync::mpsc::sync_channel::<Result<FastqChunk>>(chunks_per_wave);
+        let init_sc = SampleCounts::with_index_capacity(idx);
+        let (tx_merge, rx_merge) = mpsc::channel::<MergedWaveMsg>();
+        let merger = spawn_merger_thread(init_sc, stdout_handle, rx_merge);
 
-            let t1 = std::thread::spawn(move || {
-                let mut r1 = match FastqBatchReader::open(&r1_p, force_gz, emit_sam) {
-                    Ok(r) => r,
-                    Err(e) => {
-                        let _ = tx1.send(Err(e));
-                        return;
-                    }
-                };
-                loop {
-                    let mut chunk = rx_free1
-                        .try_recv()
-                        .unwrap_or_else(|_| FastqChunk::with_capacity(chunk_size, emit_sam));
-                    match r1.fill_chunk(&mut chunk, chunk_size) {
-                        Ok(()) if chunk.is_empty() => break,
-                        Ok(()) => {
-                            if tx1.send(Ok(chunk)).is_err() {
-                                break;
-                            }
-                        }
-                        Err(e) => {
-                            let _ = tx1.send(Err(e));
-                            break;
-                        }
-                    }
-                }
-            });
-
-            let t2 = std::thread::spawn(move || {
-                let mut r2 = match FastqBatchReader::open(&r2_p, force_gz, emit_sam) {
-                    Ok(r) => r,
-                    Err(e) => {
-                        let _ = tx2.send(Err(e));
-                        return;
-                    }
-                };
-                loop {
-                    let mut chunk = rx_free2
-                        .try_recv()
-                        .unwrap_or_else(|_| FastqChunk::with_capacity(chunk_size, emit_sam));
-                    match r2.fill_chunk(&mut chunk, chunk_size) {
-                        Ok(()) if chunk.is_empty() => break,
-                        Ok(()) => {
-                            if tx2.send(Ok(chunk)).is_err() {
-                                break;
-                            }
-                        }
-                        Err(e) => {
-                            let _ = tx2.send(Err(e));
-                            break;
-                        }
+        let mut stream_state = StreamState {
+            active_cfg: &mut active_cfg,
+            strand_resolved: &mut strand_resolved,
+            strand_probe_counts: &mut strand_probe_counts,
+            locked_primer: &mut locked_primer,
+            chunks_per_wave,
+            n_threads,
+            max_in_flight,
+            is_paired: true,
+        };
+        let wave_err = stream_chunks_into_merger(
+            &mut stream_state,
+            &tx_merge,
+            || match (rx1.recv(), rx2.recv()) {
+                (Ok(Ok(c1)), Ok(Ok(c2))) => {
+                    if c1.len() != c2.len() {
+                        Some(Err(LangurError::Fasta(
+                            "paired FASTQ files have different numbers of reads".into(),
+                        )))
+                    } else {
+                        Some(Ok((c1, c2)))
                     }
                 }
-            });
-
-            loop {
-                let mut wave: Vec<(FastqChunk, FastqChunk)> = Vec::with_capacity(chunks_per_wave);
-                let mut err_opt: Option<LangurError> = None;
-                for _ in 0..chunks_per_wave {
-                    match (rx1.recv(), rx2.recv()) {
-                        (Ok(Ok(c1)), Ok(Ok(c2))) => {
-                            if c1.len() != c2.len() {
-                                err_opt = Some(LangurError::Fasta(
-                                    "paired FASTQ files have different numbers of reads".into(),
-                                ));
-                                break;
-                            }
-                            wave.push((c1, c2));
-                        }
-                        (Err(_), Err(_)) => break,
-                        (Ok(Err(e)), _) | (_, Ok(Err(e))) => {
-                            err_opt = Some(e);
-                            break;
-                        }
-                        _ => {
-                            err_opt = Some(LangurError::Fasta(
-                                "paired FASTQ files have different numbers of reads".into(),
-                            ));
-                            break;
-                        }
-                    }
-                }
-                if let Some(e) = err_opt {
-                    let _ = tx_wave.send(Err(e));
-                    break;
-                }
-                if wave.is_empty() {
-                    break;
-                }
-                if tx_wave.send(Ok(wave)).is_err() {
-                    break;
-                }
-            }
-            drop(rx1);
-            drop(rx2);
-            let r1_join = t1.join();
-            let r2_join = t2.join();
-            if r1_join.is_err() || r2_join.is_err() {
-                return Err(LangurError::InvalidParam(
-                    "paired FASTQ reader thread panicked".into(),
-                ));
-            }
-            Ok(())
-        });
-
-        let (tx_merge, rx_merge) = std::sync::mpsc::sync_channel::<(QuantShard, Vec<String>)>(2);
-        let merger = std::thread::spawn(
-            move || -> Result<(SampleCounts, Option<std::io::BufWriter<std::io::Stdout>>)> {
-                for (wave_shard, sam_lines) in rx_merge {
-                    init_sc.merge_shard(wave_shard);
-                    if let Some(ref mut out) = stdout_handle {
-                        for line in sam_lines {
-                            out.write_all(line.as_bytes())?;
-                        }
-                    }
-                }
-                Ok((init_sc, stdout_handle))
+                (Err(_), Err(_)) => None,
+                (Ok(Err(e)), _) | (_, Ok(Err(e))) => Some(Err(e)),
+                _ => Some(Err(LangurError::Fasta(
+                    "paired FASTQ files have different numbers of reads".into(),
+                ))),
+            },
+            |(c1, _)| c1.len(),
+            |wave, qcfg, limit| probe_strand_paired_with_limit(idx, wave, qcfg, limit),
+            |(c1, c2), qcfg, pw, scratch| process_paired_chunk(idx, c1, c2, qcfg, pw, scratch),
+            |(c1, c2)| {
+                let _ = tx_free1.try_send(c1);
+                let _ = tx_free2.try_send(c2);
             },
         );
 
-        let mut wave_err: Option<LangurError> = None;
-        for wave_res in rx_wave {
-            let wave = match wave_res {
-                Ok(w) => w,
-                Err(e) => {
-                    wave_err = Some(e);
-                    break;
-                }
-            };
-            if !strand_resolved {
-                let (mut detected, mut ns, mut na) = probe_strand_paired(idx, &wave, &active_cfg);
-                if ns + na < 20 {
-                    // Fallback: probe the full Wave 0 if the first 50k reads had <20 unique hits
-                    let (d_full, ns_full, na_full) =
-                        probe_strand_paired_with_limit(idx, &wave, &active_cfg, usize::MAX);
-                    detected = d_full;
-                    ns = ns_full;
-                    na = na_full;
-                }
-                let tot = ns + na;
-                strand_probe_counts = Some((ns, na));
-                // Always lock strand mode on Wave 0 so Wave 0 and Waves 1..N never mix strand protocols
-                active_cfg.align.strand_mode = if tot >= 20 {
-                    detected
-                } else {
-                    StrandMode::Unstranded
-                };
-                strand_resolved = true;
-                if tot >= 20 {
-                    let pct = (ns as f64 / tot as f64) * 100.0;
-                    eprintln!(
-                        "langur quant: --stranded auto detected {} ({pct:.1}% R1 sense over {tot} unique probe pairs)",
-                        detected.as_str()
-                    );
-                } else {
-                    eprintln!(
-                        "langur quant: --stranded auto found only {tot} unique probe pairs in Wave 0; locking unstranded"
-                    );
-                }
-            }
-            let wave_cfg = &active_cfg;
-            let pw_ref: Option<&[f64]> = locked_primer.as_deref();
-            let wave_results: Vec<(QuantShard, Vec<String>)> = wave
-                .par_iter()
-                .map_init(
-                    || AlignScratch::new(&wave_cfg.align),
-                    |scratch, (c1, c2)| process_paired_chunk(idx, c1, c2, wave_cfg, pw_ref, scratch),
-                )
-                .collect();
-            for (c1, c2) in wave {
-                let _ = tx_free1.try_send(c1);
-                let _ = tx_free2.try_send(c2);
-            }
-            let mut reduced = reduce_wave_shards(wave_results);
-            if cfg.bias_correct && locked_primer.is_none() && reduced.0.bias.has_primer_obs() {
-                let w0_model = reduced.0.bias.finalize_primer();
-                reduced.0.collapse_wave0_hexamers(&w0_model.primer_weight);
-                locked_primer = Some(w0_model.primer_weight);
-            }
-            if tx_merge.send(reduced).is_err() {
-                break;
-            }
-        }
+        drop(rx1);
+        drop(rx2);
         drop(tx_free1);
         drop(tx_free2);
         drop(tx_merge);
-        let prod_join = producer.join();
+        let r1_join = t1.join();
+        let r2_join = t2.join();
         let merger_res = merger
             .join()
             .map_err(|_| LangurError::InvalidParam("merger thread panicked".into()))?;
-        let prod_res = prod_join
-            .map_err(|_| LangurError::InvalidParam("FASTQ producer thread panicked".into()))?;
-        prod_res?;
+        if r1_join.is_err() || r2_join.is_err() {
+            return Err(LangurError::InvalidParam(
+                "paired FASTQ reader thread panicked".into(),
+            ));
+        }
         if let Some(e) = wave_err {
             return Err(e);
         }
@@ -473,129 +1098,47 @@ pub fn quantify_sample(idx: &MmapIndex, cfg: &QuantConfig) -> Result<QuantSummar
         sample_counts = merged_sc;
         stdout_handle = out_h;
     } else {
-        let r1_p = cfg.r1.clone();
-        let force_gz = cfg.force_gz;
-        let emit_sam = cfg.emit_sam;
-        let chunk_size = cfg.chunk_size;
-        let chunks_per_wave = cfg.chunks_per_wave;
+        let (tx1, rx1) = mpsc::sync_channel::<Result<FastqChunk>>(chan_cap);
+        let (tx_free, rx_free) = mpsc::sync_channel::<FastqChunk>(free_cap);
+        let t1 = spawn_fastq_reader(
+            cfg.r1.clone(),
+            cfg.force_gz,
+            cfg.emit_sam,
+            cfg.chunk_size,
+            tx1,
+            rx_free,
+        );
 
-        let (tx_wave, rx_wave) = std::sync::mpsc::sync_channel::<Result<Vec<FastqChunk>>>(2);
-        let (tx_free, rx_free) = std::sync::mpsc::sync_channel::<FastqChunk>(chunks_per_wave * 4);
-        let producer = std::thread::spawn(move || {
-            let mut reader = match FastqBatchReader::open(&r1_p, force_gz, emit_sam) {
-                Ok(r) => r,
-                Err(e) => {
-                    let _ = tx_wave.send(Err(e));
-                    return;
-                }
-            };
-            loop {
-                let mut wave: Vec<FastqChunk> = Vec::with_capacity(chunks_per_wave);
-                let mut err_opt: Option<LangurError> = None;
-                for _ in 0..chunks_per_wave {
-                    let mut chunk = rx_free
-                        .try_recv()
-                        .unwrap_or_else(|_| FastqChunk::with_capacity(chunk_size, emit_sam));
-                    match reader.fill_chunk(&mut chunk, chunk_size) {
-                        Ok(()) if chunk.is_empty() => break,
-                        Ok(()) => wave.push(chunk),
-                        Err(e) => {
-                            err_opt = Some(e);
-                            break;
-                        }
-                    }
-                }
-                if let Some(e) = err_opt {
-                    let _ = tx_wave.send(Err(e));
-                    break;
-                }
-                if wave.is_empty() {
-                    break;
-                }
-                if tx_wave.send(Ok(wave)).is_err() {
-                    break;
-                }
-            }
-        });
+        let init_sc = SampleCounts::with_index_capacity(idx);
+        let (tx_merge, rx_merge) = mpsc::channel::<MergedWaveMsg>();
+        let merger = spawn_merger_thread(init_sc, stdout_handle, rx_merge);
 
-        let (tx_merge, rx_merge) = std::sync::mpsc::sync_channel::<(QuantShard, Vec<String>)>(2);
-        let merger = std::thread::spawn(
-            move || -> Result<(SampleCounts, Option<std::io::BufWriter<std::io::Stdout>>)> {
-                for (wave_shard, sam_lines) in rx_merge {
-                    init_sc.merge_shard(wave_shard);
-                    if let Some(ref mut out) = stdout_handle {
-                        for line in sam_lines {
-                            out.write_all(line.as_bytes())?;
-                        }
-                    }
-                }
-                Ok((init_sc, stdout_handle))
+        let mut stream_state = StreamState {
+            active_cfg: &mut active_cfg,
+            strand_resolved: &mut strand_resolved,
+            strand_probe_counts: &mut strand_probe_counts,
+            locked_primer: &mut locked_primer,
+            chunks_per_wave,
+            n_threads,
+            max_in_flight,
+            is_paired: false,
+        };
+        let wave_err = stream_chunks_into_merger(
+            &mut stream_state,
+            &tx_merge,
+            || rx1.recv().ok(),
+            FastqChunk::len,
+            |wave, qcfg, limit| probe_strand_single_with_limit(idx, wave, qcfg, limit),
+            |chunk, qcfg, pw, scratch| process_single_chunk(idx, chunk, qcfg, pw, scratch),
+            |chunk| {
+                let _ = tx_free.try_send(chunk);
             },
         );
 
-        let mut wave_err: Option<LangurError> = None;
-        for wave_res in rx_wave {
-            let wave = match wave_res {
-                Ok(w) => w,
-                Err(e) => {
-                    wave_err = Some(e);
-                    break;
-                }
-            };
-            if !strand_resolved {
-                let (mut detected, mut ns, mut na) = probe_strand_single(idx, &wave, &active_cfg);
-                if ns + na < 20 {
-                    let (d_full, ns_full, na_full) =
-                        probe_strand_single_with_limit(idx, &wave, &active_cfg, usize::MAX);
-                    detected = d_full;
-                    ns = ns_full;
-                    na = na_full;
-                }
-                let tot = ns + na;
-                strand_probe_counts = Some((ns, na));
-                active_cfg.align.strand_mode = if tot >= 20 {
-                    detected
-                } else {
-                    StrandMode::Unstranded
-                };
-                strand_resolved = true;
-                if tot >= 20 {
-                    let pct = (ns as f64 / tot as f64) * 100.0;
-                    eprintln!(
-                        "langur quant: --stranded auto detected {} ({pct:.1}% sense over {tot} unique probe reads)",
-                        detected.as_str()
-                    );
-                } else {
-                    eprintln!(
-                        "langur quant: --stranded auto found only {tot} unique probe reads in Wave 0; locking unstranded"
-                    );
-                }
-            }
-            let wave_cfg = &active_cfg;
-            let pw_ref: Option<&[f64]> = locked_primer.as_deref();
-            let wave_results: Vec<(QuantShard, Vec<String>)> = wave
-                .par_iter()
-                .map_init(
-                    || AlignScratch::new(&wave_cfg.align),
-                    |scratch, chunk| process_single_chunk(idx, chunk, wave_cfg, pw_ref, scratch),
-                )
-                .collect();
-            for chunk in wave {
-                let _ = tx_free.try_send(chunk);
-            }
-            let mut reduced = reduce_wave_shards(wave_results);
-            if cfg.bias_correct && locked_primer.is_none() && reduced.0.bias.has_primer_obs() {
-                let w0_model = reduced.0.bias.finalize_primer();
-                reduced.0.collapse_wave0_hexamers(&w0_model.primer_weight);
-                locked_primer = Some(w0_model.primer_weight);
-            }
-            if tx_merge.send(reduced).is_err() {
-                break;
-            }
-        }
+        drop(rx1);
         drop(tx_free);
         drop(tx_merge);
-        let prod_join = producer.join();
+        let prod_join = t1.join();
         let merger_res = merger
             .join()
             .map_err(|_| LangurError::InvalidParam("merger thread panicked".into()))?;
@@ -660,7 +1203,8 @@ pub fn quantify_sample(idx: &MmapIndex, cfg: &QuantConfig) -> Result<QuantSummar
     //    paired with full-sample observed GC counts `sample_counts.bias.gc_fore`)
     let mut bias_model = if cfg.bias_correct {
         if let Some(pw) = locked_primer {
-            BiasModel::with_locked_primer(pw, sample_counts.bias.gc_fore)
+            let pw_vec = Arc::try_unwrap(pw).unwrap_or_else(|a| (*a).clone());
+            BiasModel::with_locked_primer(pw_vec, sample_counts.bias.gc_fore)
         } else {
             sample_counts.bias.finalize_primer()
         }
@@ -796,34 +1340,6 @@ pub fn quantify_sample(idx: &MmapIndex, cfg: &QuantConfig) -> Result<QuantSummar
         resolved_strand_mode: active_cfg.align.strand_mode,
         qc,
     })
-}
-
-/// Deterministically reduce a wave's shards pairwise in parallel (`(0+1), (2+3), ...`) inside
-/// `rayon` until a single merged wave shard remains, preserving fixed tree order across thread counts.
-fn reduce_wave_shards(mut shards: Vec<(QuantShard, Vec<String>)>) -> (QuantShard, Vec<String>) {
-    if shards.is_empty() {
-        return (QuantShard::default(), Vec::new());
-    }
-    while shards.len() > 1 {
-        let mut pairs = Vec::with_capacity(shards.len().div_ceil(2));
-        let mut iter = shards.into_iter();
-        while let Some(a) = iter.next() {
-            pairs.push((a, iter.next()));
-        }
-        shards = pairs
-            .into_par_iter()
-            .map(|((mut a_sh, mut a_sam), b_opt)| {
-                if let Some((b_sh, b_sam)) = b_opt {
-                    a_sh.merge_from(b_sh);
-                    if !b_sam.is_empty() {
-                        a_sam.extend(b_sam);
-                    }
-                }
-                (a_sh, a_sam)
-            })
-            .collect();
-    }
-    shards.pop().unwrap()
 }
 
 fn process_single_chunk(
