@@ -582,84 +582,283 @@ fn extend_from_jnc_anchor(
 
 const MAX_SPLICE_DEPTH: usize = 6;
 
+/// Bitmask with 1 at bit `3 * i` for `i in 0..12` (12 three-bit base lanes).
+const SHIFT_MASK_12: u64 = 0x0000_0002_4924_9249u64;
+
+/// Pack 8 normalized ASCII DNA bytes (`A/C/G/T/N`) in little-endian lane order into 24 bits
+/// (3 bits per base: `A=0, C=1, T=2, G=3, N=7` for reference slices).
+#[inline]
+fn pack8_r_3bit(w: u64) -> u64 {
+    let mut x = (w >> 1) & 0x0707_0707_0707_0707u64;
+    x = (x | (x >> 5)) & 0x003F_003F_003F_003Fu64;
+    x = (x | (x >> 10)) & 0x0000_0FFF_0000_0FFFu64;
+    (x | (x >> 20)) & 0x00FF_FFFFu64
+}
+
+/// Pack 8 normalized ASCII DNA bytes (`A/C/G/T/N`) in little-endian lane order into 24 bits
+/// (3 bits per base: `A=0, C=1, T=2, G=3, N=4` for query slices so `N` never matches `N=7`
+/// or any valid base `0..=3`).
+#[inline]
+fn pack8_q_3bit(w: u64) -> u64 {
+    let c = (w >> 1) & 0x0707_0707_0707_0707u64;
+    let n = (c >> 2) & 0x0101_0101_0101_0101u64;
+    let mut x = c ^ (n | (n << 1));
+    x = (x | (x >> 5)) & 0x003F_003F_003F_003Fu64;
+    x = (x | (x >> 10)) & 0x0000_0FFF_0000_0FFFu64;
+    (x | (x >> 20)) & 0x00FF_FFFFu64
+}
+
+/// Pack 4 normalized ASCII DNA bytes (`A/C/G/T/N`) into 12 bits (`A=0, C=1, T=2, G=3, N=7`).
+#[inline]
+fn pack4_r_3bit(w: u32) -> u64 {
+    let mut x = (w >> 1) & 0x0707_0707u32;
+    x = (x | (x >> 5)) & 0x003F_003Fu32;
+    ((x | (x >> 10)) & 0x0FFFu32) as u64
+}
+
+/// Pack 4 normalized ASCII DNA bytes (`A/C/G/T/N`) into 12 bits (`A=0, C=1, T=2, G=3, N=4`).
+#[inline]
+fn pack4_q_3bit(w: u32) -> u64 {
+    let c = (w >> 1) & 0x0707_0707u32;
+    let n = (c >> 2) & 0x0101_0101u32;
+    let mut x = c ^ (n | (n << 1));
+    x = (x | (x >> 5)) & 0x003F_003Fu32;
+    ((x | (x >> 10)) & 0x0FFFu32) as u64
+}
+
+#[inline]
+fn load_u64_le(s: &[u8]) -> u64 {
+    u64::from_le_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]])
+}
+
+#[inline]
+fn load_u32_le(s: &[u8]) -> u32 {
+    u32::from_le_bytes([s[0], s[1], s[2], s[3]])
+}
+
+#[inline]
+fn load_u64_be(s: &[u8]) -> u64 {
+    u64::from_be_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]])
+}
+
+#[inline]
+fn load_u32_be(s: &[u8]) -> u32 {
+    u32::from_be_bytes([s[0], s[1], s[2], s[3]])
+}
+
+/// Returns `true` iff the matched positions marked in `eq` (1 at bit `3 * i` for each matched
+/// valid base) span at least 3 distinct nucleotides in `bases` (2-bit values at bits `3*i..3*i+2`).
+#[inline]
+fn has_3_distinct_3bit(eq: u64, bases: u64) -> bool {
+    let b0 = bases & eq;
+    let b1 = (bases >> 1) & eq;
+    let has_00 = (eq & !(b0 | b1)) != 0;
+    let has_01 = (b0 & !b1) != 0;
+    let has_10 = (b1 & !b0) != 0;
+    let has_11 = (b0 & b1) != 0;
+    (has_00 as u32) + (has_01 as u32) + (has_10 as u32) + (has_11 as u32) >= 3
+}
+
+/// Evaluate all 16 shifts (`1..=8` in both directions) when both slices have `>= 20` bases
+/// (so every shift window has exact length 12 and uniform threshold `req = 9.max(m0 + 4)`).
+#[inline]
+fn check_shifts_3bit_full(qw: u64, rw: u64, req: u32) -> bool {
+    let mut hit_q = 0u32;
+    let mut hit_r = 0u32;
+    for shift in 1..=8u32 {
+        let sh = shift * 3;
+        let dq = (qw >> sh) ^ rw;
+        let eq_q = !(dq | (dq >> 1) | (dq >> 2)) & SHIFT_MASK_12;
+        let dr = qw ^ (rw >> sh);
+        let eq_r = !(dr | (dr >> 1) | (dr >> 2)) & SHIFT_MASK_12;
+        hit_q |= ((eq_q.count_ones() >= req) as u32) << shift;
+        hit_r |= ((eq_r.count_ones() >= req) as u32) << shift;
+    }
+    if (hit_q | hit_r) == 0 {
+        return false;
+    }
+    while hit_q != 0 {
+        let shift = hit_q.trailing_zeros();
+        hit_q &= hit_q - 1;
+        let dq = (qw >> (shift * 3)) ^ rw;
+        let eq_q = !(dq | (dq >> 1) | (dq >> 2)) & SHIFT_MASK_12;
+        if has_3_distinct_3bit(eq_q, rw) {
+            return true;
+        }
+    }
+    while hit_r != 0 {
+        let shift = hit_r.trailing_zeros();
+        hit_r &= hit_r - 1;
+        let dr = qw ^ (rw >> (shift * 3));
+        let eq_r = !(dr | (dr >> 1) | (dr >> 2)) & SHIFT_MASK_12;
+        if has_3_distinct_3bit(eq_r, qw) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Evaluate shifts `1..=8` in both directions when at least one slice has `< 20` bases.
+#[inline]
+fn check_shifts_3bit_general(qw: u64, rw: u64, qn: usize, rn: usize, m0: u32) -> bool {
+    let need_len = ((m0 + 4) as usize).max(8);
+    if rn >= need_len {
+        let max_s = 8.min(qn.saturating_sub(need_len));
+        for shift in 1..=max_s {
+            let len = (qn - shift).min(rn).min(12);
+            let min_req = if len >= 12 { 9u32 } else { 7u32 };
+            let req = min_req.max(m0 + 4);
+            let mask = SHIFT_MASK_12 >> (3 * (12 - len));
+            let d = (qw >> (3 * shift)) ^ rw;
+            let eq = !(d | (d >> 1) | (d >> 2)) & mask;
+            if eq.count_ones() >= req && has_3_distinct_3bit(eq, rw) {
+                return true;
+            }
+        }
+    }
+    if qn >= need_len {
+        let max_s = 8.min(rn.saturating_sub(need_len));
+        for shift in 1..=max_s {
+            let len = qn.min(rn - shift).min(12);
+            let min_req = if len >= 12 { 9u32 } else { 7u32 };
+            let req = min_req.max(m0 + 4);
+            let mask = SHIFT_MASK_12 >> (3 * (12 - len));
+            let d = qw ^ (rw >> (3 * shift));
+            let eq = !(d | (d >> 1) | (d >> 2)) & mask;
+            if eq.count_ones() >= req && has_3_distinct_3bit(eq, qw) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Fast O(1) small-indel pre-screen around a mismatch/divergence offset:
 /// returns `true` iff a 1–8 bp insertion or deletion shift yields a high-complexity
-/// match improvement (`>= 8/12` or `>= 6/len`, strictly beating unshifted matches by `>= 3`,
+/// match improvement (`>= 9/12` or `>= 7/len`, strictly beating unshifted matches by `>= 4`,
 /// with `>= 3` distinct nucleotides matched so homopolymer/poly-A/dinucleotide slices never
 /// trigger spurious gapped DP calls).
 #[inline]
 fn has_small_shift_support(q_slice: &[u8], r_slice: &[u8]) -> bool {
     let qn = q_slice.len();
     let rn = r_slice.len();
-    let base_len = qn.min(rn).min(12);
-    if base_len < 8 {
+    if qn < 8 || rn < 8 || qn.max(rn) < 9 {
         return false;
     }
-    let mut m0 = 0usize;
-    for i in 0..base_len {
-        if q_slice[i] == r_slice[i] && q_slice[i] != b'N' {
-            m0 += 1;
+    if qn >= 20 && rn >= 20 {
+        let qw12 = pack8_q_3bit(load_u64_le(&q_slice[0..8]))
+            | (pack4_q_3bit(load_u32_le(&q_slice[8..12])) << 24);
+        let rw12 = pack8_r_3bit(load_u64_le(&r_slice[0..8]))
+            | (pack4_r_3bit(load_u32_le(&r_slice[8..12])) << 24);
+        let d0 = qw12 ^ rw12;
+        let m0 = (!(d0 | (d0 >> 1) | (d0 >> 2)) & SHIFT_MASK_12).count_ones();
+        if m0 >= 9 {
+            return false;
         }
+        let qw = qw12 | (pack8_q_3bit(load_u64_le(&q_slice[12..20])) << 36);
+        let rw = rw12 | (pack8_r_3bit(load_u64_le(&r_slice[12..20])) << 36);
+        return check_shifts_3bit_full(qw, rw, 9u32.max(m0 + 4));
     }
-    #[inline]
-    fn base_bit(b: u8) -> u8 {
-        match b {
-            b'A' => 1,
-            b'C' => 2,
-            b'G' => 4,
-            b'T' => 8,
-            _ => 0,
-        }
+
+    let base_len = qn.min(rn).min(12);
+    let q12 = if qn >= 12 {
+        pack8_q_3bit(load_u64_le(&q_slice[0..8]))
+            | (pack4_q_3bit(load_u32_le(&q_slice[8..12])) << 24)
+    } else {
+        pack8_q_3bit(load_u64_le(&q_slice[0..8]))
+            | ((pack4_q_3bit(load_u32_le(&q_slice[qn - 4..qn])) >> (3 * (12 - qn))) << 24)
+    };
+    let r12 = if rn >= 12 {
+        pack8_r_3bit(load_u64_le(&r_slice[0..8]))
+            | (pack4_r_3bit(load_u32_le(&r_slice[8..12])) << 24)
+    } else {
+        pack8_r_3bit(load_u64_le(&r_slice[0..8]))
+            | ((pack4_r_3bit(load_u32_le(&r_slice[rn - 4..rn])) >> (3 * (12 - rn))) << 24)
+    };
+    let mask0 = SHIFT_MASK_12 >> (3 * (12 - base_len));
+    let d0 = q12 ^ r12;
+    let m0 = (!(d0 | (d0 >> 1) | (d0 >> 2)) & mask0).count_ones();
+    if m0 >= 9 {
+        return false;
     }
-    for shift in 1..=8usize {
-        if qn >= shift + 8 && rn >= 8 {
-            let len = (qn - shift).min(rn).min(12);
-            let min_req = if len >= 12 { 9 } else { 7 };
-            let max_miss = len - min_req;
-            let mut m = 0usize;
-            let mut misses = 0usize;
-            let mut mask = 0u8;
-            for i in 0..len {
-                let qb = q_slice[shift + i];
-                if qb == r_slice[i] && qb != b'N' {
-                    m += 1;
-                    mask |= base_bit(qb);
-                } else {
-                    misses += 1;
-                    if misses > max_miss {
-                        break;
-                    }
-                }
-            }
-            if m >= min_req && m >= m0 + 4 && mask.count_ones() >= 3 {
-                return true;
-            }
-        }
-        if qn >= 8 && rn >= shift + 8 {
-            let len = qn.min(rn - shift).min(12);
-            let min_req = if len >= 12 { 9 } else { 7 };
-            let max_miss = len - min_req;
-            let mut m = 0usize;
-            let mut misses = 0usize;
-            let mut mask = 0u8;
-            for i in 0..len {
-                let qb = q_slice[i];
-                if qb == r_slice[shift + i] && qb != b'N' {
-                    m += 1;
-                    mask |= base_bit(qb);
-                } else {
-                    misses += 1;
-                    if misses > max_miss {
-                        break;
-                    }
-                }
-            }
-            if m >= min_req && m >= m0 + 4 && mask.count_ones() >= 3 {
-                return true;
-            }
-        }
+    let qw = if qn >= 20 {
+        q12 | (pack8_q_3bit(load_u64_le(&q_slice[12..20])) << 36)
+    } else if qn > 12 {
+        q12 | ((pack8_q_3bit(load_u64_le(&q_slice[qn - 8..qn])) >> (3 * (20 - qn))) << 36)
+    } else {
+        q12
+    };
+    let rw = if rn >= 20 {
+        r12 | (pack8_r_3bit(load_u64_le(&r_slice[12..20])) << 36)
+    } else if rn > 12 {
+        r12 | ((pack8_r_3bit(load_u64_le(&r_slice[rn - 8..rn])) >> (3 * (20 - rn))) << 36)
+    } else {
+        r12
+    };
+    check_shifts_3bit_general(qw, rw, qn, rn, m0)
+}
+
+/// Backward counterpart of `has_small_shift_support`: packs up to 20 bases from the end of
+/// `q_slice` and `r_slice` directly in reverse via big-endian word loads so `extend_backward`
+/// only reverse-copies full slices when pre-screening actually passes.
+#[inline]
+fn has_small_shift_support_rev(q_slice: &[u8], r_slice: &[u8]) -> bool {
+    let qn = q_slice.len();
+    let rn = r_slice.len();
+    if qn < 8 || rn < 8 || qn.max(rn) < 9 {
+        return false;
     }
-    false
+    if qn >= 20 && rn >= 20 {
+        let qw12 = pack8_q_3bit(load_u64_be(&q_slice[qn - 8..qn]))
+            | (pack4_q_3bit(load_u32_be(&q_slice[qn - 12..qn - 8])) << 24);
+        let rw12 = pack8_r_3bit(load_u64_be(&r_slice[rn - 8..rn]))
+            | (pack4_r_3bit(load_u32_be(&r_slice[rn - 12..rn - 8])) << 24);
+        let d0 = qw12 ^ rw12;
+        let m0 = (!(d0 | (d0 >> 1) | (d0 >> 2)) & SHIFT_MASK_12).count_ones();
+        if m0 >= 9 {
+            return false;
+        }
+        let qw = qw12 | (pack8_q_3bit(load_u64_be(&q_slice[qn - 20..qn - 12])) << 36);
+        let rw = rw12 | (pack8_r_3bit(load_u64_be(&r_slice[rn - 20..rn - 12])) << 36);
+        return check_shifts_3bit_full(qw, rw, 9u32.max(m0 + 4));
+    }
+
+    let base_len = qn.min(rn).min(12);
+    let q12 = if qn >= 12 {
+        pack8_q_3bit(load_u64_be(&q_slice[qn - 8..qn]))
+            | (pack4_q_3bit(load_u32_be(&q_slice[qn - 12..qn - 8])) << 24)
+    } else {
+        pack8_q_3bit(load_u64_be(&q_slice[qn - 8..qn]))
+            | ((pack4_q_3bit(load_u32_be(&q_slice[0..4])) >> (3 * (12 - qn))) << 24)
+    };
+    let r12 = if rn >= 12 {
+        pack8_r_3bit(load_u64_be(&r_slice[rn - 8..rn]))
+            | (pack4_r_3bit(load_u32_be(&r_slice[rn - 12..rn - 8])) << 24)
+    } else {
+        pack8_r_3bit(load_u64_be(&r_slice[rn - 8..rn]))
+            | ((pack4_r_3bit(load_u32_be(&r_slice[0..4])) >> (3 * (12 - rn))) << 24)
+    };
+    let mask0 = SHIFT_MASK_12 >> (3 * (12 - base_len));
+    let d0 = q12 ^ r12;
+    let m0 = (!(d0 | (d0 >> 1) | (d0 >> 2)) & mask0).count_ones();
+    if m0 >= 9 {
+        return false;
+    }
+    let qw = if qn >= 20 {
+        q12 | (pack8_q_3bit(load_u64_be(&q_slice[qn - 20..qn - 12])) << 36)
+    } else if qn > 12 {
+        q12 | ((pack8_q_3bit(load_u64_be(&q_slice[0..8])) >> (3 * (20 - qn))) << 36)
+    } else {
+        q12
+    };
+    let rw = if rn >= 20 {
+        r12 | (pack8_r_3bit(load_u64_be(&r_slice[rn - 20..rn - 12])) << 36)
+    } else if rn > 12 {
+        r12 | ((pack8_r_3bit(load_u64_be(&r_slice[0..8])) >> (3 * (20 - rn))) << 36)
+    } else {
+        r12
+    };
+    check_shifts_3bit_general(qw, rw, qn, rn, m0)
 }
 
 /// Score a single segment inside one CSG node (forward direction) using fast ungapped scan
@@ -1458,7 +1657,13 @@ fn extend_backward(
                 let prefix = first_non_match_dist.unwrap_or(max_n).min(div).saturating_sub(4);
                 let q_rem = r_end.saturating_sub(prefix);
                 let r_rem = avail_ref.saturating_sub(prefix);
-                if q_rem >= 10 && r_rem >= 10 {
+                if q_rem >= 10
+                    && r_rem >= 10
+                    && has_small_shift_support_rev(
+                        &q[..r_end - div],
+                        &gene_seq[s0..s0 + avail_ref - div],
+                    )
+                {
                     work.rev_q_buf.clear();
                     work.rev_q_buf.extend(q[..q_rem].iter().rev().copied());
                     work.rev_r_buf.clear();
@@ -1469,26 +1674,23 @@ fn extend_backward(
                             .rev()
                             .copied(),
                     );
-                    let rel_div = div.saturating_sub(prefix);
-                    if has_small_shift_support(&work.rev_q_buf[rel_div..], &work.rev_r_buf[rel_div..]) {
-                        let pref_score = (prefix as i32) * cfg.match_score;
-                        if let Some(mut g) = banded_gapped_prefix(
-                            &work.rev_q_buf,
-                            &work.rev_r_buf,
-                            cfg,
-                            pk.score - pref_score,
-                            true,
-                            &mut work.dp_trace,
-                        ) {
-                            g.score += pref_score;
-                            g.ref_used += prefix as u32;
-                            g.read_used += prefix as u32;
-                            g.matches += prefix as u32;
-                            if g.score > pk.score {
-                                pk = g;
-                                if (g.ref_used as usize) == avail_ref {
-                                    tb = None;
-                                }
+                    let pref_score = (prefix as i32) * cfg.match_score;
+                    if let Some(mut g) = banded_gapped_prefix(
+                        &work.rev_q_buf,
+                        &work.rev_r_buf,
+                        cfg,
+                        pk.score - pref_score,
+                        true,
+                        &mut work.dp_trace,
+                    ) {
+                        g.score += pref_score;
+                        g.ref_used += prefix as u32;
+                        g.read_used += prefix as u32;
+                        g.matches += prefix as u32;
+                        if g.score > pk.score {
+                            pk = g;
+                            if (g.ref_used as usize) == avail_ref {
+                                tb = None;
                             }
                         }
                     }
