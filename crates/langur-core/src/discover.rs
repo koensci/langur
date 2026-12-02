@@ -120,9 +120,9 @@ impl DiscoverConfig {
                 self.min_clip
             )));
         }
-        if self.min_anchor < 12 {
+        if self.min_anchor < 12 || self.min_anchor > 1_000_000 {
             return Err(LangurError::InvalidParam(format!(
-                "--min-anchor must be >= 12, got {}",
+                "--min-anchor must be in 12..=1000000, got {}",
                 self.min_anchor
             )));
         }
@@ -1032,8 +1032,13 @@ fn scan_paired_fastq_files(
                     drop(rx2);
                     drop(tx_free1);
                     drop(tx_free2);
-                    let _ = t1.join();
-                    let _ = t2.join();
+                    let r1_join = t1.join();
+                    let r2_join = t2.join();
+                    if r1_join.is_err() || r2_join.is_err() {
+                        return Err(LangurError::InvalidParam(
+                            "paired FASTQ reader thread panicked".into(),
+                        ));
+                    }
                     return Err(e);
                 }
                 None => {
@@ -1086,9 +1091,30 @@ fn scan_paired_fastq_files(
     let stop_flag = AtomicBool::new(false);
     let first_err: Mutex<Option<LangurError>> = Mutex::new(None);
 
+    struct AbortPairOnPanic<'a> {
+        stop_flag: &'a AtomicBool,
+        stream_mu: &'a Mutex<PairStream>,
+    }
+    impl Drop for AbortPairOnPanic<'_> {
+        fn drop(&mut self) {
+            if std::thread::panicking() {
+                self.stop_flag.store(true, Ordering::Release);
+                let mut st = self.stream_mu.lock().unwrap_or_else(|e| e.into_inner());
+                st.eof = true;
+                st.rx1 = None;
+                st.rx2 = None;
+                st.initial.clear();
+            }
+        }
+    }
+
     let worker_outs: Vec<(GeneClipMap, u64, u64, u64)> = (0..n_workers)
         .into_par_iter()
         .map(|_| {
+            let _abort_guard = AbortPairOnPanic {
+                stop_flag: &stop_flag,
+                stream_mu: &stream_mu,
+            };
             let mut scratch = AlignScratch::new(&cfg1);
             let mut orient_buf = Vec::with_capacity(256);
             let mut local = GeneClipMap::default();
@@ -1165,13 +1191,13 @@ fn scan_paired_fastq_files(
     drop(tx_free2);
     let r1_join = t1.join();
     let r2_join = t2.join();
-    if let Some(e) = first_err.into_inner().unwrap_or_else(|x| x.into_inner()) {
-        return Err(e);
-    }
     if r1_join.is_err() || r2_join.is_err() {
         return Err(LangurError::InvalidParam(
             "paired FASTQ reader thread panicked".into(),
         ));
+    }
+    if let Some(e) = first_err.into_inner().unwrap_or_else(|x| x.into_inner()) {
+        return Err(e);
     }
 
     let mut total_mates = 0u64;
@@ -1191,6 +1217,7 @@ fn probe_wave_strand_refs(idx: &MmapIndex, wave: &[&FastqChunk], cfg: &DiscoverC
     let probe_cfg = AlignConfig {
         strand_mode: StrandMode::Unstranded,
         pair_is_rc: cfg.pair_is_rc,
+        max_decoy_candidates: 0,
         ..Default::default()
     };
     let mut budgets = Vec::with_capacity(wave.len());
@@ -1321,9 +1348,29 @@ fn scan_fastq_file(
     let stop_flag = AtomicBool::new(false);
     let first_err: Mutex<Option<LangurError>> = Mutex::new(None);
 
+    struct AbortSingleOnPanic<'a> {
+        stop_flag: &'a AtomicBool,
+        stream_mu: &'a Mutex<SingleStream>,
+    }
+    impl Drop for AbortSingleOnPanic<'_> {
+        fn drop(&mut self) {
+            if std::thread::panicking() {
+                self.stop_flag.store(true, Ordering::Release);
+                let mut st = self.stream_mu.lock().unwrap_or_else(|e| e.into_inner());
+                st.eof = true;
+                st.rx = None;
+                st.initial.clear();
+            }
+        }
+    }
+
     let worker_outs: Vec<(GeneClipMap, u64, u64)> = (0..n_workers)
         .into_par_iter()
         .map(|_| {
+            let _abort_guard = AbortSingleOnPanic {
+                stop_flag: &stop_flag,
+                stream_mu: &stream_mu,
+            };
             let mut scratch = AlignScratch::new(&align_cfg);
             let mut orient_buf = Vec::with_capacity(256);
             let mut local = GeneClipMap::default();
@@ -1391,13 +1438,13 @@ fn scan_fastq_file(
     drop(stream_mu);
     drop(tx_free);
     let r1_join = t1.join();
-    if let Some(e) = first_err.into_inner().unwrap_or_else(|x| x.into_inner()) {
-        return Err(e);
-    }
     if r1_join.is_err() {
         return Err(LangurError::InvalidParam(
             "FASTQ reader thread panicked".into(),
         ));
+    }
+    if let Some(e) = first_err.into_inner().unwrap_or_else(|x| x.into_inner()) {
+        return Err(e);
     }
 
     let mut total_reads = 0u64;

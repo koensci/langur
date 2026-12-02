@@ -82,9 +82,10 @@ pub struct AlignConfig {
     pub min_circ_overhang: u32,
     /// Minimum alignment score as a fraction of `read_len * match_score` (default `0.65`).
     pub min_score_frac: f32,
-    /// Optional absolute minimum best-alignment score (default `0`, disabled). When `> 0`,
-    /// candidate extension prunes below `(min_score_abs - score_tol)` and rejects reads whose
-    /// best alignment scores `< min_score_abs`, preserving exact multi-mapping tie semantics.
+    /// Optional absolute minimum best-alignment score for single-end `align_single_read` (default `0`,
+    /// disabled; used by `langur discover` Pass 1). When `> 0`, candidate extension prunes below
+    /// `(min_score_abs - score_tol)` and rejects reads whose best alignment scores `< min_score_abs`,
+    /// preserving exact multi-mapping tie semantics. Not enforced in `align_paired_reads`.
     pub min_score_abs: i32,
     /// Score tolerance fraction relative to best score for multi-mapping retention (default `0.05`).
     pub score_range_frac: f32,

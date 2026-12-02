@@ -647,7 +647,7 @@ pub fn build_minimizer_table_from_sorted_csg(
                         }
                     }
 
-                    let has_decoy = !d_uniq.is_empty() || d_trunc;
+                    let has_decoy = !d_uniq.is_empty() || (d_trunc && max_decoy_occ > 0);
                     if key_lo_u16 {
                         b_keys_u16.push(cur_hash as u16);
                     } else {
@@ -776,6 +776,19 @@ pub fn build_minimizer_table_from_sorted_csg(
             pos += n * words_per_entry;
         }
     };
+
+    assert!(
+        total_keys <= u32::MAX as usize && total_decoy_keys <= u32::MAX as usize,
+        "minimizer key count exceeds u32 bucket-offset capacity"
+    );
+    assert!(
+        total_postings < (1usize << 36),
+        "CSG posting count {total_postings} exceeds 36-bit slot offset capacity"
+    );
+    assert!(
+        total_decoy_postings < (1usize << 48),
+        "decoy posting count {total_decoy_postings} exceeds 48-bit slot offset capacity"
+    );
 
     parts
         .par_iter_mut()

@@ -481,7 +481,7 @@ pub enum DecoyLookup<'a> {
 impl<'a> DecoyLookup<'a> {
     #[inline]
     pub fn is_empty(&self) -> bool {
-        matches!(self, Self::Empty)
+        self.len() == 0
     }
 
     #[inline]
@@ -823,6 +823,7 @@ pub struct MmapIndex {
     mmap: Mmap,
     header: IndexHeader,
     sections: [SectionEntry; SectionTag::COUNT + 1], // indexed by SectionTag as usize (1..=21)
+    decoys_enabled: bool,
 }
 
 impl MmapIndex {
@@ -831,11 +832,19 @@ impl MmapIndex {
         Self::open_impl(path, true)
     }
 
-    /// Open a `.lidx` v2 file skipping CRC32 verification and page-faulting of decoy sections
-    /// (`Decoys` and `DecoySeq2Bit`). Ideal for `langur discover`, `delta`, and `annotate`,
-    /// avoiding ~330 MiB of unnecessary cold disk I/O and RSS.
+    /// Open a `.lidx` v2 file skipping CRC32 verification, structural validation, and page-faulting
+    /// of all 5 decoy sections (`Decoys`, `DecoySeq2Bit`, `DecoyMinBucketOffsets`, `DecoyMinBuckets`,
+    /// `DecoyMinPostings`). All decoy accessors return empty views when opened this way.
+    /// Ideal for `langur discover`, `delta`, and `annotate`, avoiding ~550 MiB of unnecessary
+    /// cold disk I/O and RSS.
     pub fn open_no_decoys(path: &Path) -> Result<Self> {
         Self::open_impl(path, false)
+    }
+
+    /// Returns `true` iff this handle validated and exposes the 5 decoy sections (opened via `open`).
+    #[inline]
+    pub fn decoys_enabled(&self) -> bool {
+        self.decoys_enabled
     }
 
     fn open_impl(path: &Path, verify_decoys: bool) -> Result<Self> {
@@ -982,7 +991,7 @@ impl MmapIndex {
         for (i, entry) in sections[1..].iter().enumerate() {
             sorted_spans[i] = (entry.byte_offset, entry.byte_offset + entry.byte_len);
         }
-        sorted_spans.sort_unstable_by_key(|&(s, _)| s);
+        sorted_spans.sort_unstable();
         let mut pad_pos = hdr_and_table as u64;
         for &(sec_s, sec_e) in &sorted_spans {
             if sec_s < pad_pos {
@@ -1009,28 +1018,31 @@ impl MmapIndex {
             ));
         }
 
-        // Verify per-section CRC32s in parallel when recorded (skipping all 5 decoy sections if `!verify_decoys`)
-        if (header.flags & FLAG_HAS_SECTION_CRC32) != 0 {
-            let crc_err: Option<(u32, u32, u32)> = sections[1..]
-                .par_iter()
-                .find_map_any(|entry| {
-                    if !verify_decoys && SectionTag::is_decoy_section(entry.tag) {
-                        return None;
-                    }
-                    let s = entry.byte_offset as usize;
-                    let len = entry.byte_len as usize;
-                    let got = crc32fast::hash(&mmap[s..s + len]);
-                    if got != entry.crc32 {
-                        Some((entry.tag, entry.crc32, got))
-                    } else {
-                        None
-                    }
-                });
-            if let Some((tag, exp, got)) = crc_err {
-                return Err(LangurError::InvalidIndex(format!(
-                    "section {tag} CRC32 mismatch (expected {exp:#010x}, got {got:#010x})"
-                )));
-            }
+        // Require and verify per-section CRC32s in parallel (skipping all 5 decoy sections if `!verify_decoys`)
+        if (header.flags & FLAG_HAS_SECTION_CRC32) == 0 {
+            return Err(LangurError::InvalidIndex(
+                "missing required FLAG_HAS_SECTION_CRC32 on .lidx v2".into(),
+            ));
+        }
+        let crc_err: Option<(u32, u32, u32)> = sections[1..]
+            .par_iter()
+            .find_map_any(|entry| {
+                if !verify_decoys && SectionTag::is_decoy_section(entry.tag) {
+                    return None;
+                }
+                let s = entry.byte_offset as usize;
+                let len = entry.byte_len as usize;
+                let got = crc32fast::hash(&mmap[s..s + len]);
+                if got != entry.crc32 {
+                    Some((entry.tag, entry.crc32, got))
+                } else {
+                    None
+                }
+            });
+        if let Some((tag, exp, got)) = crc_err {
+            return Err(LangurError::InvalidIndex(format!(
+                "section {tag} CRC32 mismatch (expected {exp:#010x}, got {got:#010x})"
+            )));
         }
 
         // Validate basic header parameters
@@ -1058,6 +1070,7 @@ impl MmapIndex {
             mmap,
             header,
             sections,
+            decoys_enabled: verify_decoys,
         };
 
         // Validate every typed section casts cleanly via bytemuck and matches elem_count
@@ -1090,10 +1103,17 @@ impl MmapIndex {
         if chroms.len() != header.num_chroms as usize
             || genes.len() != header.num_genes as usize
             || genes.len() != pmax.len()
+            || _nodes.len() != header.num_nodes as usize
+            || txs.len() != header.num_transcripts as usize
+            || _jncs.len() != header.num_anno_junctions as usize
             || _jncs.len() != _jncs_dst.len()
             || _nodes.len() != node_tx_mask.len()
             || tx_nodes.len() != tx_pref.len()
             || min_buckets.len() != expected_bucket_words
+            || (idx.csg_seq().len() as u64) != header.csg_seq_len
+            || _decoys.len() != header.num_decoys as usize
+            || (_postings.len() as u64).saturating_add(decoy_postings.len() as u64)
+                != header.num_min_postings
         {
             return Err(LangurError::InvalidIndex(
                 "inconsistent section element counts vs header".into(),
@@ -1178,17 +1198,47 @@ impl MmapIndex {
                     ));
                 }
             }
-            for j in &_jncs[g.anno_jnc_offset as usize..jnc_end] {
+            let valid_tx_bits: u64 = if g.num_tx == 0 || g.num_tx > 64 {
+                0
+            } else if g.num_tx == 64 {
+                u64::MAX
+            } else {
+                (1u64 << g.num_tx) - 1
+            };
+            for &mask in &node_tx_mask[g.node_offset as usize..node_end] {
+                if (mask & !valid_tx_bits) != 0 {
+                    return Err(LangurError::InvalidIndex(
+                        "NodeTxMask has bit set outside gene's 0..num_tx range".into(),
+                    ));
+                }
+            }
+            let gene_jncs = &_jncs[g.anno_jnc_offset as usize..jnc_end];
+            for j in gene_jncs {
                 if (j.src_node as u32) >= g.num_nodes || (j.dst_node as u32) >= g.num_nodes {
                     return Err(LangurError::InvalidIndex(
                         "AnnoJunctionRecord node index OOB".into(),
                     ));
                 }
             }
-            for j in &_jncs_dst[g.anno_jnc_offset as usize..jnc_end] {
+            for win in gene_jncs.windows(2) {
+                if (win[0].src_node, win[0].dst_node) > (win[1].src_node, win[1].dst_node) {
+                    return Err(LangurError::InvalidIndex(
+                        "AnnoJunctions not sorted by (src_node, dst_node)".into(),
+                    ));
+                }
+            }
+            let gene_jncs_dst = &_jncs_dst[g.anno_jnc_offset as usize..jnc_end];
+            for j in gene_jncs_dst {
                 if (j.src_node as u32) >= g.num_nodes || (j.dst_node as u32) >= g.num_nodes {
                     return Err(LangurError::InvalidIndex(
                         "AnnoJunctionsByDst node index OOB".into(),
+                    ));
+                }
+            }
+            for win in gene_jncs_dst.windows(2) {
+                if (win[0].dst_node, win[0].src_node) > (win[1].dst_node, win[1].src_node) {
+                    return Err(LangurError::InvalidIndex(
+                        "AnnoJunctionsByDst not sorted by (dst_node, src_node)".into(),
                     ));
                 }
             }
@@ -1529,26 +1579,41 @@ impl MmapIndex {
 
     #[inline]
     pub fn decoy_min_bucket_offsets(&self) -> &[u32] {
+        if !self.decoys_enabled {
+            return &[];
+        }
         self.slice(SectionTag::DecoyMinBucketOffsets)
     }
 
     #[inline]
     pub fn decoy_min_buckets(&self) -> &[u16] {
+        if !self.decoys_enabled {
+            return &[];
+        }
         self.slice(SectionTag::DecoyMinBuckets)
     }
 
     #[inline]
     pub fn decoy_min_postings(&self) -> &[PackedSeedHit] {
+        if !self.decoys_enabled {
+            return &[];
+        }
         self.slice(SectionTag::DecoyMinPostings)
     }
 
     #[inline]
     pub fn decoys(&self) -> &[DecoyRecord] {
+        if !self.decoys_enabled {
+            return &[];
+        }
         self.slice(SectionTag::Decoys)
     }
 
     #[inline]
     pub fn decoy_seq_2bit(&self) -> &[u8] {
+        if !self.decoys_enabled {
+            return &[];
+        }
         self.raw_section(SectionTag::DecoySeq2Bit)
     }
 
@@ -1618,6 +1683,7 @@ impl MmapIndex {
     }
 
     /// Unpack a decoy contig's sequence (or sub-slice `[rel_start .. rel_start + len]`) into `dst`.
+    /// No-op if the index was opened via `open_no_decoys`.
     pub fn unpack_decoy_slice(
         &self,
         decoy_id: u32,
@@ -1625,6 +1691,10 @@ impl MmapIndex {
         len: usize,
         dst: &mut Vec<u8>,
     ) {
+        if !self.decoys_enabled {
+            dst.clear();
+            return;
+        }
         let d = &self.decoys()[decoy_id as usize];
         let base_start = (d.seq_byte_offset as usize) * 4 + rel_start;
         let clamped_len = len.min((d.seq_len as usize).saturating_sub(rel_start));
@@ -1642,9 +1712,17 @@ impl MmapIndex {
         }
     }
 
-    /// Hoist all three lazy decoy minimizer-table section slices once.
+    /// Hoist all three lazy decoy minimizer-table section slices once (empty if `open_no_decoys`).
     #[inline]
     pub fn decoy_minimizer_table(&self) -> MinimizerTable<'_> {
+        if !self.decoys_enabled {
+            return MinimizerTable {
+                bucket_offsets: &[],
+                buckets: &[],
+                postings: &[],
+                key_lo_u16: self.key_lo_is_u16(),
+            };
+        }
         MinimizerTable {
             bucket_offsets: self.decoy_min_bucket_offsets(),
             buckets: self.decoy_min_buckets(),
@@ -1657,7 +1735,7 @@ impl MmapIndex {
     #[inline]
     pub fn lookup_minimizer(&self, hash: u64) -> Option<MinimizerLookup<'_>> {
         let slot = self.minimizer_table().lookup_raw_slot(hash)?;
-        let has_decoy = (slot & SLOT_HAS_DECOY_BIT) != 0;
+        let has_decoy = self.decoys_enabled && (slot & SLOT_HAS_DECOY_BIT) != 0;
         let decoys = if has_decoy {
             self.decoy_minimizer_table().lookup_decoy(hash)
         } else {

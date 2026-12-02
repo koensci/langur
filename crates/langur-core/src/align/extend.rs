@@ -664,7 +664,7 @@ fn extend_from_node_anchor(
     // Single-exon contiguous exact-match fast path: when the full read fits inside `anchor_node`
     // and `!q_has_n`, one SIMD memcmp avoids splitting into `extend_forward` + `extend_backward`,
     // two 144-byte `ExtBranch` moves, and segment merging.
-    if !q_has_n && anchor_node_off >= anchor_rpos {
+    if q_len > 0 && !q_has_n && anchor_node_off >= anchor_rpos {
         let start_off = anchor_node_off - anchor_rpos;
         let nd = &nodes[anchor_node as usize];
         if start_off + q_len <= nd.len {

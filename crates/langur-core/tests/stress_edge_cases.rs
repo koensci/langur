@@ -550,8 +550,8 @@ fn test_lidx_targeted_corruption_always_returns_invalid_index() {
     // 2h. Flipped payload byte (CRC32 failure on payload!)
     {
         let mut bad = valid_bytes.clone();
-        // Flip a byte well inside the payload (past header + 17 section entries)
-        let payload_start = ((hdr_len + 17 * entry_len) + 63) & !63;
+        // Flip a byte well inside the payload (past header + all section entries)
+        let payload_start = ((hdr_len + langur_core::index::SectionTag::COUNT * entry_len) + 63) & !63;
         let flip_pos = payload_start + 3;
         assert!(flip_pos < bad.len());
         bad[flip_pos] ^= 0x01;

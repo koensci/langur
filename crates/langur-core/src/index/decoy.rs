@@ -392,13 +392,16 @@ pub fn extract_external_decoy_seq(
         if decoy_id >= PackedSeedHit::MAX_DECOY_ID {
             return;
         }
+        let Ok(seq_len) = u32::try_from(clean_slice.len()) else {
+            return;
+        };
         let Ok(seq_byte_offset) = u32::try_from(decoy_seq_2bit.len()) else {
             return;
         };
         pack_2bit_append(clean_slice, decoy_seq_2bit);
         decoys_out.push(DecoyRecord {
             seq_byte_offset,
-            seq_len: clean_slice.len() as u32,
+            seq_len,
         });
         for m in matched {
             decoy_postings.push(

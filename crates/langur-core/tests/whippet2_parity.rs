@@ -596,6 +596,132 @@ fn test_decoy_splits_around_poly_n_scaffold_gaps() {
     assert_eq!(unpacked, e1);
 }
 
+#[test]
+fn test_lidx_v2_audit_open_no_decoys_node_tx_mask_and_decoy_lookup() {
+    use langur_core::index::{DecoyLookup, IndexHeader, SectionEntry, SectionTag};
+
+    // M3: DecoyLookup::is_empty() agrees with len() == 0 even when truncated is true
+    let empty_trunc = DecoyLookup::Postings {
+        hits: &[],
+        truncated: true,
+    };
+    assert!(empty_trunc.is_empty());
+    assert_eq!(empty_trunc.len(), 0);
+    assert!(empty_trunc.first().is_none());
+
+    let dir = tempdir().unwrap();
+    let idx_path = dir.path().join("audit_v2.lidx");
+    let genome = whippet2_test_genome();
+    let refset = load_gtf_reader(BufReader::new(Cursor::new(WHIPPET2_TEST_GTF)), &GtfOptions::default()).unwrap();
+    let cfg = IndexBuildConfig {
+        minimizer_k: 5,
+        minimizer_w: 3,
+        decoy_mode: DecoyMode::SelectiveGenome,
+        ..Default::default()
+    };
+    build_index_from_memory(&[("chr0", &genome)], &refset, &idx_path, &cfg).unwrap();
+    let valid_bytes = std::fs::read(&idx_path).unwrap();
+
+    let hdr_len = std::mem::size_of::<IndexHeader>();
+    let entry_len = std::mem::size_of::<SectionEntry>();
+    let find_sec = |raw: &[u8], tag: SectionTag| -> (usize, SectionEntry) {
+        let n = SectionTag::COUNT;
+        for i in 0..n {
+            let off = hdr_len + i * entry_len;
+            let e: SectionEntry = *bytemuck::from_bytes(&raw[off..off + entry_len]);
+            if e.tag == tag as u32 {
+                return (off, e);
+            }
+        }
+        panic!("section {tag:?} not found");
+    };
+    let recompute_crcs = |raw: &mut [u8], sec_table_off: usize| {
+        let mut e: SectionEntry = *bytemuck::from_bytes(&raw[sec_table_off..sec_table_off + entry_len]);
+        let s = e.byte_offset as usize;
+        let len = e.byte_len as usize;
+        e.crc32 = crc32fast::hash(&raw[s..s + len]);
+        raw[sec_table_off..sec_table_off + entry_len].copy_from_slice(bytemuck::bytes_of(&e));
+        let mut hdr: IndexHeader = *bytemuck::from_bytes(&raw[..hdr_len]);
+        hdr.header_crc32 = 0;
+        let mut h = crc32fast::Hasher::new();
+        h.update(bytemuck::bytes_of(&hdr));
+        h.update(&raw[hdr_len..hdr_len + SectionTag::COUNT * entry_len]);
+        hdr.header_crc32 = h.finalize();
+        raw[..hdr_len].copy_from_slice(bytemuck::bytes_of(&hdr));
+    };
+
+    // H1: open_no_decoys safely disables all decoy accessors even if decoy bytes are corrupted
+    {
+        let mut bad_dec = valid_bytes.clone();
+        let (_, dec_sec) = find_sec(&bad_dec, SectionTag::Decoys);
+        if dec_sec.byte_len > 0 {
+            bad_dec[dec_sec.byte_offset as usize] ^= 0xFF;
+            let p = dir.path().join("corrupt_decoy.lidx");
+            std::fs::write(&p, &bad_dec).unwrap();
+            assert!(MmapIndex::open(&p).is_err(), "full open must reject corrupt decoy section");
+            let nd = MmapIndex::open_no_decoys(&p).unwrap();
+            assert!(!nd.decoys_enabled());
+            assert!(nd.decoys().is_empty());
+            assert!(nd.decoy_seq_2bit().is_empty());
+            assert!(nd.decoy_minimizer_table().buckets.is_empty());
+            let mut dst = vec![b'X'];
+            nd.unpack_decoy_slice(0, 0, 10, &mut dst);
+            assert!(dst.is_empty());
+            let mut mins = Vec::new();
+            extract_minimizers(&genome, 5, 3, nd.hash_bits(), &mut mins);
+            for m in &mins {
+                if let Some(lookup) = nd.lookup_minimizer(m.hash) {
+                    match lookup {
+                        MinimizerLookup::Inline { decoys, .. }
+                        | MinimizerLookup::Postings { decoys, .. } => {
+                            assert!(decoys.is_empty());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // H2a: NodeTxMask bit set >= g.num_tx must be rejected on open
+    {
+        let mut bad_mask = valid_bytes.clone();
+        let (sec_off, sec) = find_sec(&bad_mask, SectionTag::NodeTxMask);
+        let s = sec.byte_offset as usize;
+        // Set bit 63 on node 0 (gene 0 has far fewer than 64 transcripts!)
+        let mut m0: u64 = *bytemuck::from_bytes(&bad_mask[s..s + 8]);
+        m0 |= 1u64 << 63;
+        bad_mask[s..s + 8].copy_from_slice(bytemuck::bytes_of(&m0));
+        recompute_crcs(&mut bad_mask, sec_off);
+        let p = dir.path().join("bad_node_tx_mask.lidx");
+        std::fs::write(&p, &bad_mask).unwrap();
+        assert!(
+            MmapIndex::open(&p).is_err(),
+            "NodeTxMask bit >= num_tx must be rejected"
+        );
+    }
+
+    // H2b: Unsorted AnnoJunctionsByDst must be rejected on open
+    {
+        let mut bad_jnc = valid_bytes.clone();
+        let (sec_off, sec) = find_sec(&bad_jnc, SectionTag::AnnoJunctionsByDst);
+        let s = sec.byte_offset as usize;
+        let rec_sz = std::mem::size_of::<langur_core::index::AnnoJunctionRecord>();
+        assert!(sec.elem_count >= 2);
+        // Swap first two records of gene 0 (which has multiple distinct junctions)
+        let r0 = bad_jnc[s..s + rec_sz].to_vec();
+        let r1 = bad_jnc[s + rec_sz..s + 2 * rec_sz].to_vec();
+        bad_jnc[s..s + rec_sz].copy_from_slice(&r1);
+        bad_jnc[s + rec_sz..s + 2 * rec_sz].copy_from_slice(&r0);
+        recompute_crcs(&mut bad_jnc, sec_off);
+        let p = dir.path().join("bad_jnc_dst_order.lidx");
+        std::fs::write(&p, &bad_jnc).unwrap();
+        assert!(
+            MmapIndex::open(&p).is_err(),
+            "unsorted AnnoJunctionsByDst must be rejected"
+        );
+    }
+}
+
 proptest! {
     #[test]
     fn prop_mix54_is_bijective_and_collision_free_for_k_le_27(

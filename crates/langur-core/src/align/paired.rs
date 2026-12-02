@@ -71,6 +71,9 @@ fn try_fast_inline_pair(
 
     // Score drop of 1 base mismatch = match_score - mismatch_penalty (default 6).
     let mm_drop = (cfg.match_score - cfg.mismatch_penalty).max(1);
+    if !has_standard_score_bounds(cfg) || (-cfg.gap_open) < mm_drop || cfg.min_score_abs > 0 {
+        return None;
+    }
     let max_possible_pair = ((r1_len + r2_len) as i32) * cfg.match_score;
     let pair_tol = score_tolerance(r1_len + r2_len, cfg);
     // Number of pairwise non-overlapping Inline minimizers needed to prove no other gene can
@@ -150,19 +153,23 @@ fn try_fast_inline_pair(
         }
     };
 
-    // Probe well-spaced non-overlapping minimizers spaced >= k + 2*(w - 1) bp apart so adjacent
-    // counted anchors have strictly disjoint minimizer windows [pos_a, pos_a + k + w - 2] and
-    // [pos_b - (w - 1), pos_b + k - 1], preserving exact 1-SNP pigeonhole equivalence.
+    // Probe strictly interior (`pos >= w && pos + k + w <= r_len`) non-overlapping minimizers
+    // spaced >= k + 2*(w - 1) bp apart so boundary k-mer shadowing cannot mask a multi-mapping
+    // paralog and adjacent anchors have strictly disjoint minimizer windows.
     let min_spacing = (k + 2 * w.saturating_sub(1)) as u32;
     let target_per_mate = need_1mm.div_ceil(2).max(2);
     let mut target_gene: Option<(u32, bool)> = None;
     let mut r1_anchors: SmallVec<[GeneAnchor; 8]> = SmallVec::new();
     let mut r1_nonov = 0usize;
-    let mut r1_interior_csg = 0usize;
-    let mut r1_interior_zero_decoy = 0usize;
+    let mut r1_zero_decoy = 0usize;
     let mut last_end = 0u32;
     let mut r1_misses = 0usize;
+    let r1_max_pos = r1_len.saturating_sub(k + w);
     for &m in m1 {
+        let mpos = m.pos as usize;
+        if mpos < w || mpos > r1_max_pos {
+            continue;
+        }
         if r1_nonov > 0 && m.pos < last_end {
             continue;
         }
@@ -184,11 +191,8 @@ fn try_fast_inline_pair(
         }
         r1_anchors.push(anc);
         r1_nonov += 1;
-        if (m.pos as usize) >= w && (m.pos as usize) + k + w <= r1_len {
-            r1_interior_csg += 1;
-            if zero_decoy {
-                r1_interior_zero_decoy += 1;
-            }
+        if zero_decoy {
+            r1_zero_decoy += 1;
         }
         last_end = m.pos + min_spacing;
         if r1_nonov >= target_per_mate {
@@ -200,11 +204,15 @@ fn try_fast_inline_pair(
 
     let mut r2_anchors: SmallVec<[GeneAnchor; 8]> = SmallVec::new();
     let mut r2_nonov = 0usize;
-    let mut r2_interior_csg = 0usize;
-    let mut r2_interior_zero_decoy = 0usize;
+    let mut r2_zero_decoy = 0usize;
     let mut last_end2 = 0u32;
     let mut r2_misses = 0usize;
+    let r2_max_pos = r2_len.saturating_sub(k + w);
     for &m in m2 {
+        let mpos = m.pos as usize;
+        if mpos < w || mpos > r2_max_pos {
+            continue;
+        }
         if r2_nonov > 0 && m.pos < last_end2 {
             continue;
         }
@@ -222,11 +230,8 @@ fn try_fast_inline_pair(
         }
         r2_anchors.push(anc);
         r2_nonov += 1;
-        if (m.pos as usize) >= w && (m.pos as usize) + k + w <= r2_len {
-            r2_interior_csg += 1;
-            if zero_decoy {
-                r2_interior_zero_decoy += 1;
-            }
+        if zero_decoy {
+            r2_zero_decoy += 1;
         }
         last_end2 = m.pos + min_spacing;
         if r2_nonov >= target_per_mate {
@@ -294,14 +299,15 @@ fn try_fast_inline_pair(
     let pair_score = aln1.score + aln2.score;
 
     // Certify exact pigeonhole optimality (zero missed paralogs AND zero missed decoys):
+    // All `r1_nonov` / `r2_nonov` anchors are strictly interior unique-CSG minimizers.
     // - At 0 mismatches (`pair_score >= max_possible_pair`), no decoy can strictly exceed
     //   `max_possible_pair`, so interior unique-CSG minimizers suffice even if they have decoys.
     // - At 1 mismatch (`pair_score >= max_possible_pair - mm_drop`), also require interior
     //   0-decoy minimizers on both mates so no decoy can achieve a strictly higher score.
     let certified = if pair_score >= max_possible_pair {
-        total_nonov >= need_exact && r1_interior_csg >= 1 && r2_interior_csg >= 1
+        total_nonov >= need_exact
     } else if pair_score >= max_possible_pair - mm_drop {
-        total_nonov >= need_1mm && r1_interior_zero_decoy >= 1 && r2_interior_zero_decoy >= 1
+        total_nonov >= need_1mm && r1_zero_decoy >= 1 && r2_zero_decoy >= 1
     } else {
         false
     };

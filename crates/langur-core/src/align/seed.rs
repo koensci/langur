@@ -1864,7 +1864,8 @@ pub fn collect_decoy_seeds(
 }
 
 /// Pair-batched variant of [`collect_decoy_seeds`]: overlaps `DecoyMinBucketOffsets` and
-/// `DecoyMinBuckets` DRAM misses across R1 and R2 in a single lockstep batch lookup.
+/// `DecoyMinBuckets` DRAM misses across R1 and R2 in a single lockstep batch lookup, populating
+/// each mate's `decoy_candidates` independently with identical semantics to two separate calls.
 pub fn collect_decoy_seeds_pair(
     idx: &MmapIndex,
     r1_len: u32,
@@ -1873,25 +1874,24 @@ pub fn collect_decoy_seeds_pair(
     scratch1: &mut SeedScratch,
     scratch2: &mut SeedScratch,
 ) {
-    let n1 = scratch1.decoy_mins.len();
-    let n2 = scratch2.decoy_mins.len();
-    if max_decoy_candidates == 0
-        || !scratch1.has_any_decoy_posting
-        || !scratch2.has_any_decoy_posting
-        || n1 == 0
-        || n2 == 0
-    {
+    let n1 = if scratch1.has_any_decoy_posting && !scratch1.mins.is_empty() {
+        scratch1.decoy_mins.len()
+    } else {
+        0
+    };
+    let n2 = if scratch2.has_any_decoy_posting && !scratch2.mins.is_empty() {
+        scratch2.decoy_mins.len()
+    } else {
+        0
+    };
+    if max_decoy_candidates == 0 || (n1 == 0 && n2 == 0) {
         scratch1.decoy_candidates.clear();
         scratch2.decoy_candidates.clear();
         return;
     }
-    if n1 + n2 > LOOKUP_BATCH {
+    if n1 == 0 || n2 == 0 || n1 + n2 > LOOKUP_BATCH {
         collect_decoy_seeds(idx, r1_len, max_decoy_candidates, scratch1);
-        if !scratch1.decoy_candidates.is_empty() {
-            collect_decoy_seeds(idx, r2_len, max_decoy_candidates, scratch2);
-        } else {
-            scratch2.decoy_candidates.clear();
-        }
+        collect_decoy_seeds(idx, r2_len, max_decoy_candidates, scratch2);
         return;
     }
 
@@ -1911,88 +1911,89 @@ pub fn collect_decoy_seeds_pair(
         &mut raw_slots,
         &mut hit_orig,
     );
-    if n_hits1 == 0 || n_hits_tot == n_hits1 {
+    if n_hits_tot == 0 {
         return;
     }
 
     let k = idx.header().minimizer_k as u32;
     let dpostings = dtable.postings;
 
-    let mut matched1: SmallVec<[(ReadMinimizer, u64); 32]> = SmallVec::with_capacity(n_hits1);
-    let mut first1 = [PackedSeedHit(0); 32];
-    let mut tot1 = 0usize;
-    for j in 0..n_hits1 {
-        let m = scratch1.decoy_mins[hit_orig[j] as usize];
-        let slot = raw_slots[j];
-        let midx = matched1.len();
-        if (slot >> 63) == 0 {
-            tot1 += 1;
-            if midx < 32 {
-                first1[midx] = PackedSeedHit(slot);
-            }
-            matched1.push((m, slot));
-        } else {
-            let (d_off, d_len, _) = unpack_decoy_multi_slot(slot);
-            if d_len > 0 {
-                tot1 += d_len;
+    if n_hits1 > 0 {
+        let mut matched1: SmallVec<[(ReadMinimizer, u64); 32]> = SmallVec::with_capacity(n_hits1);
+        let mut first1 = [PackedSeedHit(0); 32];
+        let mut tot1 = 0usize;
+        for j in 0..n_hits1 {
+            let m = scratch1.decoy_mins[hit_orig[j] as usize];
+            let slot = raw_slots[j];
+            let midx = matched1.len();
+            if (slot >> 63) == 0 {
+                tot1 += 1;
                 if midx < 32 {
-                    first1[midx] = dpostings[d_off];
+                    first1[midx] = PackedSeedHit(slot);
                 }
                 matched1.push((m, slot));
+            } else {
+                let (d_off, d_len, _) = unpack_decoy_multi_slot(slot);
+                if d_len > 0 {
+                    tot1 += d_len;
+                    if midx < 32 {
+                        first1[midx] = dpostings[d_off];
+                    }
+                    matched1.push((m, slot));
+                }
             }
+        }
+        if tot1 > 0 {
+            finish_decoy_candidates(
+                dpostings,
+                k,
+                r1_len,
+                max_decoy_candidates,
+                &matched1,
+                &first1,
+                tot1,
+                scratch1,
+            );
         }
     }
 
-    let mut matched2: SmallVec<[(ReadMinimizer, u64); 32]> =
-        SmallVec::with_capacity(n_hits_tot - n_hits1);
-    let mut first2 = [PackedSeedHit(0); 32];
-    let mut tot2 = 0usize;
-    for j in n_hits1..n_hits_tot {
-        let m = scratch2.decoy_mins[hit_orig[j] as usize];
-        let slot = raw_slots[j];
-        let midx = matched2.len();
-        if (slot >> 63) == 0 {
-            tot2 += 1;
-            if midx < 32 {
-                first2[midx] = PackedSeedHit(slot);
-            }
-            matched2.push((m, slot));
-        } else {
-            let (d_off, d_len, _) = unpack_decoy_multi_slot(slot);
-            if d_len > 0 {
-                tot2 += d_len;
+    if n_hits_tot > n_hits1 {
+        let mut matched2: SmallVec<[(ReadMinimizer, u64); 32]> =
+            SmallVec::with_capacity(n_hits_tot - n_hits1);
+        let mut first2 = [PackedSeedHit(0); 32];
+        let mut tot2 = 0usize;
+        for j in n_hits1..n_hits_tot {
+            let m = scratch2.decoy_mins[hit_orig[j] as usize];
+            let slot = raw_slots[j];
+            let midx = matched2.len();
+            if (slot >> 63) == 0 {
+                tot2 += 1;
                 if midx < 32 {
-                    first2[midx] = dpostings[d_off];
+                    first2[midx] = PackedSeedHit(slot);
                 }
                 matched2.push((m, slot));
+            } else {
+                let (d_off, d_len, _) = unpack_decoy_multi_slot(slot);
+                if d_len > 0 {
+                    tot2 += d_len;
+                    if midx < 32 {
+                        first2[midx] = dpostings[d_off];
+                    }
+                    matched2.push((m, slot));
+                }
             }
         }
-    }
-
-    if tot1 == 0 || tot2 == 0 {
-        return;
-    }
-
-    finish_decoy_candidates(
-        dpostings,
-        k,
-        r1_len,
-        max_decoy_candidates,
-        &matched1,
-        &first1,
-        tot1,
-        scratch1,
-    );
-    if !scratch1.decoy_candidates.is_empty() {
-        finish_decoy_candidates(
-            dpostings,
-            k,
-            r2_len,
-            max_decoy_candidates,
-            &matched2,
-            &first2,
-            tot2,
-            scratch2,
-        );
+        if tot2 > 0 {
+            finish_decoy_candidates(
+                dpostings,
+                k,
+                r2_len,
+                max_decoy_candidates,
+                &matched2,
+                &first2,
+                tot2,
+                scratch2,
+            );
+        }
     }
 }
