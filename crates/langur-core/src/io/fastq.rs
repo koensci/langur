@@ -1,21 +1,14 @@
-//! Streaming FASTQ reader backed by optional `igzip -dc` / `pigz -dc` (auto-detected on Unix)
-//! with seamless fallback to `flate2` (`zlib-ng`) + `needletail`, delivering
-//! recycled flat-buffer read batches via SIMD `memchr` in-slice 4-line block scanning
-//! for deterministic `rayon` waves.
+//! Streaming FASTQ reader backed by in-process `flate2` (`zlib-ng`) + `needletail`,
+//! delivering recycled flat-buffer read batches via SIMD `memchr` in-slice 4-line block
+//! scanning for deterministic `rayon` waves.
 
 use crate::error::{LangurError, Result};
-use flate2::read::MultiGzDecoder;
+use flate2::bufread::MultiGzDecoder;
 use memchr::memchr;
 use needletail::{parse_fastx_reader, FastxReader};
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
-#[cfg(unix)]
-use std::path::PathBuf;
-#[cfg(unix)]
-use std::process::{Child, ChildStdout, Command, Stdio};
-#[cfg(unix)]
-use std::sync::OnceLock;
 
 /// Single-layer 2 MB streaming buffer size (eliminates redundant inner BufReader copies
 /// and amortizes `fill_buf`/`consume` over ~4,000 FASTQ records per refill).
@@ -123,75 +116,6 @@ impl FastqChunk {
     }
 }
 
-#[cfg(unix)]
-fn detect_fast_gzip_path() -> Option<&'static PathBuf> {
-    static FAST_GZIP_PATH: OnceLock<Option<PathBuf>> = OnceLock::new();
-    FAST_GZIP_PATH
-        .get_or_init(|| {
-            for cand in [
-                "igzip",
-                "/opt/homebrew/bin/igzip",
-                "/usr/local/bin/igzip",
-                "pigz",
-                "/opt/homebrew/bin/pigz",
-                "/usr/local/bin/pigz",
-                "/usr/bin/pigz",
-            ] {
-                if let Ok(status) = Command::new(cand)
-                    .arg("--version")
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status()
-                {
-                    if status.success() {
-                        return Some(PathBuf::from(cand));
-                    }
-                }
-            }
-            None
-        })
-        .as_ref()
-}
-
-#[cfg(unix)]
-struct FastGzipReader {
-    stdout: ChildStdout,
-    child: Option<Child>,
-}
-
-#[cfg(unix)]
-impl Read for FastGzipReader {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if buf.is_empty() {
-            return Ok(0);
-        }
-        let n = self.stdout.read(buf)?;
-        if n == 0 {
-            if let Some(mut child) = self.child.take() {
-                let status = child.wait()?;
-                if !status.success() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!("gzip subprocess decompression failed with status {status}"),
-                    ));
-                }
-            }
-        }
-        Ok(n)
-    }
-}
-
-#[cfg(unix)]
-impl Drop for FastGzipReader {
-    fn drop(&mut self) {
-        if let Some(mut child) = self.child.take() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
-    }
-}
-
 fn open_raw_stream(path: &Path, force_gz: bool) -> Result<BufReader<Box<dyn Read + Send>>> {
     let mut f = File::open(path).map_err(|source| LangurError::IoPath {
         path: path.to_path_buf(),
@@ -213,37 +137,8 @@ fn open_raw_stream(path: &Path, force_gz: bool) -> Result<BufReader<Box<dyn Read
 
     if is_gz {
         if seekable {
-            #[cfg(unix)]
-            if let Some(gzip_bin) = detect_fast_gzip_path() {
-                // Pass the already-opened file via stdin so filenames starting with '-'
-                // can never be interpreted as CLI flags by igzip/pigz (and avoids path TOCTOU).
-                if let Ok(mut child) = Command::new(gzip_bin)
-                    .arg("-dc")
-                    .stdin(Stdio::from(f))
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::null())
-                    .spawn()
-                {
-                    if let Some(stdout) = child.stdout.take() {
-                        let reader = FastGzipReader {
-                            stdout,
-                            child: Some(child),
-                        };
-                        return Ok(BufReader::with_capacity(STREAM_BUF_BYTES, Box::new(reader)));
-                    }
-                    let _ = child.kill();
-                    let _ = child.wait();
-                }
-                // Spawn failed (file handle was moved into Stdio); reopen for zlib-ng fallback.
-                let f_fallback = File::open(path).map_err(|source| LangurError::IoPath {
-                    path: path.to_path_buf(),
-                    source,
-                })?;
-                let dec = MultiGzDecoder::new(BufReader::with_capacity(512 * 1024, f_fallback));
-                return Ok(BufReader::with_capacity(STREAM_BUF_BYTES, Box::new(dec)));
-            }
-
-            // Fallback: flate2 with `zlib-ng` SIMD decompression
+            // Direct in-process `flate2::bufread::MultiGzDecoder` (`zlib-ng`) over a 512 KB
+            // `BufReader` avoids double-buffering and Unix pipe/subprocess overhead.
             let dec = MultiGzDecoder::new(BufReader::with_capacity(512 * 1024, f));
             return Ok(BufReader::with_capacity(STREAM_BUF_BYTES, Box::new(dec)));
         }
@@ -800,7 +695,7 @@ mod tests {
         #[cfg(unix)]
         {
             let fifo_path = dir.path().join("pipe.fastq");
-            let status = Command::new("mkfifo").arg(&fifo_path).status();
+            let status = std::process::Command::new("mkfifo").arg(&fifo_path).status();
             if status.map(|s| s.success()).unwrap_or(false) {
                 let fifo_w = fifo_path.clone();
                 let writer = std::thread::spawn(move || {
