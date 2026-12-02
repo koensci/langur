@@ -153,7 +153,7 @@ pub fn align_single_read(
         }
     }
 
-    if alignments.is_empty() {
+    if alignments.is_empty() || (cfg.min_score_abs > 0 && best_score < cfg.min_score_abs) {
         return SingleAlignOutcome::Unmapped;
     }
 
@@ -199,7 +199,13 @@ pub fn align_single_read(
 
 #[inline]
 pub fn min_valid_score(read_len: usize, cfg: &AlignConfig) -> i32 {
-    ((read_len as f32) * (cfg.match_score as f32) * cfg.min_score_frac).floor() as i32
+    let frac_min =
+        ((read_len as f32) * (cfg.match_score as f32) * cfg.min_score_frac).floor() as i32;
+    if cfg.min_score_abs > 0 {
+        frac_min.max(cfg.min_score_abs.saturating_sub(score_tolerance(read_len, cfg)))
+    } else {
+        frac_min
+    }
 }
 
 #[inline]

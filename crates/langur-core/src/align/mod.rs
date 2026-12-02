@@ -82,6 +82,10 @@ pub struct AlignConfig {
     pub min_circ_overhang: u32,
     /// Minimum alignment score as a fraction of `read_len * match_score` (default `0.65`).
     pub min_score_frac: f32,
+    /// Optional absolute minimum best-alignment score (default `0`, disabled). When `> 0`,
+    /// candidate extension prunes below `(min_score_abs - score_tol)` and rejects reads whose
+    /// best alignment scores `< min_score_abs`, preserving exact multi-mapping tie semantics.
+    pub min_score_abs: i32,
     /// Score tolerance fraction relative to best score for multi-mapping retention (default `0.05`).
     pub score_range_frac: f32,
     /// Maximum candidate `(gene_id, strand)` clusters evaluated per read (default `32`).
@@ -114,6 +118,7 @@ impl Default for AlignConfig {
             min_novel_overhang: 8,
             min_circ_overhang: 10,
             min_score_frac: 0.65,
+            min_score_abs: 0,
             score_range_frac: 0.05,
             max_gene_candidates: 32,
             max_decoy_candidates: 8,

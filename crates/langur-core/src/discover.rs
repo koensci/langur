@@ -30,10 +30,12 @@ use flate2::read::MultiGzDecoder;
 use needletail::{parse_fastx_reader, FastxReader};
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
+use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{mpsc, Mutex};
 use std::time::Instant;
 
 const MAX_CLIP_PACKED_LEN: usize = 48;
@@ -410,8 +412,11 @@ fn build_discover_align_cfg(strand_mode: StrandMode, cfg: &DiscoverConfig) -> Al
         // happen to match the downstream exon doesn't spuriously jump past the donor boundary.
         min_anno_overhang: 8,
         min_novel_overhang: 10,
-        // Low score fraction so `--min-anchor` (not read length!) governs anchor admission even on >=150 bp reads.
+        // Low score fraction + exact `min_score_abs = min_anchor * 2` so `--min-anchor` (not read
+        // length!) governs anchor admission even on >=150 bp reads while still pruning low-score
+        // noise hits losslessly during extension.
         min_score_frac: 0.05,
+        min_score_abs: (cfg.min_anchor as i32) * 2,
         score_range_frac: 0.05,
         // Bypass selective intronic decoys in Pass 1 so Alu/repeat-derived cryptic exons are never
         // discarded before Pass 2's canonical splice-site + unique-hit verification.
@@ -843,8 +848,7 @@ fn process_paired_chunk_for_clips(
     cfg1: &AlignConfig,
     cfg2: &AlignConfig,
     cfg: &DiscoverConfig,
-    scratch1: &mut AlignScratch,
-    scratch2: &mut AlignScratch,
+    scratch: &mut AlignScratch,
     orient_buf: &mut Vec<u8>,
     local: &mut GeneClipMap,
     anchor_anno: Option<&AnchorCounters>,
@@ -858,12 +862,12 @@ fn process_paired_chunk_for_clips(
         let raw1 = c1.seq(i);
         let raw2 = c2.seq(i);
         let o1 = if raw1.len() >= cfg.min_anchor as usize {
-            align_single_read(idx, raw1, cfg1, scratch1)
+            align_single_read(idx, raw1, cfg1, scratch)
         } else {
             SingleAlignOutcome::Unmapped
         };
         let o2 = if raw2.len() >= cfg.min_anchor as usize {
-            align_single_read(idx, raw2, cfg2, scratch2)
+            align_single_read(idx, raw2, cfg2, scratch)
         } else {
             SingleAlignOutcome::Unmapped
         };
@@ -911,6 +915,84 @@ fn process_paired_chunk_for_clips(
     ((n as u64) * 2, clips, rescued)
 }
 
+fn spawn_discover_fastq_reader(
+    path: PathBuf,
+    force_gz: bool,
+    chunk_size: usize,
+    tx_chunk: mpsc::SyncSender<Result<FastqChunk>>,
+    rx_free: mpsc::Receiver<FastqChunk>,
+) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        let mut reader = match FastqBatchReader::open(&path, force_gz, false) {
+            Ok(r) => r,
+            Err(e) => {
+                let _ = tx_chunk.send(Err(e));
+                return;
+            }
+        };
+        loop {
+            let mut chunk = rx_free
+                .try_recv()
+                .unwrap_or_else(|_| FastqChunk::with_capacity(chunk_size, false));
+            match reader.fill_chunk(&mut chunk, chunk_size) {
+                Ok(()) if chunk.is_empty() => break,
+                Ok(()) => {
+                    if tx_chunk.send(Ok(chunk)).is_err() {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    let _ = tx_chunk.send(Err(e));
+                    break;
+                }
+            }
+        }
+    })
+}
+
+fn recv_paired_chunks(
+    rx1: &mpsc::Receiver<Result<FastqChunk>>,
+    rx2: &mpsc::Receiver<Result<FastqChunk>>,
+    p1: &Path,
+    p2: &Path,
+) -> Option<Result<(FastqChunk, FastqChunk)>> {
+    let r1 = rx1.recv();
+    if let Ok(Err(e)) = r1 {
+        return Some(Err(e));
+    }
+    let r2 = rx2.recv();
+    match (r1, r2) {
+        (Ok(Ok(c1)), Ok(Ok(c2))) => {
+            if c1.len() != c2.len() {
+                Some(Err(LangurError::InvalidParam(format!(
+                    "paired FASTQ record count mismatch between {} ({}) and {} ({})",
+                    p1.display(),
+                    c1.len(),
+                    p2.display(),
+                    c2.len()
+                ))))
+            } else {
+                Some(Ok((c1, c2)))
+            }
+        }
+        (Err(_), Err(_)) => None,
+        (_, Ok(Err(e))) => Some(Err(e)),
+        (Ok(Ok(c1)), Err(_)) => Some(Err(LangurError::InvalidParam(format!(
+            "paired FASTQ record count mismatch between {} ({}) and {} (0)",
+            p1.display(),
+            c1.len(),
+            p2.display()
+        )))),
+        (Err(_), Ok(Ok(c2))) => Some(Err(LangurError::InvalidParam(format!(
+            "paired FASTQ record count mismatch between {} (0) and {} ({})",
+            p1.display(),
+            p2.display(),
+            c2.len()
+        )))),
+        (Ok(Err(e)), _) => Some(Err(e)),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn scan_paired_fastq_files(
     idx: &MmapIndex,
@@ -921,105 +1003,188 @@ fn scan_paired_fastq_files(
     sample_clips: &mut GeneClipMap,
     anchor_anno: Option<&AnchorCounters>,
 ) -> Result<(u64, u64, u64, StrandMode)> {
-    let mut r1 = FastqBatchReader::open(p1, cfg.force_gz, false)?;
-    let mut r2 = FastqBatchReader::open(p2, cfg.force_gz, false)?;
+    let chunk_size = cfg.chunk_size.max(1);
+    let n_workers = rayon::current_num_threads().max(1);
+    let chan_cap = n_workers.clamp(4, cfg.chunks_per_wave.max(4));
+    let free_cap = chan_cap + n_workers + cfg.chunks_per_wave.max(4);
+
+    let (tx1, rx1) = mpsc::sync_channel::<Result<FastqChunk>>(chan_cap);
+    let (tx2, rx2) = mpsc::sync_channel::<Result<FastqChunk>>(chan_cap);
+    let (tx_free1, rx_free1) = mpsc::sync_channel::<FastqChunk>(free_cap);
+    let (tx_free2, rx_free2) = mpsc::sync_channel::<FastqChunk>(free_cap);
+
+    let t1 = spawn_discover_fastq_reader(p1.to_path_buf(), cfg.force_gz, chunk_size, tx1, rx_free1);
+    let t2 = spawn_discover_fastq_reader(p2.to_path_buf(), cfg.force_gz, chunk_size, tx2, rx_free2);
+
+    let mut initial_buf: VecDeque<(FastqChunk, FastqChunk)> = VecDeque::new();
+    let mut initial_eof = false;
+    if strand_mode == StrandMode::Auto {
+        let mut probed = 0usize;
+        let max_chunks = cfg.chunks_per_wave.max(1);
+        while initial_buf.len() < max_chunks && probed < AUTO_STRAND_PROBE_LIMIT {
+            match recv_paired_chunks(&rx1, &rx2, p1, p2) {
+                Some(Ok((c1, c2))) => {
+                    probed += c1.len();
+                    initial_buf.push_back((c1, c2));
+                }
+                Some(Err(e)) => {
+                    drop(rx1);
+                    drop(rx2);
+                    drop(tx_free1);
+                    drop(tx_free2);
+                    let _ = t1.join();
+                    let _ = t2.join();
+                    return Err(e);
+                }
+                None => {
+                    initial_eof = true;
+                    break;
+                }
+            }
+        }
+        if initial_buf.is_empty() {
+            drop(rx1);
+            drop(rx2);
+            drop(tx_free1);
+            drop(tx_free2);
+            let r1_join = t1.join();
+            let r2_join = t2.join();
+            if r1_join.is_err() || r2_join.is_err() {
+                return Err(LangurError::InvalidParam(
+                    "paired FASTQ reader thread panicked".into(),
+                ));
+            }
+            return Ok((0, 0, 0, strand_mode));
+        }
+        let r1_refs: Vec<&FastqChunk> = initial_buf.iter().map(|(c1, _)| c1).collect();
+        let (resolved, ns, na) = probe_wave_strand_refs(idx, &r1_refs, cfg);
+        eprintln!(
+            "  --stranded auto ({}): resolved {} (unique sense={}, antisense={})",
+            p1.display(),
+            resolved.as_str(),
+            ns,
+            na
+        );
+        strand_mode = resolved;
+    }
+
+    let cfg1 = build_discover_align_cfg(strand_mode, cfg);
+    let cfg2 = build_discover_align_cfg(mate2_strand_mode(strand_mode, cfg.pair_is_rc), cfg);
+
+    struct PairStream {
+        initial: VecDeque<(FastqChunk, FastqChunk)>,
+        rx1: Option<mpsc::Receiver<Result<FastqChunk>>>,
+        rx2: Option<mpsc::Receiver<Result<FastqChunk>>>,
+        eof: bool,
+    }
+    let stream_mu = Mutex::new(PairStream {
+        initial: initial_buf,
+        rx1: if initial_eof { None } else { Some(rx1) },
+        rx2: if initial_eof { None } else { Some(rx2) },
+        eof: initial_eof,
+    });
+    let stop_flag = AtomicBool::new(false);
+    let first_err: Mutex<Option<LangurError>> = Mutex::new(None);
+
+    let worker_outs: Vec<(GeneClipMap, u64, u64, u64)> = (0..n_workers)
+        .into_par_iter()
+        .map(|_| {
+            let mut scratch = AlignScratch::new(&cfg1);
+            let mut orient_buf = Vec::with_capacity(256);
+            let mut local = GeneClipMap::default();
+            let mut nm = 0u64;
+            let mut nc = 0u64;
+            let mut nr = 0u64;
+
+            loop {
+                if stop_flag.load(Ordering::Acquire) {
+                    break;
+                }
+                let next_item = {
+                    let mut st = stream_mu.lock().unwrap_or_else(|e| e.into_inner());
+                    if stop_flag.load(Ordering::Acquire) {
+                        None
+                    } else if let Some(pair) = st.initial.pop_front() {
+                        Some(pair)
+                    } else if st.eof {
+                        None
+                    } else if let (Some(ref r1), Some(ref r2)) = (&st.rx1, &st.rx2) {
+                        match recv_paired_chunks(r1, r2, p1, p2) {
+                            Some(Ok(pair)) => Some(pair),
+                            Some(Err(e)) => {
+                                let mut fe = first_err.lock().unwrap_or_else(|x| x.into_inner());
+                                if fe.is_none() {
+                                    *fe = Some(e);
+                                }
+                                stop_flag.store(true, Ordering::Release);
+                                st.eof = true;
+                                st.rx1 = None;
+                                st.rx2 = None;
+                                None
+                            }
+                            None => {
+                                st.eof = true;
+                                st.rx1 = None;
+                                st.rx2 = None;
+                                None
+                            }
+                        }
+                    } else {
+                        st.eof = true;
+                        None
+                    }
+                };
+                let Some((c1, c2)) = next_item else {
+                    break;
+                };
+                let (m, cl, rs) = process_paired_chunk_for_clips(
+                    idx,
+                    &c1,
+                    &c2,
+                    &cfg1,
+                    &cfg2,
+                    cfg,
+                    &mut scratch,
+                    &mut orient_buf,
+                    &mut local,
+                    anchor_anno,
+                );
+                nm += m;
+                nc += cl;
+                nr += rs;
+                let _ = tx_free1.try_send(c1);
+                let _ = tx_free2.try_send(c2);
+            }
+
+            (local, nm, nc, nr)
+        })
+        .collect();
+
+    drop(stream_mu);
+    drop(tx_free1);
+    drop(tx_free2);
+    let r1_join = t1.join();
+    let r2_join = t2.join();
+    if let Some(e) = first_err.into_inner().unwrap_or_else(|x| x.into_inner()) {
+        return Err(e);
+    }
+    if r1_join.is_err() || r2_join.is_err() {
+        return Err(LangurError::InvalidParam(
+            "paired FASTQ reader thread panicked".into(),
+        ));
+    }
+
     let mut total_mates = 0u64;
     let mut total_clips = 0u64;
     let mut total_rescued = 0u64;
-    let mut first_wave = true;
-
-    loop {
-        let mut wave: Vec<(FastqChunk, FastqChunk)> = Vec::with_capacity(cfg.chunks_per_wave);
-        for _ in 0..cfg.chunks_per_wave {
-            let c1 = r1.next_chunk(cfg.chunk_size)?;
-            let c2 = r2.next_chunk(cfg.chunk_size)?;
-            if c1.len() != c2.len() {
-                return Err(LangurError::InvalidParam(format!(
-                    "paired FASTQ record count mismatch between {} ({}) and {} ({})",
-                    p1.display(),
-                    c1.len(),
-                    p2.display(),
-                    c2.len()
-                )));
-            }
-            if c1.is_empty() {
-                break;
-            }
-            wave.push((c1, c2));
-        }
-        if wave.is_empty() {
-            break;
-        }
-        if first_wave && strand_mode == StrandMode::Auto {
-            let r1_chunks: Vec<&FastqChunk> = wave.iter().map(|(c1, _)| c1).collect();
-            let (resolved, ns, na) = probe_wave_strand_refs(idx, &r1_chunks, cfg);
-            eprintln!(
-                "  --stranded auto ({}): resolved {} (unique sense={}, antisense={})",
-                p1.display(),
-                resolved.as_str(),
-                ns,
-                na
-            );
-            strand_mode = resolved;
-        }
-        first_wave = false;
-
-        let cfg1 = build_discover_align_cfg(strand_mode, cfg);
-        let cfg2 = build_discover_align_cfg(mate2_strand_mode(strand_mode, cfg.pair_is_rc), cfg);
-        let (wave_map, wave_mates, wave_clips, wave_rescued) = wave
-            .par_iter()
-            .fold(
-                || {
-                    (
-                        AlignScratch::new(&cfg1),
-                        AlignScratch::new(&cfg2),
-                        Vec::with_capacity(256),
-                        GeneClipMap::default(),
-                        0u64,
-                        0u64,
-                        0u64,
-                    )
-                },
-                |(mut s1, mut s2, mut orient_buf, mut local, mut nm, mut nc, mut nr), (c1, c2)| {
-                    let (m, cl, rs) = process_paired_chunk_for_clips(
-                        idx,
-                        c1,
-                        c2,
-                        &cfg1,
-                        &cfg2,
-                        cfg,
-                        &mut s1,
-                        &mut s2,
-                        &mut orient_buf,
-                        &mut local,
-                        anchor_anno,
-                    );
-                    nm += m;
-                    nc += cl;
-                    nr += rs;
-                    (s1, s2, orient_buf, local, nm, nc, nr)
-                },
-            )
-            .map(|(_, _, _, local, nm, nc, nr)| (local, nm, nc, nr))
-            .reduce(
-                || (GeneClipMap::default(), 0u64, 0u64, 0u64),
-                |(mut m1, a1, b1, c1), (m2, a2, b2, c2)| {
-                    merge_clip_maps(&mut m1, m2);
-                    (m1, a1 + a2, b1 + b2, c1 + c2)
-                },
-            );
-        merge_clip_maps(sample_clips, wave_map);
-        total_mates += wave_mates;
-        total_clips += wave_clips;
-        total_rescued += wave_rescued;
+    for (local, nm, nc, nr) in worker_outs {
+        merge_clip_maps(sample_clips, local);
+        total_mates += nm;
+        total_clips += nc;
+        total_rescued += nr;
     }
 
     Ok((total_mates, total_clips, total_rescued, strand_mode))
-}
-
-fn probe_wave_strand(idx: &MmapIndex, wave: &[FastqChunk], cfg: &DiscoverConfig) -> (StrandMode, u64, u64) {
-    let refs: Vec<&FastqChunk> = wave.iter().collect();
-    probe_wave_strand_refs(idx, &refs, cfg)
 }
 
 fn probe_wave_strand_refs(idx: &MmapIndex, wave: &[&FastqChunk], cfg: &DiscoverConfig) -> (StrandMode, u64, u64) {
@@ -1088,76 +1253,159 @@ fn scan_fastq_file(
     sample_clips: &mut GeneClipMap,
     anchor_anno: Option<&AnchorCounters>,
 ) -> Result<(u64, u64, StrandMode)> {
-    let mut reader = FastqBatchReader::open(path, cfg.force_gz, false)?;
+    let chunk_size = cfg.chunk_size.max(1);
+    let n_workers = rayon::current_num_threads().max(1);
+    let chan_cap = n_workers.clamp(4, cfg.chunks_per_wave.max(4));
+    let free_cap = chan_cap + n_workers + cfg.chunks_per_wave.max(4);
+
+    let (tx, rx) = mpsc::sync_channel::<Result<FastqChunk>>(chan_cap);
+    let (tx_free, rx_free) = mpsc::sync_channel::<FastqChunk>(free_cap);
+    let t1 = spawn_discover_fastq_reader(path.to_path_buf(), cfg.force_gz, chunk_size, tx, rx_free);
+
+    let mut initial_buf: VecDeque<FastqChunk> = VecDeque::new();
+    let mut initial_eof = false;
+    if strand_mode == StrandMode::Auto {
+        let mut probed = 0usize;
+        let max_chunks = cfg.chunks_per_wave.max(1);
+        while initial_buf.len() < max_chunks && probed < AUTO_STRAND_PROBE_LIMIT {
+            match rx.recv() {
+                Ok(Ok(chunk)) => {
+                    probed += chunk.len();
+                    initial_buf.push_back(chunk);
+                }
+                Ok(Err(e)) => {
+                    drop(rx);
+                    drop(tx_free);
+                    let _ = t1.join();
+                    return Err(e);
+                }
+                Err(_) => {
+                    initial_eof = true;
+                    break;
+                }
+            }
+        }
+        if initial_buf.is_empty() {
+            drop(rx);
+            drop(tx_free);
+            if t1.join().is_err() {
+                return Err(LangurError::InvalidParam(
+                    "FASTQ reader thread panicked".into(),
+                ));
+            }
+            return Ok((0, 0, strand_mode));
+        }
+        let refs: Vec<&FastqChunk> = initial_buf.iter().collect();
+        let (resolved, ns, na) = probe_wave_strand_refs(idx, &refs, cfg);
+        eprintln!(
+            "  --stranded auto ({}): resolved {} (unique sense={}, antisense={})",
+            path.display(),
+            resolved.as_str(),
+            ns,
+            na
+        );
+        strand_mode = resolved;
+    }
+
+    let align_cfg = build_discover_align_cfg(strand_mode, cfg);
+    struct SingleStream {
+        initial: VecDeque<FastqChunk>,
+        rx: Option<mpsc::Receiver<Result<FastqChunk>>>,
+        eof: bool,
+    }
+    let stream_mu = Mutex::new(SingleStream {
+        initial: initial_buf,
+        rx: if initial_eof { None } else { Some(rx) },
+        eof: initial_eof,
+    });
+    let stop_flag = AtomicBool::new(false);
+    let first_err: Mutex<Option<LangurError>> = Mutex::new(None);
+
+    let worker_outs: Vec<(GeneClipMap, u64, u64)> = (0..n_workers)
+        .into_par_iter()
+        .map(|_| {
+            let mut scratch = AlignScratch::new(&align_cfg);
+            let mut orient_buf = Vec::with_capacity(256);
+            let mut local = GeneClipMap::default();
+            let mut nr = 0u64;
+            let mut nc = 0u64;
+
+            loop {
+                if stop_flag.load(Ordering::Acquire) {
+                    break;
+                }
+                let next_item = {
+                    let mut st = stream_mu.lock().unwrap_or_else(|e| e.into_inner());
+                    if stop_flag.load(Ordering::Acquire) {
+                        None
+                    } else if let Some(c) = st.initial.pop_front() {
+                        Some(c)
+                    } else if st.eof {
+                        None
+                    } else if let Some(ref rx_inner) = st.rx {
+                        match rx_inner.recv() {
+                            Ok(Ok(c)) => Some(c),
+                            Ok(Err(e)) => {
+                                let mut fe = first_err.lock().unwrap_or_else(|x| x.into_inner());
+                                if fe.is_none() {
+                                    *fe = Some(e);
+                                }
+                                stop_flag.store(true, Ordering::Release);
+                                st.eof = true;
+                                st.rx = None;
+                                None
+                            }
+                            Err(_) => {
+                                st.eof = true;
+                                st.rx = None;
+                                None
+                            }
+                        }
+                    } else {
+                        st.eof = true;
+                        None
+                    }
+                };
+                let Some(chunk) = next_item else {
+                    break;
+                };
+                let (r, cl) = process_chunk_for_clips(
+                    idx,
+                    &chunk,
+                    &align_cfg,
+                    cfg,
+                    &mut scratch,
+                    &mut orient_buf,
+                    &mut local,
+                    anchor_anno,
+                );
+                nr += r;
+                nc += cl;
+                let _ = tx_free.try_send(chunk);
+            }
+
+            (local, nr, nc)
+        })
+        .collect();
+
+    drop(stream_mu);
+    drop(tx_free);
+    let r1_join = t1.join();
+    if let Some(e) = first_err.into_inner().unwrap_or_else(|x| x.into_inner()) {
+        return Err(e);
+    }
+    if r1_join.is_err() {
+        return Err(LangurError::InvalidParam(
+            "FASTQ reader thread panicked".into(),
+        ));
+    }
+
     let mut total_reads = 0u64;
     let mut total_clips = 0u64;
-    let mut first_wave = true;
-
-    loop {
-        let mut wave: Vec<FastqChunk> = Vec::with_capacity(cfg.chunks_per_wave);
-        for _ in 0..cfg.chunks_per_wave {
-            let chunk = reader.next_chunk(cfg.chunk_size)?;
-            if chunk.is_empty() {
-                break;
-            }
-            wave.push(chunk);
-        }
-        if wave.is_empty() {
-            break;
-        }
-        if first_wave && strand_mode == StrandMode::Auto {
-            let (resolved, ns, na) = probe_wave_strand(idx, &wave, cfg);
-            eprintln!(
-                "  --stranded auto ({}): resolved {} (unique sense={}, antisense={})",
-                path.display(),
-                resolved.as_str(),
-                ns,
-                na
-            );
-            strand_mode = resolved;
-        }
-        first_wave = false;
-
-        let align_cfg = build_discover_align_cfg(strand_mode, cfg);
-        let (wave_map, wave_reads, wave_clips) = wave
-            .par_iter()
-            .fold(
-                || {
-                    (
-                        AlignScratch::new(&align_cfg),
-                        Vec::with_capacity(256),
-                        GeneClipMap::default(),
-                        0u64,
-                        0u64,
-                    )
-                },
-                |(mut scratch, mut orient_buf, mut local, mut nr, mut nc), c| {
-                    let (r, cl) = process_chunk_for_clips(
-                        idx,
-                        c,
-                        &align_cfg,
-                        cfg,
-                        &mut scratch,
-                        &mut orient_buf,
-                        &mut local,
-                        anchor_anno,
-                    );
-                    nr += r;
-                    nc += cl;
-                    (scratch, orient_buf, local, nr, nc)
-                },
-            )
-            .map(|(_, _, local, nr, nc)| (local, nr, nc))
-            .reduce(
-                || (GeneClipMap::default(), 0u64, 0u64),
-                |(mut m1, r1, c1), (m2, r2, c2)| {
-                    merge_clip_maps(&mut m1, m2);
-                    (m1, r1 + r2, c1 + c2)
-                },
-            );
-        merge_clip_maps(sample_clips, wave_map);
-        total_reads += wave_reads;
-        total_clips += wave_clips;
+    for (local, nr, nc) in worker_outs {
+        merge_clip_maps(sample_clips, local);
+        total_reads += nr;
+        total_clips += nc;
     }
 
     Ok((total_reads, total_clips, strand_mode))
