@@ -4,11 +4,15 @@
 
 use crate::index::MmapIndex;
 use crate::quant::bias::BiasModel;
-use crate::quant::shard::{compatible_txs_for_candidate, MultiGroupKey, SampleCounts};
+use crate::quant::shard::{
+    is_node_path_compatible, MultiAlignCandidate, MultiGroupKey, SampleCounts,
+};
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 use statrs::function::gamma::{digamma, ln_gamma};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use std::sync::Mutex;
 
 #[derive(Clone, Debug)]
 pub struct VbemConfig {
@@ -54,49 +58,409 @@ pub struct VbemResult {
 
 /// Disjoint-set Union-Find for partitioning active transcripts into independent connected components.
 struct UnionFind {
-    parent: Vec<usize>,
+    parent: Vec<u32>,
     rank: Vec<u8>,
 }
 
 impl UnionFind {
     fn new(n: usize) -> Self {
         Self {
-            parent: (0..n).collect(),
+            parent: (0..n as u32).collect(),
             rank: vec![0; n],
         }
     }
 
-    fn find(&mut self, mut x: usize) -> usize {
-        while self.parent[x] != x {
-            self.parent[x] = self.parent[self.parent[x]];
-            x = self.parent[x];
+    #[inline]
+    fn find(&mut self, mut x: u32) -> u32 {
+        while self.parent[x as usize] != x {
+            let p = self.parent[x as usize];
+            self.parent[x as usize] = self.parent[p as usize];
+            x = self.parent[x as usize];
         }
         x
     }
 
-    fn union(&mut self, a: usize, b: usize) {
-        let ra = self.find(a);
-        let rb = self.find(b);
+    #[inline]
+    fn union(&mut self, a: u32, b: u32) {
+        let ra = self.find(a) as usize;
+        let rb = self.find(b) as usize;
         if ra == rb {
             return;
         }
         if self.rank[ra] < self.rank[rb] {
-            self.parent[ra] = rb;
+            self.parent[ra] = rb as u32;
         } else if self.rank[ra] > self.rank[rb] {
-            self.parent[rb] = ra;
+            self.parent[rb] = ra as u32;
         } else {
-            self.parent[rb] = ra;
+            self.parent[rb] = ra as u32;
             self.rank[ra] += 1;
         }
     }
 }
 
-struct ComponentInput {
+/// Threshold above which a single connected component uses intra-component parallelism
+/// across the rayon thread pool (with CSC-transposed exact-order EC accumulation).
+/// Matches the `m.div_ceil(1024).max(n_ecs.div_ceil(2048)) >= 2` worker-sizing rule so CSC
+/// is built only for components large enough to employ at least 2 workers.
+const INTRA_PAR_MIN_TXS: usize = 1025;
+const INTRA_PAR_MIN_ECS: usize = 2049;
+
+/// Static CSR (+ optional CSC for large components) representation of one connected component,
+/// built once in Pass 1 and reused directly in Pass 2 with updated effective lengths and warm starts.
+struct ComponentGraph {
     tx_ids: Vec<u32>,
-    eff_lens: Vec<f64>,
     uniq_counts: Vec<f64>,
-    init_counts: Option<Vec<f64>>,
-    ecs: Vec<(SmallVec<[u32; 4]>, f64)>, // local tx indices + EC count
+    /// Flat CSR array of local transcript indices across all multi-ECs in this component.
+    ec_members: Vec<u32>,
+    /// CSR offsets into `ec_members` (`len == ec_counts.len() + 1`).
+    ec_offsets: Vec<usize>,
+    /// Positive adjusted read counts for each multi-EC in exact input order.
+    ec_counts: Vec<f64>,
+    /// CSC transpose for parallel large components: for each local transcript `t`,
+    /// `tx_ecs[tx_ec_offsets[t]..tx_ec_offsets[t + 1]]` lists incident EC indices in exact ascending order.
+    tx_ecs: Vec<u32>,
+    tx_ec_offsets: Vec<usize>,
+}
+
+impl ComponentGraph {
+    fn build_csc(&mut self) {
+        if !self.tx_ec_offsets.is_empty() || self.ec_counts.is_empty() {
+            return;
+        }
+        let m = self.tx_ids.len();
+        let mut deg = vec![0usize; m];
+        for &t in &self.ec_members {
+            deg[t as usize] += 1;
+        }
+        let mut offsets = Vec::with_capacity(m + 1);
+        let mut acc = 0usize;
+        offsets.push(0);
+        for d in deg {
+            acc += d;
+            offsets.push(acc);
+        }
+        let mut cursor = offsets[..m].to_vec();
+        let mut tx_ecs = vec![0u32; acc];
+        for e in 0..self.ec_counts.len() {
+            let start = self.ec_offsets[e];
+            let end = self.ec_offsets[e + 1];
+            for &t in &self.ec_members[start..end] {
+                let p = cursor[t as usize];
+                tx_ecs[p] = e as u32;
+                cursor[t as usize] = p + 1;
+            }
+        }
+        self.tx_ecs = tx_ecs;
+        self.tx_ec_offsets = offsets;
+    }
+
+    #[inline]
+    fn qualifies_for_intra_par(&self) -> bool {
+        !self.ec_counts.is_empty()
+            && (self.tx_ids.len() >= INTRA_PAR_MIN_TXS || self.ec_counts.len() >= INTRA_PAR_MIN_ECS)
+    }
+}
+
+/// Reusable connected-component graph built from deterministic equivalence classes.
+/// Built once before Pass 1 and reused directly in Pass 2 (GC-bias pass) without rebuilding Union-Find.
+pub(crate) struct VbemCcGraph {
+    n_tx: usize,
+    n_genes: usize,
+    components: Vec<ComponentGraph>,
+}
+
+impl VbemCcGraph {
+    pub(crate) fn build(idx: &MmapIndex, ecs: &[(SmallVec<[u32; 4]>, f64)]) -> Self {
+        let n_tx = idx.transcripts().len();
+        let n_genes = idx.genes().len();
+        if n_tx == 0 || ecs.is_empty() {
+            return Self {
+                n_tx,
+                n_genes,
+                components: Vec::new(),
+            };
+        }
+
+        // 1. Collect active transcripts in strictly ascending tid order via a dense Vec<u32>
+        //    (replaces FxHashMap + sort_unstable + re-insert).
+        let mut tx_to_lid = vec![u32::MAX; n_tx];
+        for (txs, cnt) in ecs {
+            if *cnt <= 0.0 {
+                continue;
+            }
+            for &tid in txs {
+                tx_to_lid[tid as usize] = 0;
+            }
+        }
+
+        let mut active_txs: Vec<u32> = Vec::new();
+        for (tid, slot) in tx_to_lid.iter_mut().enumerate() {
+            if *slot == 0 {
+                *slot = active_txs.len() as u32;
+                active_txs.push(tid as u32);
+            }
+        }
+        let m_active = active_txs.len();
+        if m_active == 0 {
+            return Self {
+                n_tx,
+                n_genes,
+                components: Vec::new(),
+            };
+        }
+
+        let mut uf = UnionFind::new(m_active);
+        let mut uniq_active = vec![0.0f64; m_active];
+        let mut multi_ec_indices: Vec<usize> = Vec::new();
+
+        for (ec_idx, (txs, cnt)) in ecs.iter().enumerate() {
+            if *cnt <= 0.0 || txs.is_empty() {
+                continue;
+            }
+            if txs.len() == 1 {
+                let lid = tx_to_lid[txs[0] as usize] as usize;
+                uniq_active[lid] += *cnt;
+            } else {
+                let first = tx_to_lid[txs[0] as usize];
+                for &tid in &txs[1..] {
+                    uf.union(first, tx_to_lid[tid as usize]);
+                }
+                multi_ec_indices.push(ec_idx);
+            }
+        }
+
+        // 2. Partition into connected components via dense root_to_comp Vec<u32>.
+        let mut root_to_comp = vec![u32::MAX; m_active];
+        let mut lid_to_comp = vec![0u32; m_active];
+        let mut comp_tx_counts: Vec<usize> = Vec::new();
+        for (lid, comp_slot) in lid_to_comp.iter_mut().enumerate() {
+            let r = uf.find(lid as u32) as usize;
+            let cidx = if root_to_comp[r] != u32::MAX {
+                root_to_comp[r]
+            } else {
+                let c = comp_tx_counts.len() as u32;
+                root_to_comp[r] = c;
+                comp_tx_counts.push(0);
+                c
+            };
+            *comp_slot = cidx;
+            comp_tx_counts[cidx as usize] += 1;
+        }
+
+        let num_components = comp_tx_counts.len();
+        let mut comp_ec_counts = vec![0usize; num_components];
+        let mut comp_ec_member_counts = vec![0usize; num_components];
+        for &ec_idx in &multi_ec_indices {
+            let txs = &ecs[ec_idx].0;
+            let cidx = lid_to_comp[tx_to_lid[txs[0] as usize] as usize] as usize;
+            comp_ec_counts[cidx] += 1;
+            comp_ec_member_counts[cidx] += txs.len();
+        }
+
+        let mut components: Vec<ComponentGraph> = (0..num_components)
+            .map(|cidx| {
+                let n_m = comp_tx_counts[cidx];
+                let n_ec = comp_ec_counts[cidx];
+                let n_mem = comp_ec_member_counts[cidx];
+                let mut ec_offsets = Vec::with_capacity(n_ec + 1);
+                ec_offsets.push(0);
+                ComponentGraph {
+                    tx_ids: Vec::with_capacity(n_m),
+                    uniq_counts: Vec::with_capacity(n_m),
+                    ec_members: Vec::with_capacity(n_mem),
+                    ec_offsets,
+                    ec_counts: Vec::with_capacity(n_ec),
+                    tx_ecs: Vec::new(),
+                    tx_ec_offsets: Vec::new(),
+                }
+            })
+            .collect();
+
+        let mut lid_to_pos = vec![0u32; m_active];
+        for lid in 0..m_active {
+            let cidx = lid_to_comp[lid] as usize;
+            let comp = &mut components[cidx];
+            lid_to_pos[lid] = comp.tx_ids.len() as u32;
+            comp.tx_ids.push(active_txs[lid]);
+            comp.uniq_counts.push(uniq_active[lid]);
+        }
+
+        for &ec_idx in &multi_ec_indices {
+            let (ref txs, cnt) = ecs[ec_idx];
+            let cidx = lid_to_comp[tx_to_lid[txs[0] as usize] as usize] as usize;
+            let comp = &mut components[cidx];
+            for &tid in txs {
+                let lid = tx_to_lid[tid as usize] as usize;
+                comp.ec_members.push(lid_to_pos[lid]);
+            }
+            comp.ec_offsets.push(comp.ec_members.len());
+            comp.ec_counts.push(cnt);
+        }
+
+        if rayon::current_num_threads() > 1 {
+            for comp in &mut components {
+                if comp.qualifies_for_intra_par() {
+                    comp.build_csc();
+                }
+            }
+        }
+
+        Self {
+            n_tx,
+            n_genes,
+            components,
+        }
+    }
+
+    pub(crate) fn solve(
+        &self,
+        idx: &MmapIndex,
+        tx_eff_len: Vec<f64>,
+        cfg: &VbemConfig,
+        warm_start: Option<&[f64]>,
+    ) -> VbemResult {
+        let n_tx = self.n_tx;
+        let n_genes = self.n_genes;
+        let mut tx_counts = vec![0.0f64; n_tx];
+
+        if n_tx == 0 || self.components.is_empty() {
+            return VbemResult {
+                tx_counts,
+                tx_tpm: vec![0.0; n_tx],
+                gene_counts: vec![0.0; n_genes],
+                gene_tpm: vec![0.0; n_genes],
+                tx_eff_len,
+                num_components: 0,
+                total_iters: 0,
+            };
+        }
+
+        let n_threads = rayon::current_num_threads();
+        let num_components = self.components.len();
+        let mut total_iters = 0usize;
+
+        if n_threads <= 1 {
+            let mut scratch = SerialCompScratch::default();
+            for comp in &self.components {
+                if comp.ec_counts.is_empty() {
+                    for (&tid, &u) in comp.tx_ids.iter().zip(comp.uniq_counts.iter()) {
+                        tx_counts[tid as usize] = u;
+                    }
+                } else {
+                    let iters = solve_single_component_serial(
+                        comp,
+                        &tx_eff_len,
+                        cfg,
+                        warm_start,
+                        &mut scratch,
+                    );
+                    total_iters += iters;
+                    for (&tid, &c) in comp.tx_ids.iter().zip(scratch.x[..comp.tx_ids.len()].iter())
+                    {
+                        tx_counts[tid as usize] = c;
+                    }
+                }
+            }
+        } else {
+            // Split components into small (solved across threads, scheduled largest-EC-first)
+            // and large (solved with exclusive intra-component rayon parallelism so a single
+            // giant component never stalls on 1 core while the other threads sit idle).
+            let mut small_indices: Vec<usize> = Vec::with_capacity(num_components);
+            let mut large_indices: Vec<usize> = Vec::new();
+            for (ci, comp) in self.components.iter().enumerate() {
+                if comp.ec_counts.is_empty() {
+                    for (&tid, &u) in comp.tx_ids.iter().zip(comp.uniq_counts.iter()) {
+                        tx_counts[tid as usize] = u;
+                    }
+                } else if !comp.tx_ec_offsets.is_empty() {
+                    large_indices.push(ci);
+                } else {
+                    small_indices.push(ci);
+                }
+            }
+
+            // Schedule heavier small components first to avoid heavy-tail stragglers.
+            small_indices.sort_unstable_by(|&a, &b| {
+                self.components[b]
+                    .ec_counts
+                    .len()
+                    .cmp(&self.components[a].ec_counts.len())
+            });
+
+            let small_solved: Vec<(usize, Vec<f64>, usize)> = small_indices
+                .par_iter()
+                .map_init(SerialCompScratch::default, |scratch, &ci| {
+                    let comp = &self.components[ci];
+                    let iters = solve_single_component_serial(
+                        comp,
+                        &tx_eff_len,
+                        cfg,
+                        warm_start,
+                        scratch,
+                    );
+                    (ci, scratch.x[..comp.tx_ids.len()].to_vec(), iters)
+                })
+                .collect();
+
+            for (ci, counts, iters) in small_solved {
+                total_iters += iters;
+                for (&tid, c) in self.components[ci].tx_ids.iter().zip(counts) {
+                    tx_counts[tid as usize] = c;
+                }
+            }
+
+            large_indices.sort_unstable_by(|&a, &b| {
+                self.components[b]
+                    .ec_counts
+                    .len()
+                    .cmp(&self.components[a].ec_counts.len())
+            });
+            for ci in large_indices {
+                let comp = &self.components[ci];
+                let (counts, iters) =
+                    solve_single_component_par(comp, &tx_eff_len, cfg, warm_start, n_threads);
+                total_iters += iters;
+                for (&tid, c) in comp.tx_ids.iter().zip(counts) {
+                    tx_counts[tid as usize] = c;
+                }
+            }
+        }
+
+        // 4. Compute isoform TPMs & aggregate to gene counts / gene TPMs
+        let mut tx_tpm = vec![0.0f64; n_tx];
+        let mut rpk_sum = 0.0f64;
+        for t in 0..n_tx {
+            if tx_counts[t] > 0.0 {
+                let rpk = tx_counts[t] / tx_eff_len[t].max(1.0);
+                tx_tpm[t] = rpk;
+                rpk_sum += rpk;
+            }
+        }
+        if rpk_sum > 0.0 {
+            let scale = 1_000_000.0 / rpk_sum;
+            for v in &mut tx_tpm {
+                *v *= scale;
+            }
+        }
+
+        let mut gene_counts = vec![0.0f64; n_genes];
+        let mut gene_tpm = vec![0.0f64; n_genes];
+        for (t, trec) in idx.transcripts().iter().enumerate() {
+            let g = trec.gene_id as usize;
+            gene_counts[g] += tx_counts[t];
+            gene_tpm[g] += tx_tpm[t];
+        }
+
+        VbemResult {
+            tx_counts,
+            tx_tpm,
+            gene_counts,
+            gene_tpm,
+            tx_eff_len,
+            num_components,
+            total_iters,
+        }
+    }
 }
 
 /// Solve Stage 1 transcript quantification across independent connected components in parallel.
@@ -111,256 +475,128 @@ pub fn solve_cc_vbem(
     cfg: &VbemConfig,
     warm_start: Option<&[f64]>,
 ) -> VbemResult {
-    let n_tx = idx.transcripts().len();
-    let n_genes = idx.genes().len();
-    let mut tx_counts = vec![0.0f64; n_tx];
+    let graph = VbemCcGraph::build(idx, ecs);
+    graph.solve(idx, tx_eff_len, cfg, warm_start)
+}
 
-    if n_tx == 0 || ecs.is_empty() {
-        return VbemResult {
-            tx_counts,
-            tx_tpm: vec![0.0; n_tx],
-            gene_counts: vec![0.0; n_genes],
-            gene_tpm: vec![0.0; n_genes],
-            tx_eff_len,
-            num_components: 0,
-            total_iters: 0,
-        };
-    }
+/// Reusable per-worker scratch buffers for small/serial connected components.
+#[derive(Default)]
+struct SerialCompScratch {
+    eff_lens: Vec<f64>,
+    inv_eff_lens: Vec<f64>,
+    ln_eff_lens: Vec<f64>,
+    x: Vec<f64>,
+    x1: Vec<f64>,
+    x2: Vec<f64>,
+    x_cand: Vec<f64>,
+    x_next: Vec<f64>,
+    weights: Vec<f64>,
+    w_cache: Vec<f64>,
+    exp_psi_cur: Vec<f64>,
+    exp_psi_next: Vec<f64>,
+    exp_psi_x2: Vec<f64>,
+}
 
-    // 1. Collect all active transcripts (appearing in at least one positive EC)
-    let mut active_tx_map: FxHashMap<u32, usize> = FxHashMap::default();
-    let mut active_txs: Vec<u32> = Vec::new();
-    for (txs, cnt) in ecs {
-        if *cnt <= 0.0 {
-            continue;
+impl SerialCompScratch {
+    fn resize_for(&mut self, m: usize, use_em: bool) {
+        self.eff_lens.resize(m, 0.0);
+        self.inv_eff_lens.resize(m, 0.0);
+        if !use_em {
+            self.ln_eff_lens.resize(m, 0.0);
+            self.exp_psi_cur.resize(m, 0.0);
+            self.exp_psi_next.resize(m, 0.0);
+            self.exp_psi_x2.resize(m, 0.0);
         }
-        for &tid in txs {
-            if let std::collections::hash_map::Entry::Vacant(e) = active_tx_map.entry(tid) {
-                let lid = active_txs.len();
-                e.insert(lid);
-                active_txs.push(tid);
-            }
-        }
-    }
-    // Sort active transcripts deterministically so Union-Find / local IDs are 100% reproducible
-    active_txs.sort_unstable();
-    active_tx_map.clear();
-    for (lid, &tid) in active_txs.iter().enumerate() {
-        active_tx_map.insert(tid, lid);
-    }
-
-    let m_active = active_txs.len();
-    let mut uf = UnionFind::new(m_active);
-    let mut uniq_active = vec![0.0f64; m_active];
-    let mut multi_ecs: Vec<(SmallVec<[usize; 4]>, f64)> = Vec::new();
-
-    for (txs, cnt) in ecs {
-        if *cnt <= 0.0 || txs.is_empty() {
-            continue;
-        }
-        if txs.len() == 1 {
-            let lid = active_tx_map[&txs[0]];
-            uniq_active[lid] += *cnt;
-        } else {
-            let mut local_ids: SmallVec<[usize; 4]> = SmallVec::with_capacity(txs.len());
-            for &tid in txs {
-                local_ids.push(active_tx_map[&tid]);
-            }
-            let first = local_ids[0];
-            for &other in &local_ids[1..] {
-                uf.union(first, other);
-            }
-            multi_ecs.push((local_ids, *cnt));
-        }
-    }
-
-    // 2. Partition into connected components
-    let mut root_to_comp: FxHashMap<usize, usize> = FxHashMap::default();
-    let mut comp_members: Vec<Vec<usize>> = Vec::new();
-    for lid in 0..m_active {
-        let r = uf.find(lid);
-        let cidx = if let Some(&c) = root_to_comp.get(&r) {
-            c
-        } else {
-            let c = comp_members.len();
-            root_to_comp.insert(r, c);
-            comp_members.push(Vec::new());
-            c
-        };
-        comp_members[cidx].push(lid);
-    }
-
-    // Map each active transcript to its (comp_idx, pos_in_comp)
-    let mut lid_to_comp_pos = vec![(0usize, 0u32); m_active];
-    let mut comp_inputs: Vec<ComponentInput> = Vec::with_capacity(comp_members.len());
-    for (cidx, members) in comp_members.into_iter().enumerate() {
-        let mut tx_ids = Vec::with_capacity(members.len());
-        let mut eff_lens = Vec::with_capacity(members.len());
-        let mut uniq_counts = Vec::with_capacity(members.len());
-        let mut init_c = warm_start.map(|_| Vec::with_capacity(members.len()));
-
-        for (pos, lid) in members.into_iter().enumerate() {
-            lid_to_comp_pos[lid] = (cidx, pos as u32);
-            let tid = active_txs[lid];
-            tx_ids.push(tid);
-            eff_lens.push(tx_eff_len[tid as usize].max(1.0));
-            uniq_counts.push(uniq_active[lid]);
-            if let (Some(ref mut ic), Some(ws)) = (&mut init_c, warm_start) {
-                ic.push(ws[tid as usize]);
-            }
-        }
-        comp_inputs.push(ComponentInput {
-            tx_ids,
-            eff_lens,
-            uniq_counts,
-            init_counts: init_c,
-            ecs: Vec::new(),
-        });
-    }
-
-    for (local_ids, cnt) in multi_ecs {
-        let cidx = lid_to_comp_pos[local_ids[0]].0;
-        let comp_local: SmallVec<[u32; 4]> =
-            local_ids.iter().map(|&lid| lid_to_comp_pos[lid].1).collect();
-        comp_inputs[cidx].ecs.push((comp_local, cnt));
-    }
-
-    // 3. Solve every connected component independently in parallel via `rayon`
-    let num_components = comp_inputs.len();
-    let solved: Vec<(Vec<u32>, Vec<f64>, usize)> = comp_inputs
-        .into_par_iter()
-        .map(|comp| {
-            let (counts, iters) = solve_single_component(&comp, cfg);
-            (comp.tx_ids, counts, iters)
-        })
-        .collect();
-
-    let mut total_iters = 0usize;
-    for (tx_ids, counts, iters) in solved {
-        total_iters += iters;
-        for (tid, c) in tx_ids.into_iter().zip(counts) {
-            tx_counts[tid as usize] = c;
-        }
-    }
-
-    // 4. Compute isoform TPMs & aggregate to gene counts / gene TPMs
-    let mut tx_tpm = vec![0.0f64; n_tx];
-    let mut rpk_sum = 0.0f64;
-    for t in 0..n_tx {
-        if tx_counts[t] > 0.0 {
-            let rpk = tx_counts[t] / tx_eff_len[t].max(1.0);
-            tx_tpm[t] = rpk;
-            rpk_sum += rpk;
-        }
-    }
-    if rpk_sum > 0.0 {
-        let scale = 1_000_000.0 / rpk_sum;
-        for v in &mut tx_tpm {
-            *v *= scale;
-        }
-    }
-
-    let mut gene_counts = vec![0.0f64; n_genes];
-    let mut gene_tpm = vec![0.0f64; n_genes];
-    for (t, trec) in idx.transcripts().iter().enumerate() {
-        let g = trec.gene_id as usize;
-        gene_counts[g] += tx_counts[t];
-        gene_tpm[g] += tx_tpm[t];
-    }
-
-    VbemResult {
-        tx_counts,
-        tx_tpm,
-        gene_counts,
-        gene_tpm,
-        tx_eff_len,
-        num_components,
-        total_iters,
+        self.x.resize(m, 0.0);
+        self.x1.resize(m, 0.0);
+        self.x2.resize(m, 0.0);
+        self.x_cand.resize(m, 0.0);
+        self.x_next.resize(m, 0.0);
+        self.weights.resize(m, 0.0);
+        self.w_cache.resize(m, 0.0);
     }
 }
 
-/// Solve one independent connected component via VBEM (or MLE EM) + SQUAREM acceleration.
-fn solve_single_component(comp: &ComponentInput, cfg: &VbemConfig) -> (Vec<f64>, usize) {
+/// Solve one connected component on a single thread using reusable scratch buffers,
+/// precomputed `inv_eff_lens`/`ln_eff_lens`, flat CSR ECs, and cached `exp(digamma)` across
+/// SQUAREM iterations (exact bit-identical floating-point operations).
+fn solve_single_component_serial(
+    comp: &ComponentGraph,
+    tx_eff_len: &[f64],
+    cfg: &VbemConfig,
+    warm_start: Option<&[f64]>,
+    s: &mut SerialCompScratch,
+) -> usize {
     let m = comp.tx_ids.len();
-    if comp.ecs.is_empty() {
-        return (comp.uniq_counts.clone(), 0);
+    let n_ecs = comp.ec_counts.len();
+    s.resize_for(m, cfg.use_em);
+
+    for i in 0..m {
+        let tid = comp.tx_ids[i] as usize;
+        let el = tx_eff_len[tid].max(1.0);
+        s.eff_lens[i] = el;
+        s.inv_eff_lens[i] = 1.0 / el;
+        if !cfg.use_em {
+            s.ln_eff_lens[i] = el.ln();
+        }
     }
 
-    // Initialize counts (warm-start if provided, else uniform split of multi-ECs + unique counts)
-    let mut x = if let Some(ref init) = comp.init_counts {
-        init.clone()
-    } else {
-        let mut init = comp.uniq_counts.clone();
-        for (members, cnt) in &comp.ecs {
-            let share = *cnt / (members.len() as f64);
-            for &t in members {
-                init[t as usize] += share;
-            }
-        }
-        init
-    };
-
-    let mut x1 = vec![0.0f64; m];
-    let mut x2 = vec![0.0f64; m];
-    let mut x_cand = vec![0.0f64; m];
-    let mut x_next = vec![0.0f64; m];
-    let mut weights = vec![0.0f64; m];
-
-    let em_step = |src: &[f64], dst: &mut [f64], wbuf: &mut [f64]| {
-        // Compute E-step weights: exp(digamma(alpha_0 + c_t)) / eff_len_t (VBEM) or c_t / eff_len_t (MLE EM)
+    if let Some(ws) = warm_start {
         for i in 0..m {
-            let inv_l = 1.0 / comp.eff_lens[i];
-            wbuf[i] = if cfg.use_em {
-                src[i].max(0.0) * inv_l
-            } else {
-                let alpha = cfg.vb_prior + src[i].max(0.0);
-                if alpha > 1e-12 {
-                    digamma(alpha).exp() * inv_l
-                } else {
-                    0.0
-                }
-            };
+            s.x[i] = ws[comp.tx_ids[i] as usize];
         }
-
-        dst.copy_from_slice(&comp.uniq_counts);
-        for (members, cnt) in &comp.ecs {
-            let mut denom = 0.0f64;
+    } else {
+        s.x[..m].copy_from_slice(&comp.uniq_counts);
+        for e in 0..n_ecs {
+            let members = &comp.ec_members[comp.ec_offsets[e]..comp.ec_offsets[e + 1]];
+            let share = comp.ec_counts[e] / (members.len() as f64);
             for &t in members {
-                denom += wbuf[t as usize];
-            }
-            if denom > 0.0 {
-                let scale = *cnt / denom;
-                for &t in members {
-                    dst[t as usize] += wbuf[t as usize] * scale;
-                }
-            } else {
-                let share = *cnt / (members.len() as f64);
-                for &t in members {
-                    dst[t as usize] += share;
-                }
+                s.x[t as usize] += share;
             }
         }
-    };
+    }
 
+    let mut has_cached_exp_psi = false;
     let mut iters = 0usize;
+
     for it in 1..=cfg.max_iters {
         iters = it;
-        em_step(&x, &mut x1, &mut weights);
-        em_step(&x1, &mut x2, &mut weights);
+        em_step_serial(
+            comp,
+            &s.inv_eff_lens[..m],
+            cfg,
+            &s.x[..m],
+            &mut s.x1[..m],
+            &mut s.weights[..m],
+            if !cfg.use_em && has_cached_exp_psi {
+                Some(&s.exp_psi_cur[..m])
+            } else {
+                None
+            },
+        );
+        em_step_serial(
+            comp,
+            &s.inv_eff_lens[..m],
+            cfg,
+            &s.x1[..m],
+            &mut s.x2[..m],
+            &mut s.weights[..m],
+            None,
+        );
 
-        // SQUAREM step length: alpha = -sqrt(||r||^2 / ||v||^2), clamped to [-100, -1]
         let mut r_sq = 0.0f64;
         let mut v_sq = 0.0f64;
         for i in 0..m {
-            let r = x1[i] - x[i];
-            let v = (x2[i] - x1[i]) - r;
+            let r = s.x1[i] - s.x[i];
+            let v = (s.x2[i] - s.x1[i]) - r;
             r_sq += r * r;
             v_sq += v * v;
         }
 
-        let converged_inner = max_rel_diff(&x1, &x2) < cfg.rel_tol;
+        let converged_inner = max_rel_diff(&s.x1[..m], &s.x2[..m]) < cfg.rel_tol;
         if converged_inner || v_sq <= 1e-30 {
-            x.copy_from_slice(&x2);
+            std::mem::swap(&mut s.x, &mut s.x2);
+            has_cached_exp_psi = false;
             if converged_inner {
                 break;
             }
@@ -370,32 +606,71 @@ fn solve_single_component(comp: &ComponentInput, cfg: &VbemConfig) -> (Vec<f64>,
         let alpha = -(r_sq / v_sq).sqrt().clamp(1.0, 100.0);
         let mut valid_cand = true;
         for i in 0..m {
-            let r = x1[i] - x[i];
-            let v = (x2[i] - x1[i]) - r;
-            let val = x[i] - 2.0 * alpha * r + alpha * alpha * v;
+            let r = s.x1[i] - s.x[i];
+            let v = (s.x2[i] - s.x1[i]) - r;
+            let val = s.x[i] - 2.0 * alpha * r + alpha * alpha * v;
             if !val.is_finite() {
                 valid_cand = false;
                 break;
             }
-            // Under MLE EM (`--use-em`), 0.0 is an absorbing boundary: reject SQUAREM overshoot
-            // that would prematurely zero out an active transcript.
-            if cfg.use_em && val <= 0.0 && x2[i] > 1e-12 {
+            if cfg.use_em && val <= 0.0 && s.x2[i] > 1e-12 {
                 valid_cand = false;
                 break;
             }
-            x_cand[i] = val.max(0.0);
+            s.x_cand[i] = val.max(0.0);
         }
 
         if valid_cand {
-            em_step(&x_cand, &mut x_next, &mut weights);
-            // Monotone objective safeguard (exact incomplete-data log-likelihood for EM,
-            // exact variational ELBO objective for VBEM): accept SQUAREM step iff it improves
-            // or matches the guaranteed-monotone x2 iterate.
-            let obj_next = eval_comp_objective(&x_next, comp, cfg);
-            let obj_x2 = eval_comp_objective(&x2, comp, cfg);
-            if obj_next.is_finite() && obj_x2.is_finite() && obj_next >= obj_x2 - 1e-7 {
-                let diff = max_rel_diff(&x, &x_next);
-                x.copy_from_slice(&x_next);
+            em_step_serial(
+                comp,
+                &s.inv_eff_lens[..m],
+                cfg,
+                &s.x_cand[..m],
+                &mut s.x_next[..m],
+                &mut s.weights[..m],
+                None,
+            );
+            let (obj_next, next_psi_ok) = eval_comp_objective_serial(
+                &s.x_next[..m],
+                comp,
+                &s.eff_lens[..m],
+                &s.ln_eff_lens,
+                cfg,
+                &mut s.w_cache[..m],
+                &mut s.exp_psi_next,
+            );
+            if obj_next.is_finite() {
+                let (obj_x2, x2_psi_ok) = eval_comp_objective_serial(
+                    &s.x2[..m],
+                    comp,
+                    &s.eff_lens[..m],
+                    &s.ln_eff_lens,
+                    cfg,
+                    &mut s.w_cache[..m],
+                    &mut s.exp_psi_x2,
+                );
+                if obj_x2.is_finite() && obj_next >= obj_x2 - 1e-7 {
+                    let diff = max_rel_diff(&s.x[..m], &s.x_next[..m]);
+                    std::mem::swap(&mut s.x, &mut s.x_next);
+                    if !cfg.use_em && next_psi_ok {
+                        std::mem::swap(&mut s.exp_psi_cur, &mut s.exp_psi_next);
+                        has_cached_exp_psi = true;
+                    } else {
+                        has_cached_exp_psi = false;
+                    }
+                    if diff < cfg.rel_tol {
+                        break;
+                    }
+                    continue;
+                }
+                let diff = max_rel_diff(&s.x[..m], &s.x2[..m]);
+                std::mem::swap(&mut s.x, &mut s.x2);
+                if !cfg.use_em && x2_psi_ok {
+                    std::mem::swap(&mut s.exp_psi_cur, &mut s.exp_psi_x2);
+                    has_cached_exp_psi = true;
+                } else {
+                    has_cached_exp_psi = false;
+                }
                 if diff < cfg.rel_tol {
                     break;
                 }
@@ -403,77 +678,1028 @@ fn solve_single_component(comp: &ComponentInput, cfg: &VbemConfig) -> (Vec<f64>,
             }
         }
 
-        let diff = max_rel_diff(&x, &x2);
-        x.copy_from_slice(&x2);
+        let diff = max_rel_diff(&s.x[..m], &s.x2[..m]);
+        std::mem::swap(&mut s.x, &mut s.x2);
+        has_cached_exp_psi = false;
         if diff < cfg.rel_tol {
             break;
         }
     }
 
-    (x, iters)
+    iters
 }
 
 #[inline]
-fn eval_comp_objective(src: &[f64], comp: &ComponentInput, cfg: &VbemConfig) -> f64 {
+fn em_step_serial(
+    comp: &ComponentGraph,
+    inv_eff_lens: &[f64],
+    cfg: &VbemConfig,
+    src: &[f64],
+    dst: &mut [f64],
+    wbuf: &mut [f64],
+    cached_exp_psi: Option<&[f64]>,
+) {
     let m = comp.tx_ids.len();
+    if cfg.use_em {
+        for i in 0..m {
+            wbuf[i] = src[i].max(0.0) * inv_eff_lens[i];
+        }
+    } else if let Some(exp_psi) = cached_exp_psi {
+        for i in 0..m {
+            wbuf[i] = exp_psi[i] * inv_eff_lens[i];
+        }
+    } else {
+        for i in 0..m {
+            let alpha = cfg.vb_prior + src[i].max(0.0);
+            wbuf[i] = if alpha > 1e-12 {
+                digamma(alpha).exp() * inv_eff_lens[i]
+            } else {
+                0.0
+            };
+        }
+    }
+
+    dst.copy_from_slice(&comp.uniq_counts);
+    let n_ecs = comp.ec_counts.len();
+    for e in 0..n_ecs {
+        let members = &comp.ec_members[comp.ec_offsets[e]..comp.ec_offsets[e + 1]];
+        let cnt = comp.ec_counts[e];
+        let mut denom = 0.0f64;
+        for &t in members {
+            denom += wbuf[t as usize];
+        }
+        if denom > 0.0 {
+            let scale = cnt / denom;
+            for &t in members {
+                dst[t as usize] += wbuf[t as usize] * scale;
+            }
+        } else {
+            let share = cnt / (members.len() as f64);
+            for &t in members {
+                dst[t as usize] += share;
+            }
+        }
+    }
+}
+
+#[inline]
+fn eval_comp_objective_serial(
+    src: &[f64],
+    comp: &ComponentGraph,
+    eff_lens: &[f64],
+    ln_eff_lens: &[f64],
+    cfg: &VbemConfig,
+    w_cache: &mut [f64],
+    exp_psi_out: &mut [f64],
+) -> (f64, bool) {
+    let m = comp.tx_ids.len();
+    let n_ecs = comp.ec_counts.len();
     let mut obj = 0.0f64;
     if cfg.use_em {
         for i in 0..m {
+            let w = src[i].max(0.0) / eff_lens[i];
+            w_cache[i] = w;
             let u = comp.uniq_counts[i];
             if u > 0.0 {
-                let w = src[i].max(0.0) / comp.eff_lens[i];
                 if w <= 0.0 {
-                    return f64::NEG_INFINITY;
+                    return (f64::NEG_INFINITY, false);
                 }
                 obj += u * w.ln();
             }
         }
-        for (members, cnt) in &comp.ecs {
-            if *cnt > 0.0 {
-                let mut s = 0.0f64;
-                for &t in members {
-                    s += src[t as usize].max(0.0) / comp.eff_lens[t as usize];
-                }
-                if s <= 0.0 {
-                    return f64::NEG_INFINITY;
-                }
-                obj += *cnt * s.ln();
+        for e in 0..n_ecs {
+            let cnt = comp.ec_counts[e];
+            let members = &comp.ec_members[comp.ec_offsets[e]..comp.ec_offsets[e + 1]];
+            let mut s = 0.0f64;
+            for &t in members {
+                s += w_cache[t as usize];
             }
+            if s <= 0.0 {
+                return (f64::NEG_INFINITY, false);
+            }
+            obj += cnt * s.ln();
         }
+        (obj, false)
     } else {
-        // Exact monotone VBEM Lyapunov objective F(x) whose stationary point is the exact
-        // fixed point of `em_step` (dF/dx_i = (x_next_i - x_i) * trigamma(alpha_0 + x_i)).
-        let mut w_cache = vec![0.0f64; m];
         for i in 0..m {
             let xi = src[i].max(0.0);
             let alpha = cfg.vb_prior + xi;
             if alpha > 1e-12 {
                 let psi = digamma(alpha);
                 obj += ln_gamma(alpha) - xi * psi;
-                let wi = psi.exp() / comp.eff_lens[i];
-                w_cache[i] = wi;
+                let exp_psi = psi.exp();
+                exp_psi_out[i] = exp_psi;
+                w_cache[i] = exp_psi / eff_lens[i];
                 let u = comp.uniq_counts[i];
                 if u > 0.0 {
-                    obj += u * (psi - comp.eff_lens[i].ln());
+                    obj += u * (psi - ln_eff_lens[i]);
                 }
             } else if comp.uniq_counts[i] > 0.0 {
-                return f64::NEG_INFINITY;
+                return (f64::NEG_INFINITY, false);
+            } else {
+                exp_psi_out[i] = 0.0;
+                w_cache[i] = 0.0;
             }
         }
-        for (members, cnt) in &comp.ecs {
-            if *cnt > 0.0 {
-                let mut s = 0.0f64;
-                for &t in members {
-                    s += w_cache[t as usize];
+        for e in 0..n_ecs {
+            let cnt = comp.ec_counts[e];
+            let members = &comp.ec_members[comp.ec_offsets[e]..comp.ec_offsets[e + 1]];
+            let mut s = 0.0f64;
+            for &t in members {
+                s += w_cache[t as usize];
+            }
+            if s <= 0.0 {
+                return (f64::NEG_INFINITY, true);
+            }
+            obj += cnt * s.ln();
+        }
+        (obj, true)
+    }
+}
+
+/// Process-wide lock ensuring at most one large component claims persistent rayon workers at a time
+/// (prevents deadlock if multiple OS threads invoke `solve_cc_vbem` concurrently on the shared rayon pool).
+static PERSISTENT_SOLVER_LOCK: Mutex<()> = Mutex::new(());
+
+/// Lightweight generation-based spin barrier with `yield_now()` fallback for oversubscribed systems.
+struct SpinBarrier {
+    n: usize,
+    arrived: AtomicUsize,
+    gen: AtomicUsize,
+}
+
+impl SpinBarrier {
+    fn new(n: usize) -> Self {
+        Self {
+            n,
+            arrived: AtomicUsize::new(0),
+            gen: AtomicUsize::new(0),
+        }
+    }
+
+    #[inline]
+    fn wait(&self) {
+        if self.n <= 1 {
+            return;
+        }
+        let g = self.gen.load(Ordering::Acquire);
+        if self.arrived.fetch_add(1, Ordering::AcqRel) + 1 == self.n {
+            self.arrived.store(0, Ordering::Relaxed);
+            self.gen.store(g.wrapping_add(1), Ordering::Release);
+        } else {
+            let mut spins = 0u32;
+            while self.gen.load(Ordering::Acquire) == g {
+                if spins < 4096 {
+                    std::hint::spin_loop();
+                    spins += 1;
+                } else {
+                    std::thread::sleep(std::time::Duration::from_micros(20));
                 }
-                if s <= 0.0 {
-                    return f64::NEG_INFINITY;
-                }
-                obj += *cnt * s.ln();
             }
         }
     }
-    obj
+
+    /// Wait for all workers, with the last arriving worker resetting `next_cursor` to 0
+    /// before releasing the barrier (happens-before guaranteed by Release/Acquire).
+    #[inline]
+    fn wait_reset(&self, next_cursor: &AtomicUsize) {
+        if self.n <= 1 {
+            next_cursor.store(0, Ordering::Relaxed);
+            return;
+        }
+        let g = self.gen.load(Ordering::Acquire);
+        if self.arrived.fetch_add(1, Ordering::AcqRel) + 1 == self.n {
+            next_cursor.store(0, Ordering::Relaxed);
+            self.arrived.store(0, Ordering::Relaxed);
+            self.gen.store(g.wrapping_add(1), Ordering::Release);
+        } else {
+            let mut spins = 0u32;
+            while self.gen.load(Ordering::Acquire) == g {
+                if spins < 4096 {
+                    std::hint::spin_loop();
+                    spins += 1;
+                } else {
+                    std::thread::sleep(std::time::Duration::from_micros(20));
+                }
+            }
+        }
+    }
+}
+
+#[inline]
+fn load_f64(a: &[AtomicU64], i: usize) -> f64 {
+    f64::from_bits(a[i].load(Ordering::Relaxed))
+}
+
+#[inline]
+fn store_f64(a: &[AtomicU64], i: usize, v: f64) {
+    a[i].store(v.to_bits(), Ordering::Relaxed);
+}
+
+#[inline]
+fn new_atomic_f64_vec(len: usize) -> Vec<AtomicU64> {
+    (0..len).map(|_| AtomicU64::new(0)).collect()
+}
+
+/// Solve a single large connected component using persistent rayon workers synchronized via
+/// `SpinBarrier` and dynamic atomic work chunks (auto-balancing across P/E cores and skewed
+/// transcript degrees), with CSC-transposed exact-order EC accumulation and fused dual objective
+/// evaluation (100% bit-identical to the serial algorithm, zero `unsafe`).
+fn solve_single_component_par(
+    comp: &ComponentGraph,
+    tx_eff_len: &[f64],
+    cfg: &VbemConfig,
+    warm_start: Option<&[f64]>,
+    n_threads: usize,
+) -> (Vec<f64>, usize) {
+    // Only claim persistent rayon workers when called from outside the rayon pool and no other
+    // concurrent caller holds the pool; otherwise fall back cleanly to the serial CSR solver.
+    let _guard = if rayon::current_thread_index().is_none() && n_threads > 1 {
+        match PERSISTENT_SOLVER_LOCK.try_lock() {
+            Ok(g) => g,
+            Err(_) => {
+                let mut scratch = SerialCompScratch::default();
+                let iters =
+                    solve_single_component_serial(comp, tx_eff_len, cfg, warm_start, &mut scratch);
+                return (scratch.x[..comp.tx_ids.len()].to_vec(), iters);
+            }
+        }
+    } else {
+        let mut scratch = SerialCompScratch::default();
+        let iters = solve_single_component_serial(comp, tx_eff_len, cfg, warm_start, &mut scratch);
+        return (scratch.x[..comp.tx_ids.len()].to_vec(), iters);
+    };
+
+    let m = comp.tx_ids.len();
+    let n_ecs = comp.ec_counts.len();
+    let work_cap = m.div_ceil(1024).max(n_ecs.div_ceil(2048)).max(1);
+    let n_workers = n_threads.min(work_cap);
+    if n_workers <= 1 {
+        let mut scratch = SerialCompScratch::default();
+        let iters = solve_single_component_serial(comp, tx_eff_len, cfg, warm_start, &mut scratch);
+        return (scratch.x[..m].to_vec(), iters);
+    }
+    let tx_chunk = (m / (n_workers * 8)).clamp(32, 256);
+    let ec_chunk = (n_ecs / (n_workers * 8)).clamp(32, 256);
+
+    let mut eff_lens = vec![0.0f64; m];
+    let mut inv_eff_lens = vec![0.0f64; m];
+    let mut ln_eff_lens = if cfg.use_em {
+        Vec::new()
+    } else {
+        vec![0.0f64; m]
+    };
+    for i in 0..m {
+        let el = tx_eff_len[comp.tx_ids[i] as usize].max(1.0);
+        eff_lens[i] = el;
+        inv_eff_lens[i] = 1.0 / el;
+        if !cfg.use_em {
+            ln_eff_lens[i] = el.ln();
+        }
+    }
+
+    let init_x: Vec<f64> = if let Some(ws) = warm_start {
+        comp.tx_ids.iter().map(|&tid| ws[tid as usize]).collect()
+    } else {
+        let mut init = comp.uniq_counts.clone();
+        for e in 0..n_ecs {
+            let members = &comp.ec_members[comp.ec_offsets[e]..comp.ec_offsets[e + 1]];
+            let share = comp.ec_counts[e] / (members.len() as f64);
+            for &t in members {
+                init[t as usize] += share;
+            }
+        }
+        init
+    };
+
+    // Three rotatable state buffers for {x, x2, x_next} so swaps are O(1) index swaps.
+    let state_bufs: [Vec<AtomicU64>; 3] = [
+        init_x.into_iter().map(|v| AtomicU64::new(v.to_bits())).collect(),
+        new_atomic_f64_vec(m),
+        new_atomic_f64_vec(m),
+    ];
+    let x1_buf = new_atomic_f64_vec(m);
+    let wbuf = new_atomic_f64_vec(m);
+    let ec_scale = new_atomic_f64_vec(n_ecs);
+
+    let w_cache_a = new_atomic_f64_vec(m);
+    let w_cache_b = new_atomic_f64_vec(m);
+    let tx_t1_a = new_atomic_f64_vec(m);
+    let tx_t2_a = new_atomic_f64_vec(m);
+    let tx_flg_a: Vec<AtomicU8> = (0..m).map(|_| AtomicU8::new(0)).collect();
+    let tx_t1_b = new_atomic_f64_vec(m);
+    let tx_t2_b = new_atomic_f64_vec(m);
+    let tx_flg_b: Vec<AtomicU8> = (0..m).map(|_| AtomicU8::new(0)).collect();
+    let ec_term_a = new_atomic_f64_vec(n_ecs);
+    let ec_term_b = new_atomic_f64_vec(n_ecs);
+
+    // Three rotatable exp(digamma) caches for {cur, a (x_next), b (x2)}.
+    let psi_bufs: [Vec<AtomicU64>; 3] = if cfg.use_em {
+        [Vec::new(), Vec::new(), Vec::new()]
+    } else {
+        [
+            new_atomic_f64_vec(m),
+            new_atomic_f64_vec(m),
+            new_atomic_f64_vec(m),
+        ]
+    };
+
+    let barrier = SpinBarrier::new(n_workers);
+    let tx_cursor = AtomicUsize::new(0);
+    let ec_cursor = AtomicUsize::new(0);
+
+    // Shared control variables written by designated workers before barriers.
+    const ACT_TRY_CAND: u8 = 0;
+    const ACT_CONT_X2: u8 = 1;
+    const ACT_DONE_X2: u8 = 2;
+
+    let phase_action = AtomicU8::new(0);
+    let alpha_bits = AtomicU64::new(0);
+    let cand_invalid = AtomicBool::new(false);
+    let obj_next_bits = AtomicU64::new(0);
+    let obj_next_psi_ok = AtomicBool::new(false);
+    let obj_x2_bits = AtomicU64::new(0);
+    let obj_x2_psi_ok = AtomicBool::new(false);
+    let diff_next_bits = AtomicU64::new(0);
+    let diff_x2_bits = AtomicU64::new(0);
+    let final_x_slot = AtomicUsize::new(0);
+    let final_iters = AtomicUsize::new(0);
+
+    let eff_lens_ref = &eff_lens;
+    let inv_eff_lens_ref = &inv_eff_lens;
+    let ln_eff_lens_ref = &ln_eff_lens;
+    let state_bufs_ref = &state_bufs;
+    let x1_ref = &x1_buf;
+    let wbuf_ref = &wbuf;
+    let ec_scale_ref = &ec_scale;
+    let w_cache_a_ref = &w_cache_a;
+    let w_cache_b_ref = &w_cache_b;
+    let tx_t1_a_ref = &tx_t1_a;
+    let tx_t2_a_ref = &tx_t2_a;
+    let tx_flg_a_ref = &tx_flg_a;
+    let tx_t1_b_ref = &tx_t1_b;
+    let tx_t2_b_ref = &tx_t2_b;
+    let tx_flg_b_ref = &tx_flg_b;
+    let ec_term_a_ref = &ec_term_a;
+    let ec_term_b_ref = &ec_term_b;
+    let psi_bufs_ref = &psi_bufs;
+    let barrier_ref = &barrier;
+    let tx_cursor_ref = &tx_cursor;
+    let ec_cursor_ref = &ec_cursor;
+    let phase_action_ref = &phase_action;
+    let alpha_bits_ref = &alpha_bits;
+    let cand_invalid_ref = &cand_invalid;
+    let obj_next_bits_ref = &obj_next_bits;
+    let obj_next_psi_ok_ref = &obj_next_psi_ok;
+    let obj_x2_bits_ref = &obj_x2_bits;
+    let obj_x2_psi_ok_ref = &obj_x2_psi_ok;
+    let diff_next_bits_ref = &diff_next_bits;
+    let diff_x2_bits_ref = &diff_x2_bits;
+    let final_x_slot_ref = &final_x_slot;
+    let final_iters_ref = &final_iters;
+
+    let run_worker = move |wid: usize| {
+        let ec_members = &comp.ec_members;
+        let ec_offsets = &comp.ec_offsets;
+        let ec_counts = &comp.ec_counts;
+        let uniq_counts = &comp.uniq_counts;
+        let tx_ecs = &comp.tx_ecs;
+        let tx_ec_offsets = &comp.tx_ec_offsets;
+        let use_em = cfg.use_em;
+        let vb_prior = cfg.vb_prior;
+        let rel_tol = cfg.rel_tol;
+
+        let mut x_slot: usize = 0;
+        let mut x2_slot: usize = 1;
+        let mut xnext_slot: usize = 2;
+        let mut psi_cur_slot: usize = 0;
+        let mut psi_a_slot: usize = 1;
+        let mut psi_b_slot: usize = 2;
+
+        // Initial wbuf computation for iteration 1 (`x` in slot 0).
+        loop {
+            let start = tx_cursor_ref.fetch_add(tx_chunk, Ordering::Relaxed);
+            if start >= m {
+                break;
+            }
+            let end = (start + tx_chunk).min(m);
+            let x_arr = &state_bufs_ref[x_slot];
+            if use_em {
+                for (off, &inv_l) in inv_eff_lens_ref[start..end].iter().enumerate() {
+                    let i = start + off;
+                    let w = load_f64(x_arr, i).max(0.0) * inv_l;
+                    store_f64(wbuf_ref, i, w);
+                }
+            } else {
+                for (off, &inv_l) in inv_eff_lens_ref[start..end].iter().enumerate() {
+                    let i = start + off;
+                    let alpha = vb_prior + load_f64(x_arr, i).max(0.0);
+                    let w = if alpha > 1e-12 {
+                        digamma(alpha).exp() * inv_l
+                    } else {
+                        0.0
+                    };
+                    store_f64(wbuf_ref, i, w);
+                }
+            }
+        }
+        barrier_ref.wait_reset(ec_cursor_ref);
+
+        let mut iters = 0usize;
+        for it in 1..=cfg.max_iters {
+            iters = it;
+
+            // --- em_step 1 (x -> x1): Phase A (EC scales) ---
+            loop {
+                let start = ec_cursor_ref.fetch_add(ec_chunk, Ordering::Relaxed);
+                if start >= n_ecs {
+                    break;
+                }
+                let end = (start + ec_chunk).min(n_ecs);
+                for e in start..end {
+                    let members = &ec_members[ec_offsets[e]..ec_offsets[e + 1]];
+                    let cnt = ec_counts[e];
+                    let mut denom = 0.0f64;
+                    for &t in members {
+                        denom += load_f64(wbuf_ref, t as usize);
+                    }
+                    let sc = if denom > 0.0 {
+                        cnt / denom
+                    } else {
+                        -(cnt / (members.len() as f64))
+                    };
+                    store_f64(ec_scale_ref, e, sc);
+                }
+            }
+            barrier_ref.wait_reset(tx_cursor_ref);
+
+            // --- em_step 1 Phase B (CSC -> x1) FUSED with em_step 2 wbuf(x1) ---
+            loop {
+                let start = tx_cursor_ref.fetch_add(tx_chunk, Ordering::Relaxed);
+                if start >= m {
+                    break;
+                }
+                let end = (start + tx_chunk).min(m);
+                for t in start..end {
+                    let mut acc = uniq_counts[t];
+                    let wt = load_f64(wbuf_ref, t);
+                    for &e in &tx_ecs[tx_ec_offsets[t]..tx_ec_offsets[t + 1]] {
+                        let s = load_f64(ec_scale_ref, e as usize);
+                        if s.is_sign_positive() {
+                            acc += wt * s;
+                        } else {
+                            acc += -s;
+                        }
+                    }
+                    store_f64(x1_ref, t, acc);
+                    let w_next = if use_em {
+                        acc.max(0.0) * inv_eff_lens_ref[t]
+                    } else {
+                        let alpha = vb_prior + acc.max(0.0);
+                        if alpha > 1e-12 {
+                            digamma(alpha).exp() * inv_eff_lens_ref[t]
+                        } else {
+                            0.0
+                        }
+                    };
+                    store_f64(wbuf_ref, t, w_next);
+                }
+            }
+            barrier_ref.wait_reset(ec_cursor_ref);
+
+            // --- em_step 2 (x1 -> x2): Phase A (EC scales) ---
+            loop {
+                let start = ec_cursor_ref.fetch_add(ec_chunk, Ordering::Relaxed);
+                if start >= n_ecs {
+                    break;
+                }
+                let end = (start + ec_chunk).min(n_ecs);
+                for e in start..end {
+                    let members = &ec_members[ec_offsets[e]..ec_offsets[e + 1]];
+                    let cnt = ec_counts[e];
+                    let mut denom = 0.0f64;
+                    for &t in members {
+                        denom += load_f64(wbuf_ref, t as usize);
+                    }
+                    let sc = if denom > 0.0 {
+                        cnt / denom
+                    } else {
+                        -(cnt / (members.len() as f64))
+                    };
+                    store_f64(ec_scale_ref, e, sc);
+                }
+            }
+            barrier_ref.wait_reset(tx_cursor_ref);
+
+            // --- em_step 2 Phase B (CSC -> x2) ---
+            let x2_arr = &state_bufs_ref[x2_slot];
+            loop {
+                let start = tx_cursor_ref.fetch_add(tx_chunk, Ordering::Relaxed);
+                if start >= m {
+                    break;
+                }
+                let end = (start + tx_chunk).min(m);
+                for t in start..end {
+                    let mut acc = uniq_counts[t];
+                    let wt = load_f64(wbuf_ref, t);
+                    for &e in &tx_ecs[tx_ec_offsets[t]..tx_ec_offsets[t + 1]] {
+                        let s = load_f64(ec_scale_ref, e as usize);
+                        if s.is_sign_positive() {
+                            acc += wt * s;
+                        } else {
+                            acc += -s;
+                        }
+                    }
+                    store_f64(x2_arr, t, acc);
+                }
+            }
+            barrier_ref.wait();
+
+            // --- SQUAREM r_sq / v_sq / converged_inner (exact 0..m order on Worker 0) ---
+            if wid == 0 {
+                let x_arr = &state_bufs_ref[x_slot];
+                let mut r_sq = 0.0f64;
+                let mut v_sq = 0.0f64;
+                let mut md = 0.0f64;
+                for i in 0..m {
+                    let xi = load_f64(x_arr, i);
+                    let x1i = load_f64(x1_ref, i);
+                    let x2i = load_f64(x2_arr, i);
+                    let r = x1i - xi;
+                    let v = (x2i - x1i) - r;
+                    r_sq += r * r;
+                    v_sq += v * v;
+                    let d = (x1i - x2i).abs() / x1i.max(x2i).max(1.0);
+                    if d > md {
+                        md = d;
+                    }
+                }
+                let converged_inner = md < rel_tol;
+                if converged_inner {
+                    phase_action_ref.store(ACT_DONE_X2, Ordering::Relaxed);
+                } else if v_sq <= 1e-30 {
+                    phase_action_ref.store(ACT_CONT_X2, Ordering::Relaxed);
+                } else {
+                    let alpha = -(r_sq / v_sq).sqrt().clamp(1.0, 100.0);
+                    alpha_bits_ref.store(alpha.to_bits(), Ordering::Relaxed);
+                    cand_invalid_ref.store(false, Ordering::Relaxed);
+                    phase_action_ref.store(ACT_TRY_CAND, Ordering::Relaxed);
+                }
+            }
+            barrier_ref.wait_reset(tx_cursor_ref);
+
+            let act = phase_action_ref.load(Ordering::Relaxed);
+            if act == ACT_DONE_X2 {
+                std::mem::swap(&mut x_slot, &mut x2_slot);
+                break;
+            }
+            if act == ACT_CONT_X2 {
+                std::mem::swap(&mut x_slot, &mut x2_slot);
+                if it == cfg.max_iters {
+                    break;
+                }
+                let x_arr = &state_bufs_ref[x_slot];
+                loop {
+                    let start = tx_cursor_ref.fetch_add(tx_chunk, Ordering::Relaxed);
+                    if start >= m {
+                        break;
+                    }
+                    let end = (start + tx_chunk).min(m);
+                    if use_em {
+                        for (off, &inv_l) in inv_eff_lens_ref[start..end].iter().enumerate() {
+                            let i = start + off;
+                            store_f64(wbuf_ref, i, load_f64(x_arr, i).max(0.0) * inv_l);
+                        }
+                    } else {
+                        for (off, &inv_l) in inv_eff_lens_ref[start..end].iter().enumerate() {
+                            let i = start + off;
+                            let alpha = vb_prior + load_f64(x_arr, i).max(0.0);
+                            let w = if alpha > 1e-12 {
+                                digamma(alpha).exp() * inv_l
+                            } else {
+                                0.0
+                            };
+                            store_f64(wbuf_ref, i, w);
+                        }
+                    }
+                }
+                barrier_ref.wait_reset(ec_cursor_ref);
+                continue;
+            }
+
+            // --- Build x_cand FUSED with wbuf(x_cand) ---
+            let alpha = f64::from_bits(alpha_bits_ref.load(Ordering::Relaxed));
+            let x_arr = &state_bufs_ref[x_slot];
+            loop {
+                let start = tx_cursor_ref.fetch_add(tx_chunk, Ordering::Relaxed);
+                if start >= m {
+                    break;
+                }
+                let end = (start + tx_chunk).min(m);
+                let mut local_invalid = false;
+                for (off, &inv_l) in inv_eff_lens_ref[start..end].iter().enumerate() {
+                    let i = start + off;
+                    let xi = load_f64(x_arr, i);
+                    let x1i = load_f64(x1_ref, i);
+                    let x2i = load_f64(x2_arr, i);
+                    let r = x1i - xi;
+                    let v = (x2i - x1i) - r;
+                    let val = xi - 2.0 * alpha * r + alpha * alpha * v;
+                    if !val.is_finite() || (use_em && val <= 0.0 && x2i > 1e-12) {
+                        local_invalid = true;
+                        break;
+                    }
+                    let xc = val.max(0.0);
+                    let w = if use_em {
+                        xc * inv_l
+                    } else {
+                        let a = vb_prior + xc;
+                        if a > 1e-12 {
+                            digamma(a).exp() * inv_l
+                        } else {
+                            0.0
+                        }
+                    };
+                    store_f64(wbuf_ref, i, w);
+                }
+                if local_invalid {
+                    cand_invalid_ref.store(true, Ordering::Relaxed);
+                }
+            }
+            barrier_ref.wait_reset(ec_cursor_ref);
+
+            if cand_invalid_ref.load(Ordering::Relaxed) {
+                if wid == 0 {
+                    let mut md = 0.0f64;
+                    for i in 0..m {
+                        let a = load_f64(x_arr, i);
+                        let b = load_f64(x2_arr, i);
+                        let d = (a - b).abs() / a.max(b).max(1.0);
+                        if d > md {
+                            md = d;
+                        }
+                    }
+                    diff_x2_bits_ref.store(md.to_bits(), Ordering::Relaxed);
+                }
+                barrier_ref.wait_reset(tx_cursor_ref);
+                let diff = f64::from_bits(diff_x2_bits_ref.load(Ordering::Relaxed));
+                std::mem::swap(&mut x_slot, &mut x2_slot);
+                if diff < rel_tol || it == cfg.max_iters {
+                    break;
+                }
+                let x_new = &state_bufs_ref[x_slot];
+                loop {
+                    let start = tx_cursor_ref.fetch_add(tx_chunk, Ordering::Relaxed);
+                    if start >= m {
+                        break;
+                    }
+                    let end = (start + tx_chunk).min(m);
+                    if use_em {
+                        for (off, &inv_l) in inv_eff_lens_ref[start..end].iter().enumerate() {
+                            let i = start + off;
+                            store_f64(wbuf_ref, i, load_f64(x_new, i).max(0.0) * inv_l);
+                        }
+                    } else {
+                        for (off, &inv_l) in inv_eff_lens_ref[start..end].iter().enumerate() {
+                            let i = start + off;
+                            let a = vb_prior + load_f64(x_new, i).max(0.0);
+                            let w = if a > 1e-12 {
+                                digamma(a).exp() * inv_l
+                            } else {
+                                0.0
+                            };
+                            store_f64(wbuf_ref, i, w);
+                        }
+                    }
+                }
+                barrier_ref.wait_reset(ec_cursor_ref);
+                continue;
+            }
+
+            // --- em_step 3 (x_cand -> x_next): Phase A (EC scales) ---
+            loop {
+                let start = ec_cursor_ref.fetch_add(ec_chunk, Ordering::Relaxed);
+                if start >= n_ecs {
+                    break;
+                }
+                let end = (start + ec_chunk).min(n_ecs);
+                for e in start..end {
+                    let members = &ec_members[ec_offsets[e]..ec_offsets[e + 1]];
+                    let cnt = ec_counts[e];
+                    let mut denom = 0.0f64;
+                    for &t in members {
+                        denom += load_f64(wbuf_ref, t as usize);
+                    }
+                    let sc = if denom > 0.0 {
+                        cnt / denom
+                    } else {
+                        -(cnt / (members.len() as f64))
+                    };
+                    store_f64(ec_scale_ref, e, sc);
+                }
+            }
+            barrier_ref.wait_reset(tx_cursor_ref);
+
+            // --- em_step 3 Phase B (CSC -> x_next) FUSED with dual objective tx pass ---
+            let xnext_arr = &state_bufs_ref[xnext_slot];
+            loop {
+                let start = tx_cursor_ref.fetch_add(tx_chunk, Ordering::Relaxed);
+                if start >= m {
+                    break;
+                }
+                let end = (start + tx_chunk).min(m);
+                for t in start..end {
+                    let mut acc = uniq_counts[t];
+                    let wt = load_f64(wbuf_ref, t);
+                    for &e in &tx_ecs[tx_ec_offsets[t]..tx_ec_offsets[t + 1]] {
+                        let s = load_f64(ec_scale_ref, e as usize);
+                        if s.is_sign_positive() {
+                            acc += wt * s;
+                        } else {
+                            acc += -s;
+                        }
+                    }
+                    store_f64(xnext_arr, t, acc);
+
+                    let el = eff_lens_ref[t];
+                    let u = uniq_counts[t];
+                    let x2t = load_f64(x2_arr, t);
+                    if use_em {
+                        let va = acc.max(0.0) / el;
+                        store_f64(w_cache_a_ref, t, va);
+                        if u > 0.0 {
+                            if va <= 0.0 {
+                                tx_flg_a_ref[t].store(3, Ordering::Relaxed);
+                            } else {
+                                store_f64(tx_t1_a_ref, t, u * va.ln());
+                                tx_flg_a_ref[t].store(1, Ordering::Relaxed);
+                            }
+                        } else {
+                            tx_flg_a_ref[t].store(0, Ordering::Relaxed);
+                        }
+
+                        let vb = x2t.max(0.0) / el;
+                        store_f64(w_cache_b_ref, t, vb);
+                        if u > 0.0 {
+                            if vb <= 0.0 {
+                                tx_flg_b_ref[t].store(3, Ordering::Relaxed);
+                            } else {
+                                store_f64(tx_t1_b_ref, t, u * vb.ln());
+                                tx_flg_b_ref[t].store(1, Ordering::Relaxed);
+                            }
+                        } else {
+                            tx_flg_b_ref[t].store(0, Ordering::Relaxed);
+                        }
+                    } else {
+                        let ln_el = ln_eff_lens_ref[t];
+                        let psi_a_arr = &psi_bufs_ref[psi_a_slot];
+                        let psi_b_arr = &psi_bufs_ref[psi_b_slot];
+
+                        let xia = acc.max(0.0);
+                        let alpha_a = vb_prior + xia;
+                        if alpha_a > 1e-12 {
+                            let psi = digamma(alpha_a);
+                            store_f64(tx_t1_a_ref, t, ln_gamma(alpha_a) - xia * psi);
+                            let ep = psi.exp();
+                            store_f64(psi_a_arr, t, ep);
+                            store_f64(w_cache_a_ref, t, ep / el);
+                            if u > 0.0 {
+                                store_f64(tx_t2_a_ref, t, u * (psi - ln_el));
+                                tx_flg_a_ref[t].store(2, Ordering::Relaxed);
+                            } else {
+                                tx_flg_a_ref[t].store(1, Ordering::Relaxed);
+                            }
+                        } else {
+                            store_f64(psi_a_arr, t, 0.0);
+                            store_f64(w_cache_a_ref, t, 0.0);
+                            tx_flg_a_ref[t].store(if u > 0.0 { 3 } else { 0 }, Ordering::Relaxed);
+                        }
+
+                        let xib = x2t.max(0.0);
+                        let alpha_b = vb_prior + xib;
+                        if alpha_b > 1e-12 {
+                            let psi = digamma(alpha_b);
+                            store_f64(tx_t1_b_ref, t, ln_gamma(alpha_b) - xib * psi);
+                            let ep = psi.exp();
+                            store_f64(psi_b_arr, t, ep);
+                            store_f64(w_cache_b_ref, t, ep / el);
+                            if u > 0.0 {
+                                store_f64(tx_t2_b_ref, t, u * (psi - ln_el));
+                                tx_flg_b_ref[t].store(2, Ordering::Relaxed);
+                            } else {
+                                tx_flg_b_ref[t].store(1, Ordering::Relaxed);
+                            }
+                        } else {
+                            store_f64(psi_b_arr, t, 0.0);
+                            store_f64(w_cache_b_ref, t, 0.0);
+                            tx_flg_b_ref[t].store(if u > 0.0 { 3 } else { 0 }, Ordering::Relaxed);
+                        }
+                    }
+                }
+            }
+            barrier_ref.wait_reset(ec_cursor_ref);
+
+            // --- Dual objective EC pass (reads ec_members once for both x_next and x2) ---
+            loop {
+                let start = ec_cursor_ref.fetch_add(ec_chunk, Ordering::Relaxed);
+                if start >= n_ecs {
+                    break;
+                }
+                let end = (start + ec_chunk).min(n_ecs);
+                for e in start..end {
+                    let members = &ec_members[ec_offsets[e]..ec_offsets[e + 1]];
+                    let cnt = ec_counts[e];
+                    let mut sa = 0.0f64;
+                    let mut sb = 0.0f64;
+                    for &t in members {
+                        let ti = t as usize;
+                        sa += load_f64(w_cache_a_ref, ti);
+                        sb += load_f64(w_cache_b_ref, ti);
+                    }
+                    store_f64(
+                        ec_term_a_ref,
+                        e,
+                        if sa <= 0.0 { f64::NEG_INFINITY } else { cnt * sa.ln() },
+                    );
+                    store_f64(
+                        ec_term_b_ref,
+                        e,
+                        if sb <= 0.0 { f64::NEG_INFINITY } else { cnt * sb.ln() },
+                    );
+                }
+            }
+            barrier_ref.wait();
+
+            // --- Concurrent exact-order reductions across up to 4 workers ---
+            let sum_obj = |t1: &[AtomicU64],
+                           t2: &[AtomicU64],
+                           flg: &[AtomicU8],
+                           ec_t: &[AtomicU64]|
+             -> (f64, bool) {
+                let mut obj = 0.0f64;
+                for (i, fl) in flg.iter().enumerate() {
+                    match fl.load(Ordering::Relaxed) {
+                        0 => {}
+                        1 => obj += load_f64(t1, i),
+                        2 => {
+                            obj += load_f64(t1, i);
+                            obj += load_f64(t2, i);
+                        }
+                        _ => return (f64::NEG_INFINITY, false),
+                    }
+                }
+                for e in 0..n_ecs {
+                    let term = load_f64(ec_t, e);
+                    if term == f64::NEG_INFINITY {
+                        return (f64::NEG_INFINITY, !use_em);
+                    }
+                    obj += term;
+                }
+                (obj, !use_em)
+            };
+            let rel_diff_atomic = |a: &[AtomicU64], b: &[AtomicU64]| -> f64 {
+                let mut md = 0.0f64;
+                for i in 0..m {
+                    let va = load_f64(a, i);
+                    let vb = load_f64(b, i);
+                    let d = (va - vb).abs() / va.max(vb).max(1.0);
+                    if d > md {
+                        md = d;
+                    }
+                }
+                md
+            };
+
+            if n_workers >= 4 {
+                match wid {
+                    0 => {
+                        let (o, ok) = sum_obj(tx_t1_a_ref, tx_t2_a_ref, tx_flg_a_ref, ec_term_a_ref);
+                        obj_next_bits_ref.store(o.to_bits(), Ordering::Relaxed);
+                        obj_next_psi_ok_ref.store(ok, Ordering::Relaxed);
+                    }
+                    1 => {
+                        let (o, ok) = sum_obj(tx_t1_b_ref, tx_t2_b_ref, tx_flg_b_ref, ec_term_b_ref);
+                        obj_x2_bits_ref.store(o.to_bits(), Ordering::Relaxed);
+                        obj_x2_psi_ok_ref.store(ok, Ordering::Relaxed);
+                    }
+                    2 => {
+                        diff_next_bits_ref
+                            .store(rel_diff_atomic(x_arr, xnext_arr).to_bits(), Ordering::Relaxed);
+                    }
+                    3 => {
+                        diff_x2_bits_ref
+                            .store(rel_diff_atomic(x_arr, x2_arr).to_bits(), Ordering::Relaxed);
+                    }
+                    _ => {}
+                }
+            } else if n_workers >= 2 {
+                if wid == 0 {
+                    let (o, ok) = sum_obj(tx_t1_a_ref, tx_t2_a_ref, tx_flg_a_ref, ec_term_a_ref);
+                    obj_next_bits_ref.store(o.to_bits(), Ordering::Relaxed);
+                    obj_next_psi_ok_ref.store(ok, Ordering::Relaxed);
+                    diff_next_bits_ref
+                        .store(rel_diff_atomic(x_arr, xnext_arr).to_bits(), Ordering::Relaxed);
+                } else if wid == 1 {
+                    let (o, ok) = sum_obj(tx_t1_b_ref, tx_t2_b_ref, tx_flg_b_ref, ec_term_b_ref);
+                    obj_x2_bits_ref.store(o.to_bits(), Ordering::Relaxed);
+                    obj_x2_psi_ok_ref.store(ok, Ordering::Relaxed);
+                    diff_x2_bits_ref
+                        .store(rel_diff_atomic(x_arr, x2_arr).to_bits(), Ordering::Relaxed);
+                }
+            } else if wid == 0 {
+                let (oa, oka) = sum_obj(tx_t1_a_ref, tx_t2_a_ref, tx_flg_a_ref, ec_term_a_ref);
+                obj_next_bits_ref.store(oa.to_bits(), Ordering::Relaxed);
+                obj_next_psi_ok_ref.store(oka, Ordering::Relaxed);
+                let (ob, okb) = sum_obj(tx_t1_b_ref, tx_t2_b_ref, tx_flg_b_ref, ec_term_b_ref);
+                obj_x2_bits_ref.store(ob.to_bits(), Ordering::Relaxed);
+                obj_x2_psi_ok_ref.store(okb, Ordering::Relaxed);
+                diff_next_bits_ref
+                    .store(rel_diff_atomic(x_arr, xnext_arr).to_bits(), Ordering::Relaxed);
+                diff_x2_bits_ref
+                    .store(rel_diff_atomic(x_arr, x2_arr).to_bits(), Ordering::Relaxed);
+            }
+            barrier_ref.wait_reset(tx_cursor_ref);
+
+            // All workers agree identically on accept/reject and convergence without another barrier!
+            let obj_next = f64::from_bits(obj_next_bits_ref.load(Ordering::Relaxed));
+            let obj_x2 = f64::from_bits(obj_x2_bits_ref.load(Ordering::Relaxed));
+            let accept_next =
+                obj_next.is_finite() && obj_x2.is_finite() && obj_next >= obj_x2 - 1e-7;
+            let (diff, has_cached_psi) = if accept_next {
+                std::mem::swap(&mut x_slot, &mut xnext_slot);
+                std::mem::swap(&mut psi_cur_slot, &mut psi_a_slot);
+                (
+                    f64::from_bits(diff_next_bits_ref.load(Ordering::Relaxed)),
+                    !use_em && obj_next_psi_ok_ref.load(Ordering::Relaxed),
+                )
+            } else {
+                std::mem::swap(&mut x_slot, &mut x2_slot);
+                std::mem::swap(&mut psi_cur_slot, &mut psi_b_slot);
+                (
+                    f64::from_bits(diff_x2_bits_ref.load(Ordering::Relaxed)),
+                    !use_em && obj_x2_psi_ok_ref.load(Ordering::Relaxed),
+                )
+            };
+
+            if diff < rel_tol || it == cfg.max_iters {
+                break;
+            }
+
+            // Prepare wbuf for next iteration's em_step 1 (reusing cached exp(digamma)!).
+            let x_cur = &state_bufs_ref[x_slot];
+            loop {
+                let start = tx_cursor_ref.fetch_add(tx_chunk, Ordering::Relaxed);
+                if start >= m {
+                    break;
+                }
+                let end = (start + tx_chunk).min(m);
+                if use_em {
+                    for (off, &inv_l) in inv_eff_lens_ref[start..end].iter().enumerate() {
+                        let i = start + off;
+                        store_f64(wbuf_ref, i, load_f64(x_cur, i).max(0.0) * inv_l);
+                    }
+                } else if has_cached_psi {
+                    let psi_arr = &psi_bufs_ref[psi_cur_slot];
+                    for (off, &inv_l) in inv_eff_lens_ref[start..end].iter().enumerate() {
+                        let i = start + off;
+                        store_f64(wbuf_ref, i, load_f64(psi_arr, i) * inv_l);
+                    }
+                } else {
+                    for (off, &inv_l) in inv_eff_lens_ref[start..end].iter().enumerate() {
+                        let i = start + off;
+                        let a = vb_prior + load_f64(x_cur, i).max(0.0);
+                        let w = if a > 1e-12 {
+                            digamma(a).exp() * inv_l
+                        } else {
+                            0.0
+                        };
+                        store_f64(wbuf_ref, i, w);
+                    }
+                }
+            }
+            barrier_ref.wait_reset(ec_cursor_ref);
+        }
+
+        if wid == 0 {
+            final_x_slot_ref.store(x_slot, Ordering::Relaxed);
+            final_iters_ref.store(iters, Ordering::Relaxed);
+        }
+    };
+
+    rayon::in_place_scope(|scope| {
+        for wid in 1..n_workers {
+            scope.spawn(move |_| run_worker(wid));
+        }
+        run_worker(0);
+    });
+
+    let x_slot = final_x_slot.load(Ordering::Relaxed);
+    let iters = final_iters.load(Ordering::Relaxed);
+    let out: Vec<f64> = state_bufs[x_slot]
+        .iter()
+        .map(|a| f64::from_bits(a.load(Ordering::Relaxed)))
+        .collect();
+    (out, iters)
 }
 
 #[inline]
@@ -494,6 +1720,176 @@ pub type Stage2RoutedCounts = (
     FxHashMap<(u32, u16, u16), (f64, u32, u32)>,
 );
 
+#[inline]
+fn compatible_tx_tpm_sum(
+    idx: &MmapIndex,
+    cand: &MultiAlignCandidate,
+    tx_tpm: &[f64],
+) -> Option<f64> {
+    let g = &idx.genes()[cand.gene_id as usize];
+    let tx_off = g.tx_offset as usize;
+    let num_tx = g.num_tx as usize;
+    let mut found = false;
+    let mut w = 0.0f64;
+    for rel in 0..num_tx {
+        let tid = tx_off + rel;
+        let tnodes = idx.transcript_nodes(tid);
+        let ok5 = is_node_path_compatible(&cand.path_5p, tnodes);
+        let ok3 = cand.path_3p.is_empty() || is_node_path_compatible(&cand.path_3p, tnodes);
+        if ok5 && ok3 {
+            found = true;
+            w += tx_tpm[tid];
+        }
+    }
+    if found {
+        Some(w)
+    } else {
+        None
+    }
+}
+
+#[inline]
+fn compute_group_shares(
+    idx: &MmapIndex,
+    group: &MultiGroupKey,
+    total_w: f64,
+    vbem: &VbemResult,
+) -> SmallVec<[f64; 3]> {
+    let n_cands = group.candidates.len();
+    let mut cand_weights: SmallVec<[f64; 3]> = SmallVec::with_capacity(n_cands);
+
+    let mut all_tx_matched = true;
+    let mut tx_w_sum = 0.0f64;
+    for cand in &group.candidates {
+        match compatible_tx_tpm_sum(idx, cand, &vbem.tx_tpm) {
+            Some(w) => {
+                cand_weights.push(w);
+                tx_w_sum += w;
+            }
+            None => {
+                all_tx_matched = false;
+                break;
+            }
+        }
+    }
+
+    if !all_tx_matched || tx_w_sum <= 0.0 {
+        cand_weights.clear();
+        let mut gene_w_sum = 0.0f64;
+        for cand in &group.candidates {
+            let gw = vbem.gene_tpm[cand.gene_id as usize];
+            cand_weights.push(gw);
+            gene_w_sum += gw;
+        }
+        if gene_w_sum > 0.0 {
+            for w in &mut cand_weights {
+                *w = total_w * (*w / gene_w_sum);
+            }
+        } else {
+            let unif = 1.0 / (n_cands as f64);
+            let share = total_w * unif;
+            cand_weights.fill(share);
+        }
+    } else {
+        for w in &mut cand_weights {
+            *w = total_w * (*w / tx_w_sum);
+        }
+    }
+    cand_weights
+}
+
+fn build_initial_nodes(
+    counts: &SampleCounts,
+    bias_model: &BiasModel,
+    bias_correct: bool,
+) -> FxHashMap<(u32, u16), f64> {
+    let mut final_nodes: FxHashMap<(u32, u16), f64> =
+        FxHashMap::with_capacity_and_hasher(counts.node_counts.len(), Default::default());
+    for (&k, fc) in &counts.node_counts {
+        let v = fc.joint_adjusted(bias_model, bias_correct);
+        if v > 0.0 {
+            final_nodes.insert(k, v);
+        }
+    }
+    final_nodes
+}
+
+fn build_initial_edges(
+    counts: &SampleCounts,
+    bias_model: &BiasModel,
+    bias_correct: bool,
+) -> FxHashMap<(u32, u16, u16), (f64, u32, u32)> {
+    let mut final_edges: FxHashMap<(u32, u16, u16), (f64, u32, u32)> =
+        FxHashMap::with_capacity_and_hasher(counts.edge_counts.len(), Default::default());
+    for (&k, jst) in &counts.edge_counts {
+        let v = jst.count.joint_adjusted(bias_model, bias_correct);
+        if v > 0.0 {
+            final_edges.insert(k, (v, jst.distinct_positions(), jst.max_stack()));
+        }
+    }
+    final_edges
+}
+
+fn scatter_routed_nodes(
+    routed_groups: &[(&MultiGroupKey, SmallVec<[f64; 3]>)],
+    final_nodes: &mut FxHashMap<(u32, u16), f64>,
+) {
+    for (group, shares) in routed_groups {
+        for (cand, &share) in group.candidates.iter().zip(shares.iter()) {
+            if share <= 1e-9 {
+                continue;
+            }
+            if cand.path_5p.len() == 1 {
+                *final_nodes
+                    .entry((cand.gene_id, cand.path_5p[0]))
+                    .or_insert(0.0) += share;
+            }
+            if cand.path_3p.len() == 1 {
+                let n = cand.path_3p[0];
+                if !cand.path_5p.contains(&n) {
+                    *final_nodes.entry((cand.gene_id, n)).or_insert(0.0) += share;
+                }
+            }
+        }
+    }
+}
+
+fn scatter_routed_edges(
+    routed_groups: &[(&MultiGroupKey, SmallVec<[f64; 3]>)],
+    final_edges: &mut FxHashMap<(u32, u16, u16), (f64, u32, u32)>,
+) {
+    let mut seen_edges: SmallVec<[(u16, u16); 4]> = SmallVec::new();
+    for (group, shares) in routed_groups {
+        for (cand, &share) in group.candidates.iter().zip(shares.iter()) {
+            if share <= 1e-9 {
+                continue;
+            }
+            seen_edges.clear();
+            if cand.path_5p.len() > 1 {
+                for win in cand.path_5p.windows(2) {
+                    let ek = (win[0], win[1]);
+                    seen_edges.push(ek);
+                    let entry = final_edges
+                        .entry((cand.gene_id, ek.0, ek.1))
+                        .or_insert((0.0, 0, 0));
+                    entry.0 += share;
+                }
+            }
+            if cand.path_3p.len() > 1 {
+                for win in cand.path_3p.windows(2) {
+                    let ek = (win[0], win[1]);
+                    if !seen_edges.contains(&ek) {
+                        let entry = final_edges
+                            .entry((cand.gene_id, ek.0, ek.1))
+                            .or_insert((0.0, 0, 0));
+                        entry.0 += share;
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Deterministic Stage 1 -> Stage 2 routing:
 /// Returns finalized per-gene `(node_counts, edge_counts)` maps containing BOTH uniquely-mapped
 /// counts (bias-adjusted if enabled) AND VBEM-resolved multi-mapper assignments!
@@ -504,118 +1900,60 @@ pub fn route_multimappers_to_stage2(
     bias_model: &BiasModel,
     bias_correct: bool,
 ) -> Stage2RoutedCounts {
-    // 1. Copy bias-adjusted unique node and edge counts
-    let mut final_nodes: FxHashMap<(u32, u16), f64> =
-        FxHashMap::with_capacity_and_hasher(counts.node_counts.len(), Default::default());
-    for (&k, fc) in &counts.node_counts {
-        let v = fc.joint_adjusted(bias_model, bias_correct);
-        if v > 0.0 {
-            *final_nodes.entry(k).or_insert(0.0) += v;
-        }
-    }
+    let multi_thread = rayon::current_num_threads() > 1;
 
-    let mut final_edges: FxHashMap<(u32, u16, u16), (f64, u32, u32)> =
-        FxHashMap::with_capacity_and_hasher(counts.edge_counts.len(), Default::default());
-    for (&k, jst) in &counts.edge_counts {
-        let v = jst.count.joint_adjusted(bias_model, bias_correct);
-        if v > 0.0 {
-            final_edges.insert(k, (v, jst.distinct_positions(), jst.max_stack()));
-        }
-    }
-
-    // 2. Route every multi-mapping group deterministically using converged transcript posterior
-    //    weights (or converged gene TPM weights for unannotated novel-junction multi-mappers).
-    let mut sorted_groups: Vec<(&MultiGroupKey, f64)> = counts
-        .multi_groups
-        .iter()
-        .map(|(k, fc)| (k, fc.joint_adjusted(bias_model, bias_correct)))
-        .filter(|&(_, v)| v > 0.0)
-        .collect();
-    sorted_groups.sort_by(|a, b| a.0.candidates.cmp(&b.0.candidates));
-
-    let mut cand_weights: SmallVec<[f64; 8]> = SmallVec::new();
-    for (group, total_w) in sorted_groups {
-        let n_cands = group.candidates.len();
-        if n_cands == 0 {
-            continue;
-        }
-        cand_weights.clear();
-
-        // Try transcript-level converged weights first (sum of tx_tpm / eff_len_rate for compatible txs)
-        let mut all_tx_matched = true;
-        let mut tx_w_sum = 0.0f64;
-        for cand in &group.candidates {
-            let txs = compatible_txs_for_candidate(idx, cand);
-            if txs.is_empty() {
-                all_tx_matched = false;
-                break;
-            }
-            let w: f64 = txs.iter().map(|&t| vbem.tx_tpm[t as usize]).sum();
-            cand_weights.push(w);
-            tx_w_sum += w;
-        }
-
-        if !all_tx_matched || tx_w_sum <= 0.0 {
-            // Fallback for novel-junction multi-mappers: use converged gene-level TPM weights
-            cand_weights.clear();
-            let mut gene_w_sum = 0.0f64;
-            for cand in &group.candidates {
-                let gw = vbem.gene_tpm[cand.gene_id as usize];
-                cand_weights.push(gw);
-                gene_w_sum += gw;
-            }
-            if gene_w_sum > 0.0 {
-                for w in &mut cand_weights {
-                    *w /= gene_w_sum;
-                }
-            } else {
-                let unif = 1.0 / (n_cands as f64);
-                cand_weights.fill(unif);
-            }
-        } else {
-            for w in &mut cand_weights {
-                *w /= tx_w_sum;
-            }
-        }
-
-        // Distribute weighted counts into Stage 2 node/edge maps
-        for (cand, &prop) in group.candidates.iter().zip(cand_weights.iter()) {
-            let share = total_w * prop;
-            if share <= 1e-9 {
-                continue;
-            }
-            let mut seen_edges: SmallVec<[(u16, u16); 4]> = SmallVec::new();
-            if cand.path_5p.len() == 1 {
-                *final_nodes.entry((cand.gene_id, cand.path_5p[0])).or_insert(0.0) += share;
-            } else {
-                for win in cand.path_5p.windows(2) {
-                    let ek = (win[0], win[1]);
-                    seen_edges.push(ek);
-                    let entry = final_edges
-                        .entry((cand.gene_id, ek.0, ek.1))
-                        .or_insert((0.0, 0, 0));
-                    entry.0 += share;
-                }
-            }
-            if !cand.path_3p.is_empty() {
-                if cand.path_3p.len() == 1 {
-                    let n = cand.path_3p[0];
-                    if !cand.path_5p.contains(&n) {
-                        *final_nodes.entry((cand.gene_id, n)).or_insert(0.0) += share;
-                    }
-                } else {
-                    for win in cand.path_3p.windows(2) {
-                        let ek = (win[0], win[1]);
-                        if !seen_edges.contains(&ek) {
-                            let entry = final_edges
-                                .entry((cand.gene_id, ek.0, ek.1))
-                                .or_insert((0.0, 0, 0));
-                            entry.0 += share;
+    let ((mut final_nodes, mut final_edges), routed_groups) = if multi_thread {
+        rayon::join(
+            || {
+                rayon::join(
+                    || build_initial_nodes(counts, bias_model, bias_correct),
+                    || build_initial_edges(counts, bias_model, bias_correct),
+                )
+            },
+            || {
+                let mut routed: Vec<(&MultiGroupKey, SmallVec<[f64; 3]>)> = counts
+                    .multi_groups
+                    .par_iter()
+                    .filter_map(|(group, fc)| {
+                        let total_w = fc.joint_adjusted(bias_model, bias_correct);
+                        if total_w <= 0.0 || group.candidates.is_empty() {
+                            return None;
                         }
-                    }
+                        let shares = compute_group_shares(idx, group, total_w, vbem);
+                        Some((group, shares))
+                    })
+                    .collect();
+                routed.par_sort_unstable_by(|a, b| a.0.candidates.cmp(&b.0.candidates));
+                routed
+            },
+        )
+    } else {
+        let nodes = build_initial_nodes(counts, bias_model, bias_correct);
+        let edges = build_initial_edges(counts, bias_model, bias_correct);
+        let mut routed: Vec<(&MultiGroupKey, SmallVec<[f64; 3]>)> = counts
+            .multi_groups
+            .iter()
+            .filter_map(|(group, fc)| {
+                let total_w = fc.joint_adjusted(bias_model, bias_correct);
+                if total_w <= 0.0 || group.candidates.is_empty() {
+                    return None;
                 }
-            }
-        }
+                let shares = compute_group_shares(idx, group, total_w, vbem);
+                Some((group, shares))
+            })
+            .collect();
+        routed.sort_unstable_by(|a, b| a.0.candidates.cmp(&b.0.candidates));
+        ((nodes, edges), routed)
+    };
+
+    if multi_thread && routed_groups.len() >= 256 {
+        rayon::join(
+            || scatter_routed_nodes(&routed_groups, &mut final_nodes),
+            || scatter_routed_edges(&routed_groups, &mut final_edges),
+        );
+    } else {
+        scatter_routed_nodes(&routed_groups, &mut final_nodes);
+        scatter_routed_edges(&routed_groups, &mut final_edges);
     }
 
     (final_nodes, final_edges)

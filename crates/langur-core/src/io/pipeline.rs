@@ -17,8 +17,8 @@ use crate::quant::bias::{BiasAccum, BiasModel};
 use crate::quant::fld::single_end_effective_length;
 use crate::quant::shard::ReadBiasObs;
 use crate::quant::{
-    compute_sample_qc, route_multimappers_to_stage2, sanitize_tsv_cell, solve_cc_vbem,
-    write_cohort_qc_tsv, CohortQcRow, QuantShard, SampleCounts, SampleQcMetrics, VbemConfig,
+    compute_sample_qc, route_multimappers_to_stage2, sanitize_tsv_cell, write_cohort_qc_tsv,
+    CohortQcRow, QuantShard, SampleCounts, SampleQcMetrics, VbemCcGraph, VbemConfig,
     RESERVED_QC_HEADERS,
 };
 use rayon::prelude::*;
@@ -989,7 +989,7 @@ pub fn quantify_sample(idx: &MmapIndex, cfg: &QuantConfig) -> Result<QuantSummar
     let mut active_cfg = cfg.clone();
     let mut strand_resolved = cfg.align.strand_mode != StrandMode::Auto;
     let mut strand_probe_counts: Option<(u64, u64)> = None;
-    let sample_counts;
+    let mut sample_counts;
     let mut locked_primer: Option<Arc<Vec<f64>>> = None;
 
     let mut stdout_handle = if cfg.emit_sam {
@@ -1212,33 +1212,54 @@ pub fn quantify_sample(idx: &MmapIndex, cfg: &QuantConfig) -> Result<QuantSummar
         BiasModel::default()
     };
 
-    // 4. Stage 1 Pass 1: Connected-Component Transcript VBEM + SQUAREM (primer-weighted)
-    let mut sorted_ec_keys: Vec<SmallVec<[u32; 4]>> =
-        sample_counts.ec_counts.keys().cloned().collect();
-    sorted_ec_keys.sort_unstable();
-
-    let ecs_pass1: Vec<(SmallVec<[u32; 4]>, f64)> = sorted_ec_keys
-        .iter()
-        .map(|k| {
-            let w = sample_counts.ec_counts[k].primer_adjusted(&bias_model, cfg.bias_correct);
-            (k.clone(), w)
+    // 4. Stage 1 Pass 1: Connected-Component Transcript VBEM + SQUAREM (primer-weighted).
+    //    Consume `sample_counts.ec_counts` directly (zero key cloning, single parallel sort)
+    //    and build the connected-component graph once for reuse in Pass 2.
+    let mut ecs_pass1: Vec<(SmallVec<[u32; 4]>, f64)> = std::mem::take(&mut sample_counts.ec_counts)
+        .into_iter()
+        .filter_map(|(k, fc)| {
+            if k.is_empty() {
+                return None;
+            }
+            let w = fc.primer_adjusted(&bias_model, cfg.bias_correct);
+            if w > 0.0 {
+                Some((k, w))
+            } else {
+                None
+            }
         })
         .collect();
+    if rayon::current_num_threads() > 1 {
+        ecs_pass1.par_sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    } else {
+        ecs_pass1.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    }
 
-    let vbem_pass1 = solve_cc_vbem(idx, &ecs_pass1, base_eff_lens.clone(), &cfg.vbem, None);
+    let cc_graph = VbemCcGraph::build(idx, &ecs_pass1);
+    drop(ecs_pass1);
+
+    let vbem_pass1 = cc_graph.solve(idx, base_eff_lens.clone(), &cfg.vbem, None);
     let pass1_iters = vbem_pass1.total_iters;
 
     // 5. Stage 1 Pass 2 (when --biascorrect): fit 20-bin GC weights against tx_expected_gc
-    //    and run warm-started VBEM using primer-only `ecs_pass1` + GC-adjusted `gc_eff_lens`
-    //    (avoiding GC double-counting while keeping `tx_counts` on the observed-read scale!).
+    //    and run warm-started VBEM reusing Pass 1's connected-component graph + GC-adjusted
+    //    `gc_eff_lens` (avoiding GC double-counting while keeping `tx_counts` on the observed-read scale!).
     let (vbem_final, pass2_iters) = if cfg.bias_correct {
         bias_model.fit_gc_from_tx_counts(idx, &vbem_pass1.tx_counts);
 
-        let gc_eff_lens: Vec<f64> = base_eff_lens
-            .iter()
-            .enumerate()
-            .map(|(t, &l)| (l * bias_model.transcript_gc_capture_rate(idx, t)).max(1.0))
-            .collect();
+        let gc_eff_lens: Vec<f64> = if rayon::current_num_threads() > 1 {
+            base_eff_lens
+                .par_iter()
+                .enumerate()
+                .map(|(t, &l)| (l * bias_model.transcript_gc_capture_rate(idx, t)).max(1.0))
+                .collect()
+        } else {
+            base_eff_lens
+                .iter()
+                .enumerate()
+                .map(|(t, &l)| (l * bias_model.transcript_gc_capture_rate(idx, t)).max(1.0))
+                .collect()
+        };
 
         // Under `--use-em`, 0.0 is an absorbing state so start Pass 2 fresh (no absorbing zeros from Pass 1).
         let warm_start = if cfg.vbem.use_em {
@@ -1246,13 +1267,7 @@ pub fn quantify_sample(idx: &MmapIndex, cfg: &QuantConfig) -> Result<QuantSummar
         } else {
             Some(vbem_pass1.tx_counts.as_slice())
         };
-        let res2 = solve_cc_vbem(
-            idx,
-            &ecs_pass1,
-            gc_eff_lens,
-            &cfg.vbem,
-            warm_start,
-        );
+        let res2 = cc_graph.solve(idx, gc_eff_lens, &cfg.vbem, warm_start);
         let it2 = res2.total_iters;
         (res2, it2)
     } else {
