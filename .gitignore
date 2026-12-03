@@ -6,12 +6,16 @@
 /bench_microexon/
 /bench_aws_x86/
 /bench_v130_results/
+/bench_apa_cpsf6/
+/bench_longbench/
+/.auto-optimize/
 **/*.lidx
 **/*.w3idx
 **/*.fq.gz
 **/*.fastq.gz
 **/*.tsv.gz
 **/*.psi.gz
+**/*.apa.gz
 **/*.tpm.gz
 **/*.jnc.gz
 **/*.map.gz

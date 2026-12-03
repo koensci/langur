@@ -3,10 +3,12 @@
 //! jumping, strict-inequality selective decoy validation, and paired-end
 //! concordant matching with exact transcriptomic fragment lengths.
 
+pub mod adapter;
 pub mod extend;
 pub mod paired;
 pub mod seed;
 
+pub use adapter::AdapterProfile;
 use smallvec::SmallVec;
 
 /// Library strandedness protocol for read orientation.
@@ -101,6 +103,11 @@ pub struct AlignConfig {
     pub max_multi_hits: usize,
     /// Enable zero-allocation stack-banded Gotoh affine-gap X-drop fallback on small-indel clusters.
     pub enable_gapped: bool,
+    /// Enable automatic Wave-0 adapter/poly-G detection and deferred raw-3' soft-clip rescue
+    /// (default `true`; opt-out via `--no-adapter-rescue`). Zero overhead on reads that already pass `--score-min`.
+    pub adapter_rescue: bool,
+    /// Deterministic Wave-0 sample adapter / poly-G profile (populated before Wave-0 alignment).
+    pub adapter_profile: AdapterProfile,
 }
 
 impl Default for AlignConfig {
@@ -127,6 +134,8 @@ impl Default for AlignConfig {
             pair_is_rc: true,
             max_multi_hits: 32,
             enable_gapped: true,
+            adapter_rescue: true,
+            adapter_profile: AdapterProfile::default(),
         }
     }
 }
@@ -167,6 +176,8 @@ pub struct ReadAlignment {
     pub segs: SmallVec<[AlignedNodeSeg; 4]>,
     /// True if any junction in `segs` is a circular back-splice (`dst <= src`).
     pub has_circ: bool,
+    /// True if this alignment was rescued via deferred verified raw-3' adapter/poly-G/dovetail rescue.
+    pub adapter_rescued: bool,
 }
 
 impl ReadAlignment {
@@ -237,6 +248,14 @@ pub struct PairedAlignment {
     /// Sorted global `tx_idx` values of all annotated transcripts compatible with both mates
     /// (fused during `compute_pair_fragment_length` to avoid a second per-gene transcript scan).
     pub compat_txs: SmallVec<[u32; 4]>,
+}
+
+impl PairedAlignment {
+    /// True if either mate required deferred verified 3' adapter/poly-G/dovetail rescue.
+    #[inline]
+    pub fn is_adapter_rescued(&self) -> bool {
+        self.mate_5p.adapter_rescued || self.mate_3p.adapter_rescued
+    }
 }
 
 /// Outcome of aligning a paired-end read pair.

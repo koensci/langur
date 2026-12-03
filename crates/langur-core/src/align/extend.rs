@@ -2,6 +2,10 @@
 //! SNP-tolerant splice-edge jumping (including SNPs 1–3 bp before exon boundaries),
 //! strict-inequality selective decoy validation, and zero-clone reusable scratch buffers.
 
+use crate::align::adapter::{
+    has_plausible_3p_adapter_or_polyg, verify_raw_3p_adapter_or_polyg_in_read,
+    MAX_RESCUE_5P_CLIP_BP, MIN_RESCUE_ALIGNED_BP, MIN_RESCUE_CLIP_BP, MIN_RESCUE_IDENTITY_PCT,
+};
 use crate::align::seed::{
     collect_decoy_seeds, collect_seeds_normalized, DecoyCandidate, GeneAnchor, SeedScratch,
     STRICT_CSG_CUTOFF,
@@ -152,6 +156,88 @@ pub fn align_single_read(
                     score_tol,
                     cfg.max_multi_hits,
                 );
+            }
+        }
+    }
+
+    // Deferred raw-3' soft-clip adapter / poly-G rescue: runs ONLY when the read would otherwise
+    // be Unmapped (zero overhead on reads that already pass `--score-min`).
+    if alignments.is_empty()
+        && cfg.adapter_rescue
+        && cfg.min_score_abs == 0
+        && cfg.match_score > 0
+        && has_standard_score_bounds(cfg)
+    {
+        let min_rescue_score = (MIN_RESCUE_ALIGNED_BP as i32) * cfg.match_score;
+        if min_score > min_rescue_score
+            && has_plausible_3p_adapter_or_polyg(
+                &scratch.fwd_norm,
+                cfg.adapter_profile.detected_r1.as_ref(),
+            )
+        {
+            const MAX_RESCUE_CANDS: usize = 8;
+            for cand in scratch.seed.gene_candidates.iter().take(MAX_RESCUE_CANDS) {
+                let read_is_sense = cand.read_is_sense();
+                let q: &[u8] = if read_is_sense {
+                    &scratch.fwd_norm
+                } else {
+                    if !rc_ready {
+                        scratch.rc_norm.clear();
+                        append_revcomp_normalized(raw_seq, &mut scratch.rc_norm);
+                        rc_ready = true;
+                    }
+                    &scratch.rc_norm
+                };
+                let min_req = if best_score == i32::MIN {
+                    min_rescue_score
+                } else {
+                    min_rescue_score.max(best_score.saturating_sub(score_tol))
+                };
+                if let Some(mut aln) = extend_gene_candidate_min_score(
+                    idx,
+                    cand.gene_id(),
+                    read_is_sense,
+                    scratch.seed.candidate_anchors(cand),
+                    q,
+                    q_has_n,
+                    min_req,
+                    cfg,
+                    &mut scratch.work,
+                ) {
+                    let aligned_bp: u32 = aln.segs.iter().map(|s| s.read_len).sum();
+                    let matches: u32 = aln.segs.iter().map(|s| s.matches).sum();
+                    let (raw_5p_clip, raw_3p_clip) = if aln.read_is_sense {
+                        (aln.soft_left, aln.soft_right)
+                    } else {
+                        (aln.soft_right, aln.soft_left)
+                    };
+                    if aligned_bp >= MIN_RESCUE_ALIGNED_BP
+                        && matches.saturating_mul(100)
+                            >= aligned_bp.saturating_mul(MIN_RESCUE_IDENTITY_PCT)
+                        && raw_5p_clip <= MAX_RESCUE_5P_CLIP_BP
+                        && raw_3p_clip >= MIN_RESCUE_CLIP_BP
+                        && (raw_3p_clip as usize) < read_len
+                        && verify_raw_3p_adapter_or_polyg_in_read(
+                            &scratch.fwd_norm,
+                            raw_3p_clip,
+                            cfg.adapter_profile.detected_r1.as_ref(),
+                        )
+                        .is_some()
+                    {
+                        let eff_len = read_len - (raw_3p_clip as usize);
+                        let eff_min = min_valid_score(eff_len, cfg).max(min_rescue_score);
+                        if aln.score >= eff_min {
+                            aln.adapter_rescued = true;
+                            push_scored_alignment(
+                                &mut alignments,
+                                &mut best_score,
+                                aln,
+                                score_tol,
+                                cfg.max_multi_hits,
+                            );
+                        }
+                    }
+                }
             }
         }
     }
@@ -695,6 +781,7 @@ fn extend_from_node_anchor(
                     score: max_total,
                     segs,
                     has_circ: false,
+                    adapter_rescued: false,
                 });
             }
             if min_req >= max_total
@@ -846,6 +933,7 @@ fn extend_from_node_anchor(
         score: total_score,
         segs,
         has_circ: rev.has_circ || fwd.has_circ,
+        adapter_rescued: false,
     })
 }
 
@@ -955,6 +1043,7 @@ fn extend_from_jnc_anchor(
         score: total_score,
         segs,
         has_circ: rev.has_circ || fwd.has_circ || dst_node <= src_node,
+        adapter_rescued: false,
     })
 }
 

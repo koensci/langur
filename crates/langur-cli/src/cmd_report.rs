@@ -593,6 +593,7 @@ def _(NULL_VALUES, Path, json, manifest_path_ui, mo, pl):
         "Svalue", "Min_Svalue", "Prob_Dpsi", "Max_Prob_Dpsi", "Prob_LFC",
         "Mapped_Pct", "Decoy_Filtered_Pct", "Strand_Sense_Pct",
         "FLD_Mean", "FLD_SD", "Decay_3p_5p", "Median_RI_Psi",
+        "Adapter_Pct", "PolyG_Pct", "Adapter_Rescued_Pct",
         "Delta_AA", "Event_Len_bp", "Num_Tested", "Num_Sig_Events",
         "Total_Reads", "XIST_TPM", "ChrY_TPM", "MeanReads_A", "MeanReads_B",
         "MeanPsi", "MeanReads", "SampleCnt", "DF",

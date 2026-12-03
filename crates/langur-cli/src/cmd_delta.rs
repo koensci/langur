@@ -16,121 +16,105 @@ use std::time::Instant;
 
 #[derive(Args)]
 pub struct DeltaArgs {
-    /// Replicates for Group A — comma-delimited paths/basenames or pattern matching *<pat>*.psi* (2-group mode)
-    #[arg(short = 'a', long = "a")]
-    pub a: Option<String>,
-
-    /// Replicates for Group B — same rules as -a (2-group mode; DeltaPsi = Psi_A - Psi_B)
-    #[arg(short = 'b', long = "b")]
-    pub b: Option<String>,
-
-    /// Path to a CSV/TSV sample metadata table for covariate-aware GLM modeling
-    #[arg(long = "design")]
+    /// Path to a CSV/TSV sample metadata table (or `cohort_qc.tsv`) for covariate-aware GLM modeling
+    #[arg(long = "design", help_heading = "Design & Inputs")]
     pub design: Option<PathBuf>,
 
-    /// Column name in --design containing paths to .psi/.psi.gz files or Langur Out_Prefix stems
-    #[arg(long = "file-col", default_value = "file")]
-    pub file_col: String,
-
     /// DESeq2-style model formula for --design mode (e.g. "~ batch + donor + condition" or "~ batch * condition")
-    #[arg(short = 'f', long = "formula")]
+    #[arg(short = 'f', long = "formula", help_heading = "Design & Inputs")]
     pub formula: Option<String>,
 
     /// Term or contrast to test (e.g. "condition", "condition:treated_vs_ctrl", or continuous column "age"; defaults to last term)
-    #[arg(long = "test", default_value = "")]
+    #[arg(long = "test", default_value = "", help_heading = "Design & Inputs")]
     pub test: String,
 
-    /// Optional .lidx splice-graph index (< 1 ms mmap) used to resolve human-readable Gene_Name symbols in .gene.diff.gz and .dge.diff.gz
-    #[arg(short = 'x', long = "index")]
-    pub index: Option<PathBuf>,
+    /// Column in --design with .psi/.psi.gz paths or Out_Prefix stems (default: auto-detect 'file' or 'Out_Prefix')
+    #[arg(long = "file-col", help_heading = "Design & Inputs")]
+    pub file_col: Option<String>,
 
-    /// Optional cohort_qc.tsv path to link in <out>.manifest.json for `langur report`
-    #[arg(long = "qc")]
-    pub qc: Option<PathBuf>,
+    /// Replicates for Group A — comma-delimited paths/basenames or pattern matching *<pat>*.psi* (2-group mode)
+    #[arg(short = 'a', long = "a", help_heading = "Design & Inputs")]
+    pub a: Option<String>,
 
-    /// Enable the complete multi-modal suite (--dge --eb-posterior --gene-summary, plus --apa if sibling .apa.gz exist)
-    #[arg(long = "all", conflicts_with_all = ["dge_only", "apa_only"])]
-    pub all: bool,
-
-    /// Output file prefix (writes <out>.diff.gz and <out>.manifest.json)
-    #[arg(short = 'o', long = "out", default_value = "./output")]
-    pub out: PathBuf,
+    /// Replicates for Group B — same rules as -a (2-group mode; DeltaPsi = Psi_A - Psi_B)
+    #[arg(short = 'b', long = "b", help_heading = "Design & Inputs")]
+    pub b: Option<String>,
 
     /// Directory used to resolve relative file paths or -a/-b patterns
-    #[arg(short = 'd', long = "directory", default_value = ".")]
+    #[arg(short = 'd', long = "directory", default_value = ".", help_heading = "Design & Inputs")]
     pub directory: PathBuf,
 
-    /// Minimum raw Total_Reads for an event in a sample to be included
-    #[arg(short = 'r', long = "min-reads", default_value_t = 5)]
-    pub min_reads: u32,
+    /// Optional .lidx splice-graph index (< 1 ms mmap) to resolve Gene_Name symbols in .gene.diff.gz, .dge.diff.gz, and .apa.diff.gz
+    #[arg(short = 'x', long = "index", help_heading = "Design & Inputs")]
+    pub index: Option<PathBuf>,
 
-    /// Minimum valid samples (per group in 2-group/contrast mode, or total in general GLM mode)
-    #[arg(short = 's', long = "min-samples", default_value_t = 1)]
-    pub min_samples: usize,
+    /// Optional cohort_qc.tsv path to link in <out>.manifest.json (auto-linked when --design is cohort_qc.tsv)
+    #[arg(long = "qc", help_heading = "Design & Inputs")]
+    pub qc: Option<PathBuf>,
 
-    /// Disable Empirical Bayes dispersion shrinkage (use per-event Cox-Reid MLE)
-    #[arg(long = "no-shrink", conflicts_with = "fixed_dispersion")]
-    pub no_shrink: bool,
+    /// Output file prefix (writes <out>.diff.gz and <out>.manifest.json)
+    #[arg(short = 'o', long = "out", default_value = "./output", help_heading = "Outputs")]
+    pub out: PathBuf,
 
-    /// Disable Spliced vs. Tandem UTR (TS/TE) stratification of the Empirical Bayes dispersion prior
-    #[arg(long = "no-stratify-eb")]
-    pub no_stratify_eb: bool,
-
-    /// Fixed Beta-Binomial overdispersion phi in (0, 1) (disables estimation; uses Chi-squared LRT)
-    #[arg(long = "fixed-dispersion", conflicts_with = "no_shrink")]
-    pub fixed_dispersion: Option<f64>,
-
-    /// Ignore column 15 Inf_Var inferential variance scaling (use raw Total_Reads as in Whippet2)
-    #[arg(long = "ignore-inf-var")]
-    pub ignore_inf_var: bool,
-
-    /// Include circular back-splicing (BS) events in differential analysis
-    #[arg(long = "include-circ")]
-    pub include_circ: bool,
-
-    /// Include exploratory tandem UTR (TS/TE) events in a separate stratified EB/BH stratum
-    #[arg(long = "include-utr")]
-    pub include_utr: bool,
-
-    /// Compute opt-in Empirical Bayes effect-size posteriors (Post_DeltaPsi, Post_SD, LFSR, Svalue, Prob_Dpsi)
-    #[arg(long = "eb-posterior")]
-    pub eb_posterior: bool,
-
-    /// Effect-size threshold delta (> 0; strictly in (0, 1) for 2-group contrasts) for P(|DeltaPsi| >= delta | data)
-    #[arg(long = "delta-thresh", default_value_t = 0.10)]
-    pub delta_thresh: f64,
-
-    /// Write companion gene-level Simes differential splicing summary (<out>.gene.diff.gz)
-    #[arg(long = "gene-summary", conflicts_with_all = ["dge_only", "apa_only"])]
-    pub gene_summary: bool,
+    /// Enable the complete multi-modal suite (--dge --eb-posterior --gene-summary, plus --apa if sibling .apa.gz exist)
+    #[arg(long = "all", conflicts_with_all = ["dge_only", "apa_only"], help_heading = "Modalities")]
+    pub all: bool,
 
     /// Run NB-QLF differential gene expression alongside splicing using sibling .gene.tpm.gz files (<out>.dge.diff.gz)
-    #[arg(long = "dge", conflicts_with_all = ["dge_only", "apa_only"])]
+    #[arg(long = "dge", conflicts_with_all = ["dge_only", "apa_only"], help_heading = "Modalities")]
     pub dge: bool,
 
     /// Run NB-QLF differential gene expression only (skip splicing .diff.gz; writes <out>.dge.diff.gz)
-    #[arg(long = "dge-only", conflicts_with_all = ["dge", "fixed_dispersion", "all", "apa", "apa_only"])]
+    #[arg(long = "dge-only", conflicts_with_all = ["dge", "all", "apa", "apa_only"], help_heading = "Modalities")]
     pub dge_only: bool,
 
-    /// Minimum normalized count in >= min-samples for a gene to be tested in --dge / --dge-only
-    #[arg(long = "dge-min-count", default_value_t = 10.0)]
-    pub dge_min_count: f64,
-
-    /// Effect-size threshold |Log2FC| >= thresh for Prob_LFC when combining --dge with --eb-posterior
-    #[arg(long = "lfc-thresh", default_value_t = 0.5)]
-    pub lfc_thresh: f64,
-
     /// Run BB-QLF differential Alternative Polyadenylation alongside splicing using sibling .apa.gz files (<out>.apa.diff.gz)
-    #[arg(long = "apa", conflicts_with_all = ["dge_only", "apa_only"])]
+    #[arg(long = "apa", conflicts_with_all = ["dge_only", "apa_only"], help_heading = "Modalities")]
     pub apa: bool,
 
     /// Run BB-QLF differential Alternative Polyadenylation only (skip splicing/DGE; writes <out>.apa.diff.gz)
-    #[arg(long = "apa-only", conflicts_with_all = ["apa", "dge", "dge_only", "gene_summary", "all"])]
+    #[arg(long = "apa-only", conflicts_with_all = ["apa", "dge", "dge_only", "gene_summary", "all"], help_heading = "Modalities")]
     pub apa_only: bool,
 
+    /// Write companion gene-level Simes differential splicing summary (<out>.gene.diff.gz)
+    #[arg(long = "gene-summary", conflicts_with_all = ["dge_only", "apa_only"], help_heading = "Modalities")]
+    pub gene_summary: bool,
+
+    /// Compute Empirical Bayes effect-size posteriors (Post_DeltaPsi, Post_SD, LFSR, Svalue, Prob_Dpsi)
+    #[arg(long = "eb-posterior", help_heading = "Modalities")]
+    pub eb_posterior: bool,
+
+    /// Include circular back-splicing (BS) events in differential analysis
+    #[arg(long = "include-circ", help_heading = "Modalities")]
+    pub include_circ: bool,
+
+    /// Include exploratory tandem UTR (TS/TE) events in a separate stratified EB/BH stratum
+    #[arg(long = "include-utr", help_heading = "Modalities")]
+    pub include_utr: bool,
+
+    /// Minimum raw Total_Reads for an event in a sample to be included
+    #[arg(short = 'r', long = "min-reads", default_value_t = 5, help_heading = "Filtering & Thresholds")]
+    pub min_reads: u32,
+
+    /// Minimum valid samples (per group in 2-group/contrast mode, or total in general GLM mode)
+    #[arg(short = 's', long = "min-samples", default_value_t = 1, help_heading = "Filtering & Thresholds")]
+    pub min_samples: usize,
+
+    /// Minimum normalized count in >= min-samples for a gene to be tested in --dge / --dge-only
+    #[arg(long = "dge-min-count", default_value_t = 10.0, help_heading = "Filtering & Thresholds")]
+    pub dge_min_count: f64,
+
     /// Minimum raw terminal-3'-UTR Total_Reads per sample for differential APA (--apa / --apa-only)
-    #[arg(long = "apa-min-reads", default_value_t = 20)]
+    #[arg(long = "apa-min-reads", default_value_t = 20, help_heading = "Filtering & Thresholds")]
     pub apa_min_reads: u32,
+
+    /// Effect-size threshold delta (> 0; strictly in (0, 1) for 2-group contrasts) for P(|DeltaPsi| >= delta | data)
+    #[arg(long = "delta-thresh", default_value_t = 0.10, help_heading = "Filtering & Thresholds")]
+    pub delta_thresh: f64,
+
+    /// Effect-size threshold |Log2FC| >= thresh for Prob_LFC when combining --dge with --eb-posterior
+    #[arg(long = "lfc-thresh", default_value_t = 0.5, help_heading = "Filtering & Thresholds")]
+    pub lfc_thresh: f64,
 }
 
 fn file_looks_like_cohort_qc(path: &Path) -> bool {
@@ -257,7 +241,7 @@ pub fn run(args: DeltaArgs) -> Result<()> {
             formula,
             &args.test,
             &args.directory,
-            &args.file_col,
+            args.file_col.as_deref().unwrap_or(""),
             prefix_exts,
         )?;
         let tcols: Vec<&str> = d.test_cols.iter().map(|&c| d.col_names[c].as_str()).collect();
@@ -350,14 +334,6 @@ pub fn run(args: DeltaArgs) -> Result<()> {
         }
     }
 
-    if let Some(phi) = args.fixed_dispersion {
-        if !phi.is_finite() || phi <= 0.0 || phi >= 1.0 {
-            return Err(LangurError::InvalidParam(format!(
-                "--fixed-dispersion must be strictly in (0, 1), got {phi}"
-            )));
-        }
-    }
-
     if !args.dge_only && enable_eb {
         let invalid_thresh = !args.delta_thresh.is_finite()
             || args.delta_thresh <= 0.0
@@ -405,7 +381,7 @@ pub fn run(args: DeltaArgs) -> Result<()> {
                 (args.dge_min_count * 1.5).max(15.0)
             },
             min_samples: dge_min_samples,
-            shrink_dispersion: !args.no_shrink,
+            shrink_dispersion: true,
             ridge: 1e-4,
             eb_posterior: enable_eb,
             lfc_thresh: args.lfc_thresh,
@@ -494,9 +470,9 @@ pub fn run(args: DeltaArgs) -> Result<()> {
         let apa_opts = ApaDeltaOptions {
             min_reads: args.apa_min_reads,
             min_samples: args.min_samples,
-            ignore_inf_var: args.ignore_inf_var,
-            shrink_dispersion: !args.no_shrink,
-            fixed_phi: args.fixed_dispersion,
+            ignore_inf_var: false,
+            shrink_dispersion: true,
+            fixed_phi: None,
             ridge: 1e-4,
             eb_posterior: enable_eb,
             delta_thresh: args.delta_thresh,
@@ -583,11 +559,11 @@ pub fn run(args: DeltaArgs) -> Result<()> {
             min_samples: args.min_samples,
             include_circ: args.include_circ,
             include_utr: args.include_utr,
-            ignore_inf_var: args.ignore_inf_var,
+            ignore_inf_var: false,
         },
-        shrink_dispersion: !args.no_shrink,
-        stratify_eb: !args.no_stratify_eb,
-        fixed_phi: args.fixed_dispersion,
+        shrink_dispersion: true,
+        stratify_eb: true,
+        fixed_phi: None,
         ridge: 1e-4,
         eb_posterior: enable_eb,
         delta_thresh: args.delta_thresh,

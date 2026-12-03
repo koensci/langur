@@ -11,97 +11,73 @@ use langur_core::Result;
 #[derive(Args)]
 pub struct IndexArgs {
     /// Genome FASTA file (.fa, .fa.gz)
-    #[arg(long = "fasta")]
+    #[arg(long = "fasta", help_heading = "Inputs & Outputs")]
     pub fasta: PathBuf,
 
     /// Gene annotation file in GTF2.2 format (.gtf, .gtf.gz)
-    #[arg(long = "gtf")]
+    #[arg(long = "gtf", help_heading = "Inputs & Outputs")]
     pub gtf: PathBuf,
 
-    /// Output index prefix (writes <prefix>.lidx, plus .exons.tsv.gz and .paths.tsv.gz)
-    #[arg(short = 'x', long = "index", default_value = "langur_graph")]
+    /// Output index prefix (writes <prefix>.lidx, .exons.tsv.gz, and .paths.tsv.gz)
+    #[arg(short = 'x', long = "index", default_value = "langur_graph", help_heading = "Inputs & Outputs")]
     pub index: PathBuf,
 
     /// Odd minimizer k-mer size (13..=31; k <= 27 is mathematically collision-free at 54 bits)
-    #[arg(short = 'k', long = "kmer", default_value_t = 17)]
+    #[arg(short = 'k', long = "kmer", default_value_t = 17, help_heading = "Index Parameters")]
     pub kmer: usize,
 
     /// Minimizer window size (exact-match seed guarantee = k + w - 1 bp)
-    #[arg(short = 'w', long = "window", default_value_t = 8)]
+    #[arg(short = 'w', long = "window", default_value_t = 8, help_heading = "Index Parameters")]
     pub window: usize,
 
-    /// Optional radix bucket bits override (10..=24; auto-selected by default)
-    #[arg(long = "bucket-bits")]
-    pub bucket_bits: Option<u16>,
-
-    /// Maximum CSG postings retained per minimizer
-    #[arg(long = "max-csg-occ", default_value_t = 256)]
-    pub max_csg_occ: usize,
-
-    /// Maximum decoy postings retained per minimizer
-    #[arg(long = "max-decoy-occ", default_value_t = 32)]
-    pub max_decoy_occ: usize,
-
-    /// Disable annotated junction-bridge minimizer seeding
-    #[arg(long = "no-jnc-seeds")]
-    pub no_jnc_seeds: bool,
-
     /// Disable genomic decoy indexing
-    #[arg(long = "no-decoys", conflicts_with = "decoys")]
+    #[arg(long = "no-decoys", conflicts_with = "decoys", help_heading = "Index Parameters")]
     pub no_decoys: bool,
 
     /// Optional explicit external decoy FASTA file (instead of genome-derived selective decoys)
-    #[arg(long = "decoys", conflicts_with = "no_decoys")]
+    #[arg(long = "decoys", conflicts_with = "no_decoys", help_heading = "Index Parameters")]
     pub decoys: Option<PathBuf>,
 
-    /// Flanking padding (bp) around CSG-colliding genomic decoy clusters
-    #[arg(long = "decoy-pad", default_value_t = 120)]
-    pub decoy_pad: usize,
-
     /// Restrict transcripts to GENCODE tag "basic" while using other transcripts for splice sites
-    #[arg(long = "basic-or-ss-only")]
+    #[arg(long = "basic-or-ss-only", help_heading = "Annotation & Supplementation")]
     pub basic_or_ss_only: bool,
 
     /// Ignore low-quality transcripts with TSL 3+
-    #[arg(long = "suppress-low-tsl")]
+    #[arg(long = "suppress-low-tsl", help_heading = "Annotation & Supplementation")]
     pub suppress_low_tsl: bool,
 
-    /// Optional coordinate-sorted and indexed (.bai) BAM file for de novo splice-site supplementation
-    #[arg(long = "bam")]
-    pub bam: Option<PathBuf>,
-
-    /// Minimum spliced read support required to incorporate a novel BAM splice site
-    #[arg(long = "bam-min-reads", default_value_t = 1)]
-    pub bam_min_reads: usize,
-
-    /// Allow BAM splice junctions where neither donor nor acceptor is annotated
-    #[arg(long = "bam-both-novel")]
-    pub bam_both_novel: bool,
-
-    /// Optional splice-junction table(s) for lightweight cryptic/novel splice-site supplementation
-    /// (supports STAR SJ.out.tab, regtools BED12, Langur .jnc.gz, BED6, or 4-5 col TSV; repeatable or comma-separated)
-    #[arg(long = "sj", value_delimiter = ',')]
+    /// Splice-junction table(s) for novel/cryptic splice-site supplementation
+    /// (supports `langur discover` TSV, STAR SJ.out.tab, regtools BED12, .jnc.gz, or BED6; repeatable or comma-separated)
+    #[arg(long = "sj", value_delimiter = ',', help_heading = "Annotation & Supplementation")]
     pub sj: Vec<PathBuf>,
 
     /// Minimum aggregated spliced read support required to incorporate a novel --sj splice site
-    #[arg(long = "sj-min-reads", default_value_t = 1)]
+    #[arg(long = "sj-min-reads", default_value_t = 1, help_heading = "Annotation & Supplementation")]
     pub sj_min_reads: usize,
 
     /// Minimum depth-invariant anchor junction fraction required to incorporate a novel --sj junction (0.0 = off)
-    #[arg(long = "sj-min-frac", default_value_t = 0.0)]
+    #[arg(long = "sj-min-frac", default_value_t = 0.0, help_heading = "Annotation & Supplementation")]
     pub sj_min_frac: f64,
 
     /// Allow --sj splice junctions where neither donor nor acceptor is annotated
-    #[arg(long = "sj-both-novel")]
+    #[arg(long = "sj-both-novel", help_heading = "Annotation & Supplementation")]
     pub sj_both_novel: bool,
 
     /// Format of --sj input file(s): auto (default), star, bed12, bed, jnc, or tsv
-    #[arg(long = "sj-format", default_value = "auto")]
+    #[arg(long = "sj-format", default_value = "auto", help_heading = "Annotation & Supplementation")]
     pub sj_format: String,
 
-    /// Skip writing auxiliary .exons.tsv.gz and .paths.tsv.gz tables
-    #[arg(long = "skip-aux-tsv")]
-    pub skip_aux_tsv: bool,
+    /// Optional coordinate-sorted and indexed (.bai) BAM file for de novo splice-site supplementation
+    #[arg(long = "bam", help_heading = "Annotation & Supplementation")]
+    pub bam: Option<PathBuf>,
+
+    /// Minimum spliced read support required to incorporate a novel BAM splice site
+    #[arg(long = "bam-min-reads", default_value_t = 1, help_heading = "Annotation & Supplementation")]
+    pub bam_min_reads: usize,
+
+    /// Allow BAM splice junctions where neither donor nor acceptor is annotated
+    #[arg(long = "bam-both-novel", help_heading = "Annotation & Supplementation")]
+    pub bam_both_novel: bool,
 }
 
 pub fn run(args: IndexArgs) -> Result<()> {
@@ -120,12 +96,7 @@ pub fn run(args: IndexArgs) -> Result<()> {
     let cfg = IndexBuildConfig {
         minimizer_k: args.kmer,
         minimizer_w: args.window,
-        bucket_bits: args.bucket_bits,
-        max_csg_occ: args.max_csg_occ,
-        max_decoy_occ: args.max_decoy_occ,
-        include_jnc_seeds: !args.no_jnc_seeds,
         decoy_mode,
-        decoy_window_pad: args.decoy_pad,
         gtf: GtfOptions {
             basic_or_ss_only: args.basic_or_ss_only,
             suppress_low_tsl: args.suppress_low_tsl,
@@ -163,13 +134,11 @@ pub fn run(args: IndexArgs) -> Result<()> {
 
     let stats = build_index_from_files(&args.fasta, &args.gtf, &idx_path, &cfg)?;
 
-    if !args.skip_aux_tsv {
-        let mmap_idx = MmapIndex::open(&idx_path)?;
-        let exons_path = PathBuf::from(format!("{aux_prefix}.exons.tsv.gz"));
-        let paths_path = PathBuf::from(format!("{aux_prefix}.paths.tsv.gz"));
-        write_exons_tsv_gz(&exons_path, &mmap_idx)?;
-        write_paths_tsv_gz(&paths_path, &mmap_idx)?;
-    }
+    let mmap_idx = MmapIndex::open(&idx_path)?;
+    let exons_path = PathBuf::from(format!("{aux_prefix}.exons.tsv.gz"));
+    let paths_path = PathBuf::from(format!("{aux_prefix}.paths.tsv.gz"));
+    write_exons_tsv_gz(&exons_path, &mmap_idx)?;
+    write_paths_tsv_gz(&paths_path, &mmap_idx)?;
 
     let elapsed = t0.elapsed().as_secs_f64();
     if stats.sj_junctions_loaded > 0 || !args.sj.is_empty() {

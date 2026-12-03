@@ -330,10 +330,22 @@ impl BiasAccum {
             let pseudo_b = pseudo_f * scale_bf;
             let f_tot = (fore_sum as f64) + pseudo_f * (HEXAMER_SPACE as f64);
             let b_tot = (back_sum as f64) + pseudo_b * (HEXAMER_SPACE as f64);
+            let mut weighted_fore = 0.0f64;
             for i in 0..HEXAMER_SPACE {
                 let pf = ((self.primer_fore[i] as f64) + pseudo_f) / f_tot;
                 let pb = ((self.primer_back[i] as f64) + pseudo_b) / b_tot;
-                primer_weight[i] = (pb / pf).clamp(0.1, 10.0);
+                let w = (pb / pf).clamp(0.1, 10.0);
+                primer_weight[i] = w;
+                weighted_fore += (self.primer_fore[i] as f64) * w;
+            }
+            // Renormalize so the foreground-weighted mean primer weight is 1.0, preventing
+            // pseudocount mass-collapse on shallow or low-diversity libraries while leaving
+            // deep libraries (where E_fore[pb/pf] == 1.0) virtually unchanged.
+            let mean_w = weighted_fore / (fore_sum as f64);
+            if mean_w.is_finite() && mean_w > 0.0 {
+                for w in &mut primer_weight {
+                    *w = (*w / mean_w).clamp(0.1, 10.0);
+                }
             }
         }
 
@@ -405,10 +417,21 @@ impl BiasModel {
         let f_tot = fore_sum + pseudo_f * (GC_BINS as f64);
         let b_tot = back_sum + pseudo_b * (GC_BINS as f64);
 
+        let mut weighted_fore = 0.0f64;
         for b in 0..GC_BINS {
             let pf = (self.gc_fore[b] + pseudo_f) / f_tot;
             let pb = (self.gc_back[b] + pseudo_b) / b_tot;
-            self.gc_weight[b] = (pb / pf).clamp(0.15, 6.0);
+            let w = (pb / pf).clamp(0.15, 6.0);
+            self.gc_weight[b] = w;
+            weighted_fore += self.gc_fore[b] * w;
+        }
+        // Renormalize so the foreground-weighted mean GC weight is 1.0, conserving total
+        // sample read depth while preserving relative bin-to-bin GC ratios identically.
+        let mean_w = weighted_fore / fore_sum;
+        if mean_w.is_finite() && mean_w > 0.0 {
+            for w in &mut self.gc_weight {
+                *w = (*w / mean_w).clamp(0.15, 6.0);
+            }
         }
     }
 

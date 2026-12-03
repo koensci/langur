@@ -192,6 +192,8 @@ pub struct SampleMapStats {
     pub unique_r1_sense: u64,
     /// Unique reads/pairs whose R1 aligned on the transcript antisense strand (for strandedness QC).
     pub unique_r1_anti: u64,
+    /// Mapped reads/pairs rescued via deferred verified raw-3' adapter/poly-G/dovetail rescue.
+    pub adapter_rescued_reads: u64,
 }
 
 impl SampleMapStats {
@@ -204,6 +206,7 @@ impl SampleMapStats {
         self.read_len_cnt += other.read_len_cnt;
         self.unique_r1_sense += other.unique_r1_sense;
         self.unique_r1_anti += other.unique_r1_anti;
+        self.adapter_rescued_reads += other.adapter_rescued_reads;
     }
 
     #[inline]

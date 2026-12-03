@@ -384,6 +384,16 @@ pub fn write_map_gz(
     let _ = writeln!(s, "XIST_TPM\t{}", fmt_qc(qc.xist_tpm, 4));
     let _ = writeln!(s, "ChrY_TPM\t{}", fmt_qc(qc.chry_tpm, 4));
     let _ = writeln!(s, "Inferred_Sex\t{}", qc.inferred_sex);
+    let fmt_qc_pct = |v: Option<f64>| -> String {
+        match v {
+            Some(x) if x.is_finite() => format!("{x:.2}%"),
+            _ => "NA".to_owned(),
+        }
+    };
+    let _ = writeln!(s, "Adapter_Pct\t{}", fmt_qc_pct(qc.adapter_pct));
+    let _ = writeln!(s, "PolyG_Pct\t{}", fmt_qc_pct(qc.polyg_pct));
+    let _ = writeln!(s, "Adapter_Rescued_Reads\t{}", qc.adapter_rescued_reads);
+    let _ = writeln!(s, "Adapter_Rescued_Pct\t{}", fmt_qc_pct(qc.adapter_rescued_pct));
 
     let file = File::create(path).map_err(|source| LangurError::IoPath {
         path: path.to_path_buf(),

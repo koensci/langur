@@ -32,7 +32,7 @@ fn test_cli_inspect_rejects_zero_and_corrupt_lidx() {
 }
 
 #[test]
-fn test_cli_delta_rejects_out_of_range_fixed_dispersion() {
+fn test_cli_delta_rejects_out_of_range_delta_thresh() {
     let dir = std::env::temp_dir().join(format!("langur_cli_delta_{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
@@ -44,25 +44,26 @@ fn test_cli_delta_rejects_out_of_range_fixed_dispersion() {
     fs::write(&p1, body).unwrap();
     fs::write(&p2, body).unwrap();
 
-    for bad_phi in ["0.0", "1.0", "1.5", "-0.2"] {
+    for bad_dt in ["0.0", "1.0", "1.5", "-0.2"] {
         let out = Command::new(langur_bin())
             .args(["delta", "-a"])
             .arg(&p1)
             .args(["-b"])
             .arg(&p2)
-            .arg(format!("--fixed-dispersion={bad_phi}"))
+            .arg("--eb-posterior")
+            .arg(format!("--delta-thresh={bad_dt}"))
             .arg("-o")
             .arg(dir.join("out"))
             .output()
             .expect("run langur delta");
         assert!(
             !out.status.success(),
-            "delta --fixed-dispersion {bad_phi} must exit non-zero"
+            "delta --delta-thresh {bad_dt} must exit non-zero"
         );
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(
-            stderr.contains("fixed-dispersion"),
-            "expected --fixed-dispersion diagnostic, got: {stderr}"
+            stderr.contains("delta-thresh"),
+            "expected --delta-thresh diagnostic, got: {stderr}"
         );
     }
 
@@ -375,21 +376,19 @@ fn test_cli_index_sj_cryptic_exon_augmentation_and_quant() {
 fn test_cli_flag_validation_and_conflict_rejection() {
     // quant invalid parameters & conflicts
     for args in [
-        vec!["quant", "-x", "dummy.lidx", "r1.fq", "--vb-prior=-0.1"],
-        vec!["quant", "-x", "dummy.lidx", "r1.fq", "--vb-prior=NaN"],
-        vec!["quant", "-x", "dummy.lidx", "r1.fq", "--complex-vb-prior=-1"],
-        vec!["quant", "-x", "dummy.lidx", "r1.fq", "--stack-cap", "0"],
         vec!["quant", "-x", "dummy.lidx", "r1.fq", "--score-min", "1.5"],
         vec!["quant", "-x", "dummy.lidx", "r1.fq", "--max-frag-len", "0"],
+        vec!["quant", "-x", "dummy.lidx", "r1.fq", "--pas-min-score=-0.5"],
+        vec!["quant", "-x", "dummy.lidx", "r1.fq", "--no-apa", "--pas", "sites.bed"],
+        vec!["quant", "-x", "dummy.lidx", "r1.fq", "--no-apa", "--apa"],
+        vec!["quant", "-x", "dummy.lidx", "r1.fq", "--no-biascorrect", "--biascorrect"],
         vec!["quant", "-x", "dummy.lidx", "--batch", "m.csv", "r1.fq"],
         vec!["quant", "-x", "dummy.lidx", "--batch", "m.csv", "--sam"],
         vec!["quant", "-x", "dummy.lidx", "--qc-out", "qc.tsv", "r1.fq"],
         vec!["index", "--fasta", "g.fa", "--gtf", "g.gtf", "--no-decoys", "--decoys", "d.fa"],
-        vec!["delta", "-a", "a", "-b", "b", "--no-shrink", "--fixed-dispersion", "0.05"],
         vec!["delta", "-a", "a", "-b", "b", "--dge", "--dge-only"],
         vec!["delta", "-a", "a", "-b", "b", "--all", "--dge-only"],
         vec!["delta", "-a", "a", "-b", "b", "--dge-only", "--gene-summary"],
-        vec!["delta", "-a", "a", "-b", "b", "--dge-only", "--fixed-dispersion", "0.05"],
         vec!["quant", "-x", "dummy.lidx", "--stranded", "badmode", "r1.fq"],
         vec!["discover", "-x", "dummy.lidx", "--fasta", "g.fa", "--min-clip", "49", "r1.fq"],
         vec!["delta", "-a", "a", "-b", "b", "--apa", "--apa-only"],
@@ -397,6 +396,8 @@ fn test_cli_flag_validation_and_conflict_rejection() {
         vec!["delta", "-a", "a", "-b", "b", "--dge-only", "--apa-only"],
         vec!["discover", "-x", "dummy.lidx", "--fasta", "g.fa", "--min-frac", "1.0", "r1.fq"],
         vec!["discover", "-x", "dummy.lidx", "--fasta", "g.fa", "--min-frac=-0.1", "r1.fq"],
+        vec!["run", "--samples", "missing.csv", "--formula", "~ cond"],
+        vec!["run", "--samples", "m.csv", "--formula", "~ cond", "--no-apa", "--pas", "p.bed"],
     ] {
         let out = Command::new(langur_bin())
             .args(&args)
@@ -1011,7 +1012,7 @@ fn test_cli_delta_all_index_gene_names_manifest_and_marimo_report() {
     let st_q = Command::new(langur_bin())
         .args(["quant", "-x"])
         .arg(&idx)
-        .args(["--batch"])
+        .args(["--no-apa", "--batch"])
         .arg(&batch_csv)
         .output()
         .expect("run langur quant --batch");
@@ -1491,6 +1492,423 @@ fn test_cli_discover_min_samples_and_pas_out_quant_roundtrip() {
         apa_txt.contains("DISC_APA\tchr1:601-2600\t+\t2\t1300\t2600\t1300"),
         "quant --pas did not ingest discovered proximal PAS 1300:\n{apa_txt}"
     );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_cli_layer1_auto_wiring_no_out_prefix_defaults_and_compat_aliases() {
+    use flate2::read::MultiGzDecoder;
+    use std::io::Read;
+
+    let dir = std::env::temp_dir().join(format!("langur_cli_layer1_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    let mut seq = String::with_capacity(2000);
+    let bases = ['A', 'C', 'G', 'T'];
+    let mut x = 0x55AA_1234_9876_CAFEu64;
+    for _ in 0..2000 {
+        x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        seq.push(bases[((x >> 32) & 3) as usize]);
+    }
+    let fa = dir.join("g.fa");
+    let gtf = dir.join("g.gtf");
+    let idx = dir.join("g.lidx");
+    fs::write(&fa, format!(">chr1\n{seq}\n")).unwrap();
+    fs::write(
+        &gtf,
+        "chr1\tt\texon\t101\t300\t.\t+\t.\tgene_id \"G1\"; gene_name \"DEMO1\"; transcript_id \"T1\";\n\
+         chr1\tt\texon\t501\t600\t.\t+\t.\tgene_id \"G1\"; gene_name \"DEMO1\"; transcript_id \"T1\";\n\
+         chr1\tt\texon\t801\t1400\t.\t+\t.\tgene_id \"G1\"; gene_name \"DEMO1\"; transcript_id \"T1\";\n\
+         chr1\tt\texon\t101\t300\t.\t+\t.\tgene_id \"G1\"; gene_name \"DEMO1\"; transcript_id \"T2\";\n\
+         chr1\tt\texon\t801\t1100\t.\t+\t.\tgene_id \"G1\"; gene_name \"DEMO1\"; transcript_id \"T2\";\n",
+    )
+    .unwrap();
+
+    let st_i = Command::new(langur_bin())
+        .args(["index", "--fasta"])
+        .arg(&fa)
+        .args(["--gtf"])
+        .arg(&gtf)
+        .args(["-x"])
+        .arg(&idx)
+        .args(["-k", "13", "-w", "5", "--no-decoys"])
+        .output()
+        .expect("run langur index");
+    assert!(st_i.status.success(), "index failed: {}", String::from_utf8_lossy(&st_i.stderr));
+
+    let q100 = "I".repeat(100);
+    let r_inc = format!("{}{}", &seq[250..300], &seq[500..550]);
+    let r_exc = format!("{}{}", &seq[250..300], &seq[800..850]);
+    let mut fq_a_txt = String::new();
+    let mut fq_b_txt = String::new();
+    for i in 0..20 {
+        fq_a_txt.push_str(&format!("@a{i}\n{r_inc}\n+\n{q100}\n"));
+        fq_b_txt.push_str(&format!("@b{i}\n{r_exc}\n+\n{q100}\n"));
+    }
+    let fq_a = dir.join("a.fq");
+    let fq_b = dir.join("b.fq");
+    fs::write(&fq_a, &fq_a_txt).unwrap();
+    fs::write(&fq_b, &fq_b_txt).unwrap();
+
+    // 1. Minimal 3-column manifest WITHOUT out_prefix (`sample,r1,condition`) + `-o <quant_dir>`
+    let samples_csv = dir.join("samples.csv");
+    fs::write(
+        &samples_csv,
+        "sample,r1,condition\n\
+         KD1,a.fq,kd\n\
+         KD2,a.fq,kd\n\
+         C1,b.fq,ctrl\n\
+         C2,b.fq,ctrl\n",
+    )
+    .unwrap();
+    let quant_dir = dir.join("qout");
+    let st_q = Command::new(langur_bin())
+        .args(["quant", "-x"])
+        .arg(&idx)
+        .args(["--batch"])
+        .arg(&samples_csv)
+        .args(["-o"])
+        .arg(&quant_dir)
+        .output()
+        .expect("run langur quant --batch without out_prefix");
+    assert!(st_q.status.success(), "quant --batch failed: {}", String::from_utf8_lossy(&st_q.stderr));
+
+    // Verify smart defaults: .psi.gz AND .apa.gz emitted by default, and cohort_qc.tsv placed in quant_dir!
+    for s in ["KD1", "KD2", "C1", "C2"] {
+        assert!(quant_dir.join(format!("{s}.psi.gz")).is_file(), "missing {s}.psi.gz");
+        assert!(quant_dir.join(format!("{s}.apa.gz")).is_file(), "APA should be ON by default for {s}");
+    }
+    let qc_path = quant_dir.join("cohort_qc.tsv");
+    assert!(qc_path.is_file(), "cohort_qc.tsv should be placed in -o dir");
+
+    // 2. `langur delta --design cohort_qc.tsv --formula '~ condition' --all` WITHOUT `--file-col` or `--qc`!
+    let delta_out = dir.join("delta_auto/res");
+    let st_d = Command::new(langur_bin())
+        .args(["delta", "--design"])
+        .arg(&qc_path)
+        .args(["--formula", "~ condition", "--all", "-x"])
+        .arg(&idx)
+        .args(["-s", "1", "--dge-min-count", "0", "-o"])
+        .arg(&delta_out)
+        .output()
+        .expect("run langur delta auto-wired");
+    assert!(st_d.status.success(), "delta auto-wired failed: {}", String::from_utf8_lossy(&st_d.stderr));
+    let manifest_txt = fs::read_to_string(dir.join("delta_auto/res.manifest.json")).unwrap();
+    assert!(manifest_txt.contains("\"qc\": \"../qout/cohort_qc.tsv\""), "QC not auto-linked:\n{manifest_txt}");
+    assert!(manifest_txt.contains("\"apa\": \"res.apa.diff.gz\""), "APA not auto-enabled by --all:\n{manifest_txt}");
+
+    let mut gene_txt = String::new();
+    MultiGzDecoder::new(fs::File::open(dir.join("delta_auto/res.gene.diff.gz")).unwrap())
+        .read_to_string(&mut gene_txt)
+        .unwrap();
+    assert!(
+        gene_txt.contains("G1\tDEMO1\t"),
+        "missing G1/DEMO1 in auto-wired gene.diff.gz:\n{gene_txt}\nquant stderr:\n{}\ndelta stderr:\n{}",
+        String::from_utf8_lossy(&st_q.stderr),
+        String::from_utf8_lossy(&st_d.stderr)
+    );
+
+    // 3. Hidden compatibility aliases (`--biascorrect`, `--apa`, `--stranded-reverse`) still accepted
+    let compat_out = dir.join("compat_s1");
+    let st_c = Command::new(langur_bin())
+        .args(["quant", "-x"])
+        .arg(&idx)
+        .args(["--biascorrect", "--apa", "--stranded-reverse", "-o"])
+        .arg(&compat_out)
+        .arg(&fq_a)
+        .output()
+        .expect("run langur quant with hidden compat aliases");
+    assert!(st_c.status.success(), "compat aliases failed: {}", String::from_utf8_lossy(&st_c.stderr));
+    assert!(dir.join("compat_s1.apa.gz").is_file());
+
+    // 4. Opt-out `--no-apa --no-biascorrect` suppresses .apa.gz
+    let optout = dir.join("optout_s1");
+    let st_o = Command::new(langur_bin())
+        .args(["quant", "-x"])
+        .arg(&idx)
+        .args(["--no-apa", "--no-biascorrect", "-o"])
+        .arg(&optout)
+        .arg(&fq_a)
+        .output()
+        .expect("run langur quant --no-apa --no-biascorrect");
+    assert!(st_o.status.success(), "opt-out failed: {}", String::from_utf8_lossy(&st_o.stderr));
+    assert!(!dir.join("optout_s1.apa.gz").exists(), "--no-apa must not emit .apa.gz");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_cli_langur_run_end_to_end_with_discover() {
+    use flate2::read::MultiGzDecoder;
+    use std::io::Read;
+
+    let dir = std::env::temp_dir().join(format!("langur_cli_run_e2e_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    // Synthetic 2000 bp genome with canonical GT..AG splice motifs around a cryptic exon chr1:451-550
+    let mut seq = Vec::with_capacity(2000);
+    let bases = *b"ACGT";
+    let mut x = 0xCAFE_BABE_9988_7766u64;
+    for _ in 0..2000 {
+        x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        seq.push(bases[((x >> 32) & 3) as usize]);
+    }
+    // Exon1 101..300, Cryptic 451..550, Exon2 801..1200
+    seq[300..302].copy_from_slice(b"GT");
+    seq[448..450].copy_from_slice(b"AG");
+    seq[550..552].copy_from_slice(b"GT");
+    seq[798..800].copy_from_slice(b"AG");
+    // CDS start/stop in Exon1..Exon2 so `annotate` classifies coding consequence
+    seq[150..153].copy_from_slice(b"ATG");
+    seq[1050..1053].copy_from_slice(b"TAA");
+    let seq_str = String::from_utf8(seq).unwrap();
+
+    let fa = dir.join("g.fa");
+    let gtf = dir.join("g.gtf");
+    fs::write(&fa, format!(">chr1\n{seq_str}\n")).unwrap();
+    fs::write(
+        &gtf,
+        "chr1\tt\texon\t101\t300\t.\t+\t.\tgene_id \"ENSG_CRYPT\"; gene_name \"UNC13A_SYN\"; transcript_id \"T1\";\n\
+         chr1\tt\tCDS\t151\t300\t.\t+\t0\tgene_id \"ENSG_CRYPT\"; gene_name \"UNC13A_SYN\"; transcript_id \"T1\";\n\
+         chr1\tt\texon\t801\t1200\t.\t+\t.\tgene_id \"ENSG_CRYPT\"; gene_name \"UNC13A_SYN\"; transcript_id \"T1\";\n\
+         chr1\tt\tCDS\t801\t1053\t.\t+\t0\tgene_id \"ENSG_CRYPT\"; gene_name \"UNC13A_SYN\"; transcript_id \"T1\";\n",
+    )
+    .unwrap();
+
+    // Build reads: KD has cryptic exon 451..550 inclusion + annotated junction; Ctrl has annotated junction only
+    let q100 = "I".repeat(100);
+    let r_anno = format!("{}{}", &seq_str[250..300], &seq_str[800..850]);
+    let r_cryp1 = format!("{}{}", &seq_str[250..300], &seq_str[450..500]);
+    let r_cryp2 = format!("{}{}", &seq_str[500..550], &seq_str[800..850]);
+    let mut kd_txt = String::new();
+    let mut ctrl_txt = String::new();
+    for i in 0..12 {
+        kd_txt.push_str(&format!("@ka{i}\n{r_anno}\n+\n{q100}\n"));
+        kd_txt.push_str(&format!("@kc1_{i}\n{r_cryp1}\n+\n{q100}\n"));
+        kd_txt.push_str(&format!("@kc2_{i}\n{r_cryp2}\n+\n{q100}\n"));
+        ctrl_txt.push_str(&format!("@ca{i}\n{r_anno}\n+\n{q100}\n"));
+        ctrl_txt.push_str(&format!("@cb{i}\n{r_anno}\n+\n{q100}\n"));
+    }
+    let kd1 = dir.join("kd1.fq");
+    let kd2 = dir.join("kd2.fq");
+    let ctrl1 = dir.join("ctrl1.fq");
+    let ctrl2 = dir.join("ctrl2.fq");
+    fs::write(&kd1, &kd_txt).unwrap();
+    fs::write(&kd2, &kd_txt).unwrap();
+    fs::write(&ctrl1, &ctrl_txt).unwrap();
+    fs::write(&ctrl2, &ctrl_txt).unwrap();
+
+    // Simple 3-column sample sheet without out_prefix
+    let samples_csv = dir.join("samples.csv");
+    fs::write(
+        &samples_csv,
+        "sample,r1,condition\n\
+         KD1,kd1.fq,kd\n\
+         KD2,kd2.fq,kd\n\
+         CTRL1,ctrl1.fq,ctrl\n\
+         CTRL2,ctrl2.fq,ctrl\n",
+    )
+    .unwrap();
+
+    let run_dir = dir.join("pipeline_out");
+    let st = Command::new(langur_bin())
+        .args(["run", "--fasta"])
+        .arg(&fa)
+        .args(["--gtf"])
+        .arg(&gtf)
+        .args(["--no-decoys", "--samples"])
+        .arg(&samples_csv)
+        .args([
+            "--formula",
+            "~ condition",
+            "--discover",
+            "--discover-min-reads",
+            "3",
+            "--discover-min-samples",
+            "2",
+            "--stranded",
+            "fr",
+            "-o",
+        ])
+        .arg(&run_dir)
+        .output()
+        .expect("run langur run end-to-end");
+    assert!(
+        st.status.success(),
+        "langur run failed:\n{}",
+        String::from_utf8_lossy(&st.stderr)
+    );
+
+    // Verify all 6 stages produced their artifacts
+    assert!(run_dir.join("index/langur.lidx").is_file());
+    assert!(run_dir.join("discover/discovered.sj.tsv").is_file());
+    assert!(run_dir.join("discover/discovered.pas.bed").is_file());
+    assert!(run_dir.join("index/langur_aug.lidx").is_file(), "augmented index should be built");
+    assert!(run_dir.join("quant/cohort_qc.tsv").is_file());
+    assert!(run_dir.join("delta/langur.diff.gz").is_file());
+    assert!(run_dir.join("delta/langur.gene.diff.gz").is_file());
+    assert!(run_dir.join("delta/langur.dge.diff.gz").is_file());
+    assert!(run_dir.join("delta/langur.apa.diff.gz").is_file());
+    assert!(run_dir.join("delta/langur.annotated.diff.gz").is_file());
+    assert!(run_dir.join("delta/langur.manifest.json").is_file());
+    assert!(run_dir.join("langur_report.py").is_file());
+
+    // Confirm the discovered cryptic exon chr1:451-550 made it all the way into delta/langur.diff.gz!
+    let mut diff_txt = String::new();
+    MultiGzDecoder::new(fs::File::open(run_dir.join("delta/langur.diff.gz")).unwrap())
+        .read_to_string(&mut diff_txt)
+        .unwrap();
+    assert!(
+        diff_txt.contains("chr1:451-550") && diff_txt.contains("\tCE\t"),
+        "cryptic exon chr1:451-550 missing from langur run delta output:\n{diff_txt}"
+    );
+
+    let manifest_txt = fs::read_to_string(run_dir.join("delta/langur.manifest.json")).unwrap();
+    assert!(
+        manifest_txt.contains("\"annotated\": \"langur.annotated.diff.gz\""),
+        "manifest should include annotated diff:\n{manifest_txt}"
+    );
+    let report_txt = fs::read_to_string(run_dir.join("langur_report.py")).unwrap();
+    assert!(report_txt.contains("delta/langur.manifest.json"));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_cli_no_adapter_rescue_opt_out_quant_discover_run() {
+    use flate2::read::MultiGzDecoder;
+    use std::io::Read;
+
+    let dir = std::env::temp_dir().join(format!(
+        "langur_cli_adapter_rescue_opt_out_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let seq: String = {
+        const BASES: [u8; 4] = *b"ACGT";
+        let mut st: u64 = 0xAD4B_7331_CAFE_BABE;
+        (0..2000)
+            .map(|_| {
+                st ^= st << 13;
+                st ^= st >> 7;
+                st ^= st << 17;
+                BASES[(st as usize) & 3] as char
+            })
+            .collect()
+    };
+    let fa = dir.join("g.fa");
+    let gtf = dir.join("g.gtf");
+    fs::write(&fa, format!(">chr1\n{seq}\n")).unwrap();
+    fs::write(
+        &gtf,
+        "\
+chr1\ttest\texon\t101\t300\t.\t+\t.\tgene_id \"G1\"; transcript_id \"T1\";
+chr1\ttest\texon\t601\t800\t.\t+\t.\tgene_id \"G1\"; transcript_id \"T1\";
+",
+    )
+    .unwrap();
+
+    let idx_prefix = dir.join("g");
+    let st_idx = Command::new(langur_bin())
+        .args(["index", "--fasta"])
+        .arg(&fa)
+        .arg("--gtf")
+        .arg(&gtf)
+        .arg("-x")
+        .arg(&idx_prefix)
+        .args(["-k", "13", "-w", "5", "--no-decoys"])
+        .output()
+        .expect("run langur index");
+    assert!(
+        st_idx.status.success(),
+        "index failed:\n{}",
+        String::from_utf8_lossy(&st_idx.stderr)
+    );
+    let idx = dir.join("g.lidx");
+
+    // 150 bp reads: 65 bp E1 + 85 bp TruSeq 3' adapter
+    let truseq_85 =
+        "AGATCGGAAGAGCACACGTCTGAACTCCAGTCACATCACGATCTCGTATGCCGTCTTCTGCTTGAAAAAAAAAAAAAAAAAAAAA";
+    let fq = dir.join("truseq.fq");
+    let mut fq_txt = String::new();
+    let e1_core = &seq[120..185];
+    for i in 0..20 {
+        fq_txt.push_str(&format!(
+            "@r{i}\n{e1_core}{truseq_85}\n+\n{}\n",
+            "I".repeat(150)
+        ));
+    }
+    fs::write(&fq, fq_txt).unwrap();
+
+    // Default `langur quant` (adapter rescue ON): rescues all 20 reads!
+    let out_on = dir.join("q_on");
+    let st_on = Command::new(langur_bin())
+        .args(["quant", "-x"])
+        .arg(&idx)
+        .arg(&fq)
+        .args(["--stranded", "fr", "-o"])
+        .arg(&out_on)
+        .output()
+        .expect("run langur quant default");
+    assert!(
+        st_on.status.success(),
+        "quant default failed:\n{}",
+        String::from_utf8_lossy(&st_on.stderr)
+    );
+    let mut map_on = String::new();
+    MultiGzDecoder::new(fs::File::open(dir.join("q_on.map.gz")).unwrap())
+        .read_to_string(&mut map_on)
+        .unwrap();
+    assert!(
+        map_on.contains("Mapped_Reads\t20\n"),
+        "default quant should rescue all 20 TruSeq reads:\n{map_on}"
+    );
+    assert!(map_on.contains("Adapter_Rescued_Reads\t20\n"));
+    assert!(map_on.contains("Adapter_Pct\t100.00%\n"));
+
+    // Opt-out `langur quant --no-adapter-rescue`: drops all 20 reads!
+    let out_off = dir.join("q_off");
+    let st_off = Command::new(langur_bin())
+        .args(["quant", "-x"])
+        .arg(&idx)
+        .arg(&fq)
+        .args(["--stranded", "fr", "--no-adapter-rescue", "-o"])
+        .arg(&out_off)
+        .output()
+        .expect("run langur quant --no-adapter-rescue");
+    assert!(
+        st_off.status.success(),
+        "quant --no-adapter-rescue failed:\n{}",
+        String::from_utf8_lossy(&st_off.stderr)
+    );
+    let mut map_off = String::new();
+    MultiGzDecoder::new(fs::File::open(dir.join("q_off.map.gz")).unwrap())
+        .read_to_string(&mut map_off)
+        .unwrap();
+    assert!(
+        map_off.contains("Mapped_Reads\t0\n"),
+        "--no-adapter-rescue should disable rescue:\n{map_off}"
+    );
+    assert!(map_off.contains("Adapter_Pct\tNA\n"));
+    assert!(map_off.contains("Adapter_Rescued_Reads\t0\n"));
+
+    // Verify `--no-adapter-rescue` is wired on `discover` and `run` as well
+    for sub in ["quant", "discover", "run"] {
+        let help = Command::new(langur_bin())
+            .args([sub, "--help"])
+            .output()
+            .expect("run --help");
+        assert!(help.status.success());
+        let txt = String::from_utf8_lossy(&help.stdout);
+        assert!(
+            txt.contains("--no-adapter-rescue"),
+            "langur {sub} --help missing --no-adapter-rescue:\n{txt}"
+        );
+    }
 
     let _ = fs::remove_dir_all(&dir);
 }

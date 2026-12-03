@@ -3,6 +3,10 @@
 //! transcriptomic fragment-length calculation via `tx_node_prefix_len[]`,
 //! zero per-pair scratch clones, and strict-inequality paired decoy validation.
 
+use crate::align::adapter::{
+    is_exact_paired_dovetail, verify_raw_3p_adapter_or_polyg_in_read, MAX_RESCUE_5P_CLIP_BP,
+    MIN_RESCUE_ALIGNED_BP, MIN_RESCUE_CLIP_BP, MIN_RESCUE_IDENTITY_PCT,
+};
 use crate::align::extend::{
     extend_gene_candidate_min_score, has_standard_score_bounds, min_valid_score,
     score_single_decoy_min_score, score_tolerance, AlignScratch,
@@ -833,6 +837,241 @@ pub fn align_paired_reads(
                 pair_tol,
                 cfg.max_multi_hits,
             );
+        }
+    }
+
+    // Deferred Paired-End Raw-3' Soft-Clip Rescue (adapter / poly-G / exact paired dovetail):
+    // Runs ONLY when normal dual-seeded pairing AND unseeded-mate rescue both left `pairs.is_empty()`
+    // (zero overhead on clean/already-passing pairs). Selective decoy validation still runs below.
+    if pairs.is_empty() && cfg.adapter_rescue && cfg.match_score > 0 && std_bounds {
+        let min_rescue_score = (MIN_RESCUE_ALIGNED_BP as i32) * cfg.match_score;
+        if (min_r1 > min_rescue_score || min_r2 > min_rescue_score)
+            && !scratch.seed.gene_candidates.is_empty()
+            && !scratch.seed_r2.gene_candidates.is_empty()
+        {
+            const MAX_RESCUE_PAIRS: usize = 16;
+            let mut evaluated_pairs = 0usize;
+
+            let check_mate_core =
+                |aln: &ReadAlignment, r_len: usize, normal_min: i32| -> Option<(bool, u32)> {
+                    if aln.score >= normal_min {
+                        return Some((false, 0));
+                    }
+                    let aligned_bp: u32 = aln.segs.iter().map(|s| s.read_len).sum();
+                    let matches: u32 = aln.segs.iter().map(|s| s.matches).sum();
+                    let (raw_5p_clip, raw_3p_clip) = if aln.read_is_sense {
+                        (aln.soft_left, aln.soft_right)
+                    } else {
+                        (aln.soft_right, aln.soft_left)
+                    };
+                    if aligned_bp < MIN_RESCUE_ALIGNED_BP
+                        || matches.saturating_mul(100)
+                            < aligned_bp.saturating_mul(MIN_RESCUE_IDENTITY_PCT)
+                        || raw_5p_clip > MAX_RESCUE_5P_CLIP_BP
+                        || raw_3p_clip < MIN_RESCUE_CLIP_BP
+                        || (raw_3p_clip as usize) >= r_len
+                    {
+                        return None;
+                    }
+                    let eff_len = r_len - (raw_3p_clip as usize);
+                    let eff_min = min_valid_score(eff_len, cfg).max(min_rescue_score);
+                    if aln.score < eff_min {
+                        return None;
+                    }
+                    Some((true, raw_3p_clip))
+                };
+
+            for c1 in &scratch.seed.gene_candidates {
+                if evaluated_pairs >= MAX_RESCUE_PAIRS {
+                    break;
+                }
+                let c1_key = c1.key();
+                let expected_r2_key = if cfg.pair_is_rc { c1_key ^ 1 } else { c1_key };
+                let i2 = if use_r2_stack {
+                    let mut slot =
+                        ((expected_r2_key.wrapping_mul(0x9E37_79B1) >> 26) as usize) & 63;
+                    let mut found = None;
+                    loop {
+                        let te = r2_stack[slot];
+                        if te == 0 {
+                            break;
+                        }
+                        if (te as u32) == expected_r2_key {
+                            found = Some(((te >> 32) as usize) - 1);
+                            break;
+                        }
+                        slot = (slot + 1) & 63;
+                    }
+                    let Some(idx2) = found else {
+                        continue;
+                    };
+                    idx2
+                } else if use_r2_map {
+                    let Some(&idx2) = scratch.r2_lookup.get(&expected_r2_key) else {
+                        continue;
+                    };
+                    idx2
+                } else {
+                    let Some(idx2) = scratch
+                        .seed_r2
+                        .gene_candidates
+                        .iter()
+                        .position(|c| c.key() == expected_r2_key)
+                    else {
+                        continue;
+                    };
+                    idx2
+                };
+                let c2 = &scratch.seed_r2.gene_candidates[i2];
+                evaluated_pairs += 1;
+
+                let c1_gene_id = c1.gene_id();
+                let c1_is_sense = c1.read_is_sense();
+                let c2_is_sense = c2.read_is_sense();
+
+                let q1: &[u8] = if c1_is_sense {
+                    if r1_clean { r1_raw } else { &scratch.fwd_norm }
+                } else {
+                    if !r1_rc_ready {
+                        scratch.rc_norm.clear();
+                        append_revcomp_normalized(r1_raw, &mut scratch.rc_norm);
+                        r1_rc_ready = true;
+                    }
+                    &scratch.rc_norm
+                };
+                let min_req_r1 = if best_pair_score == i32::MIN {
+                    min_rescue_score
+                } else {
+                    min_rescue_score.max(
+                        best_pair_score
+                            .saturating_sub(pair_tol)
+                            .saturating_sub(max_r2),
+                    )
+                };
+                let Some(mut aln1) = extend_gene_candidate_min_score(
+                    idx,
+                    c1_gene_id,
+                    c1_is_sense,
+                    scratch.seed.candidate_anchors(c1),
+                    q1,
+                    r1_has_n,
+                    min_req_r1,
+                    cfg,
+                    &mut scratch.work,
+                ) else {
+                    continue;
+                };
+                let Some((r1_needed, r1_clip3)) = check_mate_core(&aln1, r1_len, min_r1) else {
+                    continue;
+                };
+                if best_pair_score != i32::MIN && aln1.score + max_r2 < best_pair_score - pair_tol {
+                    continue;
+                }
+
+                let q2: &[u8] = if c2_is_sense {
+                    if r2_clean { r2_raw } else { &scratch.r2_fwd_norm }
+                } else {
+                    if !r2_rc_ready {
+                        scratch.r2_rc_norm.clear();
+                        append_revcomp_normalized(r2_raw, &mut scratch.r2_rc_norm);
+                        r2_rc_ready = true;
+                    }
+                    &scratch.r2_rc_norm
+                };
+                let min_req_r2 = if best_pair_score == i32::MIN {
+                    min_rescue_score
+                } else {
+                    min_rescue_score.max(
+                        best_pair_score
+                            .saturating_sub(pair_tol)
+                            .saturating_sub(aln1.score),
+                    )
+                };
+                let Some(mut aln2) = extend_gene_candidate_min_score(
+                    idx,
+                    c2.gene_id(),
+                    c2_is_sense,
+                    scratch.seed_r2.candidate_anchors(c2),
+                    q2,
+                    r2_has_n,
+                    min_req_r2,
+                    cfg,
+                    &mut scratch.work,
+                ) else {
+                    continue;
+                };
+                let Some((r2_needed, r2_clip3)) = check_mate_core(&aln2, r2_len, min_r2) else {
+                    continue;
+                };
+                if !r1_needed && !r2_needed {
+                    continue;
+                }
+
+                // Orient pair before checking exact paired dovetail coordinates & FLD concordance.
+                let r1_is_5p = if cfg.pair_is_rc {
+                    c1_is_sense
+                } else {
+                    (aln1.first_node(), aln1.start_offset_in_first_node())
+                        <= (aln2.first_node(), aln2.start_offset_in_first_node())
+                };
+                let (m5_ref, m3_ref) = if r1_is_5p {
+                    (&aln1, &aln2)
+                } else {
+                    (&aln2, &aln1)
+                };
+                let dovetail_ok = cfg.pair_is_rc && is_exact_paired_dovetail(m5_ref, m3_ref);
+                if r1_needed && !dovetail_ok {
+                    let r1_seq = if r1_clean { r1_raw } else { &scratch.fwd_norm };
+                    if verify_raw_3p_adapter_or_polyg_in_read(
+                        r1_seq,
+                        r1_clip3,
+                        cfg.adapter_profile.detected_r1.as_ref(),
+                    )
+                    .is_none()
+                    {
+                        continue;
+                    }
+                }
+                if r2_needed && !dovetail_ok {
+                    let r2_seq = if r2_clean { r2_raw } else { &scratch.r2_fwd_norm };
+                    if verify_raw_3p_adapter_or_polyg_in_read(
+                        r2_seq,
+                        r2_clip3,
+                        cfg.adapter_profile.detected_r2.as_ref(),
+                    )
+                    .is_none()
+                    {
+                        continue;
+                    }
+                }
+                let Some((frag_len, compat_txs)) =
+                    compute_pair_fragment_length(idx, c1_gene_id, m5_ref, m3_ref, cfg.max_frag_len)
+                else {
+                    continue;
+                };
+
+                aln1.adapter_rescued = r1_needed;
+                aln2.adapter_rescued = r2_needed;
+                let (mate_5p, mate_3p) = if r1_is_5p { (aln1, aln2) } else { (aln2, aln1) };
+                let pair_score = mate_5p.score + mate_3p.score;
+                let pa = PairedAlignment {
+                    gene_id: c1_gene_id,
+                    mate_5p,
+                    mate_3p,
+                    r1_is_5p,
+                    score: pair_score,
+                    frag_len: Some(frag_len),
+                    compat_txs,
+                };
+                used_rescue = true;
+                push_scored_pair(
+                    &mut pairs,
+                    &mut best_pair_score,
+                    pa,
+                    pair_tol,
+                    cfg.max_multi_hits,
+                );
+            }
         }
     }
 
@@ -2145,6 +2384,7 @@ mod tests {
             score: 200,
             segs,
             has_circ,
+            adapter_rescued: false,
         }
     }
 

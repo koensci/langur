@@ -15,13 +15,14 @@ Gene  Node  Coord  Strand  Type  Psi  CI_Width  CI_Lo,Hi  Total_Reads  Complexit
 ### `cohort_qc.tsv` (auto-emitted by `langur quant --batch`; customizable via `--qc-out`)
 
 ```text
-Sample  Total_Reads  Mapped_Pct  Decoy_Filtered_Pct  Resolved_Strand  Strand_Sense_Pct  FLD_Mean  FLD_SD  Decay_3p_5p  Median_RI_Psi  Inferred_Sex  Out_Prefix  [...custom batch metadata columns]
+Sample  Total_Reads  Mapped_Pct  Decoy_Filtered_Pct  Resolved_Strand  Strand_Sense_Pct  FLD_Mean  FLD_SD  Decay_3p_5p  Median_RI_Psi  Inferred_Sex  Adapter_Pct  PolyG_Pct  Adapter_Rescued_Pct  Out_Prefix  [...custom batch metadata columns]
 ```
 
 - **`Decay_3p_5p`:** 3'/5' coverage-decay ratio across expressed long genes (prioritizing compact/single-isoform genes); `~1.0` = uniform, `> 2.0` = 3'-biased/degraded.
 - **`Median_RI_Psi`:** Median retained-intron $\Psi$ across expressed `RI` nodes (`Total_Reads >= 10`).
-- **`Inferred_Sex`:** `F`, `M`, or `Unknown` from case-insensitive human (`XIST` vs. chrY markers) or mouse (`Xist` vs. chrY markers) TPMs (`>= 1.0` TPM floor, `5×` dominance ratio guard).
-- **`Out_Prefix`:** Directly usable via `langur delta --design cohort_qc.tsv --file-col Out_Prefix` (mode-aware resolution for splicing `.psi.gz` vs. `--dge-only` `.gene.tpm.gz`).
+- **`Inferred_Sex`:** `F`, `M`, or `NA` from case-insensitive human (`XIST` vs. chrY markers) or mouse (`Xist` vs. chrY markers) TPMs (`>= 1.0` TPM floor, `5×` dominance ratio guard).
+- **`Adapter_Pct` / `PolyG_Pct` / `Adapter_Rescued_Pct`:** Wave-0 (`<= 50,000` reads/pairs) detected 3'-adapter rate, 2-color NovaSeq/NextSeq poly-G tail rate (`>= 10 bp`, `>= 85%` `G`), and percentage of total reads/pairs rescued via deferred verified raw-3' soft-clip/dovetail rescue (verified synthetic tails are stripped before `--biascorrect` and suppressed symmetrically in `discover`).
+- **`Out_Prefix`:** Directly usable via `langur delta --design cohort_qc.tsv` (`Out_Prefix` auto-detected when `--file-col` is omitted; mode-aware resolution for splicing `.psi.gz` vs. `--dge-only` `.gene.tpm.gz`).
 
 ### `.diff.gz` (from `langur delta`)
 
@@ -96,6 +97,13 @@ Isoform  TpM  Read_Counts  Length  EffectiveLength
 
 ## Key Optional CLI Flags
 
+### `langur run`
+- `--samples <samples.csv>`, `-f / --formula <FORMULA>`, `--test <TERM>`, `-o / --out-dir <./langur_run>`: Sample sheet (`sample,r1[,r2],<covariates...>`), DESeq2-style formula, contrast/term, and pipeline output root.
+- `-x / --index <index.lidx>` or `--fasta <genome.fa[.gz]> --gtf <annotations.gtf[.gz]>`: Reuse an existing index or build one automatically (providing `--fasta` + `--gtf` also enables ORF/NMD annotation and `--discover`).
+- `--discover`, `--discover-min-reads <3>`, `--discover-min-samples <2>`: Run zero-STAR cryptic-exon (and de novo PAS if `--pas` omitted) discovery and rebuild an augmented index automatically.
+- `--pas <BED[.gz]>`, `--pas-min-score <0.0>`, `--circ`, `--no-apa`, `--no-biascorrect`: Modality controls.
+- `--stranded <auto|fr|rf|unstranded>`, `--pair-same-strand`, `--force-gz`, `--no-report`, `--title <TITLE>`: Library & Marimo report controls.
+
 ### `langur discover`
 - `-x <index.lidx>`, `--fasta <genome.fa[.gz]>`: Required base `.lidx` v2 index and matching reference genome FASTA (provide plain FASTA + `.fai` for `25×` faster parallel Pass 2).
 - `--batch <cohort.csv>`: Aggregate soft-clipped novel junctions (and optional `--pas-out` poly(A) cleavage sites) across a multi-sample cohort.
@@ -103,7 +111,7 @@ Isoform  TpM  Read_Counts  Length  EffectiveLength
 - `--min-reads <3>`: Minimum aggregated supporting reads across the run.
 - `--min-sample-reads <0>`, `--min-samples <1>`, `--min-frac <0.0>`: Joint per-sample depth-invariant & cohort recurrence filters requiring at least `--min-samples` distinct samples with `reads >= min_sample_reads` and `novel / (annotated + novel) >= min_frac`.
 - `--min-clip <12>`, `--min-anchor <20>`, `--min-intron <20>`, `--max-intron <500000>`, `--flank-pad <10000>`: Overhang, intronic span, and cryptic first/last-exon flank padding bounds.
-- `--stranded [auto|fr|rf|unstranded]` / `--stranded-reverse` / `--pair-same-strand`: Strandness (defaults to `auto`).
+- `--stranded [auto|fr|rf|unstranded]` / `--pair-same-strand` / `--force-gz`: Strandness (defaults to `auto`).
 
 ### `langur index`
 - `-k <17>`, `-w <8>`: Minimizer k-mer and window size (`k <= 27` is 54-bit collision-free).
@@ -111,25 +119,22 @@ Isoform  TpM  Read_Counts  Length  EffectiveLength
 - `--suppress-low-tsl`: Drop low-quality TSL 3+ transcripts.
 - `--sj <table[,table2]>`, `--sj-min-reads <1>`, `--sj-min-frac <0.0>`, `--sj-both-novel`, `--sj-format <auto|star|bed12|bed|jnc|tsv>`: Supplement index with lightweight junction tables (per-file anti-dilution `--sj-min-frac`).
 - `--bam <sorted.bam>` + `--bam-min-reads <1>` + `--bam-both-novel`: Supplement index with BAM-supported novel splice sites.
-- `--no-decoys` / `--decoys <fa>` / `--decoy-pad <120>`: Customize selective genomic decoy screening.
-- `--skip-aux-tsv`: Skip writing `.exons.tsv.gz` and `.paths.tsv.gz`.
+- `--no-decoys` / `--decoys <fa>`: Customize selective genomic decoy screening.
 
 ### `langur quant`
-- `--batch <manifest.csv>` + `--qc-out <cohort_qc.tsv>`: Cohort mode (maps `.lidx` once, emits `cohort_qc.tsv`).
-- `--biascorrect`: Unified 5'-hexamer + 20-bin GC bias correction (recommended).
-- `--stranded [auto|fr|rf]` / `--stranded-reverse` / `--pair-same-strand`: Library strand orientation.
+- `--batch <manifest.csv>` + `-o <out_dir>` + `--qc-out <cohort_qc.tsv>`: Cohort mode (maps `.lidx` once, emits `cohort_qc.tsv`; `out_prefix` column optional in headered manifests).
+- `--stranded [auto|fr|rf|unstranded]` / `--pair-same-strand` / `--force-gz`: Library strand orientation (defaults to `auto`).
+- `--pas <BED[.gz]>` + `--pas-min-score <0.0>`: External curated PAS cleavage-site BED for APA (weighted BEDs also apply adaptive gene-relative pruning).
 - `--circ`: Enable circular back-splicing (`BS`) detection.
-- `--apa` / `--pas <BED[.gz]>` + `--pas-min-sep <100>` + `--pas-min-score <0>` + `--no-apa-priming-mask`: Enable PAS-anchored 3'-UTR APA quantification (`<out>.apa.gz`; `--pas` accepts PolyASite 2.0 / PolyA_DB / `discover --pas-out` BED and implies `--apa`).
+- `--no-apa`, `--no-biascorrect`: Opt out of APA quantification or 5'-hexamer + 20-bin GC bias correction (both ON by default).
 - `--sam`: Stream SAM alignments to stdout (cannot be combined with `--batch`).
-- `--vb-prior <0.01>` / `--use-em`: Stage 1 transcript VBEM prior or MLE EM.
-- `--gibbs-samples <100>` / `--seed <42>`: Complex-node Gibbs posterior draws (`0` disables).
-- `--no-stack-filter` / `--stack-cap <2>`: Control PCR-stack soft-capping on novel/`RI` junctions.
 - `--max-frag-len <2000>`, `-S / --score-min <0.65>`: Paired fragment-length and alignment-score thresholds.
 
 ### `langur delta`
 - `--all`: Shorthand for `--dge --eb-posterior --gene-summary` (plus `--apa` automatically when sibling `.apa.gz` files exist).
-- `-x / --index <index.lidx>`: Resolve human-readable `Gene_Name` symbols in `.gene.diff.gz` and `.dge.diff.gz`.
-- `--qc <cohort_qc.tsv>`: Link cohort QC table into `<out>.manifest.json` for `langur report`.
+- `--design <table|cohort_qc.tsv>`, `-f / --formula <FORMULA>`, `--test <TERM>`, `--file-col <COL>`: Covariate-aware GLM (`--file-col` auto-detects `file` or `Out_Prefix`; `cohort_qc.tsv` is auto-linked for `langur report`).
+- `-x / --index <index.lidx>`: Resolve human-readable `Gene_Name` symbols in `.gene.diff.gz`, `.dge.diff.gz`, and `.apa.diff.gz`.
+- `--qc <cohort_qc.tsv>`: Explicitly link cohort QC table into `<out>.manifest.json` (automatic when `--design` is `cohort_qc.tsv`).
 - `-r / --min-reads <5>`, `-s / --min-samples <1>`: Minimum raw `Total_Reads` and valid sample counts (recommend `-s 2` or higher for replicated studies).
 - `--directory <dir>`: Base directory for relative paths or `-a`/`-b` glob patterns.
 - `--eb-posterior` + `--delta-thresh <0.1>` / `--lfc-thresh <0.5>`: Student-$t_2$ Empirical Bayes effect-size shrinkage (`Post_DeltaPsi`/`Post_Log2FC`/`Post_DeltaPsi_Distal`, `LFSR`, `Svalue`, `Prob_Dpsi`/`Prob_LFC`).
@@ -138,7 +143,6 @@ Isoform  TpM  Read_Counts  Length  EffectiveLength
 - `--apa` / `--apa-only` + `--apa-min-reads <20>`: Covariate-aware `BB-QLF` differential 3'-UTR APA (`<out>.apa.diff.gz`).
 - `--include-circ`: Include circular back-splicing (`BS`) events.
 - `--include-utr`: Include exploratory tandem UTR (`TS`/`TE`) events in a separate stratified EB/BH stratum (excluded by default; canonical spliced results remain bit-for-bit identical).
-- `--no-shrink`, `--no-stratify-eb`, `--fixed-dispersion <phi>`, `--ignore-inf-var`: Statistical ablations (keep defaults for production runs).
 
 ### `langur annotate`
 - `-g / --gtf <annotations.gtf[.gz]>`, `-f / --fasta <genome.fa[.gz]>`: Reference annotation (exon + CDS/stop_codon) and genome FASTA (streamed per chromosome, `< 500 MB` RAM).

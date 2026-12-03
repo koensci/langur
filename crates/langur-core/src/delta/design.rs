@@ -367,14 +367,36 @@ pub fn build_design_from_table_with_exts(
         col_idx_map.insert(h.clone(), i);
     }
 
-    let &file_cidx = col_idx_map.get(file_col).ok_or_else(|| {
-        LangurError::InvalidParam(format!(
-            "design table '{}' missing file column '{}' (available: {:?})",
-            design_path.display(),
-            file_col,
-            headers
-        ))
-    })?;
+    let file_cidx = if file_col.trim().is_empty() {
+        col_idx_map
+            .get("file")
+            .or_else(|| col_idx_map.get("Out_Prefix"))
+            .copied()
+            .or_else(|| {
+                headers.iter().position(|h| {
+                    matches!(
+                        h.to_ascii_lowercase().as_str(),
+                        "file" | "out_prefix" | "output_prefix" | "psi_file"
+                    )
+                })
+            })
+            .ok_or_else(|| {
+                LangurError::InvalidParam(format!(
+                    "design table '{}' missing file column (expected 'file' or 'Out_Prefix'; available: {:?}; override with --file-col)",
+                    design_path.display(),
+                    headers
+                ))
+            })?
+    } else {
+        *col_idx_map.get(file_col).ok_or_else(|| {
+            LangurError::InvalidParam(format!(
+                "design table '{}' missing file column '{}' (available: {:?})",
+                design_path.display(),
+                file_col,
+                headers
+            ))
+        })?
+    };
     let sample_cidx = col_idx_map
         .get("sample")
         .or_else(|| col_idx_map.get("Sample"))

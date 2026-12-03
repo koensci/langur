@@ -2,7 +2,7 @@
 //! `Median_RI_Psi`, `Inferred_Sex`, `Strand_Sense_Pct`, `FLD_Mean`/`FLD_SD`)
 //! and automatic cohort-wide `cohort_qc.tsv` emission for `langur quant --batch`.
 
-use crate::align::StrandMode;
+use crate::align::{AdapterProfile, StrandMode};
 use crate::error::{LangurError, Result};
 use crate::events::EventRecord;
 use crate::index::MmapIndex;
@@ -35,6 +35,14 @@ pub struct SampleQcMetrics {
     pub chry_tpm: Option<f64>,
     /// Inferred biological sex: `"F"`, `"M"`, or `"NA"` (ambiguous, silenced/lost, or non-mammalian).
     pub inferred_sex: &'static str,
+    /// Percentage of Wave-0 probed reads/pairs exhibiting a known or auto-detected 3' adapter (`0..=100`).
+    pub adapter_pct: Option<f64>,
+    /// Percentage of Wave-0 probed reads/pairs exhibiting a 3' poly-G tail (`0..=100`).
+    pub polyg_pct: Option<f64>,
+    /// Total reads/pairs rescued via deferred verified 3' adapter/poly-G/dovetail rescue.
+    pub adapter_rescued_reads: u64,
+    /// Percentage of total reads/pairs rescued via deferred 3' adapter/poly-G/dovetail rescue (`0..=100`).
+    pub adapter_rescued_pct: Option<f64>,
 }
 
 impl Default for SampleQcMetrics {
@@ -49,6 +57,10 @@ impl Default for SampleQcMetrics {
             xist_tpm: None,
             chry_tpm: None,
             inferred_sex: "NA",
+            adapter_pct: None,
+            polyg_pct: None,
+            adapter_rescued_reads: 0,
+            adapter_rescued_pct: None,
         }
     }
 }
@@ -94,6 +106,9 @@ pub const RESERVED_QC_HEADERS: &[&str] = &[
     "Decay_3p_5p",
     "Median_RI_Psi",
     "Inferred_Sex",
+    "Adapter_Pct",
+    "PolyG_Pct",
+    "Adapter_Rescued_Pct",
     "Out_Prefix",
 ];
 
@@ -164,6 +179,7 @@ pub fn compute_sample_qc(
     resolved_strand: StrandMode,
     stats: &SampleMapStats,
     strand_probe_counts: Option<(u64, u64)>,
+    adapter_profile: Option<&AdapterProfile>,
     fld_accum: Option<&FragLenAccum>,
     decay_quartiles: &FxHashMap<u32, (u32, u32)>,
     vbem: &VbemResult,
@@ -267,6 +283,14 @@ pub fn compute_sample_qc(
         Some(acc) => empirical_fld_mean_sd(acc),
         None => (None, None),
     };
+    let adapter_pct = adapter_profile.and_then(AdapterProfile::adapter_pct);
+    let polyg_pct = adapter_profile.and_then(AdapterProfile::polyg_pct);
+    let adapter_rescued_reads = stats.adapter_rescued_reads;
+    let adapter_rescued_pct = if stats.total_reads > 0 {
+        Some((adapter_rescued_reads as f64 / stats.total_reads as f64) * 100.0)
+    } else {
+        None
+    };
     SampleQcMetrics {
         resolved_strand,
         strand_sense_pct,
@@ -277,6 +301,10 @@ pub fn compute_sample_qc(
         xist_tpm,
         chry_tpm,
         inferred_sex,
+        adapter_pct,
+        polyg_pct,
+        adapter_rescued_reads,
+        adapter_rescued_pct,
     }
 }
 
@@ -321,7 +349,7 @@ pub fn write_cohort_qc_tsv(
     let mut bw = BufWriter::new(file);
 
     let mut hdr = String::from(
-        "Sample\tTotal_Reads\tMapped_Pct\tDecoy_Filtered_Pct\tResolved_Strand\tStrand_Sense_Pct\tFLD_Mean\tFLD_SD\tDecay_3p_5p\tMedian_RI_Psi\tInferred_Sex\tOut_Prefix",
+        "Sample\tTotal_Reads\tMapped_Pct\tDecoy_Filtered_Pct\tResolved_Strand\tStrand_Sense_Pct\tFLD_Mean\tFLD_SD\tDecay_3p_5p\tMedian_RI_Psi\tInferred_Sex\tAdapter_Pct\tPolyG_Pct\tAdapter_Rescued_Pct\tOut_Prefix",
     );
     for eh in extra_headers {
         hdr.push('\t');
@@ -340,7 +368,7 @@ pub fn write_cohort_qc_tsv(
         let prefix_clean = sanitize_tsv_cell(&row.out_prefix.to_string_lossy());
         let _ = write!(
             line,
-            "{}\t{}\t{:.2}\t{:.2}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            "{}\t{}\t{:.2}\t{:.2}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
             sample_clean,
             row.total_reads,
             mapped_pct,
@@ -352,6 +380,9 @@ pub fn write_cohort_qc_tsv(
             fmt_opt_f64(row.qc.decay_3p_5p, 4),
             fmt_opt_f64(row.qc.median_ri_psi, 4),
             row.qc.inferred_sex,
+            fmt_opt_f64(row.qc.adapter_pct, 2),
+            fmt_opt_f64(row.qc.polyg_pct, 2),
+            fmt_opt_f64(row.qc.adapter_rescued_pct, 2),
             prefix_clean,
         );
         for val in &row.extra_cols {

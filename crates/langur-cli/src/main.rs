@@ -7,6 +7,7 @@ mod cmd_index;
 mod cmd_inspect;
 mod cmd_quant;
 mod cmd_report;
+mod cmd_run;
 
 use clap::{Parser, Subcommand};
 use std::process::ExitCode;
@@ -15,7 +16,7 @@ use std::process::ExitCode;
 #[command(
     name = "langur",
     version,
-    about = "Langur — fast, statistically calibrated splice-graph quantification and differential splicing engine"
+    about = "Langur — fast, statistically calibrated RNA-seq splicing, DGE, and APA analysis engine"
 )]
 struct Cli {
     /// Number of worker threads (default: all logical cores)
@@ -28,6 +29,9 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Run the complete end-to-end RNA-seq pipeline (index -> [discover] -> quant -> delta -> annotate -> report)
+    Run(cmd_run::RunArgs),
+
     /// Build a zero-copy mmap-able splice-graph + minimizer + selective-decoy index (.lidx)
     Index(cmd_index::IndexArgs),
 
@@ -37,10 +41,10 @@ enum Commands {
     /// Quantify single-end or paired-end FASTQ reads against a .lidx index
     Quant(cmd_quant::QuantArgs),
 
-    /// De novo cryptic-exon and novel splice-junction discovery without STAR or BAMs (writes .sj.tsv)
+    /// De novo cryptic-exon, novel splice-junction, and poly(A)-site discovery without STAR or BAMs
     Discover(cmd_discover::DiscoverArgs),
 
-    /// Differential splicing (and optional NB-QLF differential gene expression) analysis
+    /// Differential splicing, gene expression (NB-QLF), and alternative polyadenylation (BB-QLF) analysis
     Delta(cmd_delta::DeltaArgs),
 
     /// Biological consequence annotation (ORF, frameshift, 50-nt EJC NMD-PTC) for differential splicing events
@@ -63,6 +67,7 @@ fn main() -> ExitCode {
     }
 
     let res = match cli.command {
+        Commands::Run(args) => cmd_run::run(args),
         Commands::Index(args) => cmd_index::run(args),
         Commands::Inspect(args) => cmd_inspect::run(args),
         Commands::Quant(args) => cmd_quant::run(args),

@@ -12,75 +12,23 @@ use std::time::Instant;
 #[derive(Args)]
 pub struct DiscoverArgs {
     /// Path to .lidx splice-graph index
-    #[arg(short = 'x', long = "index")]
+    #[arg(short = 'x', long = "index", help_heading = "Inputs & Outputs")]
     pub index: PathBuf,
 
     /// Reference genome FASTA file (plain or .gz) matching the index
-    #[arg(long = "fasta")]
+    #[arg(long = "fasta", help_heading = "Inputs & Outputs")]
     pub fasta: PathBuf,
 
     /// Output splice-junction TSV path (1-based closed introns; directly consumable by `langur index --sj`)
-    #[arg(short = 'o', long = "out", default_value = "./discovered.sj.tsv")]
+    #[arg(short = 'o', long = "out", default_value = "./discovered.sj.tsv", help_heading = "Inputs & Outputs")]
     pub out: PathBuf,
 
     /// Optional output BED6+3 path for de novo poly(A)-clipped cleavage sites (directly consumable by `langur quant --pas`)
-    #[arg(long = "pas-out")]
+    #[arg(long = "pas-out", help_heading = "Inputs & Outputs")]
     pub pas_out: Option<PathBuf>,
 
-    /// Minimum aggregated supporting soft-clipped reads required to emit a novel splice junction (or PAS cluster)
-    #[arg(long = "min-reads", default_value_t = 3)]
-    pub min_reads: u32,
-
-    /// Minimum depth-invariant anchor junction fraction novel/(annotated+novel) per qualifying sample (0.0 = off)
-    #[arg(long = "min-frac", default_value_t = 0.0)]
-    pub min_frac: f64,
-
-    /// Minimum supporting reads required per qualifying sample for --min-samples (0 = >= 1 read per sample)
-    #[arg(long = "min-sample-reads", default_value_t = 0)]
-    pub min_sample_reads: u32,
-
-    /// Minimum number of distinct batch samples independently supporting a novel junction (or PAS cluster)
-    #[arg(long = "min-samples", default_value_t = 1)]
-    pub min_samples: usize,
-
-    /// Minimum soft-clip overhang length (bp) at an annotated splice boundary (>= 10)
-    #[arg(long = "min-clip", default_value_t = 12)]
-    pub min_clip: u32,
-
-    /// Minimum aligned anchor length (bp) on the annotated exon side (>= 12)
-    #[arg(long = "min-anchor", default_value_t = 20)]
-    pub min_anchor: u32,
-
-    /// Minimum intronic length (bp) for discovered splice junctions
-    #[arg(long = "min-intron", default_value_t = 20)]
-    pub min_intron: u32,
-
-    /// Maximum intronic search distance (bp) from the anchored splice boundary
-    #[arg(long = "max-intron", default_value_t = 500_000)]
-    pub max_intron: u32,
-
-    /// Upstream/downstream genomic flank padding (bp) beyond annotated gene span for cryptic first/last exons (0 = off)
-    #[arg(long = "flank-pad", default_value_t = 10_000)]
-    pub flank_pad: u32,
-
-    /// Strandedness mode: `--stranded` (FR), `--stranded fr|rf|auto|unstranded` (default: auto)
-    #[arg(long = "stranded", num_args = 0..=1, default_missing_value = "fr", conflicts_with = "stranded_reverse")]
-    pub stranded: Option<String>,
-
-    /// Reverse-stranded RF / TruSeq dUTP reads (alias for `--stranded rf`)
-    #[arg(long = "stranded-reverse", conflicts_with = "stranded")]
-    pub stranded_reverse: bool,
-
-    /// Mate 2 is on the same strand as Mate 1 (default: mate 2 is reverse-complemented)
-    #[arg(long = "pair-same-strand")]
-    pub pair_same_strand: bool,
-
-    /// Force gzip decompression for FASTQ input(s) regardless of file extension
-    #[arg(long = "force-gz")]
-    pub force_gz: bool,
-
     /// CSV/TSV batch manifest of FASTQ samples (aggregates junction support across all samples into one .sj.tsv)
-    #[arg(long = "batch", conflicts_with_all = ["r1", "r2"])]
+    #[arg(long = "batch", conflicts_with_all = ["r1", "r2"], help_heading = "Inputs & Outputs")]
     pub batch: Option<PathBuf>,
 
     /// Input FASTQ file (single-end or paired-end R1; omit when using --batch)
@@ -88,6 +36,62 @@ pub struct DiscoverArgs {
 
     /// Optional paired-end R2 FASTQ file
     pub r2: Option<PathBuf>,
+
+    /// Minimum aggregated supporting soft-clipped reads required to emit a novel splice junction (or PAS cluster)
+    #[arg(long = "min-reads", default_value_t = 3, help_heading = "Filtering")]
+    pub min_reads: u32,
+
+    /// Minimum number of distinct batch samples independently supporting a novel junction (or PAS cluster)
+    #[arg(long = "min-samples", default_value_t = 1, help_heading = "Filtering")]
+    pub min_samples: usize,
+
+    /// Minimum supporting reads required per qualifying sample for --min-samples (0 = >= 1 read per sample)
+    #[arg(long = "min-sample-reads", default_value_t = 0, help_heading = "Filtering")]
+    pub min_sample_reads: u32,
+
+    /// Minimum depth-invariant anchor junction fraction novel/(annotated+novel) per qualifying sample (0.0 = off)
+    #[arg(long = "min-frac", default_value_t = 0.0, help_heading = "Filtering")]
+    pub min_frac: f64,
+
+    /// Library strandedness: auto (default), fr, rf, or unstranded (bare --stranded sets fr)
+    #[arg(long = "stranded", num_args = 0..=1, default_missing_value = "fr", conflicts_with = "stranded_reverse", help_heading = "Library")]
+    pub stranded: Option<String>,
+
+    /// Hidden compatibility alias for `--stranded rf`
+    #[arg(long = "stranded-reverse", hide = true, conflicts_with = "stranded")]
+    pub stranded_reverse: bool,
+
+    /// Mate 2 is on the same strand as Mate 1 (default: mate 2 is reverse-complemented)
+    #[arg(long = "pair-same-strand", help_heading = "Library")]
+    pub pair_same_strand: bool,
+
+    /// Force gzip decompression for FASTQ input(s) regardless of file extension
+    #[arg(long = "force-gz", help_heading = "Library")]
+    pub force_gz: bool,
+
+    /// Disable automatic suppression of raw-3' adapter / poly-G soft-clips in Pass 1 (enabled by default)
+    #[arg(long = "no-adapter-rescue", help_heading = "Library")]
+    pub no_adapter_rescue: bool,
+
+    /// Minimum soft-clip overhang length (bp) at an annotated splice boundary (>= 10)
+    #[arg(long = "min-clip", default_value_t = 12, help_heading = "Splice Search")]
+    pub min_clip: u32,
+
+    /// Minimum aligned anchor length (bp) on the annotated exon side (>= 12)
+    #[arg(long = "min-anchor", default_value_t = 20, help_heading = "Splice Search")]
+    pub min_anchor: u32,
+
+    /// Minimum intronic length (bp) for discovered splice junctions
+    #[arg(long = "min-intron", default_value_t = 20, help_heading = "Splice Search")]
+    pub min_intron: u32,
+
+    /// Maximum intronic search distance (bp) from the anchored splice boundary
+    #[arg(long = "max-intron", default_value_t = 500_000, help_heading = "Splice Search")]
+    pub max_intron: u32,
+
+    /// Upstream/downstream genomic flank padding (bp) beyond annotated gene span for cryptic first/last exons (0 = off)
+    #[arg(long = "flank-pad", default_value_t = 10_000, help_heading = "Splice Search")]
+    pub flank_pad: u32,
 }
 
 pub fn run(mut args: DiscoverArgs) -> Result<()> {
@@ -168,6 +172,7 @@ pub fn run(mut args: DiscoverArgs) -> Result<()> {
         strand_mode,
         pair_is_rc: !args.pair_same_strand,
         force_gz: args.force_gz,
+        adapter_rescue: !args.no_adapter_rescue,
         ..Default::default()
     };
     cfg.validate()?;

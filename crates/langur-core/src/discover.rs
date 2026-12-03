@@ -20,6 +20,7 @@
 //!   rejects ambiguous repeat multi-hits and already-annotated junctions, and emits a 1-based
 //!   closed intron `.sj.tsv` directly consumable by `langur index --sj`.
 
+use crate::align::adapter::verify_oriented_3p_adapter_or_polyg;
 use crate::align::extend::{
     align_single_read, has_standard_score_bounds, min_valid_score, verify_no_clip_slot,
     AlignScratch, NoClipProbeResult,
@@ -93,6 +94,9 @@ pub struct DiscoverConfig {
     pub pair_is_rc: bool,
     /// Force gzip decompression on FASTQ inputs.
     pub force_gz: bool,
+    /// Suppress raw-3' soft-clips matching universal sequencing adapters or 2-color poly-G tails
+    /// during Pass-1 clip harvesting (default `true`; opt-out via `--no-adapter-rescue`).
+    pub adapter_rescue: bool,
     /// FASTQ records per parallel chunk (default `16_384`).
     pub chunk_size: usize,
     /// Chunks per parallel wave (default `32`).
@@ -115,6 +119,7 @@ impl Default for DiscoverConfig {
             strand_mode: StrandMode::Auto,
             pair_is_rc: true,
             force_gz: false,
+            adapter_rescue: true,
             chunk_size: 16_384,
             chunks_per_wave: 32,
         }
@@ -520,7 +525,14 @@ fn extract_boundary_clips(
     // 1. Donor-side right soft-clip: keep raw clip bases intact and record `end_rem` (0..=4).
     // Also back up across 1..=4 bp contiguous AD/RI spillover into `prev_node + 1` (e.g. a
     // cryptic exon beginning with `G`/`GT` matching the start of a contiguous RI/AD node).
-    if aln.soft_right >= cfg.min_clip {
+    // When `cfg.adapter_rescue` is enabled (default), suppress raw-3' soft-clips matching
+    // universal 3' adapters or 2-color poly-G tails so they never pollute Pass-1 clip maps.
+    let skip_right_adapter = cfg.adapter_rescue
+        && aln.read_is_sense
+        && aln.soft_right >= cfg.min_clip
+        && verify_oriented_3p_adapter_or_polyg(q_orient, true, aln.soft_left, aln.soft_right, None)
+            .is_some();
+    if aln.soft_right >= cfg.min_clip && !skip_right_adapter {
         let last_seg = *aln.segs.last().expect("non-empty segs");
         let node = &nodes[last_seg.node_id as usize];
         let end_rem = node.len.saturating_sub(last_seg.node_offset + last_seg.ref_len);
@@ -610,7 +622,12 @@ fn extract_boundary_clips(
 
     // 2. Acceptor-side left soft-clip: keep raw clip bases intact and record `start_off` (0..=4).
     // Symmetrically advance past 1..=4 bp contiguous AA/RI spillover preceding `next_node`.
-    if aln.soft_left >= cfg.min_clip {
+    let skip_left_adapter = cfg.adapter_rescue
+        && !aln.read_is_sense
+        && aln.soft_left >= cfg.min_clip
+        && verify_oriented_3p_adapter_or_polyg(q_orient, false, aln.soft_left, aln.soft_right, None)
+            .is_some();
+    if aln.soft_left >= cfg.min_clip && !skip_left_adapter {
         let first_seg = aln.segs[0];
         let node = &nodes[first_seg.node_id as usize];
         let start_off = first_seg.node_offset;
@@ -5836,10 +5853,15 @@ pub fn parse_discover_manifest(path: &Path) -> Result<Vec<DiscoverSample>> {
 
     let resolve = |s: &str| -> PathBuf {
         let p = PathBuf::from(s);
-        if p.is_absolute() {
+        if p.is_absolute() || p.exists() {
             p
         } else {
-            base_dir.join(p)
+            let rel = base_dir.join(&p);
+            if rel.exists() {
+                rel
+            } else {
+                p
+            }
         }
     };
 
@@ -5859,14 +5881,36 @@ pub fn parse_discover_manifest(path: &Path) -> Result<Vec<DiscoverSample>> {
         if first_nonempty {
             first_nonempty = false;
             let lower: Vec<String> = cols.iter().map(|c| c.to_ascii_lowercase()).collect();
-            if let Some(i1) = lower
-                .iter()
-                .position(|c| matches!(c.as_str(), "r1" | "fastq1" | "fq1" | "reads1" | "file"))
-            {
+            if let Some(i1) = lower.iter().position(|c| {
+                matches!(
+                    c.as_str(),
+                    "r1" | "fastq_1"
+                        | "fastq1"
+                        | "read1"
+                        | "read_1"
+                        | "mate1"
+                        | "mate_1"
+                        | "fq1"
+                        | "fq_1"
+                        | "reads1"
+                        | "file"
+                )
+            }) {
                 r1_col = Some(i1);
-                r2_col = lower
-                    .iter()
-                    .position(|c| matches!(c.as_str(), "r2" | "fastq2" | "fq2" | "reads2"));
+                r2_col = lower.iter().position(|c| {
+                    matches!(
+                        c.as_str(),
+                        "r2" | "fastq_2"
+                            | "fastq2"
+                            | "read2"
+                            | "read_2"
+                            | "mate2"
+                            | "mate_2"
+                            | "fq2"
+                            | "fq_2"
+                            | "reads2"
+                    )
+                });
                 continue;
             }
         }
@@ -7416,6 +7460,149 @@ chr1\ttest\texon\t1081\t1120\t.\t+\t.\tgene_id \"G1\"; transcript_id \"T2\";
             probe,
             NoClipProbeResult::Proven,
             "Branch 2 must NOT falsely prove multi-node 2-SNP boundary read (aln_score={aln_score}, thresh={thresh})"
+        );
+    }
+
+    #[test]
+    fn test_discover_suppresses_raw_3p_adapter_and_polyg_clips_on_both_strands() {
+        let dir = tempfile::tempdir().unwrap();
+        let fa_path = dir.path().join("g.fa");
+        let gtf_path = dir.path().join("g.gtf");
+        let idx_path = dir.path().join("g.lidx");
+
+        let mk_dna = |len: usize, mut st: u64| -> String {
+            const BASES: [u8; 4] = *b"ACGT";
+            (0..len)
+                .map(|_| {
+                    st ^= st << 13;
+                    st ^= st >> 7;
+                    st ^= st << 17;
+                    BASES[(st as usize) & 3] as char
+                })
+                .collect()
+        };
+        let seq = mk_dna(2000, 0xD15C_ADA1);
+        std::fs::write(&fa_path, format!(">chr1\n{seq}\n")).unwrap();
+        // 2-exon gene: E1 [101..200], E2 [1001..1100]
+        let gtf = "\
+chr1\ttest\texon\t101\t200\t.\t+\t.\tgene_id \"G1\"; transcript_id \"T1\";
+chr1\ttest\texon\t1001\t1100\t.\t+\t.\tgene_id \"G1\"; transcript_id \"T1\";
+";
+        std::fs::write(&gtf_path, gtf).unwrap();
+        let icfg = IndexBuildConfig {
+            minimizer_k: 13,
+            minimizer_w: 5,
+            decoy_mode: DecoyMode::None,
+            ..Default::default()
+        };
+        build_index_from_files(&fa_path, &gtf_path, &idx_path, &icfg).unwrap();
+        let idx = MmapIndex::open_no_decoys(&idx_path).unwrap();
+
+        let e1 = &seq.as_bytes()[100..200];
+        let e2 = &seq.as_bytes()[1000..1100];
+        let cryptic = mk_dna(30, 0xC27B_1111);
+        let truseq = b"AGATCGGAAGAGCACACGTCTGAACTCCAG";
+        let polyg = b"GGGGGGGGGGGGGGGGGGGGGGGGGGGGGG";
+
+        let cfg_on = DiscoverConfig::default();
+        assert!(cfg_on.adapter_rescue);
+        let cfg_off = DiscoverConfig {
+            adapter_rescue: false,
+            ..Default::default()
+        };
+
+        // 1. Sense alignment ending at E1 donor with TruSeq 3' adapter clip -> suppressed when on, kept when off
+        let mut q_sense_adap = e1[40..100].to_vec();
+        q_sense_adap.extend_from_slice(truseq);
+        let aln_sense = ReadAlignment {
+            gene_id: 0,
+            read_is_sense: true,
+            soft_left: 0,
+            soft_right: truseq.len() as u32,
+            score: 120,
+            segs: smallvec::smallvec![crate::align::AlignedNodeSeg {
+                node_id: 0,
+                node_offset: 40,
+                ref_len: 60,
+                read_len: 60,
+                matches: 60,
+                mismatches: 0,
+                indels: 0,
+            }],
+            has_circ: false,
+            adapter_rescued: false,
+        };
+        let mut out_on = GeneClipMap::default();
+        let mut out_off = GeneClipMap::default();
+        assert_eq!(
+            extract_boundary_clips(&idx, &aln_sense, &q_sense_adap, &cfg_on, &mut out_on),
+            0,
+            "sense raw-3' TruSeq clip must be suppressed when adapter_rescue=true"
+        );
+        assert_eq!(
+            extract_boundary_clips(&idx, &aln_sense, &q_sense_adap, &cfg_off, &mut out_off),
+            1,
+            "sense TruSeq clip should pass through when --no-adapter-rescue"
+        );
+
+        // 2. Antisense alignment starting at E2 acceptor with revcomp(TruSeq) on soft_left -> suppressed when on
+        let rc = |s: &[u8]| -> Vec<u8> {
+            s.iter()
+                .rev()
+                .map(|&b| match b {
+                    b'A' => b'T',
+                    b'C' => b'G',
+                    b'G' => b'C',
+                    b'T' => b'A',
+                    _ => b'N',
+                })
+                .collect()
+        };
+        let mut q_anti_adap = rc(truseq);
+        q_anti_adap.extend_from_slice(&e2[0..60]);
+        let aln_anti = ReadAlignment {
+            gene_id: 0,
+            read_is_sense: false,
+            soft_left: truseq.len() as u32,
+            soft_right: 0,
+            score: 120,
+            segs: smallvec::smallvec![crate::align::AlignedNodeSeg {
+                node_id: 1,
+                node_offset: 0,
+                ref_len: 60,
+                read_len: 60,
+                matches: 60,
+                mismatches: 0,
+                indels: 0,
+            }],
+            has_circ: false,
+            adapter_rescued: false,
+        };
+        assert_eq!(
+            extract_boundary_clips(&idx, &aln_anti, &q_anti_adap, &cfg_on, &mut out_on),
+            0,
+            "antisense raw-3' TruSeq clip must be suppressed when adapter_rescue=true"
+        );
+        assert_eq!(
+            extract_boundary_clips(&idx, &aln_anti, &q_anti_adap, &cfg_off, &mut out_off),
+            1
+        );
+
+        // 3. Sense poly-G clip -> suppressed when on
+        let mut q_sense_pg = e1[40..100].to_vec();
+        q_sense_pg.extend_from_slice(polyg);
+        assert_eq!(
+            extract_boundary_clips(&idx, &aln_sense, &q_sense_pg, &cfg_on, &mut out_on),
+            0
+        );
+
+        // 4. Genuine cryptic-exon biological clip -> ALWAYS preserved when adapter_rescue=true!
+        let mut q_sense_cryptic = e1[40..100].to_vec();
+        q_sense_cryptic.extend_from_slice(cryptic.as_bytes());
+        assert_eq!(
+            extract_boundary_clips(&idx, &aln_sense, &q_sense_cryptic, &cfg_on, &mut out_on),
+            1,
+            "genuine biological cryptic-exon clip must never be suppressed"
         );
     }
 }

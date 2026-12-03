@@ -1261,7 +1261,7 @@ chr1\tT\texon\t7101\t7500\t.\t-\t.\tgene_id \"G_EIF\"; gene_name \"Eif2s3y\"; tr
     assert_eq!(lines.len(), 3);
     assert_eq!(
         lines[0],
-        "Sample\tTotal_Reads\tMapped_Pct\tDecoy_Filtered_Pct\tResolved_Strand\tStrand_Sense_Pct\tFLD_Mean\tFLD_SD\tDecay_3p_5p\tMedian_RI_Psi\tInferred_Sex\tOut_Prefix\tcondition\tdonor_batch"
+        "Sample\tTotal_Reads\tMapped_Pct\tDecoy_Filtered_Pct\tResolved_Strand\tStrand_Sense_Pct\tFLD_Mean\tFLD_SD\tDecay_3p_5p\tMedian_RI_Psi\tInferred_Sex\tAdapter_Pct\tPolyG_Pct\tAdapter_Rescued_Pct\tOut_Prefix\tcondition\tdonor_batch"
     );
     assert!(lines[1].ends_with("\tctrl\tB1"), "missing metadata on row 1: {}", lines[1]);
     assert!(lines[2].ends_with("\ttrt\tB2"), "missing metadata on row 2: {}", lines[2]);
@@ -1272,4 +1272,388 @@ chr1\tT\texon\t7101\t7500\t.\t-\t.\tgene_id \"G_EIF\"; gene_name \"Eif2s3y\"; tr
         qc_t4.replace("out_t4_", "out_XX_"),
         "cohort_qc.tsv must be bit-for-bit identical between -t 1 and -t 4"
     );
+}
+
+#[test]
+fn test_adapter_rescue_se_pe_truseq_polyg_dovetail_grich_and_determinism() {
+    use langur_core::align::{align_single_read, AlignScratch, SingleAlignOutcome};
+    use langur_core::index::{build_index_from_files, DecoyMode};
+
+    let make_random_dna = |len: usize, mut st: u64| -> Vec<u8> {
+        const BASES: [u8; 4] = *b"ACGT";
+        (0..len)
+            .map(|_| {
+                st ^= st << 13;
+                st ^= st >> 7;
+                st ^= st << 17;
+                BASES[(st as usize) & 3]
+            })
+            .collect()
+    };
+
+    let dir = tempdir().unwrap();
+
+    // Build a 3-exon cassette-exon gene (CE: E1=300bp, E2=100bp, E3=300bp) where E1 contains
+    // a genuine genomic 14-bp G-rich tract (`GGGGGGGGGGGGGG`) at offset 120..134, plus an
+    // external decoy contig containing E1[0..70] + 100 bp decoy-specific sequence.
+    let mut chr1 = make_random_dna(3000, 0x000A_11CE_5EED);
+    // Embed a real 14-bp G-rich tract inside E1 (genomic 1-based 221..234 -> 0-based 220..234)
+    chr1[220..234].fill(b'G');
+
+    let e1 = &chr1[100..400]; // 300 bp
+    let e2 = &chr1[900..1000]; // 100 bp
+    let e3 = &chr1[1500..1800]; // 300 bp
+
+    // Build spliced isoform sequences
+    let mut tx_inc = Vec::new();
+    tx_inc.extend_from_slice(e1);
+    tx_inc.extend_from_slice(e2);
+    tx_inc.extend_from_slice(e3);
+    let mut tx_exc = Vec::new();
+    tx_exc.extend_from_slice(e1);
+    tx_exc.extend_from_slice(e3);
+
+    // Build a decoy contig sharing E1[0..65] followed by 120 bp decoy-only sequence
+    let decoy_tail = make_random_dna(120, 0xDEC0_7777);
+    let mut decoy_seq = Vec::new();
+    decoy_seq.extend_from_slice(&e1[0..65]);
+    decoy_seq.extend_from_slice(&decoy_tail);
+
+    let fa_path = dir.path().join("genome.fa");
+    std::fs::write(
+        &fa_path,
+        format!(
+            ">chr1\n{}\n>chrDecoy\n{}\n",
+            String::from_utf8_lossy(&chr1),
+            String::from_utf8_lossy(&decoy_seq)
+        ),
+    )
+    .unwrap();
+
+    let gtf_path = dir.path().join("anno.gtf");
+    std::fs::write(
+        &gtf_path,
+        "\
+chr1\ttest\texon\t101\t400\t.\t+\t.\tgene_id \"G_CE\"; transcript_id \"T_INC\";
+chr1\ttest\texon\t901\t1000\t.\t+\t.\tgene_id \"G_CE\"; transcript_id \"T_INC\";
+chr1\ttest\texon\t1501\t1800\t.\t+\t.\tgene_id \"G_CE\"; transcript_id \"T_INC\";
+chr1\ttest\texon\t101\t400\t.\t+\t.\tgene_id \"G_CE\"; transcript_id \"T_EXC\";
+chr1\ttest\texon\t1501\t1800\t.\t+\t.\tgene_id \"G_CE\"; transcript_id \"T_EXC\";
+",
+    )
+    .unwrap();
+
+    let decoy_fa = dir.path().join("decoys.fa");
+    std::fs::write(
+        &decoy_fa,
+        format!(">pseudo1\n{}\n", String::from_utf8_lossy(&decoy_seq)),
+    )
+    .unwrap();
+
+    let idx_path = dir.path().join("graph.lidx");
+    let icfg = IndexBuildConfig {
+        minimizer_k: 13,
+        minimizer_w: 5,
+        decoy_mode: DecoyMode::ExternalFasta(decoy_fa),
+        ..Default::default()
+    };
+    build_index_from_files(&fa_path, &gtf_path, &idx_path, &icfg).unwrap();
+    let idx = MmapIndex::open(&idx_path).unwrap();
+
+    let revcomp = |s: &[u8]| -> Vec<u8> {
+        s.iter()
+            .rev()
+            .map(|&b| match b {
+                b'A' => b'T',
+                b'C' => b'G',
+                b'G' => b'C',
+                b'T' => b'A',
+                _ => b'N',
+            })
+            .collect()
+    };
+
+    // 1. Single-End 150 bp: 65 bp cDNA + 85 bp TruSeq 3' adapter (50% inc E1-E2, 50% exc E1-E3)
+    //    Normally 65/150 = 43.3% < 65% (--score-min 0.65) -> Unmapped without rescue!
+    let truseq_85 =
+        b"AGATCGGAAGAGCACACGTCTGAACTCCAGTCACATCACGATCTCGTATGCCGTCTTCTGCTTGAAAAAAAAAAAAAAAAAAAAA";
+    assert_eq!(truseq_85.len(), 85);
+    let fq_truseq = dir.path().join("se_truseq.fq");
+    let mut se_truseq_buf = String::new();
+    for i in 0..40usize {
+        let mut r = Vec::with_capacity(150);
+        if i % 2 == 0 {
+            // 65 bp spanning E1->E2 junction (tx_inc[265..330])
+            r.extend_from_slice(&tx_inc[265..330]);
+        } else {
+            // 65 bp spanning E1->E3 junction (tx_exc[265..330])
+            r.extend_from_slice(&tx_exc[265..330]);
+        }
+        r.extend_from_slice(truseq_85);
+        se_truseq_buf.push_str(&format!(
+            "@truseq_{i}\n{}\n+\n{}\n",
+            String::from_utf8_lossy(&r),
+            "I".repeat(r.len())
+        ));
+    }
+    std::fs::write(&fq_truseq, &se_truseq_buf).unwrap();
+
+    // Opt-out (`adapter_rescue: false`): 0 mapped!
+    let mut cfg_off = QuantConfig {
+        r1: fq_truseq.clone(),
+        out_prefix: dir.path().join("se_truseq_off"),
+        ..Default::default()
+    };
+    cfg_off.align.strand_mode = StrandMode::ForwardFR;
+    cfg_off.align.adapter_rescue = false;
+    let sum_off = quantify_sample(&idx, &cfg_off).unwrap();
+    assert_eq!(sum_off.mapped_reads, 0, "65bp+85bp TruSeq must fail --score-min 0.65 when opt-out");
+    assert_eq!(sum_off.qc.adapter_pct, None);
+    assert_eq!(sum_off.qc.adapter_rescued_reads, 0);
+
+    // Default (`adapter_rescue: true`): all 40 reads rescued with accurate PSI ~ 0.50!
+    let mut cfg_on = QuantConfig {
+        r1: fq_truseq.clone(),
+        out_prefix: dir.path().join("se_truseq_on"),
+        ..Default::default()
+    };
+    cfg_on.align.strand_mode = StrandMode::ForwardFR;
+    assert!(cfg_on.align.adapter_rescue, "adapter_rescue must be enabled by default");
+    let sum_on = quantify_sample(&idx, &cfg_on).unwrap();
+    assert_eq!(sum_on.mapped_reads, 40, "all 40 TruSeq short-insert reads should be rescued");
+    assert_eq!(sum_on.qc.adapter_rescued_reads, 40);
+    assert!(
+        sum_on.qc.adapter_pct.unwrap_or(0.0) > 99.0,
+        "Wave-0 Adapter_Pct should be ~100%, got {:?}",
+        sum_on.qc.adapter_pct
+    );
+    let psi_txt = read_gz_string(&dir.path().join("se_truseq_on.psi.gz"));
+    let ce_line = psi_txt
+        .lines()
+        .find(|l| l.contains("\tCE\t"))
+        .expect("expected CE event in rescued psi.gz");
+    let ce_psi: f64 = ce_line.split('\t').nth(5).unwrap().parse().unwrap();
+    assert!(
+        (ce_psi - 0.5).abs() < 0.15,
+        "rescued TruSeq CE PSI should be ~0.50, got {ce_psi:.4} ({ce_line})"
+    );
+    let map_on = read_gz_string(&dir.path().join("se_truseq_on.map.gz"));
+    assert!(map_on.contains("Adapter_Pct\t100.00%\n"));
+    assert!(map_on.contains("Adapter_Rescued_Reads\t40\n"));
+
+    // 2. Single-End 150 bp: 65 bp cDNA + 85 bp NovaSeq 2-color poly-G tail
+    let polyg_85 = vec![b'G'; 85];
+    let fq_polyg = dir.path().join("se_polyg.fq");
+    let mut se_polyg_buf = String::new();
+    for i in 0..20usize {
+        let mut r = tx_inc[265..330].to_vec();
+        r.extend_from_slice(&polyg_85);
+        se_polyg_buf.push_str(&format!(
+            "@polyg_{i}\n{}\n+\n{}\n",
+            String::from_utf8_lossy(&r),
+            "I".repeat(r.len())
+        ));
+    }
+    std::fs::write(&fq_polyg, &se_polyg_buf).unwrap();
+
+    let mut cfg_pg_off = QuantConfig {
+        r1: fq_polyg.clone(),
+        out_prefix: dir.path().join("se_polyg_off"),
+        ..Default::default()
+    };
+    cfg_pg_off.align.strand_mode = StrandMode::ForwardFR;
+    cfg_pg_off.align.adapter_rescue = false;
+    assert_eq!(quantify_sample(&idx, &cfg_pg_off).unwrap().mapped_reads, 0);
+
+    let mut cfg_pg_on = QuantConfig {
+        r1: fq_polyg.clone(),
+        out_prefix: dir.path().join("se_polyg_on"),
+        ..Default::default()
+    };
+    cfg_pg_on.align.strand_mode = StrandMode::ForwardFR;
+    let sum_pg = quantify_sample(&idx, &cfg_pg_on).unwrap();
+    assert_eq!(sum_pg.mapped_reads, 20, "all 20 poly-G reads should be rescued");
+    assert_eq!(sum_pg.qc.adapter_rescued_reads, 20);
+    assert!(sum_pg.qc.polyg_pct.unwrap_or(0.0) > 99.0);
+
+    // 3. Real genomic G-rich exon (contains `GGGGGGGGGGGGGG` inside E1) + clean reads:
+    //    Zero false trimming, 0 rescued reads, bit-for-bit identical .psi.gz and .gene.tpm.gz!
+    let fq_clean = dir.path().join("se_clean.fq");
+    let mut se_clean_buf = String::new();
+    for i in 0..30usize {
+        let r = match i % 3 {
+            0 => &e1[80..180],     // spans the real 14-bp GGGGGGGGGGGGGG tract inside E1!
+            1 => &tx_inc[250..350], // clean E1->E2
+            _ => &tx_exc[250..350], // clean E1->E3
+        };
+        se_clean_buf.push_str(&format!(
+            "@clean_{i}\n{}\n+\n{}\n",
+            String::from_utf8_lossy(r),
+            "I".repeat(r.len())
+        ));
+    }
+    std::fs::write(&fq_clean, &se_clean_buf).unwrap();
+
+    let mut cfg_c_on = QuantConfig {
+        r1: fq_clean.clone(),
+        out_prefix: dir.path().join("se_clean_on"),
+        ..Default::default()
+    };
+    cfg_c_on.align.strand_mode = StrandMode::ForwardFR;
+    let mut cfg_c_off = cfg_c_on.clone();
+    cfg_c_off.out_prefix = dir.path().join("se_clean_off");
+    cfg_c_off.align.adapter_rescue = false;
+    let sum_c_on = quantify_sample(&idx, &cfg_c_on).unwrap();
+    let sum_c_off = quantify_sample(&idx, &cfg_c_off).unwrap();
+    assert_eq!(sum_c_on.mapped_reads, 30);
+    assert_eq!(sum_c_off.mapped_reads, 30);
+    assert_eq!(
+        sum_c_on.qc.adapter_rescued_reads, 0,
+        "clean reads + real G-rich exon must never trigger adapter rescue"
+    );
+    assert_eq!(
+        read_gz_string(&dir.path().join("se_clean_on.psi.gz")),
+        read_gz_string(&dir.path().join("se_clean_off.psi.gz")),
+        "clean reads must yield bit-for-bit identical .psi.gz with or without adapter rescue"
+    );
+    assert_eq!(
+        read_gz_string(&dir.path().join("se_clean_on.gene.tpm.gz")),
+        read_gz_string(&dir.path().join("se_clean_off.gene.tpm.gz")),
+        "clean reads must yield bit-for-bit identical .gene.tpm.gz with or without adapter rescue"
+    );
+
+    // 4. Decoy safety: 150 bp read from decoy (65 bp shared with E1 + 55 bp decoy-specific + 30 bp TruSeq)
+    //    Even with adapter_rescue=true, decoy validation must filter it out (never falsely rescued!).
+    let mut decoy_read = Vec::with_capacity(150);
+    decoy_read.extend_from_slice(&decoy_seq[0..120]);
+    decoy_read.extend_from_slice(&truseq_85[0..30]);
+    let mut acfg_decoy = AlignConfig {
+        strand_mode: StrandMode::ForwardFR,
+        adapter_rescue: true,
+        ..Default::default()
+    };
+    let mut scratch = AlignScratch::new(&acfg_decoy);
+    let dec_out = align_single_read(&idx, &decoy_read, &acfg_decoy, &mut scratch);
+    assert!(
+        !matches!(dec_out, SingleAlignOutcome::Mapped(_)),
+        "decoy-derived read must never be falsely rescued by adapter rescue, got {dec_out:?}"
+    );
+    // Double-check with a read matching 65 bp shared E1 + 85 bp TruSeq -> rescued to G_CE (decoy ties at 130, strict `>` keeps CSG)
+    let mut real_e1_truseq = e1[0..65].to_vec();
+    real_e1_truseq.extend_from_slice(truseq_85);
+    acfg_decoy.adapter_rescue = true;
+    assert!(
+        matches!(
+            align_single_read(&idx, &real_e1_truseq, &acfg_decoy, &mut scratch),
+            SingleAlignOutcome::Mapped(_)
+        ),
+        "real gene read with TruSeq tying decoy score should still map to CSG"
+    );
+
+    // 5. Paired-End 2x150 bp:
+    //    (a) 40 short-insert (65 bp) pairs with completely UNKNOWN random custom R1/R2 adapters
+    //        (rescued via Wave-0 PE dovetail consensus + exact paired dovetail proof, FLD_Mean == 65.0!)
+    //    (b) 10 one-sided poly-G pairs (R1 clean 150 bp, R2 = 65 bp cDNA + 85 bp poly-G)
+    //    Also verify bit-for-bit determinism across -t 1 vs -t 4!
+    let custom_r1_85 = make_random_dna(85, 0xC057_1111);
+    let custom_r2_85 = make_random_dna(85, 0xC057_2222);
+    let pe_r1 = dir.path().join("pe_r1.fq");
+    let pe_r2 = dir.path().join("pe_r2.fq");
+    let mut s_r1 = String::new();
+    let mut s_r2 = String::new();
+    for i in 0..40usize {
+        let frag = if i % 2 == 0 {
+            &tx_inc[265..330] // 65 bp across E1->E2
+        } else {
+            &tx_exc[265..330] // 65 bp across E1->E3
+        };
+        let mut r1 = frag.to_vec();
+        r1.extend_from_slice(&custom_r1_85);
+        let mut r2 = revcomp(frag);
+        r2.extend_from_slice(&custom_r2_85);
+        s_r1.push_str(&format!(
+            "@dov_{i}/1\n{}\n+\n{}\n",
+            String::from_utf8_lossy(&r1),
+            "I".repeat(r1.len())
+        ));
+        s_r2.push_str(&format!(
+            "@dov_{i}/2\n{}\n+\n{}\n",
+            String::from_utf8_lossy(&r2),
+            "I".repeat(r2.len())
+        ));
+    }
+    for i in 0..10usize {
+        // One-sided poly-G on R2 (fragment 180 bp in tx_inc[50..230])
+        let r1 = &tx_inc[50..200]; // 150 bp clean
+        let mut r2 = revcomp(&tx_inc[165..230]); // 65 bp cDNA
+        r2.extend_from_slice(&polyg_85); // 85 bp NovaSeq poly-G
+        s_r1.push_str(&format!(
+            "@onepg_{i}/1\n{}\n+\n{}\n",
+            String::from_utf8_lossy(r1),
+            "I".repeat(r1.len())
+        ));
+        s_r2.push_str(&format!(
+            "@onepg_{i}/2\n{}\n+\n{}\n",
+            String::from_utf8_lossy(&r2),
+            "I".repeat(r2.len())
+        ));
+    }
+    std::fs::write(&pe_r1, &s_r1).unwrap();
+    std::fs::write(&pe_r2, &s_r2).unwrap();
+
+    // Opt-out: 0 mapped!
+    let mut pe_off = QuantConfig {
+        r1: pe_r1.clone(),
+        r2: Some(pe_r2.clone()),
+        out_prefix: dir.path().join("pe_off"),
+        ..Default::default()
+    };
+    pe_off.align.strand_mode = StrandMode::Auto;
+    pe_off.align.adapter_rescue = false;
+    assert_eq!(quantify_sample(&idx, &pe_off).unwrap().mapped_reads, 0);
+
+    // Default (`-t 1` vs `-t 4`): all 50 pairs rescued, Auto detects FR, FLD_Mean accurate, bit-identical!
+    let run_pe = |threads: usize, tag: &str| {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()
+            .unwrap();
+        let mut cfg = QuantConfig {
+            r1: pe_r1.clone(),
+            r2: Some(pe_r2.clone()),
+            out_prefix: dir.path().join(format!("pe_{tag}")),
+            chunk_size: 8,
+            ..Default::default()
+        };
+        cfg.align.strand_mode = StrandMode::Auto;
+        let sum = pool.install(|| quantify_sample(&idx, &cfg).unwrap());
+        let psi = read_gz_string(&dir.path().join(format!("pe_{tag}.psi.gz")));
+        let map = read_gz_string(&dir.path().join(format!("pe_{tag}.map.gz")));
+        (sum, psi, map)
+    };
+    let (sum_pe1, psi_pe1, map_pe1) = run_pe(1, "t1");
+    let (sum_pe4, psi_pe4, map_pe4) = run_pe(4, "t4");
+    assert_eq!(sum_pe1.mapped_reads, sum_pe4.mapped_reads);
+    assert_eq!(sum_pe1.qc.adapter_rescued_reads, sum_pe4.qc.adapter_rescued_reads);
+    assert_eq!(sum_pe1.mapped_reads, 50, "all 40 custom-dovetail + 10 one-sided poly-G pairs must be rescued");
+    assert_eq!(sum_pe1.qc.adapter_rescued_reads, 50);
+    assert_eq!(sum_pe1.resolved_strand_mode, StrandMode::ForwardFR);
+    // 40 pairs at FLD=65 + 10 pairs at FLD=180 -> exact mean = (40*65 + 10*180)/50 = 88.0!
+    let fld_mean = sum_pe1.qc.fld_mean.expect("PE rescued pairs must populate FLD_Mean");
+    assert!(
+        (fld_mean - 88.0).abs() < 1.5,
+        "expected FLD_Mean ~ 88.0 (65 bp dovetails + 180 bp one-sided poly-G), got {fld_mean:.2}"
+    );
+    assert!(
+        sum_pe1.qc.adapter_pct.unwrap_or(0.0) >= 79.0,
+        "Wave-0 PE custom adapter detection should report >= 79% Adapter_Pct, got {:?}",
+        sum_pe1.qc.adapter_pct
+    );
+    assert!(
+        sum_pe1.qc.polyg_pct.unwrap_or(0.0) >= 19.0,
+        "Wave-0 PE poly-G detection should report >= 19% PolyG_Pct, got {:?}",
+        sum_pe1.qc.polyg_pct
+    );
+    assert_eq!(psi_pe1, psi_pe4, "rescued PE .psi.gz must be bit-identical between -t 1 and -t 4");
+    assert_eq!(map_pe1, map_pe4, "rescued PE .map.gz must be bit-identical between -t 1 and -t 4");
 }

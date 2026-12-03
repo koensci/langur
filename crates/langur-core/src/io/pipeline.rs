@@ -1,6 +1,10 @@
 //! End-to-end deterministic `langur quant` sample pipeline and `--batch`
 //! cohort runner (loads `.lidx` once via `mmap` across all samples).
 
+use crate::align::adapter::{
+    pack_non_homopolymer_12mer, probe_wave0_adapters_pe, probe_wave0_adapters_se,
+    select_consensus_12mer, AdapterProfile, MAX_WAVE0_ADAPTER_PROBE,
+};
 use crate::align::{
     align_paired_reads, align_single_read, AlignConfig, AlignScratch, PairedAlignOutcome,
     SingleAlignOutcome, StrandMode,
@@ -117,7 +121,7 @@ fn probe_strand_paired_with_limit(
     wave: &[(FastqChunk, FastqChunk)],
     cfg: &QuantConfig,
     max_probe_reads: usize,
-) -> (StrandMode, u64, u64) {
+) -> (StrandMode, u64, u64, Option<[u8; 12]>) {
     let mut probe_align = cfg.align.clone();
     probe_align.strand_mode = StrandMode::Unstranded;
     // Cap probe budget across chunks deterministically in wave order
@@ -164,7 +168,7 @@ fn probe_strand_paired_with_limit(
         tot_s += s;
         tot_a += a;
     }
-    (classify_auto_strand(tot_s, tot_a), tot_s, tot_a)
+    (classify_auto_strand(tot_s, tot_a), tot_s, tot_a, None)
 }
 
 fn probe_strand_single_with_limit(
@@ -172,9 +176,10 @@ fn probe_strand_single_with_limit(
     wave: &[FastqChunk],
     cfg: &QuantConfig,
     max_probe_reads: usize,
-) -> (StrandMode, u64, u64) {
+) -> (StrandMode, u64, u64, Option<[u8; 12]>) {
     let mut probe_align = cfg.align.clone();
     probe_align.strand_mode = StrandMode::Unstranded;
+    let harvest_clips = cfg.align.adapter_rescue && cfg.align.adapter_profile.detected_r1.is_none();
     let mut budgets: Vec<usize> = Vec::with_capacity(wave.len());
     let mut rem = max_probe_reads;
     for c in wave {
@@ -182,7 +187,7 @@ fn probe_strand_single_with_limit(
         budgets.push(take);
         rem -= take;
     }
-    let counts: Vec<(u64, u64)> = wave
+    let counts: Vec<(u64, u64, u64, rustc_hash::FxHashMap<u32, u64>)> = wave
         .par_iter()
         .zip(budgets.par_iter())
         .map_init(
@@ -190,29 +195,56 @@ fn probe_strand_single_with_limit(
             |scratch, (c, &take)| {
                 let mut ns = 0u64;
                 let mut na = 0u64;
+                let mut clip_kmers: rustc_hash::FxHashMap<u32, u64> =
+                    rustc_hash::FxHashMap::default();
                 for i in 0..take {
+                    let seq = c.seq(i);
                     if let SingleAlignOutcome::Mapped(alns) =
-                        align_single_read(idx, c.seq(i), &probe_align, scratch)
+                        align_single_read(idx, seq, &probe_align, scratch)
                     {
                         if alns.len() == 1 {
-                            if alns[0].read_is_sense {
+                            let a = &alns[0];
+                            if a.read_is_sense {
                                 ns += 1;
                             } else {
                                 na += 1;
                             }
+                            if harvest_clips {
+                                let (raw_5p, raw_3p) = if a.read_is_sense {
+                                    (a.soft_left, a.soft_right)
+                                } else {
+                                    (a.soft_right, a.soft_left)
+                                };
+                                if raw_5p <= 5 && raw_3p >= 12 && (raw_3p as usize) < seq.len() {
+                                    let tail = &seq[seq.len() - (raw_3p as usize)..];
+                                    if let Some(code) = pack_non_homopolymer_12mer(tail) {
+                                        *clip_kmers.entry(code).or_insert(0) += 1;
+                                    }
+                                }
+                            }
                         }
                     }
                 }
-                (ns, na)
+                (ns, na, take as u64, clip_kmers)
             },
         )
         .collect();
-    let (mut tot_s, mut tot_a) = (0u64, 0u64);
-    for (s, a) in counts {
+    let (mut tot_s, mut tot_a, mut tot_probed) = (0u64, 0u64, 0u64);
+    let mut merged_kmers: rustc_hash::FxHashMap<u32, u64> = rustc_hash::FxHashMap::default();
+    for (s, a, n, km) in counts {
         tot_s += s;
         tot_a += a;
+        tot_probed += n;
+        for (k, v) in km {
+            *merged_kmers.entry(k).or_insert(0) += v;
+        }
     }
-    (classify_auto_strand(tot_s, tot_a), tot_s, tot_a)
+    let custom_se = if harvest_clips {
+        select_consensus_12mer(&merged_kmers, tot_probed)
+    } else {
+        None
+    };
+    (classify_auto_strand(tot_s, tot_a), tot_s, tot_a, custom_se)
 }
 
 type ShardResult = (QuantShard, Vec<String>);
@@ -685,12 +717,13 @@ struct StreamState<'a> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn stream_chunks_into_merger<T, FNext, FLen, FProbe, FProc, FRec>(
+fn stream_chunks_into_merger<T, FNext, FLen, FAdap, FProbe, FProc, FRec>(
     state: &mut StreamState<'_>,
     tx_merge: &mpsc::Sender<MergedWaveMsg>,
     wave_gate: &Arc<InFlightGate>,
     mut next_chunk: FNext,
     chunk_len: FLen,
+    probe_adapters: FAdap,
     probe_strand: FProbe,
     process_chunk: FProc,
     recycle_chunk: FRec,
@@ -699,7 +732,8 @@ where
     T: Send,
     FNext: FnMut() -> Option<Result<T>>,
     FLen: Fn(&T) -> usize,
-    FProbe: Fn(&[T], &QuantConfig, usize) -> (StrandMode, u64, u64),
+    FAdap: Fn(&[T], &QuantConfig, Option<[u8; 12]>, usize) -> AdapterProfile,
+    FProbe: Fn(&[T], &QuantConfig, usize) -> (StrandMode, u64, u64, Option<[u8; 12]>),
     FProc: Fn(&T, &QuantConfig, Option<&[f64]>, &mut AlignScratch) -> ShardResult + Sync,
     FRec: Fn(T) + Sync,
 {
@@ -707,9 +741,12 @@ where
     let mut initial_buf: Vec<T> = Vec::new();
     let mut initial_eof = false;
 
-    if !*state.strand_resolved {
+    let need_strand_probe = !*state.strand_resolved;
+    let need_adapter_probe = state.active_cfg.align.adapter_rescue;
+    if need_strand_probe || need_adapter_probe {
+        let probe_cap = AUTO_STRAND_MAX_PROBE_READS.max(MAX_WAVE0_ADAPTER_PROBE);
         let mut probed_reads = 0usize;
-        while initial_buf.len() < chunks_per_wave && probed_reads < AUTO_STRAND_MAX_PROBE_READS {
+        while initial_buf.len() < chunks_per_wave && probed_reads < probe_cap {
             match next_chunk() {
                 Some(Ok(item)) => {
                     probed_reads += chunk_len(&item);
@@ -730,52 +767,100 @@ where
         if initial_buf.is_empty() {
             return None;
         }
-        let (mut detected, mut ns, mut na) =
-            probe_strand(&initial_buf, state.active_cfg, AUTO_STRAND_MAX_PROBE_READS);
-        if ns + na < 20 {
-            while !initial_eof && initial_buf.len() < chunks_per_wave {
-                match next_chunk() {
-                    Some(Ok(item)) => initial_buf.push(item),
-                    Some(Err(e)) => {
-                        for item in initial_buf {
-                            recycle_chunk(item);
+        if need_adapter_probe {
+            let prev_r1 = state.active_cfg.align.adapter_profile.detected_r1;
+            let prev_r2 = state.active_cfg.align.adapter_profile.detected_r2;
+            let mut prof =
+                probe_adapters(&initial_buf, state.active_cfg, prev_r1, MAX_WAVE0_ADAPTER_PROBE);
+            if prof.detected_r1.is_none() {
+                prof.detected_r1 = prev_r1;
+            }
+            if prof.detected_r2.is_none() {
+                prof.detected_r2 = prev_r2;
+            }
+            state.active_cfg.align.adapter_profile = prof;
+        }
+        if need_strand_probe {
+            let (mut detected, mut ns, mut na, mut custom_se) =
+                probe_strand(&initial_buf, state.active_cfg, AUTO_STRAND_MAX_PROBE_READS);
+            if ns + na < 20 {
+                while !initial_eof && initial_buf.len() < chunks_per_wave {
+                    match next_chunk() {
+                        Some(Ok(item)) => initial_buf.push(item),
+                        Some(Err(e)) => {
+                            for item in initial_buf {
+                                recycle_chunk(item);
+                            }
+                            return Some(e);
                         }
-                        return Some(e);
-                    }
-                    None => {
-                        initial_eof = true;
-                        break;
+                        None => {
+                            initial_eof = true;
+                            break;
+                        }
                     }
                 }
+                let (d_full, ns_full, na_full, c_full) =
+                    probe_strand(&initial_buf, state.active_cfg, usize::MAX);
+                detected = d_full;
+                ns = ns_full;
+                na = na_full;
+                if custom_se.is_none() {
+                    custom_se = c_full;
+                }
             }
-            let (d_full, ns_full, na_full) = probe_strand(&initial_buf, state.active_cfg, usize::MAX);
-            detected = d_full;
-            ns = ns_full;
-            na = na_full;
+            if need_adapter_probe
+                && state.active_cfg.align.adapter_profile.detected_r1.is_none()
+            {
+                if let Some(kmer) = custom_se {
+                    state.active_cfg.align.adapter_profile = probe_adapters(
+                        &initial_buf,
+                        state.active_cfg,
+                        Some(kmer),
+                        MAX_WAVE0_ADAPTER_PROBE,
+                    );
+                }
+            }
+            let tot = ns + na;
+            *state.strand_probe_counts = Some((ns, na));
+            state.active_cfg.align.strand_mode = if tot >= 20 {
+                detected
+            } else {
+                StrandMode::Unstranded
+            };
+            *state.strand_resolved = true;
+            let noun = if state.is_paired {
+                "R1 sense over"
+            } else {
+                "sense over"
+            };
+            let unit = if state.is_paired { "pairs" } else { "reads" };
+            if tot >= 20 {
+                let pct = (ns as f64 / tot as f64) * 100.0;
+                eprintln!(
+                    "langur quant: --stranded auto detected {} ({pct:.1}% {noun} {tot} unique probe {unit})",
+                    detected.as_str()
+                );
+            } else {
+                eprintln!(
+                    "langur quant: --stranded auto found only {tot} unique probe {unit} in Wave 0; locking unstranded"
+                );
+            }
         }
-        let tot = ns + na;
-        *state.strand_probe_counts = Some((ns, na));
-        state.active_cfg.align.strand_mode = if tot >= 20 {
-            detected
-        } else {
-            StrandMode::Unstranded
-        };
-        *state.strand_resolved = true;
-        let noun = if state.is_paired {
-            "R1 sense over"
-        } else {
-            "sense over"
-        };
-        let unit = if state.is_paired { "pairs" } else { "reads" };
-        if tot >= 20 {
-            let pct = (ns as f64 / tot as f64) * 100.0;
+        if need_adapter_probe && state.active_cfg.align.adapter_profile.has_notable_signal() {
+            let prof = &state.active_cfg.align.adapter_profile;
+            let unit = if state.is_paired { "pairs" } else { "reads" };
+            let adap_pct = prof.adapter_pct().unwrap_or(0.0);
+            let polyg_pct = prof.polyg_pct().unwrap_or(0.0);
+            let mut extra = String::new();
+            if let Some(ref r1) = prof.detected_r1 {
+                extra.push_str(&format!(" R1={}", AdapterProfile::format_12mer(r1)));
+            }
+            if let Some(ref r2) = prof.detected_r2 {
+                extra.push_str(&format!(" R2={}", AdapterProfile::format_12mer(r2)));
+            }
             eprintln!(
-                "langur quant: --stranded auto detected {} ({pct:.1}% {noun} {tot} unique probe {unit})",
-                detected.as_str()
-            );
-        } else {
-            eprintln!(
-                "langur quant: --stranded auto found only {tot} unique probe {unit} in Wave 0; locking unstranded"
+                "langur quant: Wave-0 QC detected 3' adapter={adap_pct:.2}%, poly-G={polyg_pct:.2}% ({} probe {unit}{extra}; deferred rescue active, disable with --no-adapter-rescue)",
+                prof.probe_reads
             );
         }
     }
@@ -1253,6 +1338,9 @@ pub fn quantify_sample_with_apa(
                 }
             },
             |(c1, _)| c1.len(),
+            |wave, qcfg, _se_kmer, limit| {
+                probe_wave0_adapters_pe(wave, qcfg.align.pair_is_rc, limit)
+            },
             |wave, qcfg, limit| probe_strand_paired_with_limit(idx, wave, qcfg, limit),
             |(c1, c2), qcfg, pw, scratch| process_paired_chunk(idx, c1, c2, qcfg, pw, apa_ref, scratch),
             |(c1, c2)| {
@@ -1315,6 +1403,7 @@ pub fn quantify_sample_with_apa(
             &wave_gate,
             || rx1.recv().ok(),
             FastqChunk::len,
+            |wave, _qcfg, se_kmer, limit| probe_wave0_adapters_se(wave, se_kmer, limit),
             |wave, qcfg, limit| probe_strand_single_with_limit(idx, wave, qcfg, limit),
             |chunk, qcfg, pw, scratch| process_single_chunk(idx, chunk, qcfg, pw, apa_ref, scratch),
             |chunk| {
@@ -1488,6 +1577,11 @@ pub fn quantify_sample_with_apa(
         active_cfg.align.strand_mode,
         &sample_counts.stats,
         strand_probe_counts,
+        if active_cfg.align.adapter_rescue {
+            Some(&active_cfg.align.adapter_profile)
+        } else {
+            None
+        },
         if is_paired {
             Some(&sample_counts.fld)
         } else {
@@ -1589,6 +1683,22 @@ pub fn quantify_sample_with_apa(
     })
 }
 
+/// Strip the verified raw-3' adapter/poly-G tail from a rescued alignment before observing
+/// background hexamers & GC bin so synthetic tails never bias `--biascorrect` (zero-cost no-op
+/// on normal non-rescued reads).
+#[inline]
+fn bias_seq_for_aln<'a>(seq: &'a [u8], aln: &crate::align::ReadAlignment) -> &'a [u8] {
+    if !aln.adapter_rescued {
+        return seq;
+    }
+    let clip3 = if aln.read_is_sense {
+        aln.soft_right as usize
+    } else {
+        aln.soft_left as usize
+    };
+    &seq[..seq.len().saturating_sub(clip3)]
+}
+
 fn process_single_chunk(
     idx: &MmapIndex,
     chunk: &FastqChunk,
@@ -1613,11 +1723,16 @@ fn process_single_chunk(
             }
             SingleAlignOutcome::Mapped(alns) => {
                 shard.stats.mapped_reads += 1;
+                let any_rescued = alns.iter().any(|a| a.adapter_rescued);
+                if any_rescued {
+                    shard.stats.adapter_rescued_reads += 1;
+                }
+                let bias_seq = bias_seq_for_aln(seq, &alns[0]);
                 let hex_buf: SmallVec<[u16; 2]>;
                 let bias_obs = if !cfg.bias_correct {
                     ReadBiasObs::None
                 } else if let Some(pw) = locked_primer {
-                    let (w_sum, n_hex, gc_bin) = shard.bias.observe_read_fast(seq, pw);
+                    let (w_sum, n_hex, gc_bin) = shard.bias.observe_read_fast(bias_seq, pw);
                     let primer_w = if n_hex > 0 {
                         Some(w_sum / (n_hex as f64))
                     } else {
@@ -1625,7 +1740,7 @@ fn process_single_chunk(
                     };
                     ReadBiasObs::Fast { primer_w, gc_bin }
                 } else {
-                    let (h, gc_bin) = shard.bias.observe_read(seq);
+                    let (h, gc_bin) = shard.bias.observe_read(bias_seq);
                     hex_buf = h;
                     ReadBiasObs::Wave0 {
                         hexamers: &hex_buf,
@@ -1703,12 +1818,28 @@ fn process_paired_chunk(
             }
             PairedAlignOutcome::Mapped(pairs) => {
                 shard.stats.mapped_reads += 1;
+                let any_rescued = pairs
+                    .iter()
+                    .any(crate::align::PairedAlignment::is_adapter_rescued);
+                if any_rescued {
+                    shard.stats.adapter_rescued_reads += 1;
+                }
+                let (b_s1, b_s2): (&[u8], &[u8]) = if pairs[0].is_adapter_rescued() {
+                    let (a1, a2) = if pairs[0].r1_is_5p {
+                        (&pairs[0].mate_5p, &pairs[0].mate_3p)
+                    } else {
+                        (&pairs[0].mate_3p, &pairs[0].mate_5p)
+                    };
+                    (bias_seq_for_aln(s1, a1), bias_seq_for_aln(s2, a2))
+                } else {
+                    (s1, s2)
+                };
                 let mut hex_buf: SmallVec<[u16; 4]> = SmallVec::new();
                 let bias_obs = if !cfg.bias_correct {
                     ReadBiasObs::None
                 } else if let Some(pw) = locked_primer {
-                    let (w1, n1, g1) = shard.bias.observe_read_fast(s1, pw);
-                    let (w2, n2, g2) = shard.bias.observe_read_fast(s2, pw);
+                    let (w1, n1, g1) = shard.bias.observe_read_fast(b_s1, pw);
+                    let (w2, n2, g2) = shard.bias.observe_read_fast(b_s2, pw);
                     let n_tot = n1 + n2;
                     let primer_w = if n_tot > 0 {
                         Some((w1 + w2) / (n_tot as f64))
@@ -1723,8 +1854,8 @@ fn process_paired_chunk(
                     };
                     ReadBiasObs::Fast { primer_w, gc_bin }
                 } else {
-                    let (h1, g1) = shard.bias.observe_read(s1);
-                    let (h2, g2) = shard.bias.observe_read(s2);
+                    let (h1, g1) = shard.bias.observe_read(b_s1);
+                    let (h2, g2) = shard.bias.observe_read(b_s2);
                     hex_buf.extend_from_slice(&h1);
                     for x in h2 {
                         if hex_buf.len() < 4 {
@@ -1869,6 +2000,51 @@ pub fn quantify_batch_manifest_with_qc(
         extra_cols: Vec<String>,
     }
 
+    let manifest_dir = manifest_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let explicit_out_dir = if !base_cfg.out_prefix.as_os_str().is_empty()
+        && base_cfg.out_prefix != Path::new("./output")
+    {
+        Some(base_cfg.out_prefix.clone())
+    } else {
+        None
+    };
+    let auto_out_dir = explicit_out_dir
+        .clone()
+        .unwrap_or_else(|| manifest_dir.join("quant"));
+    let resolve_fastq = |raw: &str| -> PathBuf {
+        let p = PathBuf::from(raw);
+        if p.is_absolute() || p.exists() {
+            p
+        } else {
+            let rel = manifest_dir.join(&p);
+            if rel.exists() {
+                rel
+            } else {
+                p
+            }
+        }
+    };
+    let sanitize_sample_filename = |sample: &str| -> Result<String> {
+        let mut out = String::with_capacity(sample.len());
+        for ch in sample.chars() {
+            if ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.') {
+                out.push(ch);
+            } else {
+                out.push('_');
+            }
+        }
+        let trimmed = out.trim_matches('.');
+        if trimmed.is_empty() {
+            return Err(LangurError::InvalidParam(format!(
+                "cannot derive safe output filename from sample name '{sample}'"
+            )));
+        }
+        Ok(trimmed.to_owned())
+    };
+
     let mut parsed_rows: Vec<BatchRow> = Vec::new();
     let mut seen_prefixes: rustc_hash::FxHashMap<PathBuf, usize> =
         rustc_hash::FxHashMap::default();
@@ -1877,6 +2053,7 @@ pub fn quantify_batch_manifest_with_qc(
     let mut saw_first_content = false;
     let mut delim: Option<char> = None;
     let mut header_has_r2: Option<bool> = None;
+    let mut header_has_out_prefix: Option<bool> = None;
     let mut extra_headers: Vec<String> = Vec::new();
     let mut extra_col_indices: Vec<usize> = Vec::new();
 
@@ -1915,8 +2092,23 @@ pub fn quantify_batch_manifest_with_qc(
                             | "fq_2"
                     )
                 );
-                let core_n = if has_r2 { 4usize } else { 3usize };
+                let after_fq_idx = if has_r2 { 3usize } else { 2usize };
+                let has_out_prefix = cols
+                    .get(after_fq_idx)
+                    .map(|s| s.to_ascii_lowercase())
+                    .is_some_and(|s| {
+                        matches!(
+                            s.as_str(),
+                            "out_prefix" | "output_prefix" | "prefix" | "out" | "output"
+                        )
+                    });
+                let core_n = if has_out_prefix {
+                    after_fq_idx + 1
+                } else {
+                    after_fq_idx
+                };
                 header_has_r2 = Some(has_r2);
+                header_has_out_prefix = Some(has_out_prefix);
                 if cols.len() > core_n {
                     let mut seen_extra_lc: rustc_hash::FxHashSet<String> =
                         rustc_hash::FxHashSet::default();
@@ -1948,9 +2140,22 @@ pub fn quantify_batch_manifest_with_qc(
         }
 
         let row_no = line_idx + 1;
-        if cols.len() < 3 {
+        let row_has_out_prefix = header_has_out_prefix.unwrap_or(true);
+        let row_has_r2 = match header_has_r2 {
+            Some(true) => {
+                if row_has_out_prefix {
+                    cols.len() >= 4
+                } else {
+                    cols.len() >= 3
+                }
+            }
+            Some(false) => false,
+            None => cols.len() >= 4,
+        };
+        let min_cols = if row_has_out_prefix { 3 } else { 2 };
+        if cols.len() < min_cols {
             return Err(LangurError::InvalidParam(format!(
-                "manifest line {row_no} needs at least 3 columns (sample,r1,out_prefix or sample,r1,r2,out_prefix)"
+                "manifest line {row_no} needs at least {min_cols} columns"
             )));
         }
 
@@ -1968,25 +2173,23 @@ pub fn quantify_batch_manifest_with_qc(
         seen_samples.insert(sample_name.clone(), row_no);
 
         let mut scfg = base_cfg.clone();
-        scfg.r1 = PathBuf::from(&cols[1]);
+        scfg.r1 = resolve_fastq(&cols[1]);
 
-        let row_has_r2 = match header_has_r2 {
-            Some(true) => cols.len() >= 4,
-            Some(false) => false,
-            None => cols.len() >= 4,
-        };
         if row_has_r2 {
             let r2s = cols[2].as_str();
             scfg.r2 = if r2s.is_empty() || r2s == "-" || r2s.eq_ignore_ascii_case("NA") {
                 None
             } else {
-                Some(PathBuf::from(r2s))
+                Some(resolve_fastq(r2s))
             };
-            scfg.out_prefix = PathBuf::from(&cols[3]);
         } else {
             scfg.r2 = None;
-            scfg.out_prefix = PathBuf::from(&cols[2]);
         }
+        scfg.out_prefix = if row_has_out_prefix {
+            PathBuf::from(&cols[if row_has_r2 { 3 } else { 2 }])
+        } else {
+            auto_out_dir.join(sanitize_sample_filename(&sample_name)?)
+        };
 
         let mut row_extra: Vec<String> = Vec::with_capacity(extra_col_indices.len());
         for &ci in &extra_col_indices {
@@ -2051,10 +2254,16 @@ pub fn quantify_batch_manifest_with_qc(
     // Resolve cohort_qc.tsv destination upfront and ensure its parent directory is creatable
     let qc_path = match qc_out {
         Some(p) => p.to_path_buf(),
-        None => match manifest_path.parent() {
-            Some(p) if !p.as_os_str().is_empty() => p.join("cohort_qc.tsv"),
-            _ => PathBuf::from("cohort_qc.tsv"),
-        },
+        None => {
+            if header_has_out_prefix == Some(false) && explicit_out_dir.is_some() {
+                auto_out_dir.join("cohort_qc.tsv")
+            } else {
+                match manifest_path.parent() {
+                    Some(p) if !p.as_os_str().is_empty() => p.join("cohort_qc.tsv"),
+                    _ => PathBuf::from("cohort_qc.tsv"),
+                }
+            }
+        }
     };
     if let Some(parent) = qc_path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -2288,10 +2497,10 @@ mod tests {
         assert_eq!(lines.len(), 3);
         let r1_cols: Vec<&str> = lines[1].split('\t').collect();
         let r2_cols: Vec<&str> = lines[2].split('\t').collect();
-        assert_eq!(r1_cols.len(), 13);
-        assert_eq!(r1_cols[12], "NA");
-        assert_eq!(r2_cols.len(), 13);
-        assert_eq!(r2_cols[12], "ctrl with_tab");
+        assert_eq!(r1_cols.len(), RESERVED_QC_HEADERS.len() + 1);
+        assert_eq!(r1_cols[RESERVED_QC_HEADERS.len()], "NA");
+        assert_eq!(r2_cols.len(), RESERVED_QC_HEADERS.len() + 1);
+        assert_eq!(r2_cols[RESERVED_QC_HEADERS.len()], "ctrl with_tab");
 
         // 2. Reserved QC column collision must be rejected upfront
         let m_res = dir.path().join("m_reserved.csv");
