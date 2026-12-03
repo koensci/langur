@@ -1238,50 +1238,31 @@ fn has_small_shift_support_rev(q_slice: &[u8], r_slice: &[u8]) -> bool {
     check_shifts_3bit_general(qw, rw, qn, rn, m0)
 }
 
-/// Score a single segment inside one CSG node (forward direction) using fast ungapped scan
-/// with automatic zero-allocation banded Gotoh gapped fallback on genuine small-indel clusters.
-///
-/// Returns `(peak_prefix, optional_to_boundary)`:
-/// When `r_slice.len() <= q_slice.len()` and a SNP 1–3 bp before the exon boundary caused
-/// `peak_prefix.ref_used < r_slice.len()` (with boundary score within 12 of peak), `optional_to_boundary`
-/// provides the full-to-boundary segment so the caller can evaluate crossing the splice junction!
+struct UngappedScanOut {
+    score: i32,
+    best_score: i32,
+    best_len: usize,
+    matches: u32,
+    mismatches: u32,
+    best_m: u32,
+    best_mm: u32,
+    max_consec_mm: u32,
+    first_mm_pos: Option<usize>,
+    first_non_match: Option<usize>,
+    stopped_early: bool,
+}
+
+#[cold]
+#[inline(never)]
 #[allow(clippy::too_many_arguments)]
-fn align_node_segment_fwd(
+fn scan_ungapped_fallback_fwd(
     q_slice: &[u8],
     r_slice: &[u8],
-    q_has_n: bool,
-    need_counts: bool,
-    allow_gapped: bool,
+    max_n: usize,
+    ungapped_loss_prune: bool,
     min_branch: i32,
     cfg: &AlignConfig,
-    dp_trace: &mut Vec<u8>,
-) -> (SegResult, Option<SegResult>) {
-    let max_n = q_slice.len().min(r_slice.len());
-    // Fast SIMD memcmp path: if `!q_has_n` and `q_slice[..max_n] == r_slice[..max_n]`,
-    // then `r_slice[..max_n]` is mathematically guaranteed to contain no `'N'` either!
-    if !q_has_n && max_n > 0 && q_slice[..max_n] == r_slice[..max_n] {
-        let m = max_n as u32;
-        return (
-            SegResult {
-                score: (max_n as i32) * cfg.match_score,
-                ref_used: m,
-                read_used: m,
-                matches: m,
-                mismatches: 0,
-                indels: 0,
-            },
-            None,
-        );
-    }
-    let gapped_drop = cfg.gap_open.max(-37);
-    let max_q_score = (q_slice.len() as i32) * cfg.match_score;
-    let gapped_possible = cfg.enable_gapped
-        && allow_gapped
-        && q_slice.len() >= 10
-        && r_slice.len() >= 10
-        && (min_branch <= 0 || max_q_score + gapped_drop >= min_branch);
-    let ungapped_loss_prune = !gapped_possible && min_branch > 0;
-
+) -> UngappedScanOut {
     let mut score: i32 = 0;
     let mut best_score: i32 = 0;
     let mut best_len: usize = 0;
@@ -1293,8 +1274,8 @@ fn align_node_segment_fwd(
     let mut max_consec_mm: u32 = 0;
     let mut first_mm_pos: Option<usize> = None;
     let mut first_non_match: Option<usize> = None;
-
     let mut stopped_early = false;
+
     for i in 0..max_n {
         let qb = q_slice[i];
         let rb = r_slice[i];
@@ -1327,8 +1308,6 @@ fn align_node_segment_fwd(
             if consec_mm > max_consec_mm {
                 max_consec_mm = consec_mm;
             }
-            // X-drop on hopelessly diverging ungapped extensions (e.g. decoy/random 17-mer hits).
-            // Requires score <= best_score - 36 (so `to_boundary` within -12 of peak is unaffected).
             if score < best_score - 36
                 || (ungapped_loss_prune
                     && score + ((q_slice.len() - 1 - i) as i32) * cfg.match_score < min_branch)
@@ -1344,6 +1323,370 @@ fn align_node_segment_fwd(
             best_mm = mismatches;
         }
     }
+
+    UngappedScanOut {
+        score,
+        best_score,
+        best_len,
+        matches,
+        mismatches,
+        best_m,
+        best_mm,
+        max_consec_mm,
+        first_mm_pos,
+        first_non_match,
+        stopped_early,
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn scan_ungapped_fallback_rev(
+    q_seg: &[u8],
+    r_seg: &[u8],
+    max_n: usize,
+    r_end: usize,
+    ungapped_loss_prune: bool,
+    min_branch: i32,
+    cfg: &AlignConfig,
+) -> UngappedScanOut {
+    let mut sc: i32 = 0;
+    let mut best_sc: i32 = 0;
+    let mut best_l: usize = 0;
+    let mut m_cnt: u32 = 0;
+    let mut mm_cnt: u32 = 0;
+    let mut best_m: u32 = 0;
+    let mut best_mm: u32 = 0;
+    let mut consec_mm: u32 = 0;
+    let mut max_consec_mm: u32 = 0;
+    let mut first_mm_dist: Option<usize> = None;
+    let mut first_non_match_dist: Option<usize> = None;
+    let mut stopped_early = false;
+
+    for d in 0..max_n {
+        let idx_b = max_n - 1 - d;
+        let qb = q_seg[idx_b];
+        let rb = r_seg[idx_b];
+        if qb == b'N' || rb == b'N' {
+            sc += cfg.ambig_score;
+            consec_mm = 0;
+            if first_non_match_dist.is_none() {
+                first_non_match_dist = Some(d);
+            }
+            if ungapped_loss_prune && sc + ((r_end - 1 - d) as i32) * cfg.match_score < min_branch {
+                stopped_early = true;
+                break;
+            }
+        } else if qb == rb {
+            sc += cfg.match_score;
+            m_cnt += 1;
+            consec_mm = 0;
+        } else {
+            sc += cfg.mismatch_penalty;
+            mm_cnt += 1;
+            consec_mm += 1;
+            if first_mm_dist.is_none() {
+                first_mm_dist = Some(d);
+            }
+            if first_non_match_dist.is_none() {
+                first_non_match_dist = Some(d);
+            }
+            if consec_mm > max_consec_mm {
+                max_consec_mm = consec_mm;
+            }
+            if sc < best_sc - 36
+                || (ungapped_loss_prune
+                    && sc + ((r_end - 1 - d) as i32) * cfg.match_score < min_branch)
+            {
+                stopped_early = true;
+                break;
+            }
+        }
+        if sc >= best_sc {
+            best_sc = sc;
+            best_l = d + 1;
+            best_m = m_cnt;
+            best_mm = mm_cnt;
+        }
+    }
+
+    UngappedScanOut {
+        score: sc,
+        best_score: best_sc,
+        best_len: best_l,
+        matches: m_cnt,
+        mismatches: mm_cnt,
+        best_m,
+        best_mm,
+        max_consec_mm,
+        first_mm_pos: first_mm_dist,
+        first_non_match: first_non_match_dist,
+        stopped_early,
+    }
+}
+
+/// Score a single segment inside one CSG node (forward direction) using fast ungapped scan
+/// with automatic zero-allocation banded Gotoh gapped fallback on genuine small-indel clusters.
+///
+/// Returns `(peak_prefix, optional_to_boundary)`:
+/// When `r_slice.len() <= q_slice.len()` and a SNP 1–3 bp before the exon boundary caused
+/// `peak_prefix.ref_used < r_slice.len()` (with boundary score within 12 of peak), `optional_to_boundary`
+/// provides the full-to-boundary segment so the caller can evaluate crossing the splice junction!
+#[allow(clippy::too_many_arguments)]
+fn align_node_segment_fwd(
+    q_slice: &[u8],
+    r_slice: &[u8],
+    q_has_n: bool,
+    need_counts: bool,
+    allow_gapped: bool,
+    min_branch: i32,
+    cfg: &AlignConfig,
+    dp_trace: &mut Vec<u8>,
+) -> (SegResult, Option<SegResult>) {
+    let max_n = q_slice.len().min(r_slice.len());
+    let match_sc = cfg.match_score;
+    let mm_pen = cfg.mismatch_penalty;
+    let ambig_sc = cfg.ambig_score;
+
+    // Single-pass 8-byte SWAR scan when `!q_has_n`: returns immediately on exact match, or jumps
+    // straight to the first mismatch without discarding the scanned prefix.
+    let mut first_mm_fast: Option<usize> = None;
+    if !q_has_n && max_n > 0 {
+        let fm = first_mismatch_fwd(&q_slice[..max_n], &r_slice[..max_n]);
+        if fm == max_n {
+            let m = max_n as u32;
+            return (
+                SegResult {
+                    score: (max_n as i32) * match_sc,
+                    ref_used: m,
+                    read_used: m,
+                    matches: m,
+                    mismatches: 0,
+                    indels: 0,
+                },
+                None,
+            );
+        }
+        first_mm_fast = Some(fm);
+    }
+    let gapped_drop = cfg.gap_open.max(-37);
+    let max_q_score = (q_slice.len() as i32) * match_sc;
+    let gapped_possible = cfg.enable_gapped
+        && allow_gapped
+        && q_slice.len() >= 10
+        && r_slice.len() >= 10
+        && (min_branch <= 0 || max_q_score + gapped_drop >= min_branch);
+    let ungapped_loss_prune = !gapped_possible && min_branch > 0;
+
+    let out = if let Some(fm) = first_mm_fast.filter(|&fm| {
+        match_sc >= 0 && mm_pen < 0 && ambig_sc < 0 && r_slice[fm] != b'N'
+    }) {
+        let mut score = (fm as i32) * match_sc;
+        let mut best_score = score;
+        let mut xdrop_floor = score - 36;
+        let mut best_len = fm;
+        let mut best_mm: u32 = 0;
+        let mut ambig_cnt: u32 = 0;
+        let mut best_ambig: u32 = 0;
+
+        score += mm_pen;
+        let mut mismatches: u32 = 1;
+        let mut consec_mm: u32 = 1;
+        let mut max_consec_mm: u32 = 1;
+        let mut stopped_early = false;
+
+        let mm_drop = match_sc - mm_pen;
+        let amb_drop = match_sc - ambig_sc;
+        let max_loss = if ungapped_loss_prune {
+            max_q_score - min_branch
+        } else {
+            i32::MAX
+        };
+        let mut loss = mm_drop;
+
+        if score < xdrop_floor || (ungapped_loss_prune && loss > max_loss) {
+            stopped_early = true;
+        } else if ungapped_loss_prune {
+            let start = fm + 1;
+            for (off, (&qb, &rb)) in q_slice[start..max_n]
+                .iter()
+                .zip(&r_slice[start..max_n])
+                .enumerate()
+            {
+                if rb == b'N' {
+                    score += ambig_sc;
+                    ambig_cnt += 1;
+                    consec_mm = 0;
+                    loss += amb_drop;
+                    if loss > max_loss {
+                        stopped_early = true;
+                        break;
+                    }
+                    continue;
+                }
+                let eq = qb == rb;
+                score += if eq { match_sc } else { mm_pen };
+                mismatches += (!eq) as u32;
+                loss += if eq { 0 } else { mm_drop };
+                consec_mm = if eq { 0 } else { consec_mm + 1 };
+                max_consec_mm = max_consec_mm.max(consec_mm);
+                if score >= best_score {
+                    best_score = score;
+                    xdrop_floor = score - 36;
+                    best_len = start + off + 1;
+                    best_mm = mismatches;
+                    best_ambig = ambig_cnt;
+                }
+                if score < xdrop_floor || loss > max_loss {
+                    stopped_early = true;
+                    break;
+                }
+            }
+        } else {
+            const N_BROADCAST: u64 = 0x4E4E_4E4E_4E4E_4E4E;
+            const LO_BITS: u64 = 0x0101_0101_0101_0101;
+            const HI_BITS: u64 = 0x8080_8080_8080_8080;
+            const MASK_7F: u64 = 0x7F7F_7F7F_7F7F_7F7F;
+
+            let mut pos = fm + 1;
+            let (q_chunks, q_rem) = q_slice[pos..max_n].as_chunks::<8>();
+            let (r_chunks, r_rem) = r_slice[pos..max_n].as_chunks::<8>();
+            let eight_match = 8 * match_sc;
+
+            'chunks: for (qc, rc) in q_chunks.iter().zip(r_chunks.iter()) {
+                let qw = u64::from_le_bytes(*qc);
+                let rw = u64::from_le_bytes(*rc);
+                let diff = qw ^ rw;
+                if diff == 0 {
+                    score += eight_match;
+                    consec_mm = 0;
+                    pos += 8;
+                    if score >= best_score {
+                        best_score = score;
+                        xdrop_floor = score - 36;
+                        best_len = pos;
+                        best_mm = mismatches;
+                        best_ambig = ambig_cnt;
+                    }
+                    continue;
+                }
+                let n_xor = rw ^ N_BROADCAST;
+                if (n_xor.wrapping_sub(LO_BITS) & !n_xor & HI_BITS) == 0 {
+                    let nonzero = (((diff & MASK_7F) + MASK_7F) | diff) & HI_BITS;
+                    let k_mm = nonzero.count_ones() as i32;
+                    let k_m = 8 - k_mm;
+                    let lead_m = (nonzero.trailing_zeros() >> 3) as i32;
+                    let lead_peak = if lead_m > 0 {
+                        score + lead_m * match_sc
+                    } else {
+                        i32::MIN
+                    };
+                    let max_bound = lead_peak.max(score + mm_pen + k_m * match_sc);
+                    if max_bound < best_score {
+                        let score_end = score + eight_match - k_mm * mm_drop;
+                        if score_end < xdrop_floor {
+                            stopped_early = true;
+                            break 'chunks;
+                        }
+                        if score + k_mm * mm_pen >= xdrop_floor
+                            && mismatches + (k_mm as u32) >= 3
+                        {
+                            score = score_end;
+                            mismatches += k_mm as u32;
+                            pos += 8;
+                            continue;
+                        }
+                    }
+                }
+                for k in 0..8 {
+                    let qb = qc[k];
+                    let rb = rc[k];
+                    if rb == b'N' {
+                        score += ambig_sc;
+                        ambig_cnt += 1;
+                        consec_mm = 0;
+                        continue;
+                    }
+                    let eq = qb == rb;
+                    score += if eq { match_sc } else { mm_pen };
+                    mismatches += (!eq) as u32;
+                    consec_mm = if eq { 0 } else { consec_mm + 1 };
+                    max_consec_mm = max_consec_mm.max(consec_mm);
+                    if score >= best_score {
+                        best_score = score;
+                        xdrop_floor = score - 36;
+                        best_len = pos + k + 1;
+                        best_mm = mismatches;
+                        best_ambig = ambig_cnt;
+                    }
+                    if score < xdrop_floor {
+                        stopped_early = true;
+                        break 'chunks;
+                    }
+                }
+                pos += 8;
+            }
+            if !stopped_early {
+                for (k, (&qb, &rb)) in q_rem.iter().zip(r_rem.iter()).enumerate() {
+                    if rb == b'N' {
+                        score += ambig_sc;
+                        ambig_cnt += 1;
+                        consec_mm = 0;
+                        continue;
+                    }
+                    let eq = qb == rb;
+                    score += if eq { match_sc } else { mm_pen };
+                    mismatches += (!eq) as u32;
+                    consec_mm = if eq { 0 } else { consec_mm + 1 };
+                    max_consec_mm = max_consec_mm.max(consec_mm);
+                    if score >= best_score {
+                        best_score = score;
+                        xdrop_floor = score - 36;
+                        best_len = pos + k + 1;
+                        best_mm = mismatches;
+                        best_ambig = ambig_cnt;
+                    }
+                    if score < xdrop_floor {
+                        stopped_early = true;
+                        break;
+                    }
+                }
+            }
+        }
+        UngappedScanOut {
+            score,
+            best_score,
+            best_len,
+            matches: if stopped_early {
+                0
+            } else {
+                (max_n as u32) - mismatches - ambig_cnt
+            },
+            mismatches,
+            best_m: (best_len as u32) - best_mm - best_ambig,
+            best_mm,
+            max_consec_mm,
+            first_mm_pos: Some(fm),
+            first_non_match: Some(fm),
+            stopped_early,
+        }
+    } else {
+        scan_ungapped_fallback_fwd(q_slice, r_slice, max_n, ungapped_loss_prune, min_branch, cfg)
+    };
+    let UngappedScanOut {
+        score,
+        best_score,
+        best_len,
+        matches,
+        mismatches,
+        best_m,
+        best_mm,
+        max_consec_mm,
+        first_mm_pos,
+        first_non_match,
+        stopped_early,
+    } = out;
 
     let mut peak = SegResult {
         score: best_score,
@@ -2486,13 +2829,30 @@ fn extend_backward(
     let (peak, to_boundary) = if avail_ref > 0 {
         let s0 = nd.gene_seq_offset as usize;
         let max_n = r_end.min(avail_ref);
-        // Zero-copy, zero-reverse SIMD memcmp fast path!
-        // Avoids reversing multi-kilobase 3' UTR exons into `rev_r_buf` on exact matches.
-        if !q_has_n && max_n > 0 && q[r_end - max_n..r_end] == gene_seq[s0 + avail_ref - max_n..s0 + avail_ref] {
+        let q_seg = &q[r_end - max_n..r_end];
+        let r_seg = &gene_seq[s0 + avail_ref - max_n..s0 + avail_ref];
+        let match_sc = cfg.match_score;
+        let mm_pen = cfg.mismatch_penalty;
+        let ambig_sc = cfg.ambig_score;
+
+        let mut first_mm_fast: Option<usize> = None;
+        let exact_match = if !q_has_n && max_n > 0 {
+            let fm = first_mismatch_rev(q_seg, r_seg);
+            if fm == max_n {
+                true
+            } else {
+                first_mm_fast = Some(fm);
+                false
+            }
+        } else {
+            false
+        };
+
+        if exact_match {
             let m = max_n as u32;
             (
                 SegResult {
-                    score: (max_n as i32) * cfg.match_score,
+                    score: (max_n as i32) * match_sc,
                     ref_used: m,
                     read_used: m,
                     matches: m,
@@ -2502,79 +2862,235 @@ fn extend_backward(
                 None,
             )
         } else {
-            // Direct zero-copy backward ungapped scan (avoids reversing 150+ bp into rev_q_buf /
-            // rev_r_buf on ordinary SNP reads; only reverses when Gotoh gapped DP is actually needed!).
             let gapped_drop = cfg.gap_open.max(-37);
-            let max_q_score = (r_end as i32) * cfg.match_score;
+            let max_q_score = (r_end as i32) * match_sc;
             let gapped_possible = cfg.enable_gapped
                 && r_end >= 10
                 && avail_ref >= 10
                 && (min_branch <= 0 || max_q_score + gapped_drop >= min_branch);
             let ungapped_loss_prune = !gapped_possible && min_branch > 0;
 
-            let q_seg = &q[r_end - max_n..r_end];
-            let r_seg = &gene_seq[s0 + avail_ref - max_n..s0 + avail_ref];
-            let mut sc: i32 = 0;
-            let mut best_sc: i32 = 0;
-            let mut best_l: usize = 0;
-            let mut m_cnt: u32 = 0;
-            let mut mm_cnt: u32 = 0;
-            let mut best_m: u32 = 0;
-            let mut best_mm: u32 = 0;
-            let mut consec_mm: u32 = 0;
-            let mut max_consec_mm: u32 = 0;
-            let mut first_mm_dist: Option<usize> = None;
-            let mut first_non_match_dist: Option<usize> = None;
-            let mut stopped_early = false;
+            let out = if let Some(fm) = first_mm_fast.filter(|&fm| {
+                match_sc >= 0 && mm_pen < 0 && ambig_sc < 0 && r_seg[max_n - 1 - fm] != b'N'
+            }) {
+                let mut sc = (fm as i32) * match_sc;
+                let mut best_sc = sc;
+                let mut xdrop_floor = sc - 36;
+                let mut best_l = fm;
+                let mut best_mm: u32 = 0;
+                let mut ambig_cnt: u32 = 0;
+                let mut best_ambig: u32 = 0;
 
-            for d in 0..max_n {
-                let idx_b = max_n - 1 - d;
-                let qb = q_seg[idx_b];
-                let rb = r_seg[idx_b];
-                if qb == b'N' || rb == b'N' {
-                    sc += cfg.ambig_score;
-                    consec_mm = 0;
-                    if first_non_match_dist.is_none() {
-                        first_non_match_dist = Some(d);
-                    }
-                    if ungapped_loss_prune
-                        && sc + ((r_end - 1 - d) as i32) * cfg.match_score < min_branch
-                    {
-                        stopped_early = true;
-                        break;
-                    }
-                } else if qb == rb {
-                    sc += cfg.match_score;
-                    m_cnt += 1;
-                    consec_mm = 0;
+                sc += mm_pen;
+                let mut mm_cnt: u32 = 1;
+                let mut consec_mm: u32 = 1;
+                let mut max_consec_mm: u32 = 1;
+                let mut stopped_early = false;
+
+                let mm_drop = match_sc - mm_pen;
+                let amb_drop = match_sc - ambig_sc;
+                let max_loss = if ungapped_loss_prune {
+                    max_q_score - min_branch
                 } else {
-                    sc += cfg.mismatch_penalty;
-                    mm_cnt += 1;
-                    consec_mm += 1;
-                    if first_mm_dist.is_none() {
-                        first_mm_dist = Some(d);
-                    }
-                    if first_non_match_dist.is_none() {
-                        first_non_match_dist = Some(d);
-                    }
-                    if consec_mm > max_consec_mm {
-                        max_consec_mm = consec_mm;
-                    }
-                    if sc < best_sc - 36
-                        || (ungapped_loss_prune
-                            && sc + ((r_end - 1 - d) as i32) * cfg.match_score < min_branch)
+                    i32::MAX
+                };
+                let mut loss = mm_drop;
+
+                if sc < xdrop_floor || (ungapped_loss_prune && loss > max_loss) {
+                    stopped_early = true;
+                } else if ungapped_loss_prune {
+                    let rem_n = max_n - 1 - fm;
+                    let d_base = fm + 2;
+                    for (off, (&qb, &rb)) in q_seg[..rem_n]
+                        .iter()
+                        .rev()
+                        .zip(r_seg[..rem_n].iter().rev())
+                        .enumerate()
                     {
-                        stopped_early = true;
-                        break;
+                        if rb == b'N' {
+                            sc += ambig_sc;
+                            ambig_cnt += 1;
+                            consec_mm = 0;
+                            loss += amb_drop;
+                            if loss > max_loss {
+                                stopped_early = true;
+                                break;
+                            }
+                            continue;
+                        }
+                        let eq = qb == rb;
+                        sc += if eq { match_sc } else { mm_pen };
+                        mm_cnt += (!eq) as u32;
+                        loss += if eq { 0 } else { mm_drop };
+                        consec_mm = if eq { 0 } else { consec_mm + 1 };
+                        max_consec_mm = max_consec_mm.max(consec_mm);
+                        if sc >= best_sc {
+                            best_sc = sc;
+                            xdrop_floor = sc - 36;
+                            best_l = d_base + off;
+                            best_mm = mm_cnt;
+                            best_ambig = ambig_cnt;
+                        }
+                        if sc < xdrop_floor || loss > max_loss {
+                            stopped_early = true;
+                            break;
+                        }
+                    }
+                } else {
+                    const N_BROADCAST: u64 = 0x4E4E_4E4E_4E4E_4E4E;
+                    const LO_BITS: u64 = 0x0101_0101_0101_0101;
+                    const HI_BITS: u64 = 0x8080_8080_8080_8080;
+                    const MASK_7F: u64 = 0x7F7F_7F7F_7F7F_7F7F;
+
+                    let rem_n = max_n - 1 - fm;
+                    let mut cur_d = fm + 1;
+                    let (q_rem, q_chunks) = q_seg[..rem_n].as_rchunks::<8>();
+                    let (r_rem, r_chunks) = r_seg[..rem_n].as_rchunks::<8>();
+                    let eight_match = 8 * match_sc;
+
+                    'rchunks: for (qc, rc) in q_chunks.iter().rev().zip(r_chunks.iter().rev()) {
+                        let qw = u64::from_le_bytes(*qc);
+                        let rw = u64::from_le_bytes(*rc);
+                        let diff = qw ^ rw;
+                        if diff == 0 {
+                            sc += eight_match;
+                            consec_mm = 0;
+                            cur_d += 8;
+                            if sc >= best_sc {
+                                best_sc = sc;
+                                xdrop_floor = sc - 36;
+                                best_l = cur_d;
+                                best_mm = mm_cnt;
+                                best_ambig = ambig_cnt;
+                            }
+                            continue;
+                        }
+                        let n_xor = rw ^ N_BROADCAST;
+                        if (n_xor.wrapping_sub(LO_BITS) & !n_xor & HI_BITS) == 0 {
+                            let nonzero = (((diff & MASK_7F) + MASK_7F) | diff) & HI_BITS;
+                            let k_mm = nonzero.count_ones() as i32;
+                            let k_m = 8 - k_mm;
+                            let lead_m = (nonzero.leading_zeros() >> 3) as i32;
+                            let lead_peak = if lead_m > 0 {
+                                sc + lead_m * match_sc
+                            } else {
+                                i32::MIN
+                            };
+                            let max_bound = lead_peak.max(sc + mm_pen + k_m * match_sc);
+                            if max_bound < best_sc {
+                                let sc_end = sc + eight_match - k_mm * mm_drop;
+                                if sc_end < xdrop_floor {
+                                    stopped_early = true;
+                                    break 'rchunks;
+                                }
+                                if sc + k_mm * mm_pen >= xdrop_floor
+                                    && mm_cnt + (k_mm as u32) >= 3
+                                {
+                                    sc = sc_end;
+                                    mm_cnt += k_mm as u32;
+                                    cur_d += 8;
+                                    continue;
+                                }
+                            }
+                        }
+                        for k in 0..8 {
+                            let qb = qc[7 - k];
+                            let rb = rc[7 - k];
+                            if rb == b'N' {
+                                sc += ambig_sc;
+                                ambig_cnt += 1;
+                                consec_mm = 0;
+                                continue;
+                            }
+                            let eq = qb == rb;
+                            sc += if eq { match_sc } else { mm_pen };
+                            mm_cnt += (!eq) as u32;
+                            consec_mm = if eq { 0 } else { consec_mm + 1 };
+                            max_consec_mm = max_consec_mm.max(consec_mm);
+                            if sc >= best_sc {
+                                best_sc = sc;
+                                xdrop_floor = sc - 36;
+                                best_l = cur_d + k + 1;
+                                best_mm = mm_cnt;
+                                best_ambig = ambig_cnt;
+                            }
+                            if sc < xdrop_floor {
+                                stopped_early = true;
+                                break 'rchunks;
+                            }
+                        }
+                        cur_d += 8;
+                    }
+                    if !stopped_early {
+                        for (k, (&qb, &rb)) in
+                            q_rem.iter().rev().zip(r_rem.iter().rev()).enumerate()
+                        {
+                            if rb == b'N' {
+                                sc += ambig_sc;
+                                ambig_cnt += 1;
+                                consec_mm = 0;
+                                continue;
+                            }
+                            let eq = qb == rb;
+                            sc += if eq { match_sc } else { mm_pen };
+                            mm_cnt += (!eq) as u32;
+                            consec_mm = if eq { 0 } else { consec_mm + 1 };
+                            max_consec_mm = max_consec_mm.max(consec_mm);
+                            if sc >= best_sc {
+                                best_sc = sc;
+                                xdrop_floor = sc - 36;
+                                best_l = cur_d + k + 1;
+                                best_mm = mm_cnt;
+                                best_ambig = ambig_cnt;
+                            }
+                            if sc < xdrop_floor {
+                                stopped_early = true;
+                                break;
+                            }
+                        }
                     }
                 }
-                if sc >= best_sc {
-                    best_sc = sc;
-                    best_l = d + 1;
-                    best_m = m_cnt;
-                    best_mm = mm_cnt;
+                UngappedScanOut {
+                    score: sc,
+                    best_score: best_sc,
+                    best_len: best_l,
+                    matches: if stopped_early {
+                        0
+                    } else {
+                        (max_n as u32) - mm_cnt - ambig_cnt
+                    },
+                    mismatches: mm_cnt,
+                    best_m: (best_l as u32) - best_mm - best_ambig,
+                    best_mm,
+                    max_consec_mm,
+                    first_mm_pos: Some(fm),
+                    first_non_match: Some(fm),
+                    stopped_early,
                 }
-            }
+            } else {
+                scan_ungapped_fallback_rev(
+                    q_seg,
+                    r_seg,
+                    max_n,
+                    r_end,
+                    ungapped_loss_prune,
+                    min_branch,
+                    cfg,
+                )
+            };
+            let UngappedScanOut {
+                score: sc,
+                best_score: best_sc,
+                best_len: best_l,
+                matches: m_cnt,
+                mismatches: mm_cnt,
+                best_m,
+                best_mm,
+                max_consec_mm,
+                first_mm_pos: first_mm_dist,
+                first_non_match: first_non_match_dist,
+                stopped_early,
+            } = out;
 
             let mut pk = SegResult {
                 score: best_sc,
@@ -3046,18 +3562,15 @@ fn first_mismatch_rev(a: &[u8], b: &[u8]) -> usize {
     debug_assert_eq!(a.len(), b.len());
     let (ar, ac) = a.as_rchunks::<8>();
     let (br, bc) = b.as_rchunks::<8>();
-    let n_chunks = ac.len();
-    for i in 0..n_chunks {
-        let diff = u64::from_le_bytes(ac[n_chunks - 1 - i])
-            ^ u64::from_le_bytes(bc[n_chunks - 1 - i]);
+    for (i, (x, y)) in ac.iter().rev().zip(bc.iter().rev()).enumerate() {
+        let diff = u64::from_le_bytes(*x) ^ u64::from_le_bytes(*y);
         if diff != 0 {
             return i * 8 + (diff.leading_zeros() >> 3) as usize;
         }
     }
-    let base = n_chunks * 8;
-    let rem = ar.len();
-    for j in 0..rem {
-        if ar[rem - 1 - j] != br[rem - 1 - j] {
+    let base = ac.len() * 8;
+    for (j, (&x, &y)) in ar.iter().rev().zip(br.iter().rev()).enumerate() {
+        if x != y {
             return base + j;
         }
     }
