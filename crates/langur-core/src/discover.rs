@@ -20,12 +20,19 @@
 //!   rejects ambiguous repeat multi-hits and already-annotated junctions, and emits a 1-based
 //!   closed intron `.sj.tsv` directly consumable by `langur index --sj`.
 
-use crate::align::extend::{align_single_read, AlignScratch};
+use crate::align::extend::{
+    align_single_read, has_standard_score_bounds, min_valid_score, verify_no_clip_slot,
+    AlignScratch, NoClipProbeResult,
+};
+use crate::align::seed::{lookup_minimizer_batch, LOOKUP_BATCH};
 use crate::align::{AlignConfig, ReadAlignment, SingleAlignOutcome, StrandMode};
 use crate::error::{LangurError, Result};
 use crate::index::MmapIndex;
 use crate::io::fastq::{FastqBatchReader, FastqChunk};
-use crate::seq::{append_normalized, append_revcomp_normalized, base_to_2bit};
+use crate::seq::{
+    append_normalized, append_revcomp_normalized, base_to_2bit, extract_window_minimizer_clean,
+    is_clean_upper_acgt, ReadMinimizer,
+};
 use flate2::read::MultiGzDecoder;
 use needletail::{parse_fastx_reader, FastxReader};
 use rayon::prelude::*;
@@ -1004,6 +1011,143 @@ fn unique_gene_of(idx: &MmapIndex, alns: &[ReadAlignment], cfg: &DiscoverConfig)
     })
 }
 
+const STATE_FALLBACK: u8 = 0;
+const STATE_PROVEN: u8 = 1;
+const STATE_PROBE2: u8 = 2;
+
+#[inline]
+fn can_fast_no_clip(align_cfg: &AlignConfig) -> bool {
+    has_standard_score_bounds(align_cfg)
+        && align_cfg.match_score > 0
+        && align_cfg.max_decoy_candidates == 0
+        && align_cfg.max_gene_candidates >= 16
+}
+
+#[inline]
+fn strand_flags(mode: StrandMode) -> (bool, bool) {
+    match mode {
+        StrandMode::Unstranded | StrandMode::Auto => (true, true),
+        StrandMode::ForwardFR => (true, false),
+        StrandMode::ReverseRF => (false, true),
+    }
+}
+
+#[inline]
+fn no_clip_score_threshold(
+    read_len: usize,
+    eff_min_clip: u32,
+    rescue_slack: i32,
+    align_cfg: &AlignConfig,
+) -> Option<i32> {
+    let max_possible = (read_len as i32).checked_mul(align_cfg.match_score)?;
+    let clip_drop = (eff_min_clip as i32).checked_mul(align_cfg.match_score)?;
+    let thresh = max_possible - clip_drop + rescue_slack + 1;
+    if thresh > max_possible {
+        return None;
+    }
+    let floor = min_valid_score(read_len, align_cfg).max(align_cfg.min_score_abs);
+    let eff = thresh.max(floor);
+    if eff > max_possible {
+        None
+    } else {
+        Some(eff)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn process_single_fallback_mate(
+    idx: &MmapIndex,
+    raw_fb: &[u8],
+    cfg_fb: &AlignConfig,
+    raw_partner: &[u8],
+    cfg_partner: &AlignConfig,
+    cfg: &DiscoverConfig,
+    min_len: usize,
+    min_len_pas: usize,
+    scratch: &mut AlignScratch,
+    orient_buf: &mut Vec<u8>,
+    local: &mut GeneClipMap,
+    local_pas: &mut Option<&mut GenePasMap>,
+) -> (u64, u64, u64) {
+    if raw_fb.len() < cfg.min_anchor as usize {
+        return (0, 0, 0);
+    }
+    let collect_pas = local_pas.is_some();
+    let SingleAlignOutcome::Mapped(alns) = align_single_read(idx, raw_fb, cfg_fb, scratch) else {
+        return (0, 0, 0);
+    };
+    let Some(best_raw) = alns.iter().max_by_key(|a| a.score) else {
+        return (0, 0, 0);
+    };
+    let has_conflict = alns.len() > 1
+        && alns.iter().any(|a| {
+            a.gene_id != best_raw.gene_id
+                || (a.score == best_raw.score && a.read_is_sense != best_raw.read_is_sense)
+        });
+    let (best, was_rescued) = if !has_conflict {
+        (best_raw, false)
+    } else {
+        let needs_mate_hint = alns.iter().any(|a| {
+            best_raw.score - a.score <= 8
+                && ((raw_fb.len() >= min_len
+                    && (a.soft_left >= cfg.min_clip || a.soft_right >= cfg.min_clip))
+                    || (collect_pas
+                        && raw_fb.len() >= min_len_pas
+                        && a.soft_right >= MIN_POLYA_CLIP))
+        });
+        if !needs_mate_hint {
+            return (0, 0, 0);
+        }
+        let mate_hint = if raw_partner.len() >= cfg.min_anchor as usize {
+            match align_single_read(idx, raw_partner, cfg_partner, scratch) {
+                SingleAlignOutcome::Mapped(partner_alns) => {
+                    unique_gene_of(idx, &partner_alns, cfg)
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let Some(sel) = select_alignment_with_mate_hint(idx, &alns, mate_hint, cfg) else {
+            return (0, 0, 0);
+        };
+        sel
+    };
+
+    let has_sj_clip = raw_fb.len() >= min_len
+        && (best.soft_left >= cfg.min_clip || best.soft_right >= cfg.min_clip);
+    let has_pas_clip = collect_pas
+        && raw_fb.len() >= min_len_pas
+        && best.soft_right >= MIN_POLYA_CLIP;
+    if !has_sj_clip && !has_pas_clip {
+        return (0, 0, 0);
+    }
+    orient_buf.clear();
+    if best.read_is_sense {
+        append_normalized(raw_fb, orient_buf);
+    } else {
+        append_revcomp_normalized(raw_fb, orient_buf);
+    }
+    let mut clips = 0u64;
+    let mut rescued = 0u64;
+    let mut pas_clips = 0u64;
+    if has_sj_clip {
+        let added = extract_boundary_clips(idx, best, orient_buf, cfg, local);
+        clips += added;
+        if was_rescued {
+            rescued += added;
+        }
+    }
+    if has_pas_clip {
+        if let Some(pas_out) = local_pas.as_deref_mut() {
+            if let Some(hit) = detect_polya_clip(idx, best, orient_buf, cfg) {
+                pas_clips += record_polya_hit(hit, pas_out);
+            }
+        }
+    }
+    (clips, rescued, pas_clips)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn process_chunk_for_clips(
     idx: &MmapIndex,
@@ -1024,55 +1168,235 @@ fn process_chunk_for_clips(
     } else {
         cfg.min_clip
     };
+    let min_len_eff = (cfg.min_anchor + eff_min_clip) as usize;
 
-    for i in 0..n {
-        let raw = chunk.seq(i);
-        if raw.len() < (cfg.min_anchor + eff_min_clip) as usize {
-            continue;
-        }
-        let outcome = align_single_read(idx, raw, align_cfg, scratch);
-        let SingleAlignOutcome::Mapped(alns) = outcome else {
-            continue;
-        };
-        // Select highest-scoring alignment (push_scored_alignment does not sort `alns`)
-        let Some(best) = alns.iter().max_by_key(|a| a.score) else {
-            continue;
-        };
-        // Reject cross-gene paralog ties AND exact sense/antisense orientation ties on the same gene
-        if alns.len() > 1
-            && alns.iter().any(|a| {
-                a.gene_id != best.gene_id
-                    || (a.score == best.score && a.read_is_sense != best.read_is_sense)
-            })
-        {
-            continue;
-        }
-        if let Some(counters) = anchor_anno {
-            if best.score >= (cfg.min_anchor as i32) * 2 {
-                counters.record_spliced_alignment(idx, best);
+    let use_fast = anchor_anno.is_none() && can_fast_no_clip(align_cfg);
+    if !use_fast {
+        for i in 0..n {
+            let raw = chunk.seq(i);
+            if raw.len() < min_len_eff {
+                continue;
             }
-        }
-        let has_sj_clip = best.soft_left >= cfg.min_clip || best.soft_right >= cfg.min_clip;
-        let has_pas_clip = local_pas.is_some() && best.soft_right >= MIN_POLYA_CLIP;
-        if !has_sj_clip && !has_pas_clip {
-            continue;
-        }
-        orient_buf.clear();
-        if best.read_is_sense {
-            append_normalized(raw, orient_buf);
-        } else {
-            append_revcomp_normalized(raw, orient_buf);
-        }
-        if has_sj_clip {
-            clips += extract_boundary_clips(idx, best, orient_buf, cfg, local);
-        }
-        if has_pas_clip {
-            if let Some(ref mut pas_out) = local_pas {
-                if let Some(hit) = detect_polya_clip(idx, best, orient_buf, cfg) {
-                    pas_clips += record_polya_hit(hit, pas_out);
+            let outcome = align_single_read(idx, raw, align_cfg, scratch);
+            let SingleAlignOutcome::Mapped(alns) = outcome else {
+                continue;
+            };
+            let Some(best) = alns.iter().max_by_key(|a| a.score) else {
+                continue;
+            };
+            if alns.len() > 1
+                && alns.iter().any(|a| {
+                    a.gene_id != best.gene_id
+                        || (a.score == best.score && a.read_is_sense != best.read_is_sense)
+                })
+            {
+                continue;
+            }
+            if let Some(counters) = anchor_anno {
+                if best.score >= (cfg.min_anchor as i32) * 2 {
+                    counters.record_spliced_alignment(idx, best);
+                }
+            }
+            let has_sj_clip = best.soft_left >= cfg.min_clip || best.soft_right >= cfg.min_clip;
+            let has_pas_clip = local_pas.is_some() && best.soft_right >= MIN_POLYA_CLIP;
+            if !has_sj_clip && !has_pas_clip {
+                continue;
+            }
+            orient_buf.clear();
+            if best.read_is_sense {
+                append_normalized(raw, orient_buf);
+            } else {
+                append_revcomp_normalized(raw, orient_buf);
+            }
+            if has_sj_clip {
+                clips += extract_boundary_clips(idx, best, orient_buf, cfg, local);
+            }
+            if has_pas_clip {
+                if let Some(ref mut pas_out) = local_pas {
+                    if let Some(hit) = detect_polya_clip(idx, best, orient_buf, cfg) {
+                        pas_clips += record_polya_hit(hit, pas_out);
+                    }
                 }
             }
         }
+        return (n as u64, clips, pas_clips);
+    }
+
+    let h = idx.header();
+    let k = h.minimizer_k as usize;
+    let w = h.minimizer_w as usize;
+    let k32 = k as u32;
+    let win_len = w + k - 1;
+    let hash_bits = idx.hash_bits();
+    let min_table = idx.minimizer_table();
+    let (allow_s, allow_a) = strand_flags(align_cfg.strand_mode);
+
+    let dummy_min = ReadMinimizer {
+        hash: 0,
+        pos: 0,
+        is_rc: false,
+    };
+    let mut state = [STATE_FALLBACK; LOOKUP_BATCH];
+    let mut thresh_arr = [0i32; LOOKUP_BATCH];
+    let mut probe_mins = [dummy_min; LOOKUP_BATCH];
+    let mut probe_idx = [0u8; LOOKUP_BATCH];
+    let mut raw_slots = [0u64; LOOKUP_BATCH];
+    let mut hit_orig = [0u8; LOOKUP_BATCH];
+
+    let mut base = 0usize;
+    while base < n {
+        let m = (n - base).min(LOOKUP_BATCH);
+        let mut n_p1 = 0usize;
+        for j in 0..m {
+            let raw = chunk.seq(base + j);
+            if raw.len() < min_len_eff {
+                state[j] = STATE_PROVEN;
+                continue;
+            }
+            if raw.len() < win_len || !is_clean_upper_acgt(raw) {
+                state[j] = STATE_FALLBACK;
+                continue;
+            }
+            let Some(th) = no_clip_score_threshold(raw.len(), eff_min_clip, 0, align_cfg) else {
+                state[j] = STATE_FALLBACK;
+                continue;
+            };
+            thresh_arr[j] = th;
+            let p1 = (raw.len() - win_len) / 3;
+            probe_mins[n_p1] = extract_window_minimizer_clean(raw, p1, k, w, hash_bits);
+            probe_idx[n_p1] = j as u8;
+            n_p1 += 1;
+            state[j] = STATE_PROBE2;
+        }
+
+        if n_p1 > 0 {
+            let (n_hits, _) = lookup_minimizer_batch(
+                &min_table,
+                &probe_mins[..n_p1],
+                &[],
+                &mut raw_slots,
+                &mut hit_orig,
+            );
+            for hi in 0..n_hits {
+                let pi = hit_orig[hi] as usize;
+                let j = probe_idx[pi] as usize;
+                let raw = chunk.seq(base + j);
+                match verify_no_clip_slot(
+                    idx,
+                    raw,
+                    probe_mins[pi],
+                    raw_slots[hi],
+                    k32,
+                    allow_s,
+                    allow_a,
+                    thresh_arr[j],
+                    align_cfg,
+                    &mut scratch.rc_norm,
+                    &mut scratch.work,
+                ) {
+                    NoClipProbeResult::Proven => state[j] = STATE_PROVEN,
+                    NoClipProbeResult::DefiniteFail => state[j] = STATE_FALLBACK,
+                    NoClipProbeResult::TryNextWindow => {}
+                }
+            }
+        }
+
+        let mut n_p2 = 0usize;
+        for (j, st) in state.iter_mut().enumerate().take(m) {
+            if *st != STATE_PROBE2 {
+                continue;
+            }
+            *st = STATE_FALLBACK;
+            let raw = chunk.seq(base + j);
+            let p1 = (raw.len() - win_len) / 3;
+            let p2 = if raw.len() >= 2 * win_len {
+                (p1 + win_len).min(raw.len() - win_len)
+            } else {
+                raw.len() - win_len
+            };
+            if p2 == p1 {
+                continue;
+            }
+            probe_mins[n_p2] = extract_window_minimizer_clean(raw, p2, k, w, hash_bits);
+            probe_idx[n_p2] = j as u8;
+            n_p2 += 1;
+        }
+
+        if n_p2 > 0 {
+            let (n_hits, _) = lookup_minimizer_batch(
+                &min_table,
+                &probe_mins[..n_p2],
+                &[],
+                &mut raw_slots,
+                &mut hit_orig,
+            );
+            for hi in 0..n_hits {
+                let pi = hit_orig[hi] as usize;
+                let j = probe_idx[pi] as usize;
+                let raw = chunk.seq(base + j);
+                if verify_no_clip_slot(
+                    idx,
+                    raw,
+                    probe_mins[pi],
+                    raw_slots[hi],
+                    k32,
+                    allow_s,
+                    allow_a,
+                    thresh_arr[j],
+                    align_cfg,
+                    &mut scratch.rc_norm,
+                    &mut scratch.work,
+                ) == NoClipProbeResult::Proven
+                {
+                    state[j] = STATE_PROVEN;
+                }
+            }
+        }
+
+        for (j, &st) in state.iter().enumerate().take(m) {
+            if st == STATE_PROVEN {
+                continue;
+            }
+            let raw = chunk.seq(base + j);
+            let outcome = align_single_read(idx, raw, align_cfg, scratch);
+            let SingleAlignOutcome::Mapped(alns) = outcome else {
+                continue;
+            };
+            let Some(best) = alns.iter().max_by_key(|a| a.score) else {
+                continue;
+            };
+            if alns.len() > 1
+                && alns.iter().any(|a| {
+                    a.gene_id != best.gene_id
+                        || (a.score == best.score && a.read_is_sense != best.read_is_sense)
+                })
+            {
+                continue;
+            }
+            let has_sj_clip = best.soft_left >= cfg.min_clip || best.soft_right >= cfg.min_clip;
+            let has_pas_clip = local_pas.is_some() && best.soft_right >= MIN_POLYA_CLIP;
+            if !has_sj_clip && !has_pas_clip {
+                continue;
+            }
+            orient_buf.clear();
+            if best.read_is_sense {
+                append_normalized(raw, orient_buf);
+            } else {
+                append_revcomp_normalized(raw, orient_buf);
+            }
+            if has_sj_clip {
+                clips += extract_boundary_clips(idx, best, orient_buf, cfg, local);
+            }
+            if has_pas_clip {
+                if let Some(ref mut pas_out) = local_pas {
+                    if let Some(hit) = detect_polya_clip(idx, best, orient_buf, cfg) {
+                        pas_clips += record_polya_hit(hit, pas_out);
+                    }
+                }
+            }
+        }
+
+        base += m;
     }
 
     (n as u64, clips, pas_clips)
@@ -1098,80 +1422,388 @@ fn process_paired_chunk_for_clips(
     let n = c1.len().min(c2.len());
     let min_len = (cfg.min_anchor + cfg.min_clip) as usize;
     let min_len_pas = (cfg.min_anchor + MIN_POLYA_CLIP) as usize;
+    let eff_min_clip = if local_pas.is_some() {
+        cfg.min_clip.min(MIN_POLYA_CLIP)
+    } else {
+        cfg.min_clip
+    };
+    let min_len_eff = (cfg.min_anchor + eff_min_clip) as usize;
 
-    for i in 0..n {
-        let raw1 = c1.seq(i);
-        let raw2 = c2.seq(i);
-        let o1 = if raw1.len() >= cfg.min_anchor as usize {
-            align_single_read(idx, raw1, cfg1, scratch)
-        } else {
-            SingleAlignOutcome::Unmapped
-        };
-        let o2 = if raw2.len() >= cfg.min_anchor as usize {
-            align_single_read(idx, raw2, cfg2, scratch)
-        } else {
-            SingleAlignOutcome::Unmapped
-        };
-
-        let u1 = match &o1 {
-            SingleAlignOutcome::Mapped(a) => unique_gene_of(idx, a, cfg),
-            _ => None,
-        };
-        let u2 = match &o2 {
-            SingleAlignOutcome::Mapped(a) => unique_gene_of(idx, a, cfg),
-            _ => None,
-        };
-
-        let mut seen_pair_pas: Option<(u32, u32)> = None;
-        for (raw, outcome, mate_hint) in [(raw1, &o1, u2), (raw2, &o2, u1)] {
-            let SingleAlignOutcome::Mapped(alns) = outcome else {
-                continue;
-            };
-            let Some((best, was_rescued)) =
-                select_alignment_with_mate_hint(idx, alns, mate_hint, cfg)
-            else {
-                continue;
-            };
-            if let Some(counters) = anchor_anno {
-                if best.score >= (cfg.min_anchor as i32) * 2 {
-                    counters.record_spliced_alignment(idx, best);
-                }
-            }
-            let has_sj_clip = raw.len() >= min_len
-                && (best.soft_left >= cfg.min_clip || best.soft_right >= cfg.min_clip);
-            let has_pas_clip = local_pas.is_some()
-                && raw.len() >= min_len_pas
-                && best.soft_right >= MIN_POLYA_CLIP;
-            if !has_sj_clip && !has_pas_clip {
-                continue;
-            }
-            orient_buf.clear();
-            if best.read_is_sense {
-                append_normalized(raw, orient_buf);
+    let use_fast =
+        anchor_anno.is_none() && can_fast_no_clip(cfg1) && can_fast_no_clip(cfg2);
+    if !use_fast {
+        for i in 0..n {
+            let raw1 = c1.seq(i);
+            let raw2 = c2.seq(i);
+            let o1 = if raw1.len() >= cfg.min_anchor as usize {
+                align_single_read(idx, raw1, cfg1, scratch)
             } else {
-                append_revcomp_normalized(raw, orient_buf);
-            }
-            if has_sj_clip {
-                let added = extract_boundary_clips(idx, best, orient_buf, cfg, local);
-                clips += added;
-                if was_rescued {
-                    rescued += added;
+                SingleAlignOutcome::Unmapped
+            };
+            let o2 = if raw2.len() >= cfg.min_anchor as usize {
+                align_single_read(idx, raw2, cfg2, scratch)
+            } else {
+                SingleAlignOutcome::Unmapped
+            };
+
+            let u1 = match &o1 {
+                SingleAlignOutcome::Mapped(a) => unique_gene_of(idx, a, cfg),
+                _ => None,
+            };
+            let u2 = match &o2 {
+                SingleAlignOutcome::Mapped(a) => unique_gene_of(idx, a, cfg),
+                _ => None,
+            };
+
+            let mut seen_pair_pas: Option<(u32, u32)> = None;
+            for (raw, outcome, mate_hint) in [(raw1, &o1, u2), (raw2, &o2, u1)] {
+                let SingleAlignOutcome::Mapped(alns) = outcome else {
+                    continue;
+                };
+                let Some((best, was_rescued)) =
+                    select_alignment_with_mate_hint(idx, alns, mate_hint, cfg)
+                else {
+                    continue;
+                };
+                if let Some(counters) = anchor_anno {
+                    if best.score >= (cfg.min_anchor as i32) * 2 {
+                        counters.record_spliced_alignment(idx, best);
+                    }
                 }
-            }
-            if has_pas_clip {
-                if let Some(ref mut pas_out) = local_pas {
-                    if let Some(hit) = detect_polya_clip(idx, best, orient_buf, cfg) {
-                        // M1: Deduplicate poly(A) hits within ±PAS_CLUSTER_WINDOW across overlapping mates of short PE fragments
-                        if !seen_pair_pas
-                            .is_some_and(|(g, p)| g == hit.0 && p.abs_diff(hit.1) <= PAS_CLUSTER_WINDOW)
-                        {
-                            seen_pair_pas = Some(hit);
-                            pas_clips += record_polya_hit(hit, pas_out);
+                let has_sj_clip = raw.len() >= min_len
+                    && (best.soft_left >= cfg.min_clip || best.soft_right >= cfg.min_clip);
+                let has_pas_clip = local_pas.is_some()
+                    && raw.len() >= min_len_pas
+                    && best.soft_right >= MIN_POLYA_CLIP;
+                if !has_sj_clip && !has_pas_clip {
+                    continue;
+                }
+                orient_buf.clear();
+                if best.read_is_sense {
+                    append_normalized(raw, orient_buf);
+                } else {
+                    append_revcomp_normalized(raw, orient_buf);
+                }
+                if has_sj_clip {
+                    let added = extract_boundary_clips(idx, best, orient_buf, cfg, local);
+                    clips += added;
+                    if was_rescued {
+                        rescued += added;
+                    }
+                }
+                if has_pas_clip {
+                    if let Some(ref mut pas_out) = local_pas {
+                        if let Some(hit) = detect_polya_clip(idx, best, orient_buf, cfg) {
+                            if !seen_pair_pas.is_some_and(|(g, p)| {
+                                g == hit.0 && p.abs_diff(hit.1) <= PAS_CLUSTER_WINDOW
+                            }) {
+                                seen_pair_pas = Some(hit);
+                                pas_clips += record_polya_hit(hit, pas_out);
+                            }
                         }
                     }
                 }
             }
         }
+        return ((n as u64) * 2, clips, rescued, pas_clips);
+    }
+
+    const STRIP_PAIRS: usize = LOOKUP_BATCH / 2;
+    let h = idx.header();
+    let k = h.minimizer_k as usize;
+    let w = h.minimizer_w as usize;
+    let k32 = k as u32;
+    let win_len = w + k - 1;
+    let hash_bits = idx.hash_bits();
+    let min_table = idx.minimizer_table();
+    let (allow_s1, allow_a1) = strand_flags(cfg1.strand_mode);
+    let (allow_s2, allow_a2) = strand_flags(cfg2.strand_mode);
+    // Probe a second disjoint window only when the threshold allows >=1 mismatch (e.g. SJ-only),
+    // where a single SNP can fall inside Window 1; for exact-only thresholds (e.g. `--pas-out`),
+    // Window 1 already catches ~98% of provable exact reads and skipping Window 2 avoids ~40%
+    // wasted table lookups on non-exact/unmapped mates.
+    let do_probe2 = (eff_min_clip as i32) * cfg1.match_score - 8
+        > (cfg1.match_score - cfg1.mismatch_penalty);
+
+    let dummy_min = ReadMinimizer {
+        hash: 0,
+        pos: 0,
+        is_rc: false,
+    };
+    let mut state = [STATE_FALLBACK; LOOKUP_BATCH];
+    let mut thresh_arr = [0i32; LOOKUP_BATCH];
+    let mut probe_mins = [dummy_min; LOOKUP_BATCH];
+    let mut probe_slot = [0u8; LOOKUP_BATCH];
+    let mut raw_slots = [0u64; LOOKUP_BATCH];
+    let mut hit_orig = [0u8; LOOKUP_BATCH];
+
+    let mut base = 0usize;
+    while base < n {
+        let m = (n - base).min(STRIP_PAIRS);
+        let mut n_p1 = 0usize;
+        let next_state_p1 = if do_probe2 {
+            STATE_PROBE2
+        } else {
+            STATE_FALLBACK
+        };
+        for j in 0..m {
+            let r1 = c1.seq(base + j);
+            let s1 = j << 1;
+            if r1.len() < min_len_eff {
+                state[s1] = STATE_PROVEN;
+            } else if r1.len() < win_len || !is_clean_upper_acgt(r1) {
+                state[s1] = STATE_FALLBACK;
+            } else if let Some(th) = no_clip_score_threshold(r1.len(), eff_min_clip, 8, cfg1) {
+                thresh_arr[s1] = th;
+                let p1 = (r1.len() - win_len) / 3;
+                probe_mins[n_p1] = extract_window_minimizer_clean(r1, p1, k, w, hash_bits);
+                probe_slot[n_p1] = s1 as u8;
+                n_p1 += 1;
+                state[s1] = next_state_p1;
+            } else {
+                state[s1] = STATE_FALLBACK;
+            }
+
+            let r2 = c2.seq(base + j);
+            let s2 = s1 | 1;
+            if r2.len() < min_len_eff {
+                state[s2] = STATE_PROVEN;
+            } else if r2.len() < win_len || !is_clean_upper_acgt(r2) {
+                state[s2] = STATE_FALLBACK;
+            } else if let Some(th) = no_clip_score_threshold(r2.len(), eff_min_clip, 8, cfg2) {
+                thresh_arr[s2] = th;
+                let p1 = (r2.len() - win_len) / 3;
+                probe_mins[n_p1] = extract_window_minimizer_clean(r2, p1, k, w, hash_bits);
+                probe_slot[n_p1] = s2 as u8;
+                n_p1 += 1;
+                state[s2] = next_state_p1;
+            } else {
+                state[s2] = STATE_FALLBACK;
+            }
+        }
+
+        if n_p1 > 0 {
+            let (n_hits, _) = lookup_minimizer_batch(
+                &min_table,
+                &probe_mins[..n_p1],
+                &[],
+                &mut raw_slots,
+                &mut hit_orig,
+            );
+            for hi in 0..n_hits {
+                let pi = hit_orig[hi] as usize;
+                let ms = probe_slot[pi] as usize;
+                let pair_idx = base + (ms >> 1);
+                let is_m2 = (ms & 1) != 0;
+                let (raw, acfg, allow_s, allow_a) = if is_m2 {
+                    (c2.seq(pair_idx), cfg2, allow_s2, allow_a2)
+                } else {
+                    (c1.seq(pair_idx), cfg1, allow_s1, allow_a1)
+                };
+                match verify_no_clip_slot(
+                    idx,
+                    raw,
+                    probe_mins[pi],
+                    raw_slots[hi],
+                    k32,
+                    allow_s,
+                    allow_a,
+                    thresh_arr[ms],
+                    acfg,
+                    &mut scratch.rc_norm,
+                    &mut scratch.work,
+                ) {
+                    NoClipProbeResult::Proven => state[ms] = STATE_PROVEN,
+                    NoClipProbeResult::DefiniteFail => state[ms] = STATE_FALLBACK,
+                    NoClipProbeResult::TryNextWindow => {}
+                }
+            }
+        }
+
+        if do_probe2 {
+            let mut n_p2 = 0usize;
+            for (ms, st) in state.iter_mut().enumerate().take(m << 1) {
+                if *st != STATE_PROBE2 {
+                    continue;
+                }
+                *st = STATE_FALLBACK;
+                let pair_idx = base + (ms >> 1);
+                let raw = if (ms & 1) != 0 {
+                    c2.seq(pair_idx)
+                } else {
+                    c1.seq(pair_idx)
+                };
+                let p1 = (raw.len() - win_len) / 3;
+                let p2 = if raw.len() >= 2 * win_len {
+                    (p1 + win_len).min(raw.len() - win_len)
+                } else {
+                    raw.len() - win_len
+                };
+                if p2 == p1 {
+                    continue;
+                }
+                probe_mins[n_p2] = extract_window_minimizer_clean(raw, p2, k, w, hash_bits);
+                probe_slot[n_p2] = ms as u8;
+                n_p2 += 1;
+            }
+
+            if n_p2 > 0 {
+                let (n_hits, _) = lookup_minimizer_batch(
+                    &min_table,
+                    &probe_mins[..n_p2],
+                    &[],
+                    &mut raw_slots,
+                    &mut hit_orig,
+                );
+                for hi in 0..n_hits {
+                    let pi = hit_orig[hi] as usize;
+                    let ms = probe_slot[pi] as usize;
+                    let pair_idx = base + (ms >> 1);
+                    let is_m2 = (ms & 1) != 0;
+                    let (raw, acfg, allow_s, allow_a) = if is_m2 {
+                        (c2.seq(pair_idx), cfg2, allow_s2, allow_a2)
+                    } else {
+                        (c1.seq(pair_idx), cfg1, allow_s1, allow_a1)
+                    };
+                    if verify_no_clip_slot(
+                        idx,
+                        raw,
+                        probe_mins[pi],
+                        raw_slots[hi],
+                        k32,
+                        allow_s,
+                        allow_a,
+                        thresh_arr[ms],
+                        acfg,
+                        &mut scratch.rc_norm,
+                        &mut scratch.work,
+                    ) == NoClipProbeResult::Proven
+                    {
+                        state[ms] = STATE_PROVEN;
+                    }
+                }
+            }
+        }
+
+        for j in 0..m {
+            let p1_ok = state[j << 1] == STATE_PROVEN;
+            let p2_ok = state[(j << 1) | 1] == STATE_PROVEN;
+            match (p1_ok, p2_ok) {
+                (true, true) => {}
+                (true, false) => {
+                    let raw1 = c1.seq(base + j);
+                    let raw2 = c2.seq(base + j);
+                    let (cl, rs, pa) = process_single_fallback_mate(
+                        idx,
+                        raw2,
+                        cfg2,
+                        raw1,
+                        cfg1,
+                        cfg,
+                        min_len,
+                        min_len_pas,
+                        scratch,
+                        orient_buf,
+                        local,
+                        &mut local_pas,
+                    );
+                    clips += cl;
+                    rescued += rs;
+                    pas_clips += pa;
+                }
+                (false, true) => {
+                    let raw1 = c1.seq(base + j);
+                    let raw2 = c2.seq(base + j);
+                    let (cl, rs, pa) = process_single_fallback_mate(
+                        idx,
+                        raw1,
+                        cfg1,
+                        raw2,
+                        cfg2,
+                        cfg,
+                        min_len,
+                        min_len_pas,
+                        scratch,
+                        orient_buf,
+                        local,
+                        &mut local_pas,
+                    );
+                    clips += cl;
+                    rescued += rs;
+                    pas_clips += pa;
+                }
+                (false, false) => {
+                    let raw1 = c1.seq(base + j);
+                    let raw2 = c2.seq(base + j);
+                    let o1 = if raw1.len() >= cfg.min_anchor as usize {
+                        align_single_read(idx, raw1, cfg1, scratch)
+                    } else {
+                        SingleAlignOutcome::Unmapped
+                    };
+                    let o2 = if raw2.len() >= cfg.min_anchor as usize {
+                        align_single_read(idx, raw2, cfg2, scratch)
+                    } else {
+                        SingleAlignOutcome::Unmapped
+                    };
+
+                    let u1 = match &o1 {
+                        SingleAlignOutcome::Mapped(a) => unique_gene_of(idx, a, cfg),
+                        _ => None,
+                    };
+                    let u2 = match &o2 {
+                        SingleAlignOutcome::Mapped(a) => unique_gene_of(idx, a, cfg),
+                        _ => None,
+                    };
+
+                    let mut seen_pair_pas: Option<(u32, u32)> = None;
+                    for (raw, outcome, mate_hint) in [(raw1, &o1, u2), (raw2, &o2, u1)] {
+                        let SingleAlignOutcome::Mapped(alns) = outcome else {
+                            continue;
+                        };
+                        let Some((best, was_rescued)) =
+                            select_alignment_with_mate_hint(idx, alns, mate_hint, cfg)
+                        else {
+                            continue;
+                        };
+                        let has_sj_clip = raw.len() >= min_len
+                            && (best.soft_left >= cfg.min_clip || best.soft_right >= cfg.min_clip);
+                        let has_pas_clip = local_pas.is_some()
+                            && raw.len() >= min_len_pas
+                            && best.soft_right >= MIN_POLYA_CLIP;
+                        if !has_sj_clip && !has_pas_clip {
+                            continue;
+                        }
+                        orient_buf.clear();
+                        if best.read_is_sense {
+                            append_normalized(raw, orient_buf);
+                        } else {
+                            append_revcomp_normalized(raw, orient_buf);
+                        }
+                        if has_sj_clip {
+                            let added = extract_boundary_clips(idx, best, orient_buf, cfg, local);
+                            clips += added;
+                            if was_rescued {
+                                rescued += added;
+                            }
+                        }
+                        if has_pas_clip {
+                            if let Some(ref mut pas_out) = local_pas {
+                                if let Some(hit) = detect_polya_clip(idx, best, orient_buf, cfg) {
+                                    if !seen_pair_pas.is_some_and(|(g, p)| {
+                                        g == hit.0 && p.abs_diff(hit.1) <= PAS_CLUSTER_WINDOW
+                                    }) {
+                                        seen_pair_pas = Some(hit);
+                                        pas_clips += record_polya_hit(hit, pas_out);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        base += m;
     }
 
     ((n as u64) * 2, clips, rescued, pas_clips)

@@ -4,12 +4,14 @@
 
 use crate::align::seed::{
     collect_decoy_seeds, collect_seeds_normalized, DecoyCandidate, GeneAnchor, SeedScratch,
+    STRICT_CSG_CUTOFF,
 };
 use crate::align::{AlignConfig, AlignedNodeSeg, ReadAlignment, SingleAlignOutcome, StrandMode};
-use crate::index::{MmapIndex, NodeRecord};
+use crate::index::format::{unpack_csg_multi_slot, SLOT_HAS_DECOY_BIT};
+use crate::index::{MmapIndex, NodeRecord, PackedSeedHit, SeedHitKind};
 use crate::seq::{
     append_normalized, append_revcomp_normalized, encode_flank_lsb_from_end, encode_flank_msb,
-    unpack_2bit_into, ASCII_NORM,
+    unpack_2bit_into, ReadMinimizer, ASCII_NORM, ASCII_RC_NORM,
 };
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
@@ -3657,4 +3659,627 @@ pub fn score_single_decoy_min_score(
     };
 
     fwd_sc + rev_sc
+}
+
+/// Outcome of verifying one minimizer lookup slot for the discover `NO_CLIP` early-out.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub(crate) enum NoClipProbeResult {
+    /// Proved `align_single_read` will achieve `score >= no_clip_thresh` on this read.
+    Proven,
+    /// Inline singleton `CsgNode` hit where the full read fits inside one CSG node and failed
+    /// `no_clip_thresh` (and gaps cannot reach `no_clip_thresh`); a second window cannot help.
+    DefiniteFail,
+    /// Did not prove `NO_CLIP` at this window; caller may try another window or fall back.
+    TryNextWindow,
+}
+
+/// SWAR 8-byte ungapped score check for clean uppercase `A/C/G/T` query `q` against `r`.
+/// Returns `true` iff the full-length ungapped alignment scores `>= min_req` without exceeding
+/// the ungapped X-drop threshold (`36`), guaranteeing `extend_from_node_anchor` scores `>= min_req`.
+#[inline]
+fn ungapped_score_meets(q: &[u8], r: &[u8], cfg: &AlignConfig, min_req: i32) -> bool {
+    debug_assert_eq!(q.len(), r.len());
+    let max_possible = (q.len() as i32) * cfg.match_score;
+    let max_loss = max_possible - min_req;
+    if !(0..=36).contains(&max_loss) {
+        return false;
+    }
+    let mm_drop = cfg.match_score - cfg.mismatch_penalty;
+    let amb_drop = cfg.match_score - cfg.ambig_score;
+    let mut loss = 0i32;
+    let (qc, qr) = q.as_chunks::<8>();
+    let (rc, rr) = r.as_chunks::<8>();
+    for (x, y) in qc.iter().zip(rc.iter()) {
+        let mut diff = u64::from_le_bytes(*x) ^ u64::from_le_bytes(*y);
+        while diff != 0 {
+            let lane = (diff.trailing_zeros() >> 3) as usize;
+            loss += if y[lane] == b'N' { amb_drop } else { mm_drop };
+            if loss > max_loss {
+                return false;
+            }
+            diff &= !(0xFFu64 << (lane * 8));
+        }
+    }
+    for (&qb, &rb) in qr.iter().zip(rr.iter()) {
+        if qb != rb {
+            loss += if rb == b'N' { amb_drop } else { mm_drop };
+            if loss > max_loss {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
+fn exact_spliced_fwd(
+    is_pos_strand: bool,
+    nodes: &[NodeRecord],
+    gene_seq: &[u8],
+    anno_jncs: &[crate::index::AnnoJunctionRecord],
+    node_id: u16,
+    node_off: u32,
+    rpos: u32,
+    q: &[u8],
+    min_anno_overhang: u32,
+    allow_1bp_clip: bool,
+    depth: usize,
+) -> Option<u32> {
+    let q_len = q.len();
+    let rpos_u = rpos as usize;
+    let rem_q = q_len - rpos_u;
+    if rem_q == 0 {
+        return Some(0);
+    }
+    let nd = &nodes[node_id as usize];
+    let avail_ref = (nd.len.saturating_sub(node_off)) as usize;
+    let s0 = (nd.gene_seq_offset + node_off) as usize;
+
+    if rem_q <= avail_ref {
+        if q[rpos_u..] == gene_seq[s0..s0 + rem_q] {
+            return Some(0);
+        }
+        if allow_1bp_clip
+            && rem_q >= 2
+            && q[rpos_u..q_len - 1] == gene_seq[s0..s0 + rem_q - 1]
+        {
+            return Some(1);
+        }
+        return None;
+    }
+
+    if avail_ref > 0 && q[rpos_u..rpos_u + avail_ref] != gene_seq[s0..s0 + avail_ref] {
+        return None;
+    }
+
+    let next_rpos = rpos + avail_ref as u32;
+    let rem_after = (q_len as u32) - next_rpos;
+    if depth >= MAX_SPLICE_DEPTH {
+        return None;
+    }
+
+    let next_idx = (node_id as usize) + 1;
+    if next_idx < nodes.len() && nodes_contiguous_rec(nd, &nodes[next_idx], is_pos_strand) {
+        if let Some(clip) = exact_spliced_fwd(
+            is_pos_strand,
+            nodes,
+            gene_seq,
+            anno_jncs,
+            next_idx as u16,
+            0,
+            next_rpos,
+            q,
+            min_anno_overhang,
+            allow_1bp_clip,
+            depth,
+        ) {
+            return Some(clip);
+        }
+    }
+
+    if nd.right_edge().is_donor() && rem_after >= min_anno_overhang {
+        let first_qb = q[next_rpos as usize];
+        let j_start = anno_jncs.partition_point(|j| j.src_node < node_id);
+        for j in &anno_jncs[j_start..] {
+            if j.src_node != node_id {
+                break;
+            }
+            let dst = j.dst_node;
+            if dst <= node_id {
+                continue;
+            }
+            let dnd = &nodes[dst as usize];
+            if dnd.len == 0 || gene_seq[dnd.gene_seq_offset as usize] != first_qb {
+                continue;
+            }
+            if let Some(clip) = exact_spliced_fwd(
+                is_pos_strand,
+                nodes,
+                gene_seq,
+                anno_jncs,
+                dst,
+                0,
+                next_rpos,
+                q,
+                min_anno_overhang,
+                allow_1bp_clip,
+                depth + 1,
+            ) {
+                if rem_after.saturating_sub(clip) >= min_anno_overhang {
+                    return Some(clip);
+                }
+            }
+        }
+    }
+
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+fn exact_spliced_rev(
+    is_pos_strand: bool,
+    nodes: &[NodeRecord],
+    gene_seq: &[u8],
+    anno_jncs_by_dst: &[crate::index::AnnoJunctionRecord],
+    node_id: u16,
+    node_off: u32,
+    rpos: u32,
+    q: &[u8],
+    min_anno_overhang: u32,
+    allow_1bp_clip: bool,
+    depth: usize,
+) -> Option<u32> {
+    let rem_q = rpos as usize;
+    if rem_q == 0 {
+        return Some(0);
+    }
+    let nd = &nodes[node_id as usize];
+    let avail_ref = node_off as usize;
+    let s_end = (nd.gene_seq_offset + node_off) as usize;
+
+    if rem_q <= avail_ref {
+        let s0 = s_end - rem_q;
+        if q[..rem_q] == gene_seq[s0..s_end] {
+            return Some(0);
+        }
+        if allow_1bp_clip && rem_q >= 2 && q[1..rem_q] == gene_seq[s0 + 1..s_end] {
+            return Some(1);
+        }
+        return None;
+    }
+
+    if avail_ref > 0 && q[rem_q - avail_ref..rem_q] != gene_seq[s_end - avail_ref..s_end] {
+        return None;
+    }
+
+    let next_rpos = rpos - avail_ref as u32;
+    let rem_before = next_rpos;
+    if depth >= MAX_SPLICE_DEPTH {
+        return None;
+    }
+
+    if node_id > 0 {
+        let prev_idx = (node_id as usize) - 1;
+        if nodes_contiguous_rec(&nodes[prev_idx], nd, is_pos_strand) {
+            if let Some(clip) = exact_spliced_rev(
+                is_pos_strand,
+                nodes,
+                gene_seq,
+                anno_jncs_by_dst,
+                prev_idx as u16,
+                nodes[prev_idx].len,
+                next_rpos,
+                q,
+                min_anno_overhang,
+                allow_1bp_clip,
+                depth,
+            ) {
+                return Some(clip);
+            }
+        }
+    }
+
+    if nd.left_edge().is_acceptor() && rem_before >= min_anno_overhang {
+        let last_qb = q[(next_rpos - 1) as usize];
+        let j_start = anno_jncs_by_dst.partition_point(|j| j.dst_node < node_id);
+        for j in &anno_jncs_by_dst[j_start..] {
+            if j.dst_node != node_id {
+                break;
+            }
+            let src = j.src_node;
+            if src >= node_id {
+                break;
+            }
+            let snd = &nodes[src as usize];
+            if snd.len == 0
+                || gene_seq[(snd.gene_seq_offset + snd.len - 1) as usize] != last_qb
+            {
+                continue;
+            }
+            if let Some(clip) = exact_spliced_rev(
+                is_pos_strand,
+                nodes,
+                gene_seq,
+                anno_jncs_by_dst,
+                src,
+                snd.len,
+                next_rpos,
+                q,
+                min_anno_overhang,
+                allow_1bp_clip,
+                depth + 1,
+            ) {
+                if rem_before.saturating_sub(clip) >= min_anno_overhang {
+                    return Some(clip);
+                }
+            }
+        }
+    }
+
+    None
+}
+
+/// Verify whether a single minimizer table `slot` (from a clean window of `raw_clean`) proves
+/// `align_single_read` will score `>= no_clip_thresh` on `raw_clean`.
+///
+/// Only accepts inline singletons or multi-hit postings with `csg_cnt <= STRICT_CSG_CUTOFF` (16),
+/// guaranteeing the minimizer survives `screen_batch_slots`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn verify_no_clip_slot(
+    idx: &MmapIndex,
+    raw_clean: &[u8],
+    m: ReadMinimizer,
+    slot: u64,
+    k32: u32,
+    allow_sense: bool,
+    allow_anti: bool,
+    no_clip_thresh: i32,
+    cfg: &AlignConfig,
+    rc_buf: &mut Vec<u8>,
+    work: &mut AlignWorkBuf,
+) -> NoClipProbeResult {
+    let single_arr: [PackedSeedHit; 1];
+    let is_inline = (slot >> 63) == 0;
+    let hits: &[PackedSeedHit] = if is_inline {
+        single_arr = [PackedSeedHit(slot & !SLOT_HAS_DECOY_BIT)];
+        &single_arr
+    } else {
+        let (off, csg_cnt, _, _) = unpack_csg_multi_slot(slot);
+        if csg_cnt == 0 || csg_cnt > STRICT_CSG_CUTOFF {
+            return NoClipProbeResult::TryNextWindow;
+        }
+        &idx.minimizer_table().postings[off..off + csg_cnt]
+    };
+
+    let q_len_u = raw_clean.len();
+    let q_len = q_len_u as u32;
+    let max_possible = (q_len as i32) * cfg.match_score;
+    let mm_drop = (cfg.match_score - cfg.mismatch_penalty).max(1);
+    let allow_1bp_clip = max_possible - cfg.match_score >= no_clip_thresh;
+    let max_end_clips = if allow_1bp_clip { 1u32 } else { 0u32 };
+    let allow_mismatches = no_clip_thresh <= max_possible - mm_drop;
+
+    let mut rc_ready = false;
+    let mut spliced_ext_tries = 0usize;
+    let mut had_strand_hit = false;
+    let mut all_fit_single_node = true;
+
+    for &hit in hits {
+        match hit.kind() {
+            SeedHitKind::CsgNode => {
+                let (gene_id, node_id, node_offset, hit_rc) = hit.unpack_csg_node();
+                let read_is_sense = m.is_rc == hit_rc;
+                if (read_is_sense && !allow_sense) || (!read_is_sense && !allow_anti) {
+                    continue;
+                }
+                had_strand_hit = true;
+                let q: &[u8] = if read_is_sense {
+                    raw_clean
+                } else {
+                    if !rc_ready {
+                        rc_buf.resize(q_len_u, 0);
+                        for (dst, &b) in rc_buf.iter_mut().zip(raw_clean.iter().rev()) {
+                            *dst = ASCII_RC_NORM[b as usize];
+                        }
+                        rc_ready = true;
+                    }
+                    rc_buf
+                };
+                let oriented_read_pos = if read_is_sense {
+                    m.pos
+                } else {
+                    q_len - (m.pos + k32)
+                };
+
+                let nodes = idx.gene_nodes(gene_id);
+                let Some(nd) = nodes.get(node_id as usize) else {
+                    all_fit_single_node = false;
+                    continue;
+                };
+                let gene_seq = idx.gene_seq(gene_id);
+
+                // 1. Single-node exact / 1-bp terminal clip / ungapped mismatch fast path
+                if node_offset >= oriented_read_pos {
+                    let start_off = node_offset - oriented_read_pos;
+                    if start_off + q_len <= nd.len {
+                        let s0 = (nd.gene_seq_offset + start_off) as usize;
+                        let r_slice = &gene_seq[s0..s0 + q_len_u];
+                        if q == r_slice {
+                            return NoClipProbeResult::Proven;
+                        }
+                        if allow_1bp_clip
+                            && ((oriented_read_pos >= 1 && q[1..] == r_slice[1..])
+                                || q[..q_len_u - 1] == r_slice[..q_len_u - 1])
+                        {
+                            return NoClipProbeResult::Proven;
+                        }
+                        if allow_mismatches && ungapped_score_meets(q, r_slice, cfg, no_clip_thresh)
+                        {
+                            return NoClipProbeResult::Proven;
+                        }
+                        if is_inline && no_clip_thresh > max_possible + cfg.gap_open {
+                            return NoClipProbeResult::DefiniteFail;
+                        }
+                        continue;
+                    }
+                }
+                all_fit_single_node = false;
+
+                // 2. Contiguous multi-node exon fast path (single memcmp across AA/AD/RI nodes)
+                let is_pos = idx.genes()[gene_id as usize].is_pos_strand();
+                let mut left_need = oriented_read_pos.saturating_sub(node_offset);
+                let mut lo = node_id as usize;
+                while left_need > 0
+                    && lo > 0
+                    && nodes_contiguous_rec(&nodes[lo - 1], &nodes[lo], is_pos)
+                    && nodes[lo - 1].gene_seq_offset + nodes[lo - 1].len == nodes[lo].gene_seq_offset
+                {
+                    lo -= 1;
+                    left_need = left_need.saturating_sub(nodes[lo].len);
+                }
+                let mut right_need =
+                    (q_len - oriented_read_pos).saturating_sub(nd.len.saturating_sub(node_offset));
+                let mut hi = node_id as usize;
+                while right_need > 0
+                    && hi + 1 < nodes.len()
+                    && nodes_contiguous_rec(&nodes[hi], &nodes[hi + 1], is_pos)
+                    && nodes[hi].gene_seq_offset + nodes[hi].len == nodes[hi + 1].gene_seq_offset
+                {
+                    hi += 1;
+                    right_need = right_need.saturating_sub(nodes[hi].len);
+                }
+                if left_need == 0 && right_need == 0 {
+                    let anchor_gene_off = (nd.gene_seq_offset + node_offset) as usize;
+                    let s0 = anchor_gene_off - (oriented_read_pos as usize);
+                    let r_slice = &gene_seq[s0..s0 + q_len_u];
+                    if q == r_slice {
+                        return NoClipProbeResult::Proven;
+                    }
+                    if allow_1bp_clip
+                        && ((oriented_read_pos >= 1 && q[1..] == r_slice[1..])
+                            || q[..q_len_u - 1] == r_slice[..q_len_u - 1])
+                    {
+                        return NoClipProbeResult::Proven;
+                    }
+                    if allow_mismatches && ungapped_score_meets(q, r_slice, cfg, no_clip_thresh) {
+                        return NoClipProbeResult::Proven;
+                    }
+                }
+
+                // 3. Zero-allocation exact / 1-bp-end-clip annotated-spliced verification
+                let anno_jncs = idx.gene_anno_junctions(gene_id);
+                let anno_jncs_by_dst = idx.gene_anno_junctions_by_dst(gene_id);
+                let spliced_ok = if oriented_read_pos <= q_len - oriented_read_pos {
+                    exact_spliced_rev(
+                        is_pos,
+                        nodes,
+                        gene_seq,
+                        anno_jncs_by_dst,
+                        node_id,
+                        node_offset,
+                        oriented_read_pos,
+                        q,
+                        cfg.min_anno_overhang,
+                        allow_1bp_clip,
+                        0,
+                    )
+                    .and_then(|c_rev| {
+                        exact_spliced_fwd(
+                            is_pos,
+                            nodes,
+                            gene_seq,
+                            anno_jncs,
+                            node_id,
+                            node_offset,
+                            oriented_read_pos,
+                            q,
+                            cfg.min_anno_overhang,
+                            allow_1bp_clip && c_rev == 0,
+                            0,
+                        )
+                        .map(|c_fwd| c_rev + c_fwd <= max_end_clips)
+                    })
+                    .unwrap_or(false)
+                } else {
+                    exact_spliced_fwd(
+                        is_pos,
+                        nodes,
+                        gene_seq,
+                        anno_jncs,
+                        node_id,
+                        node_offset,
+                        oriented_read_pos,
+                        q,
+                        cfg.min_anno_overhang,
+                        allow_1bp_clip,
+                        0,
+                    )
+                    .and_then(|c_fwd| {
+                        exact_spliced_rev(
+                            is_pos,
+                            nodes,
+                            gene_seq,
+                            anno_jncs_by_dst,
+                            node_id,
+                            node_offset,
+                            oriented_read_pos,
+                            q,
+                            cfg.min_anno_overhang,
+                            allow_1bp_clip && c_fwd == 0,
+                            0,
+                        )
+                        .map(|c_rev| c_rev + c_fwd <= max_end_clips)
+                    })
+                    .unwrap_or(false)
+                };
+                if spliced_ok {
+                    return NoClipProbeResult::Proven;
+                }
+
+                // 4. Gap-disabled spliced mismatch fallback (SJ-only / SE where >=1 mismatch passes)
+                if allow_mismatches && spliced_ext_tries < 2 {
+                    spliced_ext_tries += 1;
+                    let mut local_cfg = cfg.clone();
+                    local_cfg.enable_gapped = false;
+                    if let Some(aln) = extend_from_node_anchor(
+                        gene_id,
+                        read_is_sense,
+                        is_pos,
+                        nodes,
+                        gene_seq,
+                        anno_jncs,
+                        anno_jncs_by_dst,
+                        node_id,
+                        node_offset,
+                        oriented_read_pos,
+                        q,
+                        false,
+                        no_clip_thresh,
+                        &local_cfg,
+                        work,
+                    ) {
+                        if aln.score >= no_clip_thresh {
+                            return NoClipProbeResult::Proven;
+                        }
+                    }
+                }
+            }
+            SeedHitKind::AnnoJunction => {
+                let (gene_id, local_jnc_idx, left_overhang, hit_rc) = hit.unpack_anno_junction();
+                let read_is_sense = m.is_rc == hit_rc;
+                if (read_is_sense && !allow_sense) || (!read_is_sense && !allow_anti) {
+                    continue;
+                }
+                all_fit_single_node = false;
+                let oriented_pos = if read_is_sense {
+                    m.pos
+                } else {
+                    q_len - (m.pos + k32)
+                };
+                let oriented_jnc_pos = oriented_pos + (left_overhang as u32);
+                let rem_right = q_len.saturating_sub(oriented_jnc_pos);
+                if oriented_jnc_pos < cfg.min_anno_overhang || rem_right < cfg.min_anno_overhang {
+                    continue;
+                }
+                let anno_jncs = idx.gene_anno_junctions(gene_id);
+                let Some(jnc) = anno_jncs.get(local_jnc_idx as usize) else {
+                    continue;
+                };
+                if jnc.dst_node <= jnc.src_node {
+                    continue;
+                }
+                let q: &[u8] = if read_is_sense {
+                    raw_clean
+                } else {
+                    if !rc_ready {
+                        rc_buf.resize(q_len_u, 0);
+                        for (dst, &b) in rc_buf.iter_mut().zip(raw_clean.iter().rev()) {
+                            *dst = ASCII_RC_NORM[b as usize];
+                        }
+                        rc_ready = true;
+                    }
+                    rc_buf
+                };
+                let nodes = idx.gene_nodes(gene_id);
+                let gene_seq = idx.gene_seq(gene_id);
+                let is_pos = idx.genes()[gene_id as usize].is_pos_strand();
+                let anno_jncs_by_dst = idx.gene_anno_junctions_by_dst(gene_id);
+                let src_len = nodes[jnc.src_node as usize].len;
+
+                let spliced_ok = exact_spliced_rev(
+                    is_pos,
+                    nodes,
+                    gene_seq,
+                    anno_jncs_by_dst,
+                    jnc.src_node,
+                    src_len,
+                    oriented_jnc_pos,
+                    q,
+                    cfg.min_anno_overhang,
+                    allow_1bp_clip,
+                    0,
+                )
+                .and_then(|c_rev| {
+                    if oriented_jnc_pos.saturating_sub(c_rev) < cfg.min_anno_overhang {
+                        return None;
+                    }
+                    exact_spliced_fwd(
+                        is_pos,
+                        nodes,
+                        gene_seq,
+                        anno_jncs,
+                        jnc.dst_node,
+                        0,
+                        oriented_jnc_pos,
+                        q,
+                        cfg.min_anno_overhang,
+                        allow_1bp_clip && c_rev == 0,
+                        0,
+                    )
+                    .map(|c_fwd| {
+                        c_rev + c_fwd <= max_end_clips
+                            && rem_right.saturating_sub(c_fwd) >= cfg.min_anno_overhang
+                    })
+                })
+                .unwrap_or(false);
+                if spliced_ok {
+                    return NoClipProbeResult::Proven;
+                }
+
+                if allow_mismatches && spliced_ext_tries < 2 {
+                    spliced_ext_tries += 1;
+                    let mut local_cfg = cfg.clone();
+                    local_cfg.enable_gapped = false;
+                    if let Some(aln) = extend_from_jnc_anchor(
+                        gene_id,
+                        read_is_sense,
+                        is_pos,
+                        nodes,
+                        gene_seq,
+                        anno_jncs,
+                        anno_jncs_by_dst,
+                        jnc.src_node,
+                        jnc.dst_node,
+                        oriented_jnc_pos,
+                        q,
+                        false,
+                        no_clip_thresh,
+                        &local_cfg,
+                        work,
+                    ) {
+                        if aln.score >= no_clip_thresh {
+                            return NoClipProbeResult::Proven;
+                        }
+                    }
+                }
+            }
+            SeedHitKind::Decoy => {}
+        }
+    }
+
+    if had_strand_hit && all_fit_single_node && no_clip_thresh > max_possible + cfg.gap_open {
+        return NoClipProbeResult::DefiniteFail;
+    }
+
+    NoClipProbeResult::TryNextWindow
 }

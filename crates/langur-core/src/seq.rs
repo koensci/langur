@@ -669,6 +669,95 @@ pub fn extract_read_minimizers_clean(
     extract_clean_run_append(seq, 0, k, w, hash_bits, scratch, out);
 }
 
+/// Extract the single canonical minimizer of the clean DNA window
+/// `seq[win_start..win_start + w + k - 1]`, matching the exact window minimum
+/// (minimum hash, rightmost tie-break) emitted by [`extract_read_minimizers_clean`].
+#[inline]
+pub(crate) fn extract_window_minimizer_clean(
+    seq: &[u8],
+    win_start: usize,
+    k: usize,
+    w: usize,
+    hash_bits: u32,
+) -> ReadMinimizer {
+    debug_assert!((1..=31).contains(&k) && k % 2 == 1, "k must be odd in 1..=31");
+    debug_assert!(w >= 1);
+    let win = &seq[win_start..win_start + w + k - 1];
+    if w == 8 && k <= 24 && is_bijective_hash(k, hash_bits) && hash_bits <= 54 {
+        let kmer_mask = (1u64 << (2 * k)) - 1;
+        let rc_shift2 = (2 * k) as u32;
+        let (mut fwd, mut rc) = warmup_clean_swar(win, k);
+        let ch: &[u8; 8] = win[k - 1..k + 7].try_into().unwrap();
+        let keys = if hash_bits == 54 {
+            hash_8_wide::<true>(
+                &mut fwd,
+                &mut rc,
+                ch,
+                kmer_mask,
+                rc_shift2,
+                0,
+                (1u64 << 54) - 1,
+                27,
+                23,
+            )
+        } else {
+            let hash_mask = (1u64 << hash_bits) - 1;
+            let s1_h = hash_bits / 2;
+            let s2_h = (hash_bits / 2).saturating_sub(4).max(1);
+            hash_8_wide::<false>(
+                &mut fwd,
+                &mut rc,
+                ch,
+                kmer_mask,
+                rc_shift2,
+                0,
+                hash_mask,
+                s1_h,
+                s2_h,
+            )
+        };
+        let min_key = (keys[0].min(keys[1]))
+            .min(keys[2].min(keys[3]))
+            .min((keys[4].min(keys[5])).min(keys[6].min(keys[7])));
+        return unpack_read_min_key(min_key, win_start as u32);
+    }
+
+    let kmer_mask: u64 = if k == 32 {
+        u64::MAX
+    } else {
+        (1u64 << (2 * k)) - 1
+    };
+    let rc_shift = 2 * (k - 1);
+    let mut fwd = 0u64;
+    let mut rc = 0u64;
+    for &b in &win[..k - 1] {
+        let c = ASCII_TO_2BIT[b as usize] as u64;
+        fwd = (fwd << 2) | c;
+        rc = (rc >> 2) | ((3 ^ c) << rc_shift);
+    }
+    let mut best_hash = u64::MAX;
+    let mut best_pos = win_start as u32;
+    let mut best_rc = false;
+    for (i, &b) in win[k - 1..].iter().enumerate() {
+        let c = ASCII_TO_2BIT[b as usize] as u64;
+        fwd = ((fwd << 2) | c) & kmer_mask;
+        rc = (rc >> 2) | ((3 ^ c) << rc_shift);
+        let is_rc = rc < fwd;
+        let canon = if is_rc { rc } else { fwd };
+        let h = hash_kmer(canon, k, hash_bits);
+        if h <= best_hash {
+            best_hash = h;
+            best_pos = (win_start + i) as u32;
+            best_rc = is_rc;
+        }
+    }
+    ReadMinimizer {
+        hash: best_hash,
+        pos: best_pos,
+        is_rc: best_rc,
+    }
+}
+
 #[inline]
 fn mix_bits_54(mut x: u64) -> u64 {
     const MASK: u64 = (1u64 << 54) - 1;

@@ -332,9 +332,9 @@ pub fn collect_seeds_normalized(
 
 /// Three-tier repetitive minimizer screening cutoffs.
 const VERY_LOW_OCC_CUTOFF: usize = 8;
-const STRICT_CSG_CUTOFF: usize = 16;
+pub(crate) const STRICT_CSG_CUTOFF: usize = 16;
 const LOW_OCC_CSG_CUTOFF: usize = 64;
-const LOOKUP_BATCH: usize = 64;
+pub(crate) const LOOKUP_BATCH: usize = 64;
 
 /// Sentinel hit value placed in `PrefetchedCsgEntry::first` for multi-hit entries before
 /// Pass 4 loads `csg[0]`; never matches valid CsgNode (`raw >> 61 == 0`) or AnnoJunction
@@ -375,7 +375,7 @@ const fn compute_max_csg_occ(n_very_low_csg: usize, n_low_occ_csg: usize) -> usi
 ///     slots straight out of L1 cache (eliminating the separate Pass-3 `min_slots` DRAM miss!).
 /// Returns `(n_hits_a, n_hits_total)`.
 #[inline]
-fn lookup_minimizer_batch(
+pub(crate) fn lookup_minimizer_batch(
     table: &MinimizerTable<'_>,
     mins_a: &[ReadMinimizer],
     mins_b: &[ReadMinimizer],
