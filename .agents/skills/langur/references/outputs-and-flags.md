@@ -1,4 +1,4 @@
-# Langur `v1.4.0` Output Schemas & Advanced Flags
+# Langur `v1.5.0` Output Schemas & Advanced Flags
 
 ## Output File Schemas
 
@@ -54,6 +54,23 @@ Gene  Gene_Name  Num_Tested  Num_Poly  Num_Sig_Events  Top_Node  Top_Coord  Top_
 ```
 - `Gene_Name` resolves HGNC/symbol names from `-x <index.lidx>` (falling back to `Gene` when `-x` is omitted).
 
+### `.apa.gz` (from `langur quant --apa` / `--pas`; 17 tab-separated columns)
+
+```text
+Gene  Gene_Name  Coord  Strand  Num_PAS  Proximal_PAS  Distal_PAS  UTR_Span_bp  Psi_Distal  PAU_Proximal  PAU_Distal  Total_Reads  Seg_Reads  Inf_Var  PAS_Coords  PAS_PAUs  APA_Type
+```
+
+- **`Psi_Distal`:** Length-weighted distal polyadenylation usage index (WUI $\in [0, 1]$); `0.0` = 100% proximal, `1.0` = 100% distal.
+- **`Inf_Var`:** Deterministic Dirichlet-bootstrap inferential variance of `Psi_Distal` propagated by `langur delta --apa`.
+
+### `.apa.diff.gz` (from `langur delta --apa` / `--apa-only` / `--all`)
+
+**Two-group or 2-level contrast (23 base columns + 5 optional `--eb-posterior` columns):**
+```text
+Gene  Gene_Name  Coord  Strand  Num_PAS  Proximal_PAS  Distal_PAS  UTR_Span_bp  Psi_Distal_A  Psi_Distal_B  DeltaPsi_Distal  LogOddsRatio  SE  Dispersion  F_Stat  DF  Pvalue  FDR  APA_Shift  Samples_A  Samples_B  Mean_Reads_A  Mean_Reads_B  [Post_DeltaPsi_Distal  Post_SD  LFSR  Svalue  Prob_Dpsi]
+```
+- Negative `DeltaPsi_Distal` (`APA_Shift = Shortening`) = shorter 3'-UTR in Group A; positive (`Lengthening`) = longer 3'-UTR in Group A. General/omnibus GLM modes emit `Mean_Psi_Distal` (+ `Effect`/`LogOddsRatio`/`SE` for continuous predictors), `Samples`, and `Mean_Reads`.
+
 ### `.dge.diff.gz` (from `langur delta --dge` / `--dge-only` / `--all`)
 
 ```text
@@ -80,11 +97,12 @@ Isoform  TpM  Read_Counts  Length  EffectiveLength
 ## Key Optional CLI Flags
 
 ### `langur discover`
-- `-x <index.lidx>`, `--fasta <genome.fa[.gz]>`: Required base index and matching reference genome FASTA.
-- `--batch <cohort.csv>`: Aggregate soft-clipped novel junctions across a multi-sample cohort into one `.sj.tsv`.
+- `-x <index.lidx>`, `--fasta <genome.fa[.gz]>`: Required base `.lidx` v2 index and matching reference genome FASTA (provide plain FASTA + `.fai` for `25×` faster parallel Pass 2).
+- `--batch <cohort.csv>`: Aggregate soft-clipped novel junctions (and optional `--pas-out` poly(A) cleavage sites) across a multi-sample cohort.
+- `--pas-out <discovered.pas.bed>`: Emit de novo poly(A)-clipped cleavage sites in PolyASite-2.0-compatible BED6+3 format (filtered for genomic A-rich internal priming and annotated with canonical `[-40,-10]` 12-hexamer motifs; directly consumable by `langur quant --pas`).
 - `--min-reads <3>`: Minimum aggregated supporting reads across the run.
-- `--min-sample-reads <0>`, `--min-frac <0.0>`: Joint per-sample depth-invariant filters requiring at least one sample with `reads >= min_sample_reads` and `novel / (annotated + novel) >= min_frac` (prevents trace noise without diluting condition-specific cryptic exons).
-- `--min-clip <12>`, `--min-anchor <20>`, `--min-intron <20>`, `--max-intron <500000>`: Overhang and intronic span bounds.
+- `--min-sample-reads <0>`, `--min-samples <1>`, `--min-frac <0.0>`: Joint per-sample depth-invariant & cohort recurrence filters requiring at least `--min-samples` distinct samples with `reads >= min_sample_reads` and `novel / (annotated + novel) >= min_frac`.
+- `--min-clip <12>`, `--min-anchor <20>`, `--min-intron <20>`, `--max-intron <500000>`, `--flank-pad <10000>`: Overhang, intronic span, and cryptic first/last-exon flank padding bounds.
 - `--stranded [auto|fr|rf|unstranded]` / `--stranded-reverse` / `--pair-same-strand`: Strandness (defaults to `auto`).
 
 ### `langur index`
@@ -101,6 +119,7 @@ Isoform  TpM  Read_Counts  Length  EffectiveLength
 - `--biascorrect`: Unified 5'-hexamer + 20-bin GC bias correction (recommended).
 - `--stranded [auto|fr|rf]` / `--stranded-reverse` / `--pair-same-strand`: Library strand orientation.
 - `--circ`: Enable circular back-splicing (`BS`) detection.
+- `--apa` / `--pas <BED[.gz]>` + `--pas-min-sep <100>` + `--pas-min-score <0>` + `--no-apa-priming-mask`: Enable PAS-anchored 3'-UTR APA quantification (`<out>.apa.gz`; `--pas` accepts PolyASite 2.0 / PolyA_DB / `discover --pas-out` BED and implies `--apa`).
 - `--sam`: Stream SAM alignments to stdout (cannot be combined with `--batch`).
 - `--vb-prior <0.01>` / `--use-em`: Stage 1 transcript VBEM prior or MLE EM.
 - `--gibbs-samples <100>` / `--seed <42>`: Complex-node Gibbs posterior draws (`0` disables).
@@ -108,14 +127,15 @@ Isoform  TpM  Read_Counts  Length  EffectiveLength
 - `--max-frag-len <2000>`, `-S / --score-min <0.65>`: Paired fragment-length and alignment-score thresholds.
 
 ### `langur delta`
-- `--all`: Shorthand for `--dge --eb-posterior --gene-summary`.
+- `--all`: Shorthand for `--dge --eb-posterior --gene-summary` (plus `--apa` automatically when sibling `.apa.gz` files exist).
 - `-x / --index <index.lidx>`: Resolve human-readable `Gene_Name` symbols in `.gene.diff.gz` and `.dge.diff.gz`.
 - `--qc <cohort_qc.tsv>`: Link cohort QC table into `<out>.manifest.json` for `langur report`.
 - `-r / --min-reads <5>`, `-s / --min-samples <1>`: Minimum raw `Total_Reads` and valid sample counts (recommend `-s 2` or higher for replicated studies).
 - `--directory <dir>`: Base directory for relative paths or `-a`/`-b` glob patterns.
-- `--eb-posterior` + `--delta-thresh <0.1>` / `--lfc-thresh <0.5>`: Student-$t_2$ Empirical Bayes effect-size shrinkage (`Post_DeltaPsi`/`Post_Log2FC`, `LFSR`, `Svalue`, `Prob_Dpsi`/`Prob_LFC`).
+- `--eb-posterior` + `--delta-thresh <0.1>` / `--lfc-thresh <0.5>`: Student-$t_2$ Empirical Bayes effect-size shrinkage (`Post_DeltaPsi`/`Post_Log2FC`/`Post_DeltaPsi_Distal`, `LFSR`, `Svalue`, `Prob_Dpsi`/`Prob_LFC`).
 - `--gene-summary`: Emit `<out>.gene.diff.gz` with per-gene Simes `Gene_Pvalue` / `Gene_FDR`.
 - `--dge` / `--dge-only` + `--dge-min-count <10>`: Length-offset `NB-QLF` differential gene expression.
+- `--apa` / `--apa-only` + `--apa-min-reads <20>`: Covariate-aware `BB-QLF` differential 3'-UTR APA (`<out>.apa.diff.gz`).
 - `--include-circ`: Include circular back-splicing (`BS`) events.
 - `--include-utr`: Include exploratory tandem UTR (`TS`/`TE`) events in a separate stratified EB/BH stratum (excluded by default; canonical spliced results remain bit-for-bit identical).
 - `--no-shrink`, `--no-stratify-eb`, `--fixed-dispersion <phi>`, `--ignore-inf-var`: Statistical ablations (keep defaults for production runs).
