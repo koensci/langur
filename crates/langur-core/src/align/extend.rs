@@ -4319,8 +4319,11 @@ fn exact_spliced_fwd(
                 allow_1bp_clip,
                 depth + 1,
             ) {
+                let rem_slice = &q[next_rpos as usize..];
+                let (q_msb, q_msb_len) = encode_flank_msb(rem_slice);
                 if rem_after.saturating_sub(clip) >= min_anno_overhang
                     && (clip == 0 || rem_after >= 7)
+                    && flank_matches_acceptor(dnd, rem_slice, q_msb, q_msb_len, true, rem_after)
                 {
                     return Some(clip);
                 }
@@ -4425,8 +4428,11 @@ fn exact_spliced_rev(
                 allow_1bp_clip,
                 depth + 1,
             ) {
+                let rem_slice = &q[..next_rpos as usize];
+                let (q_lsb, q_lsb_len) = encode_flank_lsb_from_end(rem_slice);
                 if rem_before.saturating_sub(clip) >= min_anno_overhang
                     && (clip == 0 || rem_before >= 7)
+                    && flank_matches_donor(snd, rem_slice, q_lsb, q_lsb_len, true, rem_before)
                 {
                     return Some(clip);
                 }
@@ -5158,6 +5164,127 @@ mod tests {
                 0,
             ),
             Some(1)
+        );
+    }
+
+    #[test]
+    fn test_exact_spliced_short_contiguous_node_flank_parity() {
+        // Forward: Node 0 (20 bp) -> Node 1 (6 bp, LR/LL, contiguous with Node 2) -> Node 3 (12 bp).
+        // Node 1's 16-bp acceptor_flank_2bit extends into Node 2 ("ACGTAC" + "TTTTTTTTTT"),
+        // whereas the read splices Node 1 -> Node 3 ("ACGTAC" + "GGGGGGGGGGGG").
+        // Both extend_forward and exact_spliced_fwd must reject the 0 -> 1 jump via flank_matches_acceptor.
+        let s0 = b"CCCCCCCCCCCCCCCCCCCC"; // 20
+        let s1 = b"ACGTAC"; // 6
+        let s2 = b"TTTTTTTTTTTTTTTTTTTT"; // 20 (contiguous with s1)
+        let s3 = b"GGGGGGGGGGGG"; // 12
+        let mut gene_seq = Vec::new();
+        gene_seq.extend_from_slice(s0);
+        gene_seq.extend_from_slice(s1);
+        gene_seq.extend_from_slice(s2);
+        gene_seq.extend_from_slice(s3);
+
+        let (acc1_2bit, acc1_len) = encode_flank_msb(b"ACGTACTTTTTTTTTT");
+        let (acc3_2bit, acc3_len) = encode_flank_msb(s3);
+        let mut n1 = make_node(20, 2000, 6, EdgeType::LR, EdgeType::LL);
+        n1.acceptor_flank_2bit = acc1_2bit;
+        n1.acceptor_flank_len = acc1_len;
+        let mut n3 = make_node(46, 3000, 12, EdgeType::LR, EdgeType::RS);
+        n3.acceptor_flank_2bit = acc3_2bit;
+        n3.acceptor_flank_len = acc3_len;
+        let nodes = [
+            make_node(0, 1000, 20, EdgeType::SL, EdgeType::LR),
+            n1,
+            make_node(26, 2006, 20, EdgeType::LL, EdgeType::LR),
+            n3,
+        ];
+        let jncs = [
+            AnnoJunctionRecord {
+                src_node: 0,
+                dst_node: 1,
+                flags: 0,
+                tx_support: 1,
+            },
+            AnnoJunctionRecord {
+                src_node: 1,
+                dst_node: 3,
+                flags: 0,
+                tx_support: 1,
+            },
+        ];
+
+        let mut q_fwd = Vec::new();
+        q_fwd.extend_from_slice(s0);
+        q_fwd.extend_from_slice(s1);
+        q_fwd.extend_from_slice(s3);
+        assert_eq!(
+            exact_spliced_fwd(true, &nodes, &gene_seq, &jncs, 0, 0, 0, &q_fwd, 8, false, 0),
+            None,
+            "exact_spliced_fwd must match extend_forward's flank_matches_acceptor rejection on <16 bp LL node"
+        );
+
+        // Reverse mirror: Node 0 (12 bp) -> Node 2 (6 bp, RR/LR, contiguous with Node 1) -> Node 3 (20 bp).
+        // Node 2's 16-bp donor_flank_2bit extends backward into Node 1 ("TTTTTTTTTT" + "ACGTAC"),
+        // whereas the read splices Node 0 ("GGGGGGGGGGGG") -> Node 2 ("ACGTAC") -> Node 3.
+        let r0 = b"GGGGGGGGGGGG"; // 12
+        let r1 = b"TTTTTTTTTTTTTTTTTTTT"; // 20
+        let r2 = b"ACGTAC"; // 6 (contiguous after r1)
+        let r3 = b"CCCCCCCCCCCCCCCCCCCC"; // 20
+        let mut gene_seq_rev = Vec::new();
+        gene_seq_rev.extend_from_slice(r0);
+        gene_seq_rev.extend_from_slice(r1);
+        gene_seq_rev.extend_from_slice(r2);
+        gene_seq_rev.extend_from_slice(r3);
+
+        let (don2_2bit, don2_len) = encode_flank_lsb_from_end(b"TTTTTTTTTTACGTAC");
+        let (don0_2bit, don0_len) = encode_flank_lsb_from_end(r0);
+        let mut rn0 = make_node(0, 1000, 12, EdgeType::SL, EdgeType::LR);
+        rn0.donor_flank_2bit = don0_2bit;
+        rn0.donor_flank_len = don0_len;
+        let mut rn2 = make_node(32, 2020, 6, EdgeType::RR, EdgeType::LR);
+        rn2.donor_flank_2bit = don2_2bit;
+        rn2.donor_flank_len = don2_len;
+        let nodes_rev = [
+            rn0,
+            make_node(12, 2000, 20, EdgeType::LR, EdgeType::RR),
+            rn2,
+            make_node(38, 3000, 20, EdgeType::LR, EdgeType::RS),
+        ];
+        // Sorted by (dst_node, src_node)
+        let jncs_by_dst = [
+            AnnoJunctionRecord {
+                src_node: 0,
+                dst_node: 2,
+                flags: 0,
+                tx_support: 1,
+            },
+            AnnoJunctionRecord {
+                src_node: 2,
+                dst_node: 3,
+                flags: 0,
+                tx_support: 1,
+            },
+        ];
+
+        let mut q_rev = Vec::new();
+        q_rev.extend_from_slice(r0);
+        q_rev.extend_from_slice(r2);
+        q_rev.extend_from_slice(r3);
+        assert_eq!(
+            exact_spliced_rev(
+                true,
+                &nodes_rev,
+                &gene_seq_rev,
+                &jncs_by_dst,
+                3,
+                20,
+                q_rev.len() as u32,
+                &q_rev,
+                8,
+                false,
+                0,
+            ),
+            None,
+            "exact_spliced_rev must match extend_backward's flank_matches_donor rejection on <16 bp RR node"
         );
     }
 }

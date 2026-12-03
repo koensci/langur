@@ -7270,17 +7270,46 @@ mod tests {
         let loaded_dup = try_load_validated_fai(&fa_path, &by_dup).expect("valid dup .fai");
         assert_eq!(loaded_dup["chr1"].offset, off1);
         assert_eq!(loaded_dup["chr1"].length, 60);
+
+        // 5. CRLF (\r\n), blank lines before next '>', and EOF without trailing newline succeed.
+        let fa_crlf = format!(">chr1\r\n{line60}\r\n{line60}\r\n\r\n>chr2\r\n{line60}");
+        std::fs::write(&fa_path, &fa_crlf).unwrap();
+        let c1_off = ">chr1\r\n".len() as u64; // 7
+        let c2_off = (">chr1\r\n".len() + 2 * 62 + 2 + ">chr2\r\n".len()) as u64;
+        std::fs::write(
+            &fai_path,
+            format!("chr1\t120\t{c1_off}\t60\t62\nchr2\t60\t{c2_off}\t60\t60\n"),
+        )
+        .unwrap();
+        let loaded_crlf = try_load_validated_fai(&fa_path, &by_chrom)
+            .expect("CRLF + blank line + EOF without newline must load");
+        assert_eq!(loaded_crlf["chr1"].length, 120);
+        assert_eq!(loaded_crlf["chr2"].length, 60);
+
+        // 6. >64 trailing newlines after last contig safely fall back to needletail (None).
+        let fa_trail = format!(">chr1\n{line60}\n{}", "\n".repeat(70));
+        std::fs::write(&fa_path, &fa_trail).unwrap();
+        std::fs::write(&fai_path, "chr1\t60\t6\t60\t61\n").unwrap();
+        assert!(
+            try_load_validated_fai(&fa_path, &by_dup).is_none(),
+            ">64 trailing bytes after last contig must fall back to needletail"
+        );
     }
 
     #[test]
     fn test_can_fast_no_clip_and_branch2_multinode_2snp_parity() {
-        let mut acfg = AlignConfig::default();
+        let mut acfg = AlignConfig {
+            max_decoy_candidates: 0,
+            min_anno_overhang: 6,
+            ..Default::default()
+        };
         assert!(
             !can_fast_no_clip(&acfg),
-            "default AlignConfig (min_anno_overhang=4) must not enable fast no-clip"
+            "min_anno_overhang=6 (<7) must not enable fast no-clip even with max_decoy_candidates=0"
         );
+        acfg.min_anno_overhang = 7;
+        assert!(can_fast_no_clip(&acfg));
         acfg.min_anno_overhang = 8;
-        acfg.max_decoy_candidates = 0;
         assert!(can_fast_no_clip(&acfg));
 
         // Build a 1-gene index where exon 2 has an alternative 3' splice site (AA), splitting it into
