@@ -1015,12 +1015,19 @@ const STATE_FALLBACK: u8 = 0;
 const STATE_PROVEN: u8 = 1;
 const STATE_PROBE2: u8 = 2;
 
+/// Whether the 2-window `verify_no_clip_slot` early-out is valid for `align_cfg`.
+///
+/// Exact modulo `max_gene_candidates` / `MAX_ANCHORS_PER_CAND` saturation in `align_single_read`
+/// (where proving a near-full-length annotated match still suppresses spurious clips).
+/// Requires `min_anno_overhang >= 7` so 1-bp terminal clips across annotated splice junctions
+/// always satisfy `flank_matches_acceptor`/`flank_matches_donor` (`compared >= 7 => max_mm = 1`).
 #[inline]
 fn can_fast_no_clip(align_cfg: &AlignConfig) -> bool {
     has_standard_score_bounds(align_cfg)
         && align_cfg.match_score > 0
         && align_cfg.max_decoy_candidates == 0
         && align_cfg.max_gene_candidates >= 16
+        && align_cfg.min_anno_overhang >= 7
 }
 
 #[inline]
@@ -2470,7 +2477,11 @@ fn fai_end_byte(length: u64, offset: u64, line_bases: u64, line_width: u64) -> O
     if length == 0 {
         return Some(offset);
     }
-    if line_bases == 0 || line_width < line_bases || line_width - line_bases > 2 {
+    if line_bases == 0
+        || line_width < line_bases
+        || line_width - line_bases > 2
+        || (length > line_bases && line_width == line_bases)
+    {
         return None;
     }
     let full_lines = length / line_bases;
@@ -2557,14 +2568,22 @@ fn try_load_validated_fai(
         }
         max_end_byte = max_end_byte.max(end_byte);
         all_spans.push((offset, end_byte));
-        // Preserve first-record-wins semantics matching streaming `seen_chroms.insert`.
-        entries.entry(name.to_owned()).or_insert(FaiEntry {
+        let entry = FaiEntry {
             length,
             offset,
             line_bases,
             line_width,
             end_byte,
-        });
+        };
+        // Preserve file-order first-record-wins semantics matching streaming `seen_chroms.insert`.
+        entries
+            .entry(name.to_owned())
+            .and_modify(|existing| {
+                if entry.offset < existing.offset {
+                    *existing = entry;
+                }
+            })
+            .or_insert(entry);
     }
     if entries.is_empty() {
         return None;
@@ -2670,11 +2689,18 @@ fn try_load_validated_fai(
             }
         }
         if entry.end_byte < file_len {
-            let mut after = [0u8; 1];
+            let mut after = [0u8; 64];
+            let rem = (file_len - entry.end_byte).min(after.len() as u64) as usize;
             fa_file.seek(SeekFrom::Start(entry.end_byte)).ok()?;
-            fa_file.read_exact(&mut after).ok()?;
-            if after[0] != b'\n' && after[0] != b'\r' && after[0] != b'>' {
-                return None;
+            fa_file.read_exact(&mut after[..rem]).ok()?;
+            match after[..rem]
+                .iter()
+                .copied()
+                .find(|&b| b != b'\n' && b != b'\r')
+            {
+                Some(b'>') => {}
+                None if entry.end_byte + (rem as u64) == file_len => {}
+                _ => return None,
             }
         }
     }
@@ -7181,5 +7207,186 @@ mod tests {
         assert_eq!((pas[0].reads, pas[0].n_samples), (4, 2));
         assert_eq!((pas[0].cluster_start, pas[0].cluster_end), (3500, 3502));
         assert_eq!(pas[0].pas_signal, "AATAAA");
+    }
+
+    #[test]
+    fn test_try_load_validated_fai_edge_cases() {
+        let dir = tempfile::tempdir().unwrap();
+        let fa_path = dir.path().join("ref.fa");
+        let fai_path = dir.path().join("ref.fa.fai");
+
+        let line60 = "ACGT".repeat(15); // 60 bp
+        let fa_content = format!(
+            ">chr1\n{line60}\n{line60}\n{line60}\n{line60}\n>chr2\n{line60}\n{line60}\n"
+        );
+        std::fs::write(&fa_path, &fa_content).unwrap();
+
+        let mut by_chrom: FxHashMap<String, Vec<u32>> = FxHashMap::default();
+        by_chrom.insert("chr1".to_string(), vec![0]);
+        by_chrom.insert("chr2".to_string(), vec![1]);
+
+        let chr1_off = ">chr1\n".len() as u64; // 6
+        let chr2_off = (">chr1\n".len() + 4 * 61 + ">chr2\n".len()) as u64; // 6 + 244 + 6 = 256
+
+        // 1. Valid .fai succeeds.
+        std::fs::write(
+            &fai_path,
+            format!("chr1\t240\t{chr1_off}\t60\t61\nchr2\t120\t{chr2_off}\t60\t61\n"),
+        )
+        .unwrap();
+        let loaded = try_load_validated_fai(&fa_path, &by_chrom).expect("valid .fai must load");
+        assert_eq!(loaded["chr1"].length, 240);
+        assert_eq!(loaded["chr2"].length, 120);
+
+        // 2. Truncated .fai entry whose end_byte lands on an internal '\n' of chr1 MUST be rejected.
+        std::fs::write(
+            &fai_path,
+            format!("chr1\t120\t{chr1_off}\t60\t61\nchr2\t120\t{chr2_off}\t60\t61\n"),
+        )
+        .unwrap();
+        assert!(
+            try_load_validated_fai(&fa_path, &by_chrom).is_none(),
+            "truncated .fai landing on internal newline must fall back to needletail"
+        );
+
+        // 3. Multi-line entry with line_width == line_bases must be rejected by fai_end_byte.
+        assert!(fai_end_byte(120, 6, 60, 60).is_none());
+        // Single-line entry with no trailing newline (length <= line_bases) remains valid.
+        assert_eq!(fai_end_byte(60, 6, 60, 60), Some(66));
+
+        // 4. Duplicate contig names out of file-offset order keep the smallest offset (file-order first).
+        let fa_dup = format!(">chr1\n{line60}\n>chr1\n{line60}\n{line60}\n");
+        std::fs::write(&fa_path, &fa_dup).unwrap();
+        let off1 = ">chr1\n".len() as u64; // 6
+        let off2 = (">chr1\n".len() + 61 + ">chr1\n".len()) as u64; // 73
+        // List second occurrence first in .fai:
+        std::fs::write(
+            &fai_path,
+            format!("chr1\t120\t{off2}\t60\t61\nchr1\t60\t{off1}\t60\t61\n"),
+        )
+        .unwrap();
+        let mut by_dup: FxHashMap<String, Vec<u32>> = FxHashMap::default();
+        by_dup.insert("chr1".to_string(), vec![0]);
+        let loaded_dup = try_load_validated_fai(&fa_path, &by_dup).expect("valid dup .fai");
+        assert_eq!(loaded_dup["chr1"].offset, off1);
+        assert_eq!(loaded_dup["chr1"].length, 60);
+    }
+
+    #[test]
+    fn test_can_fast_no_clip_and_branch2_multinode_2snp_parity() {
+        let mut acfg = AlignConfig::default();
+        assert!(
+            !can_fast_no_clip(&acfg),
+            "default AlignConfig (min_anno_overhang=4) must not enable fast no-clip"
+        );
+        acfg.min_anno_overhang = 8;
+        acfg.max_decoy_candidates = 0;
+        assert!(can_fast_no_clip(&acfg));
+
+        // Build a 1-gene index where exon 2 has an alternative 3' splice site (AA), splitting it into
+        // two contiguous nodes: Node 1 (80 bp, [1000..1080)) and Node 2 (40 bp, [1080..1120)).
+        let dir = tempfile::tempdir().unwrap();
+        let fa_path = dir.path().join("g.fa");
+        let gtf_path = dir.path().join("g.gtf");
+        let idx_path = dir.path().join("g.lidx");
+
+        let seq: String = {
+            const BASES: [u8; 4] = *b"ACGT";
+            let mut st: u64 = 0x777_0001_CAFE_BABE;
+            (0..2000)
+                .map(|_| {
+                    st ^= st << 13;
+                    st ^= st >> 7;
+                    st ^= st << 17;
+                    BASES[(st as usize) & 3] as char
+                })
+                .collect()
+        };
+        std::fs::write(&fa_path, format!(">chr1\n{seq}\n")).unwrap();
+        // TX1: E1 [100..200], E2 [1001..1120] (1-based) -> contiguous 120 bp
+        // TX2: E1 [100..200], E2_short [1081..1120] -> forces AA split at 1080 (Node1=80bp, Node2=40bp)
+        let gtf = "\
+chr1\ttest\texon\t101\t200\t.\t+\t.\tgene_id \"G1\"; transcript_id \"T1\";
+chr1\ttest\texon\t1001\t1120\t.\t+\t.\tgene_id \"G1\"; transcript_id \"T1\";
+chr1\ttest\texon\t101\t200\t.\t+\t.\tgene_id \"G1\"; transcript_id \"T2\";
+chr1\ttest\texon\t1081\t1120\t.\t+\t.\tgene_id \"G1\"; transcript_id \"T2\";
+";
+        std::fs::write(&gtf_path, gtf).unwrap();
+        let icfg = IndexBuildConfig {
+            minimizer_k: 13,
+            minimizer_w: 5,
+            decoy_mode: DecoyMode::None,
+            ..Default::default()
+        };
+        build_index_from_files(&fa_path, &gtf_path, &idx_path, &icfg).unwrap();
+        let idx = MmapIndex::open_no_decoys(&idx_path).unwrap();
+
+        // Verify the CSG split exon 2 into two contiguous nodes (len 80 and len 40).
+        let nodes = idx.gene_nodes(0);
+        assert!(
+            nodes.len() >= 3 && nodes[1].len == 80 && nodes[2].len == 40,
+            "expected contiguous 80+40 bp nodes, got {:?}",
+            nodes.iter().map(|n| n.len).collect::<Vec<_>>()
+        );
+
+        // 100-bp read spanning Node 1 [20..80) (60 bp) + Node 2 [0..40) (40 bp), with 2 consecutive
+        // SNPs at positions 55 and 56 (4-5 bp before the Node 1 -> Node 2 boundary: max_n - best_len = 5 > 3).
+        let mut read = seq.as_bytes()[1020..1120].to_vec();
+        let flip = |b: u8| match b {
+            b'A' => b'C',
+            b'C' => b'G',
+            b'G' => b'T',
+            _ => b'A',
+        };
+        read[55] = flip(read[55]);
+        read[56] = flip(read[56]);
+
+        let align_cfg = AlignConfig {
+            strand_mode: StrandMode::ForwardFR,
+            max_decoy_candidates: 0,
+            min_anno_overhang: 8,
+            ..Default::default()
+        };
+        let mut scratch = AlignScratch::new(&align_cfg);
+        let thresh = no_clip_score_threshold(read.len(), 12, 0, &align_cfg).unwrap();
+
+        // Check what align_single_read actually scores from Node 1's prefix anchor.
+        let aln_score = match align_single_read(&idx, &read, &align_cfg, &mut scratch) {
+            SingleAlignOutcome::Mapped(alns) => alns.iter().map(|a| a.score).max().unwrap_or(0),
+            _ => 0,
+        };
+
+        // Probe the first window inside Node 1 (positions 0..17): verify_no_clip_slot MUST agree
+        // with align_single_read and NEVER falsely return Proven if the anchor fails to cross.
+        let h = idx.header();
+        let k = h.minimizer_k as usize;
+        let w = h.minimizer_w as usize;
+        let m = extract_window_minimizer_clean(&read, 0, k, w, idx.hash_bits());
+        let mut slots = [0u64; LOOKUP_BATCH];
+        let mut orig = [0u8; LOOKUP_BATCH];
+        let (nh, _) = lookup_minimizer_batch(&idx.minimizer_table(), &[m], &[], &mut slots, &mut orig);
+        assert_eq!(nh, 1, "minimizer in Node 1 must hit index");
+
+        let probe = verify_no_clip_slot(
+            &idx,
+            &read,
+            m,
+            slots[0],
+            k as u32,
+            true,
+            false,
+            thresh,
+            &align_cfg,
+            &mut scratch.rc_norm,
+            &mut scratch.work,
+        );
+        // With Node 1 anchor alone, align_node_segment_fwd stops at pos 55 (5 bp before boundary,
+        // so to_boundary is None -> score = 110 < thresh = 177), whereas Branch 2's removed
+        // ungapped_score_meets would have falsely scored 98*2 - 2*4 = 188 >= 177 and returned Proven!
+        assert_ne!(
+            probe,
+            NoClipProbeResult::Proven,
+            "Branch 2 must NOT falsely prove multi-node 2-SNP boundary read (aln_score={aln_score}, thresh={thresh})"
+        );
     }
 }

@@ -19,6 +19,7 @@ use smallvec::SmallVec;
 /// Reusable scratch buffers for extension, banded Gotoh DP traceback, and decoy unpacking
 /// (split from `SeedScratch` and normalized read buffers so zero `.clone()` or per-read
 /// heap allocations happen on the hot path).
+#[derive(Default)]
 pub struct AlignWorkBuf {
     pub decoy_buf: Vec<u8>,
     pub rev_q_buf: Vec<u8>,
@@ -626,7 +627,7 @@ fn nodes_contiguous_rec(prev: &NodeRecord, next: &NodeRecord, is_pos_strand: boo
     }
 }
 
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
 struct SegResult {
     score: i32,
     ref_used: u32,
@@ -1538,7 +1539,7 @@ fn align_node_segment_fwd(
                     best_mm = mismatches;
                     best_ambig = ambig_cnt;
                 }
-                if score < xdrop_floor || loss > max_loss {
+                if !eq && (score < xdrop_floor || loss > max_loss) {
                     stopped_early = true;
                     break;
                 }
@@ -1620,7 +1621,7 @@ fn align_node_segment_fwd(
                         best_mm = mismatches;
                         best_ambig = ambig_cnt;
                     }
-                    if score < xdrop_floor {
+                    if !eq && score < xdrop_floor {
                         stopped_early = true;
                         break 'chunks;
                     }
@@ -1647,7 +1648,7 @@ fn align_node_segment_fwd(
                         best_mm = mismatches;
                         best_ambig = ambig_cnt;
                     }
-                    if score < xdrop_floor {
+                    if !eq && score < xdrop_floor {
                         stopped_early = true;
                         break;
                     }
@@ -2931,7 +2932,7 @@ fn extend_backward(
                             best_mm = mm_cnt;
                             best_ambig = ambig_cnt;
                         }
-                        if sc < xdrop_floor || loss > max_loss {
+                        if !eq && (sc < xdrop_floor || loss > max_loss) {
                             stopped_early = true;
                             break;
                         }
@@ -3014,7 +3015,7 @@ fn extend_backward(
                                 best_mm = mm_cnt;
                                 best_ambig = ambig_cnt;
                             }
-                            if sc < xdrop_floor {
+                            if !eq && sc < xdrop_floor {
                                 stopped_early = true;
                                 break 'rchunks;
                             }
@@ -3043,7 +3044,7 @@ fn extend_backward(
                                 best_mm = mm_cnt;
                                 best_ambig = ambig_cnt;
                             }
-                            if sc < xdrop_floor {
+                            if !eq && sc < xdrop_floor {
                                 stopped_early = true;
                                 break;
                             }
@@ -4318,7 +4319,9 @@ fn exact_spliced_fwd(
                 allow_1bp_clip,
                 depth + 1,
             ) {
-                if rem_after.saturating_sub(clip) >= min_anno_overhang {
+                if rem_after.saturating_sub(clip) >= min_anno_overhang
+                    && (clip == 0 || rem_after >= 7)
+                {
                     return Some(clip);
                 }
             }
@@ -4422,7 +4425,9 @@ fn exact_spliced_rev(
                 allow_1bp_clip,
                 depth + 1,
             ) {
-                if rem_before.saturating_sub(clip) >= min_anno_overhang {
+                if rem_before.saturating_sub(clip) >= min_anno_overhang
+                    && (clip == 0 || rem_before >= 7)
+                {
                     return Some(clip);
                 }
             }
@@ -4436,7 +4441,10 @@ fn exact_spliced_rev(
 /// `align_single_read` will score `>= no_clip_thresh` on `raw_clean`.
 ///
 /// Only accepts inline singletons or multi-hit postings with `csg_cnt <= STRICT_CSG_CUTOFF` (16),
-/// guaranteeing the minimizer survives `screen_batch_slots`.
+/// guaranteeing the minimizer survives `screen_batch_slots`. Note that this single-window probe
+/// is exact modulo `max_gene_candidates` / `MAX_ANCHORS_PER_CAND` saturation in `align_single_read`
+/// (if a repetitive read saturates candidate slots, proving a near-full-length annotated match
+/// still correctly suppresses emitting spurious clips).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn verify_no_clip_slot(
     idx: &MmapIndex,
@@ -4521,6 +4529,7 @@ pub(crate) fn verify_no_clip_slot(
                             return NoClipProbeResult::Proven;
                         }
                         if allow_1bp_clip
+                            && q_len_u >= 2
                             && ((oriented_read_pos >= 1 && q[1..] == r_slice[1..])
                                 || q[..q_len_u - 1] == r_slice[..q_len_u - 1])
                         {
@@ -4569,12 +4578,10 @@ pub(crate) fn verify_no_clip_slot(
                         return NoClipProbeResult::Proven;
                     }
                     if allow_1bp_clip
+                        && q_len_u >= 2
                         && ((oriented_read_pos >= 1 && q[1..] == r_slice[1..])
                             || q[..q_len_u - 1] == r_slice[..q_len_u - 1])
                     {
-                        return NoClipProbeResult::Proven;
-                    }
-                    if allow_mismatches && ungapped_score_meets(q, r_slice, cfg, no_clip_thresh) {
                         return NoClipProbeResult::Proven;
                     }
                 }
@@ -4649,11 +4656,10 @@ pub(crate) fn verify_no_clip_slot(
                     return NoClipProbeResult::Proven;
                 }
 
-                // 4. Gap-disabled spliced mismatch fallback (SJ-only / SE where >=1 mismatch passes)
+                // 4. Exact spliced mismatch fallback (preserves `cfg.enable_gapped` for parity with
+                //    `align_single_read`, since gapped DP can alter `to_boundary` crossing decisions)
                 if allow_mismatches && spliced_ext_tries < 2 {
                     spliced_ext_tries += 1;
-                    let mut local_cfg = cfg.clone();
-                    local_cfg.enable_gapped = false;
                     if let Some(aln) = extend_from_node_anchor(
                         gene_id,
                         read_is_sense,
@@ -4668,7 +4674,7 @@ pub(crate) fn verify_no_clip_slot(
                         q,
                         false,
                         no_clip_thresh,
-                        &local_cfg,
+                        cfg,
                         work,
                     ) {
                         if aln.score >= no_clip_thresh {
@@ -4761,8 +4767,6 @@ pub(crate) fn verify_no_clip_slot(
 
                 if allow_mismatches && spliced_ext_tries < 2 {
                     spliced_ext_tries += 1;
-                    let mut local_cfg = cfg.clone();
-                    local_cfg.enable_gapped = false;
                     if let Some(aln) = extend_from_jnc_anchor(
                         gene_id,
                         read_is_sense,
@@ -4777,7 +4781,7 @@ pub(crate) fn verify_no_clip_slot(
                         q,
                         false,
                         no_clip_thresh,
-                        &local_cfg,
+                        cfg,
                         work,
                     ) {
                         if aln.score >= no_clip_thresh {
@@ -4795,4 +4799,365 @@ pub(crate) fn verify_no_clip_slot(
     }
 
     NoClipProbeResult::TryNextWindow
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::graph::EdgeType;
+    use crate::index::AnnoJunctionRecord;
+
+    fn make_node(
+        gene_seq_offset: u32,
+        genomic_coord: u32,
+        len: u32,
+        left_edge: EdgeType,
+        right_edge: EdgeType,
+    ) -> NodeRecord {
+        NodeRecord {
+            gene_seq_offset,
+            genomic_coord,
+            len,
+            acceptor_flank_2bit: 0,
+            donor_flank_2bit: 0,
+            edges_packed: (left_edge as u8) | ((right_edge as u8) << 4),
+            splice_meta: 0,
+            acceptor_flank_len: 0,
+            donor_flank_len: 0,
+        }
+    }
+
+    #[test]
+    fn test_swar_fwd_and_rev_ref_n_xdrop_parity() {
+        // Adversarial counterexample: 10 matches + 1 mismatch + 39 reference 'N's + 100 matches.
+        // Score drops to 10*2 - 4 - 39 = -23 (< best_score - 36 = -16) across the ref 'N' run,
+        // then recovers on matches to 177. Matches MUST NOT trigger X-drop after ref 'N' runs.
+        let cfg = AlignConfig::default();
+        let q = vec![b'A'; 150];
+        let mut r_fwd = vec![b'A'; 150];
+        r_fwd[10] = b'C';
+        for b in &mut r_fwd[11..50] {
+            *b = b'N';
+        }
+
+        let mut dp1 = Vec::new();
+        let mut dp2 = Vec::new();
+        let (peak_fast, tb_fast) =
+            align_node_segment_fwd(&q, &r_fwd, false, true, false, 0, &cfg, &mut dp1);
+        // Setting `q_has_n = true` on a clean query forces `scan_ungapped_fallback_fwd`.
+        let (peak_fb, tb_fb) =
+            align_node_segment_fwd(&q, &r_fwd, true, true, false, 0, &cfg, &mut dp2);
+        assert_eq!(peak_fast, peak_fb);
+        assert_eq!(tb_fast, tb_fb);
+        assert_eq!(peak_fast.score, 177);
+        assert_eq!(peak_fast.read_used, 150);
+
+        // Also test with ungapped_loss_prune = true (min_branch = 100, max_loss = 200).
+        let (peak_fast_p, tb_fast_p) =
+            align_node_segment_fwd(&q, &r_fwd, false, true, false, 100, &cfg, &mut dp1);
+        let (peak_fb_p, tb_fb_p) =
+            align_node_segment_fwd(&q, &r_fwd, true, true, false, 100, &cfg, &mut dp2);
+        assert_eq!(peak_fast_p, peak_fb_p);
+        assert_eq!(tb_fast_p, tb_fb_p);
+        assert_eq!(peak_fast_p.score, 177);
+
+        // Mirror the exact same counterexample for `extend_backward`.
+        let mut r_rev = r_fwd.clone();
+        r_rev.reverse();
+        let nodes = [make_node(0, 1000, r_rev.len() as u32, EdgeType::SL, EdgeType::RS)];
+        let mut work1 = AlignWorkBuf::default();
+        let mut work2 = AlignWorkBuf::default();
+        let br_fast = extend_backward(
+            true,
+            &nodes,
+            &r_rev,
+            &[],
+            0,
+            r_rev.len() as u32,
+            q.len() as u32,
+            &q,
+            false,
+            0,
+            &cfg,
+            &mut work1,
+            0,
+        );
+        let br_fb = extend_backward(
+            true,
+            &nodes,
+            &r_rev,
+            &[],
+            0,
+            r_rev.len() as u32,
+            q.len() as u32,
+            &q,
+            true,
+            0,
+            &cfg,
+            &mut work2,
+            0,
+        );
+        assert_eq!(br_fast.score, br_fb.score);
+        assert_eq!(br_fast.soft_clip, br_fb.soft_clip);
+        assert_eq!(br_fast.segs, br_fb.segs);
+        assert_eq!(br_fast.score, 177);
+
+        // Backward with ungapped_loss_prune = true (disable gapped, tight-ish min_branch = 100).
+        let mut cfg_ng = cfg.clone();
+        cfg_ng.enable_gapped = false;
+        let br_fast_p = extend_backward(
+            true,
+            &nodes,
+            &r_rev,
+            &[],
+            0,
+            r_rev.len() as u32,
+            q.len() as u32,
+            &q,
+            false,
+            100,
+            &cfg_ng,
+            &mut work1,
+            0,
+        );
+        let br_fb_p = extend_backward(
+            true,
+            &nodes,
+            &r_rev,
+            &[],
+            0,
+            r_rev.len() as u32,
+            q.len() as u32,
+            &q,
+            true,
+            100,
+            &cfg_ng,
+            &mut work2,
+            0,
+        );
+        assert_eq!(br_fast_p.score, br_fb_p.score);
+        assert_eq!(br_fast_p.soft_clip, br_fb_p.soft_clip);
+        assert_eq!(br_fast_p.segs, br_fb_p.segs);
+    }
+
+    #[test]
+    fn test_swar_vs_fallback_randomized_exhaustive() {
+        const ACGT: [u8; 4] = *b"ACGT";
+        let mut rng: u64 = 0x5EED_CAFE_1234_5678;
+        let mut next_u64 = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+
+        let configs = [
+            AlignConfig::default(),
+            AlignConfig {
+                match_score: 3,
+                mismatch_penalty: -5,
+                ambig_score: -2,
+                ..Default::default()
+            },
+            AlignConfig {
+                match_score: 1,
+                mismatch_penalty: -3,
+                ambig_score: -1,
+                enable_gapped: false,
+                ..Default::default()
+            },
+            AlignConfig {
+                match_score: 0,
+                mismatch_penalty: -4,
+                ambig_score: -1,
+                enable_gapped: false,
+                ..Default::default()
+            },
+        ];
+
+        let mut dp1 = Vec::new();
+        let mut dp2 = Vec::new();
+        let mut work1 = AlignWorkBuf::default();
+        let mut work2 = AlignWorkBuf::default();
+
+        for case in 0..400usize {
+            let cfg = &configs[case % configs.len()];
+            let q_len = 1 + (next_u64() as usize % 96);
+            let r_len = 1 + (next_u64() as usize % 96);
+            let mut q = vec![0u8; q_len];
+            let mut r = vec![0u8; r_len];
+            for qb in &mut q {
+                *qb = ACGT[(next_u64() as usize) & 3];
+            }
+            let mm_pct = next_u64() % 40;
+            let n_pct = next_u64() % 30;
+            for i in 0..r_len {
+                let roll = next_u64() % 100;
+                if i < q_len && roll >= mm_pct + n_pct {
+                    r[i] = q[i];
+                } else if roll < n_pct {
+                    r[i] = b'N';
+                } else {
+                    r[i] = ACGT[(next_u64() as usize) & 3];
+                }
+            }
+            // Occasionally inject a long ref-'N' run to stress X-drop boundary recovery.
+            if case % 5 == 0 && r_len > 25 {
+                let n_start = (next_u64() as usize) % (r_len - 20);
+                let n_len = (1 + (next_u64() as usize) % 45).min(r_len - n_start);
+                for b in &mut r[n_start..n_start + n_len] {
+                    *b = b'N';
+                }
+            }
+
+            let min_branch = match case % 4 {
+                0 => 0,
+                1 => (q_len as i32) * cfg.match_score - 12,
+                2 => (q_len as i32) * cfg.match_score - 48,
+                _ => ((q_len as i32) * cfg.match_score) / 2,
+            };
+            let allow_gapped = (case & 1) == 0;
+
+            let (p_fast, tb_fast) = align_node_segment_fwd(
+                &q,
+                &r,
+                false,
+                true,
+                allow_gapped,
+                min_branch,
+                cfg,
+                &mut dp1,
+            );
+            let (p_fb, tb_fb) = align_node_segment_fwd(
+                &q,
+                &r,
+                true,
+                true,
+                allow_gapped,
+                min_branch,
+                cfg,
+                &mut dp2,
+            );
+            assert_eq!(p_fast, p_fb, "fwd peak mismatch on case {case}");
+            assert_eq!(tb_fast, tb_fb, "fwd to_boundary mismatch on case {case}");
+
+            let nodes = [make_node(0, 1000, r.len() as u32, EdgeType::SL, EdgeType::RS)];
+            let b_fast = extend_backward(
+                true,
+                &nodes,
+                &r,
+                &[],
+                0,
+                r.len() as u32,
+                q.len() as u32,
+                &q,
+                false,
+                min_branch,
+                cfg,
+                &mut work1,
+                0,
+            );
+            let b_fb = extend_backward(
+                true,
+                &nodes,
+                &r,
+                &[],
+                0,
+                r.len() as u32,
+                q.len() as u32,
+                &q,
+                true,
+                min_branch,
+                cfg,
+                &mut work2,
+                0,
+            );
+            assert_eq!(b_fast.score, b_fb.score, "rev score mismatch on case {case}");
+            assert_eq!(
+                b_fast.soft_clip, b_fb.soft_clip,
+                "rev soft_clip mismatch on case {case}"
+            );
+            assert_eq!(b_fast.segs, b_fb.segs, "rev segs mismatch on case {case}");
+        }
+    }
+
+    #[test]
+    fn test_exact_spliced_1bp_clip_requires_7bp_overhang() {
+        // Two spliced exons: Node 0 (20 bp, donor LR) -> Node 1 (20 bp, acceptor LR).
+        let seq0 = b"ACGTACGTACGTACGTACGT";
+        let seq1 = b"TGACTGACTGACTGACTGAC";
+        let mut gene_seq = Vec::new();
+        gene_seq.extend_from_slice(seq0);
+        gene_seq.extend_from_slice(seq1);
+        let nodes = [
+            make_node(0, 1000, 20, EdgeType::SL, EdgeType::LR),
+            make_node(20, 2000, 20, EdgeType::LR, EdgeType::RS),
+        ];
+        let jncs = [AnnoJunctionRecord {
+            src_node: 0,
+            dst_node: 1,
+            flags: 0,
+            tx_support: 1,
+        }];
+
+        // 5-bp overhang into Node 1 ending with a 1-bp terminal mismatch:
+        // even with min_anno_overhang=4, flank_matches_acceptor rejects 1 mm when compared < 7.
+        let mut q_short = Vec::new();
+        q_short.extend_from_slice(seq0);
+        q_short.extend_from_slice(b"TGACA"); // 4 matches + 1 terminal mismatch (rem_after = 5 < 7)
+        assert_eq!(
+            exact_spliced_fwd(true, &nodes, &gene_seq, &jncs, 0, 0, 0, &q_short, 4, true, 0),
+            None
+        );
+
+        // 7-bp overhang with 1-bp terminal mismatch satisfies compared >= 7 => Some(1).
+        let mut q_ok = Vec::new();
+        q_ok.extend_from_slice(seq0);
+        q_ok.extend_from_slice(b"TGACTGC"); // 6 matches + 1 terminal mismatch (rem_after = 7)
+        assert_eq!(
+            exact_spliced_fwd(true, &nodes, &gene_seq, &jncs, 0, 0, 0, &q_ok, 4, true, 0),
+            Some(1)
+        );
+
+        // Mirror for exact_spliced_rev: 5-bp left overhang into Node 0 (ends in TACGT) with 1-bp leading mismatch.
+        let mut q_rev_short = Vec::new();
+        q_rev_short.extend_from_slice(b"CACGT"); // 1 leading mismatch + 4 matches (rem_before = 5 < 7)
+        q_rev_short.extend_from_slice(seq1);
+        assert_eq!(
+            exact_spliced_rev(
+                true,
+                &nodes,
+                &gene_seq,
+                &jncs,
+                1,
+                20,
+                q_rev_short.len() as u32,
+                &q_rev_short,
+                4,
+                true,
+                0,
+            ),
+            None
+        );
+
+        let mut q_rev_ok = Vec::new();
+        q_rev_ok.extend_from_slice(b"AGTACGT"); // 1 leading mismatch + 6 matches (rem_before = 7)
+        q_rev_ok.extend_from_slice(seq1);
+        assert_eq!(
+            exact_spliced_rev(
+                true,
+                &nodes,
+                &gene_seq,
+                &jncs,
+                1,
+                20,
+                q_rev_ok.len() as u32,
+                &q_rev_ok,
+                4,
+                true,
+                0,
+            ),
+            Some(1)
+        );
+    }
 }
