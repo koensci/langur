@@ -33,9 +33,9 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::fs::File;
-use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
+use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{mpsc, Mutex};
 use std::time::Instant;
 
@@ -52,6 +52,7 @@ const MID_EXON_MICROHOMOLOGY: i32 = 3;
 const SEED_CAND_CAP: usize = 256;
 const MIN_POLYA_CLIP: u32 = 6;
 const PAS_CLUSTER_WINDOW: u32 = 15;
+const PAS_WINDOW_MERGE_GAP: usize = 4096;
 
 /// Configuration for `langur discover`.
 #[derive(Clone, Debug)]
@@ -1782,6 +1783,441 @@ fn open_fasta_reader(path: &Path) -> Result<Box<dyn FastxReader>> {
         .map_err(|e| LangurError::Fasta(format!("failed to open FASTA {}: {e}", path.display())))
 }
 
+/// Lookup table mapping raw FASTA ASCII byte -> uppercase normalized (`A/C/G/T/N`),
+/// with bit 7 (`0x80`) set on unexpected structural bytes (`\n`, `\r`, `>`) so `.fai`
+/// line-wrapping mismatches are detected branchlessly during sequence extraction.
+/// Among valid outputs (`A=0x41, C=0x43, G=0x47, T=0x54, N=0x4E`), only `N` has bit 3 (`0x08`) set.
+const FAI_NORM_LUT: [u8; 256] = {
+    let mut lut = [b'N'; 256];
+    lut[b'A' as usize] = b'A';
+    lut[b'a' as usize] = b'A';
+    lut[b'C' as usize] = b'C';
+    lut[b'c' as usize] = b'C';
+    lut[b'G' as usize] = b'G';
+    lut[b'g' as usize] = b'G';
+    lut[b'T' as usize] = b'T';
+    lut[b't' as usize] = b'T';
+    lut[b'U' as usize] = b'T';
+    lut[b'u' as usize] = b'T';
+    lut[b'\n' as usize] = 0x80;
+    lut[b'\r' as usize] = 0x80;
+    lut[b'>' as usize] = 0x80;
+    lut
+};
+
+/// Lookup table mapping raw FASTA ASCII byte -> uppercase reverse-complemented (`A/C/G/T/N`),
+/// with bit 7 (`0x80`) set on unexpected structural bytes (`\n`, `\r`, `>`).
+const FAI_RC_NORM_LUT: [u8; 256] = {
+    let mut lut = [b'N'; 256];
+    lut[b'A' as usize] = b'T';
+    lut[b'a' as usize] = b'T';
+    lut[b'C' as usize] = b'G';
+    lut[b'c' as usize] = b'G';
+    lut[b'G' as usize] = b'C';
+    lut[b'g' as usize] = b'C';
+    lut[b'T' as usize] = b'A';
+    lut[b't' as usize] = b'A';
+    lut[b'U' as usize] = b'A';
+    lut[b'u' as usize] = b'A';
+    lut[b'\n' as usize] = 0x80;
+    lut[b'\r' as usize] = 0x80;
+    lut[b'>' as usize] = 0x80;
+    lut
+};
+
+#[derive(Clone, Copy)]
+struct FaiEntry {
+    length: u64,
+    offset: u64,
+    line_bases: u64,
+    line_width: u64,
+    end_byte: u64,
+}
+
+fn fai_end_byte(length: u64, offset: u64, line_bases: u64, line_width: u64) -> Option<u64> {
+    if length == 0 {
+        return Some(offset);
+    }
+    if line_bases == 0 || line_width < line_bases || line_width - line_bases > 2 {
+        return None;
+    }
+    let full_lines = length / line_bases;
+    let rem = length % line_bases;
+    if rem == 0 {
+        offset
+            .checked_add((full_lines - 1).checked_mul(line_width)?)?
+            .checked_add(line_bases)
+    } else {
+        offset
+            .checked_add(full_lines.checked_mul(line_width)?)?
+            .checked_add(rem)
+    }
+}
+
+fn fai_span_byte_range(entry: &FaiEntry, start0: usize, end0: usize) -> Option<(u64, usize)> {
+    if start0 >= end0 || (end0 as u64) > entry.length || entry.line_bases == 0 {
+        return None;
+    }
+    let s0 = start0 as u64;
+    let last = (end0 - 1) as u64;
+    let file_start = entry
+        .offset
+        .checked_add((s0 / entry.line_bases).checked_mul(entry.line_width)?)?
+        .checked_add(s0 % entry.line_bases)?;
+    let file_end = entry
+        .offset
+        .checked_add((last / entry.line_bases).checked_mul(entry.line_width)?)?
+        .checked_add(last % entry.line_bases)?
+        .checked_add(1)?;
+    let raw_len = usize::try_from(file_end.checked_sub(file_start)?).ok()?;
+    Some((file_start, raw_len))
+}
+
+fn try_load_validated_fai(
+    fasta_path: &Path,
+    by_chrom: &FxHashMap<String, Vec<u32>>,
+) -> Option<FxHashMap<String, FaiEntry>> {
+    let mut fa_file = File::open(fasta_path).ok()?;
+    let meta = fa_file.metadata().ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let file_len = meta.len();
+    if file_len == 0 {
+        return None;
+    }
+    let (magic, n) = crate::annotate::read_magic_2(&mut fa_file).ok()?;
+    if n == 2 && magic == [0x1F, 0x8B] {
+        return None;
+    }
+
+    let mut fai_os = fasta_path.as_os_str().to_os_string();
+    fai_os.push(".fai");
+    let fai_path = PathBuf::from(fai_os);
+    let fai_meta = std::fs::metadata(&fai_path).ok()?;
+    if !fai_meta.is_file() || fai_meta.len() == 0 || fai_meta.len() > 64 * 1024 * 1024 {
+        return None;
+    }
+    let fai_text = std::fs::read_to_string(&fai_path).ok()?;
+
+    let mut entries: FxHashMap<String, FaiEntry> = FxHashMap::default();
+    let mut all_spans: Vec<(u64, u64)> = Vec::new();
+    let mut max_end_byte = 0u64;
+    for line in fai_text.lines() {
+        if line.is_empty() {
+            continue;
+        }
+        let mut cols = line.split('\t');
+        let name = cols.next()?;
+        if name.is_empty() || name.bytes().any(|b| b.is_ascii_whitespace()) {
+            return None;
+        }
+        let length: u64 = cols.next()?.parse().ok()?;
+        let offset: u64 = cols.next()?.parse().ok()?;
+        let line_bases: u64 = cols.next()?.parse().ok()?;
+        let line_width: u64 = cols.next()?.parse().ok()?;
+        if length > usize::MAX as u64 {
+            return None;
+        }
+        let end_byte = fai_end_byte(length, offset, line_bases, line_width)?;
+        if end_byte > file_len {
+            return None;
+        }
+        max_end_byte = max_end_byte.max(end_byte);
+        all_spans.push((offset, end_byte));
+        // Preserve first-record-wins semantics matching streaming `seen_chroms.insert`.
+        entries.entry(name.to_owned()).or_insert(FaiEntry {
+            length,
+            offset,
+            line_bases,
+            line_width,
+            end_byte,
+        });
+    }
+    if entries.is_empty() {
+        return None;
+    }
+
+    // Reject truncated `.fai` if trailing bytes after the last indexed contig contain records.
+    let tail_len = file_len.saturating_sub(max_end_byte);
+    if tail_len > 64 {
+        return None;
+    }
+    if tail_len > 0 {
+        let mut tail_buf = [0u8; 64];
+        fa_file.seek(SeekFrom::Start(max_end_byte)).ok()?;
+        fa_file.read_exact(&mut tail_buf[..tail_len as usize]).ok()?;
+        if tail_buf[..tail_len as usize]
+            .iter()
+            .any(|&b| !b.is_ascii_whitespace())
+        {
+            return None;
+        }
+    }
+
+    let matched = by_chrom
+        .keys()
+        .filter(|c| entries.contains_key(c.as_str()))
+        .count();
+    if matched == 0 {
+        return None;
+    }
+
+    // If any candidate chrom is absent from `.fai`, verify `.fai` did not omit a FASTA record
+    // in any gap between indexed contigs; otherwise fall back to streaming `needletail`.
+    if matched < by_chrom.len() {
+        all_spans.sort_unstable_by_key(|&(off, _)| off);
+        let mut gap_buf = Vec::new();
+        let mut prev_end = 0u64;
+        for &(off, end_b) in &all_spans {
+            if off < prev_end {
+                return None;
+            }
+            let gap = off - prev_end;
+            if gap > 4096 {
+                return None;
+            }
+            if gap > 0 {
+                gap_buf.resize(gap as usize, 0);
+                fa_file.seek(SeekFrom::Start(prev_end)).ok()?;
+                fa_file.read_exact(&mut gap_buf).ok()?;
+                if gap_buf.iter().filter(|&&b| b == b'>').count() > 1 {
+                    return None;
+                }
+            }
+            prev_end = end_b;
+        }
+    }
+
+    // Validate header identity, line-ending cadence, and end boundary for every matched chrom.
+    let mut hdr_buf = [0u8; 4096];
+    for chrom_name in by_chrom.keys() {
+        let Some(entry) = entries.get(chrom_name.as_str()) else {
+            continue;
+        };
+        if entry.offset < 2 {
+            return None;
+        }
+        let probe_len = entry.offset.min(hdr_buf.len() as u64) as usize;
+        let probe_start = entry.offset - probe_len as u64;
+        fa_file.seek(SeekFrom::Start(probe_start)).ok()?;
+        fa_file.read_exact(&mut hdr_buf[..probe_len]).ok()?;
+        if hdr_buf[probe_len - 1] != b'\n' {
+            return None;
+        }
+        let line_start = match hdr_buf[..probe_len - 1].iter().rposition(|&b| b == b'\n') {
+            Some(p) => p + 1,
+            None if probe_start == 0 => 0,
+            None => return None,
+        };
+        let mut hdr_line = &hdr_buf[line_start..probe_len - 1];
+        if hdr_line.ends_with(b"\r") {
+            hdr_line = &hdr_line[..hdr_line.len() - 1];
+        }
+        if !hdr_line.starts_with(b">") {
+            return None;
+        }
+        let id_tok = std::str::from_utf8(&hdr_line[1..])
+            .ok()?
+            .split_whitespace()
+            .next()?;
+        if id_tok != chrom_name.as_str() {
+            return None;
+        }
+        if entry.length > entry.line_bases && entry.line_width > entry.line_bases {
+            let nl_len = (entry.line_width - entry.line_bases) as usize;
+            let mut nl_buf = [0u8; 2];
+            fa_file
+                .seek(SeekFrom::Start(entry.offset + entry.line_bases))
+                .ok()?;
+            fa_file.read_exact(&mut nl_buf[..nl_len]).ok()?;
+            if (nl_len == 1 && nl_buf[0] != b'\n')
+                || (nl_len == 2 && (nl_buf[0] != b'\r' || nl_buf[1] != b'\n'))
+            {
+                return None;
+            }
+        }
+        if entry.end_byte < file_len {
+            let mut after = [0u8; 1];
+            fa_file.seek(SeekFrom::Start(entry.end_byte)).ok()?;
+            fa_file.read_exact(&mut after).ok()?;
+            if after[0] != b'\n' && after[0] != b'\r' && after[0] != b'>' {
+                return None;
+            }
+        }
+    }
+
+    Some(entries)
+}
+
+/// Seek and read 0-based half-open `[start0, end0)` from a validated `.fai` FASTA file,
+/// stripping `\r`/`\n` while normalizing (and reverse-complementing when `!is_pos`) directly into
+/// `tx_buf`. Returns `Ok(has_ambig)` or `Err(())` if an I/O error or `.fai` wrapping mismatch occurs.
+fn read_fai_tx_span(
+    file: &mut File,
+    entry: &FaiEntry,
+    start0: usize,
+    end0: usize,
+    is_pos: bool,
+    raw_buf: &mut Vec<u8>,
+    tx_buf: &mut Vec<u8>,
+) -> std::result::Result<bool, ()> {
+    let (file_start, raw_len) = fai_span_byte_range(entry, start0, end0).ok_or(())?;
+    let n_bases = end0 - start0;
+    if raw_buf.len() < raw_len {
+        raw_buf.resize(raw_len, 0);
+    } else {
+        raw_buf.truncate(raw_len);
+    }
+    file.seek(SeekFrom::Start(file_start)).map_err(|_| ())?;
+    file.read_exact(raw_buf).map_err(|_| ())?;
+
+    if tx_buf.len() < n_bases {
+        tx_buf.resize(n_bases, 0);
+    } else {
+        tx_buf.truncate(n_bases);
+    }
+
+    let lb = entry.line_bases as usize;
+    let nl_len = (entry.line_width - entry.line_bases) as usize;
+    let start_col = (start0 as u64 % entry.line_bases) as usize;
+    let mut raw_pos = 0usize;
+    let mut rem = n_bases;
+    let mut max_chunk = lb - start_col;
+    let mut flags = 0u8;
+
+    if is_pos {
+        let mut dst_pos = 0usize;
+        while rem > 0 {
+            let clen = rem.min(max_chunk);
+            let src = &raw_buf[raw_pos..raw_pos + clen];
+            let dst = &mut tx_buf[dst_pos..dst_pos + clen];
+            for (d, &b) in dst.iter_mut().zip(src) {
+                let nb = FAI_NORM_LUT[b as usize];
+                flags |= nb;
+                *d = nb;
+            }
+            raw_pos += clen;
+            dst_pos += clen;
+            rem -= clen;
+            if rem > 0 {
+                if nl_len == 1 {
+                    if raw_buf[raw_pos] != b'\n' {
+                        return Err(());
+                    }
+                    raw_pos += 1;
+                } else if nl_len == 2 {
+                    if raw_buf[raw_pos] != b'\r' || raw_buf[raw_pos + 1] != b'\n' {
+                        return Err(());
+                    }
+                    raw_pos += 2;
+                }
+                max_chunk = lb;
+            }
+        }
+    } else {
+        let mut dst_end = n_bases;
+        while rem > 0 {
+            let clen = rem.min(max_chunk);
+            let src = &raw_buf[raw_pos..raw_pos + clen];
+            dst_end -= clen;
+            let dst = &mut tx_buf[dst_end..dst_end + clen];
+            for (d, &b) in dst.iter_mut().zip(src.iter().rev()) {
+                let nb = FAI_RC_NORM_LUT[b as usize];
+                flags |= nb;
+                *d = nb;
+            }
+            raw_pos += clen;
+            rem -= clen;
+            if rem > 0 {
+                if nl_len == 1 {
+                    if raw_buf[raw_pos] != b'\n' {
+                        return Err(());
+                    }
+                    raw_pos += 1;
+                } else if nl_len == 2 {
+                    if raw_buf[raw_pos] != b'\r' || raw_buf[raw_pos + 1] != b'\n' {
+                        return Err(());
+                    }
+                    raw_pos += 2;
+                }
+                max_chunk = lb;
+            }
+        }
+    }
+
+    if raw_pos != raw_len || (flags & 0x80) != 0 {
+        return Err(());
+    }
+    Ok((flags & 0x08) != 0)
+}
+
+/// Seek and append normalized genomic bases for 0-based half-open `[start0, end0)` into `dst_buf`,
+/// validating `.fai` line endings and rejecting unexpected structural bytes.
+fn append_fai_norm_genomic(
+    file: &mut File,
+    entry: &FaiEntry,
+    start0: usize,
+    end0: usize,
+    raw_buf: &mut Vec<u8>,
+    dst_buf: &mut Vec<u8>,
+) -> std::result::Result<(), ()> {
+    let (file_start, raw_len) = fai_span_byte_range(entry, start0, end0).ok_or(())?;
+    let n_bases = end0 - start0;
+    if raw_buf.len() < raw_len {
+        raw_buf.resize(raw_len, 0);
+    } else {
+        raw_buf.truncate(raw_len);
+    }
+    file.seek(SeekFrom::Start(file_start)).map_err(|_| ())?;
+    file.read_exact(raw_buf).map_err(|_| ())?;
+
+    let dst_start = dst_buf.len();
+    dst_buf.resize(dst_start + n_bases, 0);
+
+    let lb = entry.line_bases as usize;
+    let nl_len = (entry.line_width - entry.line_bases) as usize;
+    let start_col = (start0 as u64 % entry.line_bases) as usize;
+    let mut raw_pos = 0usize;
+    let mut dst_pos = dst_start;
+    let mut rem = n_bases;
+    let mut max_chunk = lb - start_col;
+    let mut flags = 0u8;
+
+    while rem > 0 {
+        let clen = rem.min(max_chunk);
+        let src = &raw_buf[raw_pos..raw_pos + clen];
+        let dst = &mut dst_buf[dst_pos..dst_pos + clen];
+        for (d, &b) in dst.iter_mut().zip(src) {
+            let nb = FAI_NORM_LUT[b as usize];
+            flags |= nb;
+            *d = nb;
+        }
+        raw_pos += clen;
+        dst_pos += clen;
+        rem -= clen;
+        if rem > 0 {
+            if nl_len == 1 {
+                if raw_buf[raw_pos] != b'\n' {
+                    return Err(());
+                }
+                raw_pos += 1;
+            } else if nl_len == 2 {
+                if raw_buf[raw_pos] != b'\r' || raw_buf[raw_pos + 1] != b'\n' {
+                    return Err(());
+                }
+                raw_pos += 2;
+            }
+            max_chunk = lb;
+        }
+    }
+
+    if raw_pos != raw_len || (flags & 0x80) != 0 {
+        return Err(());
+    }
+    Ok(())
+}
+
 const KMER_BITSET_WORDS: usize = (1 << (2 * SEED_K)) / 64;
 const KMER_SUMMARY_WORDS: usize = KMER_BITSET_WORDS / 64;
 const SMALL_KMER_FAST_MAX: usize = 2;
@@ -2413,28 +2849,31 @@ fn count_mismatches_limited(a: &[u8], b: &[u8], limit: u32) -> Option<u32> {
     Some(mm)
 }
 
-/// Resolve all collapsed clips for a single candidate gene against its 5'->3' transcript-oriented
-/// genomic sequence, returning newly discovered canonical junctions `(intron_start, intron_end, motif, reads)`.
-fn discover_gene_junctions(
-    idx: &MmapIndex,
-    gene_id: u32,
-    chrom_seq: &[u8],
-    clips: &FxHashMap<ClipKey, ClipSupport>,
-    anchor_anno: &AnchorAnnoMap,
-    cfg: &DiscoverConfig,
-) -> Vec<(u32, u32, &'static str, u32)> {
-    let gene = &idx.genes()[gene_id as usize];
-    let is_pos = gene.is_pos_strand();
-    let g_start = gene.genomic_start;
-    let g_end = gene.genomic_end;
-    if g_start == 0 || g_end < g_start || (g_end as usize) > chrom_seq.len() {
-        return Vec::new();
-    }
-    let nodes = idx.gene_nodes(gene_id);
+struct GeneAnchorPrefilter {
+    anchor_totals: FxHashMap<(u16, ClipKind), u32>,
+    total_don_clips: u32,
+    total_acc_clips: u32,
+}
 
-    // Gene-level & directional support prefilter: allow split-support junctions
-    // (e.g. 2 donor-side + 2 acceptor-side reads reaching min_reads=3) by only skipping
-    // an anchor when its own support plus all opposite-side clips in the gene cannot reach min_reads.
+impl GeneAnchorPrefilter {
+    fn anchor_can_reach_min(&self, tot: u32, kind: ClipKind, min_reads: u32) -> bool {
+        let opp = if kind.is_donor() {
+            self.total_acc_clips
+        } else {
+            self.total_don_clips
+        };
+        tot.saturating_add(opp) >= min_reads
+    }
+}
+
+/// Gene-level & directional support prefilter: allow split-support junctions
+/// (e.g. 2 donor-side + 2 acceptor-side reads reaching min_reads=3) by only skipping
+/// an anchor when its own support plus all opposite-side clips in the gene cannot reach min_reads.
+/// Returns `None` if no anchor in `clips` can possibly reach `min_reads`.
+fn prefilter_gene_anchors(
+    clips: &FxHashMap<ClipKey, ClipSupport>,
+    min_reads: u32,
+) -> Option<GeneAnchorPrefilter> {
     let mut anchor_totals: FxHashMap<(u16, ClipKind), u32> = FxHashMap::default();
     let mut total_don_clips = 0u32;
     let mut total_acc_clips = 0u32;
@@ -2447,16 +2886,44 @@ fn discover_gene_junctions(
             total_acc_clips = total_acc_clips.saturating_add(sup.total);
         }
     }
-    if total_don_clips.saturating_add(total_acc_clips) < cfg.min_reads {
+    if total_don_clips.saturating_add(total_acc_clips) < min_reads {
+        return None;
+    }
+    let pf = GeneAnchorPrefilter {
+        anchor_totals,
+        total_don_clips,
+        total_acc_clips,
+    };
+    if !pf
+        .anchor_totals
+        .iter()
+        .any(|(&(_, kind), &tot)| pf.anchor_can_reach_min(tot, kind, min_reads))
+    {
+        return None;
+    }
+    Some(pf)
+}
+
+/// Resolve all collapsed clips for a single candidate gene against its 5'->3' transcript-oriented
+/// genomic sequence, returning newly discovered canonical junctions `(intron_start, intron_end, motif, reads)`.
+fn discover_gene_junctions(
+    idx: &MmapIndex,
+    gene_id: u32,
+    chrom_seq: &[u8],
+    clips: &FxHashMap<ClipKey, ClipSupport>,
+    anchor_anno: &AnchorAnnoMap,
+    cfg: &DiscoverConfig,
+    tx_buf: &mut Vec<u8>,
+) -> Vec<(u32, u32, &'static str, u32)> {
+    let gene = &idx.genes()[gene_id as usize];
+    let is_pos = gene.is_pos_strand();
+    let g_start = gene.genomic_start;
+    let g_end = gene.genomic_end;
+    if g_start == 0 || g_end < g_start || (g_end as usize) > chrom_seq.len() {
         return Vec::new();
     }
-    let anchor_can_reach_min = |tot: u32, kind: ClipKind| -> bool {
-        let opp = if kind.is_donor() {
-            total_acc_clips
-        } else {
-            total_don_clips
-        };
-        tot.saturating_add(opp) >= cfg.min_reads
+    let Some(pf) = prefilter_gene_anchors(clips, cfg.min_reads) else {
+        return Vec::new();
     };
 
     // Extract 5'->3' transcript-oriented genomic span of gene G (with optional flank padding
@@ -2464,13 +2931,46 @@ fn discover_gene_junctions(
     let ext_start = g_start.saturating_sub(cfg.flank_pad).max(1);
     let ext_end = g_end.saturating_add(cfg.flank_pad).min(chrom_seq.len() as u32);
     let raw_span = &chrom_seq[(ext_start as usize - 1)..(ext_end as usize)];
-    let span_len = raw_span.len();
-    let mut gene_tx_seq = Vec::with_capacity(span_len);
+    tx_buf.clear();
     let has_ambig = if is_pos {
-        append_normalized(raw_span, &mut gene_tx_seq)
+        append_normalized(raw_span, tx_buf)
     } else {
-        append_revcomp_normalized(raw_span, &mut gene_tx_seq)
+        append_revcomp_normalized(raw_span, tx_buf)
     };
+    discover_gene_junctions_from_tx_seq(
+        idx,
+        gene_id,
+        ext_start,
+        ext_end,
+        tx_buf,
+        has_ambig,
+        clips,
+        &pf,
+        anchor_anno,
+        cfg,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn discover_gene_junctions_from_tx_seq(
+    idx: &MmapIndex,
+    gene_id: u32,
+    ext_start: u32,
+    ext_end: u32,
+    gene_tx_seq: &[u8],
+    has_ambig: bool,
+    clips: &FxHashMap<ClipKey, ClipSupport>,
+    pf: &GeneAnchorPrefilter,
+    anchor_anno: &AnchorAnnoMap,
+    cfg: &DiscoverConfig,
+) -> Vec<(u32, u32, &'static str, u32)> {
+    let gene = &idx.genes()[gene_id as usize];
+    let is_pos = gene.is_pos_strand();
+    let nodes = idx.gene_nodes(gene_id);
+    let anchor_totals = &pf.anchor_totals;
+    let anchor_can_reach_min =
+        |tot: u32, kind: ClipKind| -> bool { pf.anchor_can_reach_min(tot, kind, cfg.min_reads) };
+    let span_len = gene_tx_seq.len();
 
     // Helper: map CSG node to 0-based transcript-oriented [t_5p, t_3p] inclusive within `gene_tx_seq`
     let node_t_bounds = |nid: u16| -> (usize, usize) {
@@ -2537,7 +3037,7 @@ fn discover_gene_junctions(
     let mut win_lo = span_len;
     let mut win_hi = 0usize;
     let mut has_boundary_anchor = false;
-    for (&(nid, kind), &tot) in &anchor_totals {
+    for (&(nid, kind), &tot) in anchor_totals {
         if !anchor_can_reach_min(tot, kind) || (nid as usize) >= nodes.len() {
             continue;
         }
@@ -2643,7 +3143,7 @@ fn discover_gene_junctions(
                         continue;
                     }
                     let td = t3;
-                    if donor_motif_code(&gene_tx_seq, td).is_none() {
+                    if donor_motif_code(gene_tx_seq, td).is_none() {
                         continue;
                     }
                     if b_off > 0 {
@@ -2715,7 +3215,7 @@ fn discover_gene_junctions(
                         continue;
                     }
                     let ta = t5;
-                    if acceptor_motif_code(&gene_tx_seq, ta).is_none() {
+                    if acceptor_motif_code(gene_tx_seq, ta).is_none() {
                         continue;
                     }
                     if b_off > 0 {
@@ -2797,7 +3297,7 @@ fn discover_gene_junctions(
                         continue;
                     }
                     let td = td_is as usize;
-                    if donor_motif_code(&gene_tx_seq, td).is_none() {
+                    if donor_motif_code(gene_tx_seq, td).is_none() {
                         continue;
                     }
                     // If shift > 0, first `shift` bases of `q_all` belong to exon `td_raw+1..=td`
@@ -2827,7 +3327,7 @@ fn discover_gene_junctions(
                         if ta - td - 1 > cfg.max_intron as usize {
                             break;
                         }
-                        let Some((m_rank, motif_str)) = canonical_motif_rank(&gene_tx_seq, td, ta)
+                        let Some((m_rank, motif_str)) = canonical_motif_rank(gene_tx_seq, td, ta)
                         else {
                             continue;
                         };
@@ -2907,7 +3407,7 @@ fn discover_gene_junctions(
                         continue;
                     }
                     let ta = ta_is as usize;
-                    if acceptor_motif_code(&gene_tx_seq, ta).is_none() {
+                    if acceptor_motif_code(gene_tx_seq, ta).is_none() {
                         continue;
                     }
                     // If shift < 0, last `(-shift)` bases of `q_all` belong to exon `ta..ta_raw`
@@ -2937,7 +3437,7 @@ fn discover_gene_junctions(
                         if ta - td - 1 > cfg.max_intron as usize {
                             break;
                         }
-                        let Some((m_rank, motif_str)) = canonical_motif_rank(&gene_tx_seq, td, ta)
+                        let Some((m_rank, motif_str)) = canonical_motif_rank(gene_tx_seq, td, ta)
                         else {
                             continue;
                         };
@@ -3003,7 +3503,7 @@ fn discover_gene_junctions(
     }
 
     if !prepared_clips.is_empty() {
-        scratch.scan(&gene_tx_seq, has_ambig);
+        scratch.scan(gene_tx_seq, has_ambig);
 
         for pc in &prepared_clips {
             let cnt = pc.sup.total;
@@ -3038,7 +3538,7 @@ fn discover_gene_junctions(
                                     break;
                                 }
                                 let ta = p - off;
-                                if canonical_motif_rank(&gene_tx_seq, td, ta).is_some() {
+                                if canonical_motif_rank(gene_tx_seq, td, ta).is_some() {
                                     cand_positions.push(ta);
                                     if cand_positions.len() >= cap {
                                         break;
@@ -3053,7 +3553,7 @@ fn discover_gene_junctions(
                         let mut tied = false;
                         for &ta in &cand_positions {
                             let Some((m_rank, motif_str)) =
-                                canonical_motif_rank(&gene_tx_seq, td, ta)
+                                canonical_motif_rank(gene_tx_seq, td, ta)
                             else {
                                 continue;
                             };
@@ -3117,7 +3617,7 @@ fn discover_gene_junctions(
                             if ta_next - td > cfg.max_intron as usize {
                                 break;
                             }
-                            if acceptor_motif_code(&gene_tx_seq, ta_next).is_none() {
+                            if acceptor_motif_code(gene_tx_seq, ta_next).is_none() {
                                 continue;
                             }
                             let max_me = MICROEXON_MAX_LEN.min(qlen - MICROEXON_MIN_EXON_SUF);
@@ -3145,7 +3645,7 @@ fn discover_gene_junctions(
                                 cand_positions.clear();
                                 if me_len >= SEED_K {
                                     collect_microexon_seed_hits(
-                                        &gene_tx_seq,
+                                        gene_tx_seq,
                                         has_ambig,
                                         win_lo,
                                         win_hi,
@@ -3167,12 +3667,12 @@ fn discover_gene_junctions(
                                 }
                                 for &ms in &cand_positions {
                                     let me_end = ms + me_len - 1;
-                                    let Some((r1, m1)) = canonical_motif_rank(&gene_tx_seq, td, ms)
+                                    let Some((r1, m1)) = canonical_motif_rank(gene_tx_seq, td, ms)
                                     else {
                                         continue;
                                     };
                                     let Some((r2, m2)) =
-                                        canonical_motif_rank(&gene_tx_seq, me_end, ta_next)
+                                        canonical_motif_rank(gene_tx_seq, me_end, ta_next)
                                     else {
                                         continue;
                                     };
@@ -3265,7 +3765,7 @@ fn discover_gene_junctions(
                                     break;
                                 }
                                 let td = p + tail_to_td;
-                                if canonical_motif_rank(&gene_tx_seq, td, ta).is_some() {
+                                if canonical_motif_rank(gene_tx_seq, td, ta).is_some() {
                                     cand_positions.push(td);
                                     if cand_positions.len() >= cap {
                                         break;
@@ -3280,7 +3780,7 @@ fn discover_gene_junctions(
                         let mut tied = false;
                         for &td in &cand_positions {
                             let Some((m_rank, motif_str)) =
-                                canonical_motif_rank(&gene_tx_seq, td, ta)
+                                canonical_motif_rank(gene_tx_seq, td, ta)
                             else {
                                 continue;
                             };
@@ -3343,7 +3843,7 @@ fn discover_gene_junctions(
                             if ta - td_prev > cfg.max_intron as usize {
                                 break;
                             }
-                            if donor_motif_code(&gene_tx_seq, td_prev).is_none() {
+                            if donor_motif_code(gene_tx_seq, td_prev).is_none() {
                                 continue;
                             }
                             let max_me = MICROEXON_MAX_LEN.min(qlen - MICROEXON_MIN_EXON_SUF);
@@ -3371,7 +3871,7 @@ fn discover_gene_junctions(
                                 cand_positions.clear();
                                 if me_len >= SEED_K {
                                     collect_microexon_seed_hits(
-                                        &gene_tx_seq,
+                                        gene_tx_seq,
                                         has_ambig,
                                         win_lo,
                                         win_hi,
@@ -3394,12 +3894,12 @@ fn discover_gene_junctions(
                                 for &ms in &cand_positions {
                                     let me_end = ms + me_len - 1;
                                     let Some((r1, m1)) =
-                                        canonical_motif_rank(&gene_tx_seq, td_prev, ms)
+                                        canonical_motif_rank(gene_tx_seq, td_prev, ms)
                                     else {
                                         continue;
                                     };
                                     let Some((r2, m2)) =
-                                        canonical_motif_rank(&gene_tx_seq, me_end, ta)
+                                        canonical_motif_rank(gene_tx_seq, me_end, ta)
                                     else {
                                         continue;
                                     };
@@ -3562,17 +4062,18 @@ fn comp_base_upper(b: u8) -> u8 {
 }
 
 /// Extract transcript-oriented genomic context `[-9, +20]` (10 bases ending at the last aligned
-/// base plus 20 downstream bases) around 1-based `cleavage_1based` and check for internal oligo-dT
-/// priming. Inspecting both `[-9, +10]` and `[+1, +20]` catches genomic A-tracts both downstream
-/// of the clip AND directly upstream of it when greedy extension aligns through a genomic A-run
-/// before soft-clipping into the non-templated poly(A) tail.
-fn is_genomic_polya_internal_priming(
-    chrom_seq: &[u8],
+/// base plus 20 downstream bases) around 1-based `cleavage_1based` from a genomic slice `win_seq`
+/// starting at 0-based `win_lo` (covering `[pos0.saturating_sub(40), (pos0 + 41).min(chrom_len))`)
+/// and check for internal oligo-dT priming.
+fn is_genomic_polya_internal_priming_window(
+    win_seq: &[u8],
+    win_lo: usize,
+    chrom_len: usize,
     cleavage_1based: u32,
     is_pos: bool,
 ) -> bool {
     let pos0 = match (cleavage_1based as usize).checked_sub(1) {
-        Some(p) if p < chrom_seq.len() => p,
+        Some(p) if p < chrom_len => p,
         _ => return false,
     };
     let mut up = [b'N'; 10];
@@ -3581,46 +4082,94 @@ fn is_genomic_polya_internal_priming(
         let us = pos0.saturating_sub(9);
         let ue = pos0 + 1;
         let ul = ue - us;
-        for (dst, &src) in up[10 - ul..].iter_mut().zip(&chrom_seq[us..ue]) {
+        for (dst, &src) in up[10 - ul..].iter_mut().zip(&win_seq[(us - win_lo)..(ue - win_lo)]) {
             *dst = norm_base_upper(src);
         }
-        let ds = (pos0 + 1).min(chrom_seq.len());
-        let de = (pos0 + 21).min(chrom_seq.len());
+        let ds = (pos0 + 1).min(chrom_len);
+        let de = (pos0 + 21).min(chrom_len);
         let dl = de - ds;
-        for (dst, &src) in down[..dl].iter_mut().zip(&chrom_seq[ds..de]) {
+        for (dst, &src) in down[..dl].iter_mut().zip(&win_seq[(ds - win_lo)..(de - win_lo)]) {
             *dst = norm_base_upper(src);
         }
         (ul, dl)
     } else {
         let us = pos0;
-        let ue = (pos0 + 10).min(chrom_seq.len());
+        let ue = (pos0 + 10).min(chrom_len);
         let ul = ue - us;
-        for (dst, &src) in up[10 - ul..].iter_mut().zip(chrom_seq[us..ue].iter().rev()) {
+        for (dst, &src) in up[10 - ul..]
+            .iter_mut()
+            .zip(win_seq[(us - win_lo)..(ue - win_lo)].iter().rev())
+        {
             *dst = comp_base_upper(src);
         }
         let de = pos0;
         let ds = pos0.saturating_sub(20);
         let dl = de - ds;
-        for (dst, &src) in down[..dl].iter_mut().zip(chrom_seq[ds..de].iter().rev()) {
+        for (dst, &src) in down[..dl]
+            .iter_mut()
+            .zip(win_seq[(ds - win_lo)..(de - win_lo)].iter().rev())
+        {
             *dst = comp_base_upper(src);
         }
         (ul, dl)
     };
-    let d_slice = &down[..down_len];
+    check_polya_internal_priming_slices(&up[10 - up_len..], &down[..down_len])
+}
+
+/// Same internal-priming check operating directly on an already normalized, transcript-oriented
+/// gene sequence `tx_seq` covering genomic 0-based `[win_lo, win_hi)`.
+fn is_genomic_polya_internal_priming_tx(
+    tx_seq: &[u8],
+    win_lo: usize,
+    win_hi: usize,
+    chrom_len: usize,
+    cleavage_1based: u32,
+    is_pos: bool,
+) -> bool {
+    let pos0 = match (cleavage_1based as usize).checked_sub(1) {
+        Some(p) if p < chrom_len => p,
+        _ => return false,
+    };
+    let (up_slice, down_slice) = if is_pos {
+        let us = pos0.saturating_sub(9);
+        let ue = pos0 + 1;
+        let ds = (pos0 + 1).min(chrom_len);
+        let de = (pos0 + 21).min(chrom_len);
+        (
+            &tx_seq[(us - win_lo)..(ue - win_lo)],
+            &tx_seq[(ds - win_lo)..(de - win_lo)],
+        )
+    } else {
+        let us = pos0;
+        let ue = (pos0 + 10).min(chrom_len);
+        let ds = pos0.saturating_sub(20);
+        let de = pos0;
+        (
+            &tx_seq[(win_hi - ue)..(win_hi - us)],
+            &tx_seq[(win_hi - de)..(win_hi - ds)],
+        )
+    };
+    check_polya_internal_priming_slices(up_slice, down_slice)
+}
+
+fn check_polya_internal_priming_slices(up_slice: &[u8], d_slice: &[u8]) -> bool {
     if crate::quant::apa::is_internal_priming_tract(d_slice, 0) {
         return true;
     }
-    let a_in_6 = d_slice[..down_len.min(6)].iter().filter(|&&b| b == b'A').count();
+    let a_in_6 = d_slice[..d_slice.len().min(6)]
+        .iter()
+        .filter(|&&b| b == b'A')
+        .count();
     if a_in_6 >= 5 {
         return true;
     }
     let mut span = [b'N'; 20];
     let mut s_len = 0usize;
-    for &b in &up[10 - up_len..] {
+    for &b in up_slice {
         span[s_len] = b;
         s_len += 1;
     }
-    for &b in &down[..down_len.min(10)] {
+    for &b in &d_slice[..d_slice.len().min(10)] {
         if s_len < span.len() {
             span[s_len] = b;
             s_len += 1;
@@ -3631,13 +4180,15 @@ fn is_genomic_polya_internal_priming(
 
 /// Scan transcript-oriented upstream `[-40, -10]` relative to 1-based `peak_1based` for the
 /// highest-ranked canonical mammalian PAS hexamer, returning `"NONE"` if none is found.
-fn find_upstream_pas_hexamer(
-    chrom_seq: &[u8],
+fn find_upstream_pas_hexamer_window(
+    win_seq: &[u8],
+    win_lo: usize,
+    chrom_len: usize,
     peak_1based: u32,
     is_pos: bool,
 ) -> &'static str {
     let pos0 = match (peak_1based as usize).checked_sub(1) {
-        Some(p) if p < chrom_seq.len() => p,
+        Some(p) if p < chrom_len => p,
         _ => return "NONE",
     };
     let mut up = [b'N'; 31];
@@ -3645,23 +4196,55 @@ fn find_upstream_pas_hexamer(
         let e = pos0.saturating_sub(9);
         let s = pos0.saturating_sub(40);
         let n = e.saturating_sub(s).min(up.len());
-        for (dst, &src) in up.iter_mut().zip(&chrom_seq[s..s + n]) {
+        for (dst, &src) in up.iter_mut().zip(&win_seq[(s - win_lo)..(s - win_lo + n)]) {
             *dst = norm_base_upper(src);
         }
         n
     } else {
-        let s = (pos0 + 10).min(chrom_seq.len());
-        let e = (pos0 + 41).min(chrom_seq.len());
+        let s = (pos0 + 10).min(chrom_len);
+        let e = (pos0 + 41).min(chrom_len);
         let n = e.saturating_sub(s).min(up.len());
-        for (dst, &src) in up.iter_mut().zip(chrom_seq[s..s + n].iter().rev()) {
+        for (dst, &src) in up
+            .iter_mut()
+            .zip(win_seq[(s - win_lo)..(s - win_lo + n)].iter().rev())
+        {
             *dst = comp_base_upper(src);
         }
         n
     };
-    if len < 6 {
+    find_pas_hexamer_in_window(&up[..len])
+}
+
+fn find_upstream_pas_hexamer_tx(
+    tx_seq: &[u8],
+    win_lo: usize,
+    win_hi: usize,
+    chrom_len: usize,
+    peak_1based: u32,
+    is_pos: bool,
+) -> &'static str {
+    let pos0 = match (peak_1based as usize).checked_sub(1) {
+        Some(p) if p < chrom_len => p,
+        _ => return "NONE",
+    };
+    let window = if is_pos {
+        let e = pos0.saturating_sub(9);
+        let s = pos0.saturating_sub(40);
+        let n = e.saturating_sub(s).min(31);
+        &tx_seq[(s - win_lo)..(s - win_lo + n)]
+    } else {
+        let s = (pos0 + 10).min(chrom_len);
+        let e = (pos0 + 41).min(chrom_len);
+        let n = e.saturating_sub(s).min(31);
+        &tx_seq[(win_hi - (s + n))..(win_hi - s)]
+    };
+    find_pas_hexamer_in_window(window)
+}
+
+fn find_pas_hexamer_in_window(window: &[u8]) -> &'static str {
+    if window.len() < 6 {
         return "NONE";
     }
-    let window = &up[..len];
     for hex in CANONICAL_PAS_HEXAMERS {
         if window.windows(6).any(|w| w == hex) {
             return std::str::from_utf8(hex).unwrap_or("NONE");
@@ -3685,24 +4268,30 @@ struct RawPasCluster {
     per_sample: FxHashMap<u32, u32>,
 }
 
-/// Filter internal-priming artifacts against genomic sequence and cluster remaining cleavage sites
-/// within `±PAS_CLUSTER_WINDOW` bp for one gene, retaining `per_sample` counts for exact cross-gene
+/// Filter internal-priming artifacts and cluster remaining cleavage sites within
+/// `±PAS_CLUSTER_WINDOW` bp for one gene, retaining `per_sample` counts for exact cross-gene
 /// same-strand deduplication and cohort filtering.
-fn discover_gene_pas_sites(
+fn discover_gene_pas_sites_with<F, H>(
     idx: &MmapIndex,
     gene_id: u32,
     chrom_name: &str,
-    chrom_seq: &[u8],
+    chrom_len: usize,
     raw_sites: &FxHashMap<u32, ClipSupport>,
-) -> Vec<RawPasCluster> {
+    mut is_internal_priming: F,
+    mut find_hexamer: H,
+) -> Vec<RawPasCluster>
+where
+    F: FnMut(u32) -> bool,
+    H: FnMut(u32) -> &'static str,
+{
     let gene = &idx.genes()[gene_id as usize];
     let is_pos = gene.is_pos_strand();
     let mut valid: Vec<(u32, &ClipSupport)> = Vec::with_capacity(raw_sites.len());
     for (&pos, sup) in raw_sites {
-        if pos == 0 || (pos as usize) > chrom_seq.len() {
+        if pos == 0 || (pos as usize) > chrom_len {
             continue;
         }
-        if is_genomic_polya_internal_priming(chrom_seq, pos, is_pos) {
+        if is_internal_priming(pos) {
             continue;
         }
         valid.push((pos, sup));
@@ -3766,7 +4355,7 @@ fn discover_gene_pas_sites(
     let gstr = idx.get_str(gene.gene_id);
     let mut out = Vec::with_capacity(clusters.len());
     for cl in clusters {
-        let pas_signal = find_upstream_pas_hexamer(chrom_seq, cl.peak, is_pos);
+        let pas_signal = find_hexamer(cl.peak);
         out.push(RawPasCluster {
             chrom_id: gene.chrom_id,
             chrom: chrom_name.to_owned(),
@@ -3781,6 +4370,128 @@ fn discover_gene_pas_sites(
         });
     }
     out
+}
+
+fn discover_gene_pas_sites(
+    idx: &MmapIndex,
+    gene_id: u32,
+    chrom_name: &str,
+    chrom_seq: &[u8],
+    raw_sites: &FxHashMap<u32, ClipSupport>,
+) -> Vec<RawPasCluster> {
+    let is_pos = idx.genes()[gene_id as usize].is_pos_strand();
+    let chrom_len = chrom_seq.len();
+    discover_gene_pas_sites_with(
+        idx,
+        gene_id,
+        chrom_name,
+        chrom_len,
+        raw_sites,
+        |pos| is_genomic_polya_internal_priming_window(chrom_seq, 0, chrom_len, pos, is_pos),
+        |peak| find_upstream_pas_hexamer_window(chrom_seq, 0, chrom_len, peak, is_pos),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn discover_gene_pas_sites_from_fai(
+    idx: &MmapIndex,
+    gene_id: u32,
+    chrom_name: &str,
+    entry: &FaiEntry,
+    raw_sites: &FxHashMap<u32, ClipSupport>,
+    loaded_tx: Option<(&[u8], usize, usize)>,
+    file: &mut File,
+    raw_buf: &mut Vec<u8>,
+    pas_seq_buf: &mut Vec<u8>,
+    pas_windows: &mut Vec<(usize, usize, usize)>,
+    pas_positions: &mut Vec<u32>,
+) -> std::result::Result<Vec<RawPasCluster>, ()> {
+    let chrom_len = entry.length as usize;
+    let is_pos = idx.genes()[gene_id as usize].is_pos_strand();
+
+    // Fast path when SJ discovery already loaded `[win_lo, win_hi)` covering every PAS ±40 bp window.
+    if let Some((tx_seq, win_lo, win_hi)) = loaded_tx {
+        let all_covered = raw_sites.keys().all(|&pos| {
+            if pos == 0 || (pos as usize) > chrom_len {
+                return true;
+            }
+            let pos0 = pos as usize - 1;
+            pos0.saturating_sub(40) >= win_lo && (pos0 + 41).min(chrom_len) <= win_hi
+        });
+        if all_covered {
+            return Ok(discover_gene_pas_sites_with(
+                idx,
+                gene_id,
+                chrom_name,
+                chrom_len,
+                raw_sites,
+                |pos| {
+                    is_genomic_polya_internal_priming_tx(tx_seq, win_lo, win_hi, chrom_len, pos, is_pos)
+                },
+                |peak| find_upstream_pas_hexamer_tx(tx_seq, win_lo, win_hi, chrom_len, peak, is_pos),
+            ));
+        }
+    }
+
+    // Coalesce `±40 bp` windows around valid raw PAS sites and seek only those intervals.
+    pas_positions.clear();
+    for &pos in raw_sites.keys() {
+        if pos > 0 && (pos as usize) <= chrom_len {
+            pas_positions.push(pos);
+        }
+    }
+    if pas_positions.is_empty() {
+        return Ok(Vec::new());
+    }
+    pas_positions.sort_unstable();
+
+    pas_seq_buf.clear();
+    pas_windows.clear();
+    let mut cur_lo = (pas_positions[0] as usize - 1).saturating_sub(40);
+    let mut cur_hi = ((pas_positions[0] as usize - 1) + 41).min(chrom_len);
+    for &pos in &pas_positions[1..] {
+        let pos0 = pos as usize - 1;
+        let lo = pos0.saturating_sub(40);
+        let hi = (pos0 + 41).min(chrom_len);
+        if lo <= cur_hi.saturating_add(PAS_WINDOW_MERGE_GAP) {
+            cur_hi = cur_hi.max(hi);
+        } else {
+            let off = pas_seq_buf.len();
+            append_fai_norm_genomic(file, entry, cur_lo, cur_hi, raw_buf, pas_seq_buf)?;
+            pas_windows.push((cur_lo, cur_hi, off));
+            cur_lo = lo;
+            cur_hi = hi;
+        }
+    }
+    let off = pas_seq_buf.len();
+    append_fai_norm_genomic(file, entry, cur_lo, cur_hi, raw_buf, pas_seq_buf)?;
+    pas_windows.push((cur_lo, cur_hi, off));
+
+    let windows: &[(usize, usize, usize)] = pas_windows.as_slice();
+    let seq_buf: &[u8] = pas_seq_buf.as_slice();
+    let lookup_win = |pos: u32| -> (&[u8], usize) {
+        let pos0 = pos as usize - 1;
+        let wi = windows
+            .partition_point(|&(w_lo, _, _)| w_lo <= pos0)
+            .saturating_sub(1);
+        let (w_lo, w_hi, buf_off) = windows[wi];
+        (&seq_buf[buf_off..buf_off + (w_hi - w_lo)], w_lo)
+    };
+    Ok(discover_gene_pas_sites_with(
+        idx,
+        gene_id,
+        chrom_name,
+        chrom_len,
+        raw_sites,
+        |pos| {
+            let (wseq, wlo) = lookup_win(pos);
+            is_genomic_polya_internal_priming_window(wseq, wlo, chrom_len, pos, is_pos)
+        },
+        |peak| {
+            let (wseq, wlo) = lookup_win(peak);
+            find_upstream_pas_hexamer_window(wseq, wlo, chrom_len, peak, is_pos)
+        },
+    ))
 }
 
 /// Run the full two-pass `langur discover` pipeline over one or more FASTQ samples against
@@ -4001,83 +4712,276 @@ pub fn discover_novel_features(
         list.sort_unstable();
     }
 
-    // Pass 2: Single-pass chromosome-by-chromosome FASTA stream (parallel across genes per chrom)
+    // Pass 2: Parallel `.fai`-indexed direct gene-span seeking when `fasta_path` is a plain
+    // seekable FASTA with a valid companion `<fasta_path>.fai`, falling back seamlessly to
+    // single-pass chromosome-by-chromosome `needletail` streaming otherwise.
     let t2 = Instant::now();
     let mut discovered: Vec<DiscoveredJunction> = Vec::new();
     let mut discovered_pas_raw: Vec<RawPasCluster> = Vec::new();
     let mut matched_chroms = 0usize;
     if !by_chrom.is_empty() {
-        let mut fa = open_fasta_reader(fasta_path)?;
-        let mut seen_chroms: FxHashSet<String> = FxHashSet::default();
-        while let Some(rec_res) = fa.next() {
-            let rec = rec_res.map_err(|e| LangurError::Fasta(format!("FASTA parse error: {e}")))?;
-            let chrom_name = std::str::from_utf8(rec.id())
-                .unwrap_or("")
-                .split_whitespace()
-                .next()
-                .unwrap_or("");
-            if !seen_chroms.insert(chrom_name.to_owned()) {
-                continue;
+        let mut used_fai = false;
+        if let Some(fai) = try_load_validated_fai(fasta_path, &by_chrom) {
+            struct Pass2GeneTask<'a> {
+                gid: u32,
+                chrom_name: &'a str,
+                entry: FaiEntry,
+                has_sj: bool,
+                has_pas: bool,
+                work_bytes: u32,
             }
-            let Some(gids) = by_chrom.get(chrom_name) else {
-                continue;
-            };
-            matched_chroms += 1;
-            let seq = rec.seq();
-            let per_gene: Vec<(Vec<DiscoveredJunction>, Vec<RawPasCluster>)> = gids
-                .par_iter()
-                .map(|&gid| {
-                    let jnc_vec = if sj_cand_set.contains(&gid) {
-                        let cmap = &global_clips[&gid];
-                        let hits =
-                            discover_gene_junctions(idx, gid, &seq, cmap, &anchor_anno_map, cfg);
-                        if hits.is_empty() {
-                            Vec::new()
-                        } else {
-                            let gene = &idx.genes()[gid as usize];
-                            let gstr = idx.get_str(gene.gene_id).to_owned();
-                            let is_pos = gene.is_pos_strand();
-                            hits.into_iter()
-                                .map(|(s, e, motif, reads)| DiscoveredJunction {
-                                    chrom_id: gene.chrom_id,
-                                    chrom: chrom_name.to_owned(),
-                                    intron_start: s,
-                                    intron_end: e,
-                                    is_pos_strand: is_pos,
-                                    reads,
-                                    gene_id: gstr.clone(),
-                                    motif,
-                                })
-                                .collect()
+            let mut tasks: Vec<Pass2GeneTask<'_>> = Vec::with_capacity(cand_genes);
+            for (chrom_name, gids) in &by_chrom {
+                let Some(&entry) = fai.get(chrom_name.as_str()) else {
+                    continue;
+                };
+                matched_chroms += 1;
+                let chrom_len_u32 = entry.length.min(u32::MAX as u64) as u32;
+                for &gid in gids {
+                    let has_sj = sj_cand_set.contains(&gid);
+                    let has_pas = pas_cand_set.contains(&gid);
+                    let work_bytes = if has_sj {
+                        let gene = &idx.genes()[gid as usize];
+                        let ext_start = gene.genomic_start.saturating_sub(cfg.flank_pad).max(1);
+                        let ext_end = gene
+                            .genomic_end
+                            .saturating_add(cfg.flank_pad)
+                            .min(chrom_len_u32);
+                        ext_end.saturating_sub(ext_start).saturating_add(1)
+                    } else {
+                        (global_pas[&gid].len() as u32).saturating_mul(81)
+                    };
+                    tasks.push(Pass2GeneTask {
+                        gid,
+                        chrom_name: chrom_name.as_str(),
+                        entry,
+                        has_sj,
+                        has_pas,
+                        work_bytes,
+                    });
+                }
+            }
+            if !tasks.is_empty() {
+                tasks.sort_unstable_by(|a, b| {
+                    b.work_bytes.cmp(&a.work_bytes).then_with(|| a.gid.cmp(&b.gid))
+                });
+                let next_idx = AtomicUsize::new(0);
+                let fai_failed = AtomicBool::new(false);
+                let n_workers = rayon::current_num_threads().min(tasks.len()).max(1);
+                type Pass2WorkerOut =
+                    std::result::Result<(Vec<DiscoveredJunction>, Vec<RawPasCluster>), ()>;
+                let worker_outs: Vec<Pass2WorkerOut> = (0..n_workers)
+                    .into_par_iter()
+                    .map(|_| {
+                        let mut file = File::open(fasta_path).map_err(|_| {
+                            fai_failed.store(true, Ordering::Relaxed);
+                        })?;
+                        let mut raw_buf: Vec<u8> = Vec::new();
+                        let mut tx_buf: Vec<u8> = Vec::new();
+                        let mut pas_seq_buf: Vec<u8> = Vec::new();
+                        let mut pas_windows: Vec<(usize, usize, usize)> = Vec::new();
+                        let mut pas_positions: Vec<u32> = Vec::new();
+                        let mut local_jncs: Vec<DiscoveredJunction> = Vec::new();
+                        let mut local_pas: Vec<RawPasCluster> = Vec::new();
+
+                        loop {
+                            if fai_failed.load(Ordering::Relaxed) {
+                                return Err(());
+                            }
+                            let ti = next_idx.fetch_add(1, Ordering::Relaxed);
+                            if ti >= tasks.len() {
+                                break;
+                            }
+                            let task = &tasks[ti];
+                            let gid = task.gid;
+                            let entry = &task.entry;
+                            let chrom_len = entry.length as usize;
+                            let mut loaded_tx: Option<(usize, usize)> = None;
+
+                            if task.has_sj {
+                                let gene = &idx.genes()[gid as usize];
+                                let g_start = gene.genomic_start;
+                                let g_end = gene.genomic_end;
+                                if g_start > 0 && g_end >= g_start && (g_end as usize) <= chrom_len {
+                                    let cmap = &global_clips[&gid];
+                                    if let Some(pf) = prefilter_gene_anchors(cmap, cfg.min_reads) {
+                                        let ext_start = g_start.saturating_sub(cfg.flank_pad).max(1);
+                                        let ext_end = g_end
+                                            .saturating_add(cfg.flank_pad)
+                                            .min(chrom_len.min(u32::MAX as usize) as u32);
+                                        let is_pos = gene.is_pos_strand();
+                                        let has_ambig = match read_fai_tx_span(
+                                            &mut file,
+                                            entry,
+                                            ext_start as usize - 1,
+                                            ext_end as usize,
+                                            is_pos,
+                                            &mut raw_buf,
+                                            &mut tx_buf,
+                                        ) {
+                                            Ok(a) => a,
+                                            Err(()) => {
+                                                fai_failed.store(true, Ordering::Relaxed);
+                                                return Err(());
+                                            }
+                                        };
+                                        loaded_tx = Some((ext_start as usize - 1, ext_end as usize));
+                                        let hits = discover_gene_junctions_from_tx_seq(
+                                            idx,
+                                            gid,
+                                            ext_start,
+                                            ext_end,
+                                            &tx_buf,
+                                            has_ambig,
+                                            cmap,
+                                            &pf,
+                                            &anchor_anno_map,
+                                            cfg,
+                                        );
+                                        if !hits.is_empty() {
+                                            let gstr = idx.get_str(gene.gene_id).to_owned();
+                                            local_jncs.extend(hits.into_iter().map(
+                                                |(s, e, motif, reads)| DiscoveredJunction {
+                                                    chrom_id: gene.chrom_id,
+                                                    chrom: task.chrom_name.to_owned(),
+                                                    intron_start: s,
+                                                    intron_end: e,
+                                                    is_pos_strand: is_pos,
+                                                    reads,
+                                                    gene_id: gstr.clone(),
+                                                    motif,
+                                                },
+                                            ));
+                                        }
+                                    }
+                                }
+                            }
+
+                            if task.has_pas {
+                                let loaded_slice =
+                                    loaded_tx.map(|(lo, hi)| (tx_buf.as_slice(), lo, hi));
+                                let pas_hits = match discover_gene_pas_sites_from_fai(
+                                    idx,
+                                    gid,
+                                    task.chrom_name,
+                                    entry,
+                                    &global_pas[&gid],
+                                    loaded_slice,
+                                    &mut file,
+                                    &mut raw_buf,
+                                    &mut pas_seq_buf,
+                                    &mut pas_windows,
+                                    &mut pas_positions,
+                                ) {
+                                    Ok(v) => v,
+                                    Err(()) => {
+                                        fai_failed.store(true, Ordering::Relaxed);
+                                        return Err(());
+                                    }
+                                };
+                                local_pas.extend(pas_hits);
+                            }
                         }
-                    } else {
-                        Vec::new()
-                    };
-                    let pas_vec = if pas_cand_set.contains(&gid) {
-                        discover_gene_pas_sites(
-                            idx,
-                            gid,
-                            chrom_name,
-                            &seq,
-                            &global_pas[&gid],
-                        )
-                    } else {
-                        Vec::new()
-                    };
-                    (jnc_vec, pas_vec)
-                })
-                .collect();
-            for (jv, pv) in per_gene {
-                discovered.extend(jv);
-                discovered_pas_raw.extend(pv);
+
+                        Ok((local_jncs, local_pas))
+                    })
+                    .collect();
+
+                if !fai_failed.load(Ordering::Relaxed)
+                    && worker_outs.iter().all(|r| r.is_ok())
+                {
+                    for (jv, pv) in worker_outs.into_iter().flatten() {
+                        discovered.extend(jv);
+                        discovered_pas_raw.extend(pv);
+                    }
+                    used_fai = true;
+                } else {
+                    matched_chroms = 0;
+                }
             }
         }
-        if matched_chroms == 0 {
-            eprintln!(
-                "langur discover: WARNING — none of the {} candidate chromosomes in the index matched any contig in '{}' (check chr-prefix naming, e.g. 'chr1' vs '1').",
-                by_chrom.len(),
-                fasta_path.display()
-            );
+
+        if !used_fai {
+            let mut fa = open_fasta_reader(fasta_path)?;
+            let mut seen_chroms: FxHashSet<String> = FxHashSet::default();
+            while let Some(rec_res) = fa.next() {
+                let rec =
+                    rec_res.map_err(|e| LangurError::Fasta(format!("FASTA parse error: {e}")))?;
+                let chrom_name = std::str::from_utf8(rec.id())
+                    .unwrap_or("")
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or("");
+                if !seen_chroms.insert(chrom_name.to_owned()) {
+                    continue;
+                }
+                let Some(gids) = by_chrom.get(chrom_name) else {
+                    continue;
+                };
+                matched_chroms += 1;
+                let seq = rec.seq();
+                let per_gene: Vec<(Vec<DiscoveredJunction>, Vec<RawPasCluster>)> = gids
+                    .par_iter()
+                    .map_init(Vec::new, |tx_buf, &gid| {
+                        let jnc_vec = if sj_cand_set.contains(&gid) {
+                            let cmap = &global_clips[&gid];
+                            let hits = discover_gene_junctions(
+                                idx,
+                                gid,
+                                &seq,
+                                cmap,
+                                &anchor_anno_map,
+                                cfg,
+                                tx_buf,
+                            );
+                            if hits.is_empty() {
+                                Vec::new()
+                            } else {
+                                let gene = &idx.genes()[gid as usize];
+                                let gstr = idx.get_str(gene.gene_id).to_owned();
+                                let is_pos = gene.is_pos_strand();
+                                hits.into_iter()
+                                    .map(|(s, e, motif, reads)| DiscoveredJunction {
+                                        chrom_id: gene.chrom_id,
+                                        chrom: chrom_name.to_owned(),
+                                        intron_start: s,
+                                        intron_end: e,
+                                        is_pos_strand: is_pos,
+                                        reads,
+                                        gene_id: gstr.clone(),
+                                        motif,
+                                    })
+                                    .collect()
+                            }
+                        } else {
+                            Vec::new()
+                        };
+                        let pas_vec = if pas_cand_set.contains(&gid) {
+                            discover_gene_pas_sites(
+                                idx,
+                                gid,
+                                chrom_name,
+                                &seq,
+                                &global_pas[&gid],
+                            )
+                        } else {
+                            Vec::new()
+                        };
+                        (jnc_vec, pas_vec)
+                    })
+                    .collect();
+                for (jv, pv) in per_gene {
+                    discovered.extend(jv);
+                    discovered_pas_raw.extend(pv);
+                }
+            }
+            if matched_chroms == 0 {
+                eprintln!(
+                    "langur discover: WARNING — none of the {} candidate chromosomes in the index matched any contig in '{}' (check chr-prefix naming, e.g. 'chr1' vs '1').",
+                    by_chrom.len(),
+                    fasta_path.display()
+                );
+            }
         }
     }
     let pass2_secs = t2.elapsed().as_secs_f64();
