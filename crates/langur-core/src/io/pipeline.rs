@@ -19,8 +19,8 @@ use crate::quant::shard::ReadBiasObs;
 use crate::quant::{
     build_apa_index, compute_sample_qc, quantify_all_apa, record_paired_apa, record_single_apa,
     route_multimappers_to_stage2, sanitize_tsv_cell, write_apa_gz, write_cohort_qc_tsv, ApaConfig,
-    ApaIndex, CohortQcRow, QuantShard, SampleCounts, SampleQcMetrics, VbemCcGraph, VbemConfig,
-    RESERVED_QC_HEADERS,
+    ApaHexamerStrand, ApaIndex, CohortQcRow, QuantShard, SampleCounts, SampleQcMetrics,
+    VbemCcGraph, VbemConfig, RESERVED_QC_HEADERS,
 };
 use rayon::prelude::*;
 use smallvec::SmallVec;
@@ -1505,12 +1505,33 @@ pub fn quantify_sample_with_apa(
             .unwrap_or(mean_read_len)
             .max(mean_read_len)
             .max(1.0);
+        let end_profile = sample_counts.apa_end_profile.finalize();
+        let apa_bias = if cfg.bias_correct {
+            Some(&bias_model)
+        } else {
+            None
+        };
+        let apa_hex_strand = if (is_paired && active_cfg.align.pair_is_rc)
+            || matches!(
+                active_cfg.align.strand_mode,
+                StrandMode::Unstranded | StrandMode::Auto
+            )
+        {
+            ApaHexamerStrand::Both
+        } else if active_cfg.align.strand_mode == StrandMode::ReverseRF {
+            ApaHexamerStrand::Antisense
+        } else {
+            ApaHexamerStrand::Sense
+        };
         Some(quantify_all_apa(
             idx,
             apa,
             &sample_counts.apa_counts,
             eff_frag_len,
             fld.as_ref(),
+            end_profile.as_ref(),
+            apa_bias,
+            apa_hex_strand,
             cfg.apa.seed,
         ))
     } else {
@@ -1620,7 +1641,13 @@ fn process_single_chunk(
                     }
                     shard.record_single_unique(idx, &alns[0], bias_obs);
                     if let Some(apa) = apa_idx {
-                        record_single_apa(apa, &alns[0], 1.0, &mut shard.apa_counts);
+                        record_single_apa(
+                            apa,
+                            &alns[0],
+                            1.0,
+                            &mut shard.apa_counts,
+                            &mut shard.apa_end_profile,
+                        );
                     }
                 } else {
                     shard.stats.multimap_reads += 1;
@@ -1729,7 +1756,13 @@ fn process_paired_chunk(
                     }
                     shard.record_paired_unique(idx, &pairs[0], bias_obs);
                     if let Some(apa) = apa_idx {
-                        record_paired_apa(apa, &pairs[0], 1.0, &mut shard.apa_counts);
+                        record_paired_apa(
+                            apa,
+                            &pairs[0],
+                            1.0,
+                            &mut shard.apa_counts,
+                            &mut shard.apa_end_profile,
+                        );
                     }
                 } else {
                     shard.stats.multimap_reads += 1;

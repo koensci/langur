@@ -70,6 +70,10 @@ pub struct QuantArgs {
     #[arg(long = "pas-min-sep", default_value_t = 100)]
     pub pas_min_sep: u32,
 
+    /// Minimum BED column-5 score required to retain an external --pas site (default 0.0 = keep all)
+    #[arg(long = "pas-min-score", default_value_t = 0.0)]
+    pub pas_min_score: f64,
+
     /// Disable genomic downstream A-rich internal-priming tract masking for proximal PAS sites
     #[arg(long = "no-apa-priming-mask")]
     pub no_apa_priming_mask: bool,
@@ -225,6 +229,12 @@ pub fn run(mut args: QuantArgs) -> Result<()> {
             args.pas_min_sep
         )));
     }
+    if !args.pas_min_score.is_finite() || args.pas_min_score < 0.0 {
+        return Err(LangurError::InvalidParam(format!(
+            "--pas-min-score must be finite and >= 0, got {}",
+            args.pas_min_score
+        )));
+    }
     if let Some(ref pas_path) = args.pas {
         if !pas_path.exists() {
             return Err(LangurError::InvalidParam(format!(
@@ -282,6 +292,7 @@ pub fn run(mut args: QuantArgs) -> Result<()> {
         enabled: args.apa || args.pas.is_some(),
         pas_bed: args.pas.clone(),
         min_sep_bp: args.pas_min_sep,
+        min_pas_score: args.pas_min_score,
         priming_mask: !args.no_apa_priming_mask,
         seed: args.seed,
         ..Default::default()

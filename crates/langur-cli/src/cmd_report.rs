@@ -579,7 +579,7 @@ def _(NULL_VALUES, Path, json, manifest_path_ui, mo, pl):
         "Strand", "Top_Strand", "Type", "Top_Type", "Ref_Tx", "Region",
         "Frame_Effect", "Consequence", "Sample", "Resolved_Strand",
         "Inferred_Sex", "Out_Prefix", "Complexity", "PTC_Inc", "PTC_Exc",
-        "APA_Shift",
+        "APA_Shift", "APA_Type",
     }
     _FLOAT_COLS = {
         "Psi_A", "Psi_B", "DeltaPsi", "Top_DeltaPsi", "Post_DeltaPsi",
@@ -1820,7 +1820,7 @@ def _(
         _a_sig_ok = _a_sig_col in df_apa.columns and df_apa[_a_sig_col].is_not_null().sum() > 0
 
         _apa_priority = [
-            "Gene_Name", "APA_Shift", _a_eff_col, "DeltaPsi_Distal", _a_sig_col, "FDR",
+            "Gene_Name", "APA_Type", "APA_Shift", _a_eff_col, "DeltaPsi_Distal", _a_sig_col, "FDR",
             "Psi_Distal_A", "Psi_Distal_B", "Mean_Psi_Distal", "Num_PAS", "UTR_Span_bp",
             "Proximal_PAS", "Distal_PAS", "Coord", "Strand", "Mean_Reads_A", "Mean_Reads_B",
             "Mean_Reads", "Pvalue", "Gene",
@@ -2286,7 +2286,7 @@ def _(
                 _selected_rows(apa_table_ui),
                 ["Gene"],
             )
-            _tip_apa = list(dict.fromkeys(c for c in ["Gene_Name", "Gene", "APA_Shift", _a_eff_col, _a_sig_col, "FDR", "Num_PAS", "UTR_Span_bp", "Coord"] if c in _capped_apa.columns))
+            _tip_apa = list(dict.fromkeys(c for c in ["Gene_Name", "Gene", "APA_Type", "APA_Shift", _a_eff_col, _a_sig_col, "FDR", "Num_PAS", "UTR_Span_bp", "Coord"] if c in _capped_apa.columns))
             _ay_title = f"-log10({_a_sig_col})" + (" [capped at 30]" if apa_ctx["is_capped"] else "")
 
             _apa_x_dom = padded_domain(_capped_apa[_a_eff_col], pad_low=0.16, pad_high=0.16, min_span=0.2)
@@ -2663,8 +2663,10 @@ def _(
                 _a_dpsi = _ar.get("DeltaPsi_Distal")
                 _a_eff = _ar.get("Effect")
                 _a_post = _ar.get("Post_DeltaPsi_Distal")
+                _a_type = _ar.get("APA_Type")
                 _a_cap_parts = [
                     p for p in [
+                        str(_a_type) if _a_type else "",
                         f"ΔΨ_Distal {fmt_num(_a_dpsi, 3)}" if _a_dpsi is not None else (f"Effect {fmt_num(_a_eff, 3)}" if _a_eff is not None else ""),
                         f"EB {fmt_num(_a_post, 3)}" if _a_post is not None else "",
                         f"FDR {fmt_sig(_ar.get('FDR'))}" if _ar.get("FDR") is not None else "",

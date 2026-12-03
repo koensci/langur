@@ -1,8 +1,8 @@
 use clap::Args;
 use langur_core::align::StrandMode;
 use langur_core::discover::{
-    discover_novel_junctions, parse_discover_manifest, write_discovered_sj_tsv, DiscoverConfig,
-    DiscoverSample,
+    discover_novel_features, parse_discover_manifest, write_discovered_pas_bed,
+    write_discovered_sj_tsv, DiscoverConfig, DiscoverSample,
 };
 use langur_core::index::MmapIndex;
 use langur_core::{LangurError, Result};
@@ -23,17 +23,25 @@ pub struct DiscoverArgs {
     #[arg(short = 'o', long = "out", default_value = "./discovered.sj.tsv")]
     pub out: PathBuf,
 
-    /// Minimum aggregated supporting soft-clipped reads required to emit a novel splice junction
+    /// Optional output BED6+3 path for de novo poly(A)-clipped cleavage sites (directly consumable by `langur quant --pas`)
+    #[arg(long = "pas-out")]
+    pub pas_out: Option<PathBuf>,
+
+    /// Minimum aggregated supporting soft-clipped reads required to emit a novel splice junction (or PAS cluster)
     #[arg(long = "min-reads", default_value_t = 3)]
     pub min_reads: u32,
 
-    /// Minimum depth-invariant anchor junction fraction novel/(annotated+novel) in >= 1 sample (0.0 = off)
+    /// Minimum depth-invariant anchor junction fraction novel/(annotated+novel) per qualifying sample (0.0 = off)
     #[arg(long = "min-frac", default_value_t = 0.0)]
     pub min_frac: f64,
 
-    /// Minimum supporting reads required in at least one individual sample (0 = off)
+    /// Minimum supporting reads required per qualifying sample for --min-samples (0 = >= 1 read per sample)
     #[arg(long = "min-sample-reads", default_value_t = 0)]
     pub min_sample_reads: u32,
+
+    /// Minimum number of distinct batch samples independently supporting a novel junction (or PAS cluster)
+    #[arg(long = "min-samples", default_value_t = 1)]
+    pub min_samples: usize,
 
     /// Minimum soft-clip overhang length (bp) at an annotated splice boundary (>= 10)
     #[arg(long = "min-clip", default_value_t = 12)]
@@ -150,6 +158,8 @@ pub fn run(mut args: DiscoverArgs) -> Result<()> {
         min_reads: args.min_reads,
         min_frac: args.min_frac,
         min_sample_reads: args.min_sample_reads,
+        min_samples: args.min_samples,
+        discover_pas: args.pas_out.is_some(),
         min_clip: args.min_clip,
         min_anchor: args.min_anchor,
         min_intron: args.min_intron,
@@ -180,11 +190,24 @@ pub fn run(mut args: DiscoverArgs) -> Result<()> {
         samples.len(),
     );
 
-    let (jncs, summary) = discover_novel_junctions(&idx, &args.fasta, &samples, &cfg)?;
+    let (jncs, pas_sites, summary) = discover_novel_features(&idx, &args.fasta, &samples, &cfg)?;
     write_discovered_sj_tsv(&args.out, &jncs)?;
+    if let Some(ref pas_path) = args.pas_out {
+        write_discovered_pas_bed(pas_path, &pas_sites)?;
+    }
 
+    let pas_note = if let Some(ref pas_path) = args.pas_out {
+        format!(
+            ", {} de novo PAS clusters ({} polyA clips) -> {}",
+            summary.pas_sites,
+            summary.polya_clips_collected,
+            pas_path.display()
+        )
+    } else {
+        String::new()
+    };
     eprintln!(
-        "langur discover: wrote {} novel canonical junctions (GT-AG={}, GC-AG={}, AT-AC={}) -> {} in {:.2}s \
+        "langur discover: wrote {} novel canonical junctions (GT-AG={}, GC-AG={}, AT-AC={}) -> {}{pas_note} in {:.2}s \
          [mates={}, clips={}, mate_rescued={}, cand_genes={}, pass1={:.2}s, pass2={:.2}s]",
         summary.novel_junctions,
         summary.gt_ag_junctions,

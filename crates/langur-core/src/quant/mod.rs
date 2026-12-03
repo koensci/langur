@@ -10,8 +10,10 @@ pub mod shard;
 pub mod vbem;
 
 pub use apa::{
-    build_apa_index, is_internal_priming_tract, quantify_all_apa, record_paired_apa,
-    record_single_apa, solve_apa_em, write_apa_gz, ApaConfig, ApaGene, ApaIndex, ApaQuantRow,
+    build_apa_eff_len_matrix, build_apa_eff_len_matrix_with_bias, build_apa_index,
+    is_internal_priming_tract, quantify_all_apa, record_paired_apa, record_single_apa,
+    solve_apa_em, write_apa_gz, ApaBlock, ApaConfig, ApaEndProfile, ApaEndProfileAccum, ApaGene,
+    ApaHexamerStrand, ApaIndex, ApaQuantRow, ApaType,
 };
 pub use bias::{BiasAccum, BiasModel, FeatureBias};
 pub use fld::{FragLenAccum, FragLenDist};

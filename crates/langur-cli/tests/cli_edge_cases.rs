@@ -1373,3 +1373,124 @@ fn test_cli_end_to_end_apa_quant_delta_manifest_and_report() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_cli_discover_min_samples_and_pas_out_quant_roundtrip() {
+    use flate2::read::MultiGzDecoder;
+    use std::io::Read;
+
+    let dir = std::env::temp_dir().join(format!("langur_cli_disc_pas_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    // Deterministic 4 kb genome with a single-transcript gene (1 exon + long 3' UTR)
+    let mut seq = vec![b'C'; 4000];
+    let bases = *b"ACGT";
+    let mut x = 0x5555_9999_1234_ABCD_u64;
+    for b in &mut seq {
+        x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        *b = bases[((x >> 32) & 3) as usize];
+    }
+    // Cryptic exon at 401..460 (intron 301..400 -> GT..AG)
+    seq[300..302].copy_from_slice(b"GT");
+    seq[398..400].copy_from_slice(b"AG");
+    // Unannotated proximal PAS inside 3' UTR (601..2600) at 1-based 1300
+    seq[1260..1295].copy_from_slice(b"CGTCGTCGTCGTCGTCGTCGTCGTCGTCGTCGTCG");
+    seq[1275..1281].copy_from_slice(b"AATAAA");
+    seq[1300..1320].copy_from_slice(b"CGTCGTCGTCGTCGTCGTCG");
+    let seq_s = String::from_utf8(seq).unwrap();
+
+    let fa = dir.join("g.fa");
+    let gtf = dir.join("g.gtf");
+    let idx = dir.join("g.lidx");
+    fs::write(&fa, format!(">chr1\n{seq_s}\n")).unwrap();
+    fs::write(
+        &gtf,
+        "chr1\tt\texon\t101\t300\t.\t+\t.\tgene_id \"G1\"; gene_name \"DISC_APA\"; transcript_id \"T1\";\n\
+         chr1\tt\texon\t601\t2600\t.\t+\t.\tgene_id \"G1\"; gene_name \"DISC_APA\"; transcript_id \"T1\";\n",
+    )
+    .unwrap();
+
+    let st_idx = Command::new(langur_bin())
+        .args(["index", "--fasta"])
+        .arg(&fa)
+        .args(["--gtf"])
+        .arg(&gtf)
+        .args(["-x"])
+        .arg(&idx)
+        .args(["-k", "13", "-w", "5", "--no-decoys"])
+        .output()
+        .expect("run langur index");
+    assert!(st_idx.status.success(), "index failed: {}", String::from_utf8_lossy(&st_idx.stderr));
+
+    let q100 = "I".repeat(100);
+    let polya = "A".repeat(20);
+    let r_sj = format!("{}{}", &seq_s[240..300], &seq_s[400..440]);
+    let r_pas = format!("{}{}", &seq_s[1220..1300], polya);
+    let r_body = &seq_s[700..800];
+    let mut fq1 = String::new();
+    let mut fq2 = String::new();
+    for i in 0..4 {
+        fq1.push_str(&format!("@sj1_{i}\n{r_sj}\n+\n{q100}\n"));
+        fq1.push_str(&format!("@pa1_{i}\n{r_pas}\n+\n{q100}\n"));
+        fq2.push_str(&format!("@pa2_{i}\n{r_pas}\n+\n{q100}\n"));
+    }
+    for i in 0..20 {
+        fq1.push_str(&format!("@bd1_{i}\n{r_body}\n+\n{q100}\n"));
+        fq2.push_str(&format!("@bd2_{i}\n{r_body}\n+\n{q100}\n"));
+    }
+    let s1 = dir.join("s1.fq");
+    let s2 = dir.join("s2.fq");
+    fs::write(&s1, &fq1).unwrap();
+    fs::write(&s2, &fq2).unwrap();
+    let manifest = dir.join("batch.tsv");
+    fs::write(&manifest, format!("{}\n{}\n", s1.display(), s2.display())).unwrap();
+
+    // Run `langur discover --batch --min-samples 2 --pas-out`
+    // - Cryptic SJ is only in s1 -> filtered out by --min-samples 2
+    // - De novo PAS at 1300 is in BOTH s1 and s2 -> emitted to discovered.pas.bed!
+    let sj_out = dir.join("disc.sj.tsv");
+    let pas_out = dir.join("disc.pas.bed");
+    let st_d = Command::new(langur_bin())
+        .args(["discover", "-x"])
+        .arg(&idx)
+        .args(["--fasta"])
+        .arg(&fa)
+        .args(["--batch"])
+        .arg(&manifest)
+        .args(["--stranded", "fr", "--min-reads", "3", "--min-samples", "2", "-o"])
+        .arg(&sj_out)
+        .args(["--pas-out"])
+        .arg(&pas_out)
+        .output()
+        .expect("run langur discover --min-samples --pas-out");
+    assert!(st_d.status.success(), "discover failed: {}", String::from_utf8_lossy(&st_d.stderr));
+    let sj_txt = fs::read_to_string(&sj_out).unwrap();
+    assert_eq!(sj_txt.lines().count(), 1, "1-sample SJ should be filtered by --min-samples 2:\n{sj_txt}");
+    let pas_txt = fs::read_to_string(&pas_out).unwrap();
+    assert!(pas_txt.contains("chr1:1300:+") && pas_txt.contains("\t2\tAATAAA"), "unexpected pas.bed:\n{pas_txt}");
+
+    // Feed discovered.pas.bed directly into `langur quant --pas`!
+    let q_out = dir.join("q1");
+    let st_q = Command::new(langur_bin())
+        .args(["quant", "-x"])
+        .arg(&idx)
+        .args(["--stranded", "fr", "--pas"])
+        .arg(&pas_out)
+        .args(["-o"])
+        .arg(&q_out)
+        .arg(&s1)
+        .output()
+        .expect("run langur quant --pas discovered.pas.bed");
+    assert!(st_q.status.success(), "quant --pas failed: {}", String::from_utf8_lossy(&st_q.stderr));
+    let mut apa_txt = String::new();
+    MultiGzDecoder::new(fs::File::open(dir.join("q1.apa.gz")).unwrap())
+        .read_to_string(&mut apa_txt)
+        .unwrap();
+    assert!(
+        apa_txt.contains("DISC_APA\tchr1:601-2600\t+\t2\t1300\t2600\t1300"),
+        "quant --pas did not ingest discovered proximal PAS 1300:\n{apa_txt}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

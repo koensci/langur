@@ -11,8 +11,11 @@
 
 use crate::align::{PairedAlignment, ReadAlignment};
 use crate::error::{LangurError, Result};
-use crate::index::MmapIndex;
+use crate::graph::{EdgeType, GC_BINS, GC_WINDOW_LEN};
+use crate::index::{MmapIndex, NodeRecord};
+use crate::quant::bias::{BiasModel, HEXAMER_K, HEXAMER_SPACE};
 use crate::quant::fld::{FragLenDist, FLD_MAX_LEN};
+use crate::seq::ASCII_TO_2BIT;
 use flate2::read::MultiGzDecoder;
 use flate2::write::GzEncoder;
 use flate2::Compression;
@@ -32,9 +35,11 @@ pub struct ApaConfig {
     pub pas_bed: Option<PathBuf>,
     /// Minimum spacing (bp) between clustered PAS cleavage sites (default `100`).
     pub min_sep_bp: u32,
+    /// Minimum BED column-5 score required to retain an external `--pas` site (default `0.0` = keep all).
+    pub min_pas_score: f64,
     /// Mask candidate proximal PAS sites followed by genomic A-rich internal priming tracts (default `true`).
     pub priming_mask: bool,
-    /// Tolerance (bp) around terminal 3'-UTR boundaries when matching external `--pas` BED sites (default `25`).
+    /// Tolerance (bp) around terminal 3'-UTR boundaries when matching external `--pas` BED sites (default `50`).
     pub bed_end_pad_bp: u32,
     /// Deterministic RNG seed for Dirichlet-bootstrap `Inf_Var` estimation (default `42`).
     pub seed: u64,
@@ -46,46 +51,127 @@ impl Default for ApaConfig {
             enabled: false,
             pas_bed: None,
             min_sep_bp: 100,
+            min_pas_score: 0.0,
             priming_mask: true,
-            bed_end_pad_bp: 25,
+            bed_end_pad_bp: 50,
             seed: 42,
         }
     }
 }
 
-/// One multi-PAS gene's contiguous terminal 3'-UTR segment decomposition.
+/// Number of 25 bp bins covering `d_3' in [0, 1000)` bp upstream of a 3' cleavage site.
+pub const APA_END_BINS: usize = 40;
+/// Width (bp) of each empirical 3'-end coverage profile bin.
+pub const APA_END_BIN_BP: u32 = 25;
+/// Maximum distance from the 3' cleavage site modeled by `ApaEndProfile` (beyond this, weight = 1.0).
+pub const APA_END_MAX_BP: u32 = (APA_END_BINS as u32) * APA_END_BIN_BP;
+/// Minimum terminal-exon length (bp) for a single-PAS gene to calibrate `ApaEndProfile`
+/// (ensures every calibration exon spans all `APA_END_BINS` bins equally, eliminating length bias).
+const APA_CAL_MIN_UTR_LEN: u32 = 1200;
+/// Minimum spliced transcript length (bp) for single-PAS calibration genes so the 5'-edge FLD CDF is saturated.
+const APA_CAL_MIN_TX_LEN: u32 = 1500;
+/// Minimum total calibration fragments required before applying the learned 3'-end curve.
+const APA_END_MIN_CAL_READS: f64 = 2000.0;
+/// High-bit tag in `ApaIndex::gene_to_apa` distinguishing single-PAS calibration genes from multi-PAS APA genes.
+const SINGLE_PAS_TAG: u32 = 1u32 << 31;
+
+/// Per-shard / per-sample accumulator for the empirical 3'-end coverage curve `w(d_3')`.
 #[derive(Clone, Debug)]
-pub struct ApaGene {
-    pub gene_id: u32,
-    pub u_start: u16,
-    pub u_end: u16,
-    /// Cumulative transcript-oriented offset of each node `u_start..=u_end` within the terminal exon.
-    pub node_prefix_bp: SmallVec<[u32; 8]>,
-    pub utr_len: u32,
-    /// Representative spliced upstream transcript length (bp) preceding `u_start` (`0` for single-exon genes).
-    pub upstream_bp: u32,
-    pub utr_genomic_start: u32,
-    pub utr_genomic_end: u32,
-    /// Strictly increasing 1-based transcript-oriented PAS cleavage offsets (`0 < p_1 < ... < p_K = utr_len`).
-    pub pas_offsets: SmallVec<[u32; 4]>,
-    /// Corresponding 1-based genomic cleavage coordinates.
-    pub pas_genomic: SmallVec<[u32; 4]>,
+pub struct ApaEndProfileAccum {
+    pub bins: [f64; APA_END_BINS],
+    pub total: f64,
 }
 
-impl ApaGene {
-    /// Map a 0-based transcript-oriented offset inside `[0, utr_len)` to its segment index `0..K`.
-    #[inline]
-    pub fn segment_for_pos(&self, pos: u32) -> u8 {
-        for (i, &p) in self.pas_offsets.iter().enumerate() {
-            if pos < p {
-                return i as u8;
-            }
+impl Default for ApaEndProfileAccum {
+    fn default() -> Self {
+        Self {
+            bins: [0.0f64; APA_END_BINS],
+            total: 0.0,
         }
-        (self.pas_offsets.len().saturating_sub(1)) as u8
+    }
+}
+
+impl ApaEndProfileAccum {
+    #[inline]
+    pub fn observe(&mut self, d3_bp: u32, weight: f64) {
+        if d3_bp < APA_END_MAX_BP {
+            let b = (d3_bp / APA_END_BIN_BP) as usize;
+            self.bins[b] += weight;
+            self.total += weight;
+        }
     }
 
-    /// Map `(node_id, node_offset)` to a 0-based coordinate within `[0, utr_len]` if `node_id` lies
-    /// in `[u_start..=u_end]`.
+    #[inline]
+    pub fn merge_from(&mut self, other: &Self) {
+        if other.total == 0.0 {
+            return;
+        }
+        for i in 0..APA_END_BINS {
+            self.bins[i] += other.bins[i];
+        }
+        self.total += other.total;
+    }
+
+    #[inline]
+    pub fn clear(&mut self) {
+        self.bins = [0.0f64; APA_END_BINS];
+        self.total = 0.0;
+    }
+
+    /// Finalize into a smoothed, plateau-normalized relative capture curve `w(d_3')`
+    /// (`weights[b]` = capture rate in `[b*25, (b+1)*25)` bp from cleavage relative to the
+    /// interior `[400, 1000)` bp plateau). Returns `None` if calibration depth is too low.
+    pub fn finalize(&self) -> Option<ApaEndProfile> {
+        if !self.total.is_finite() || self.total < APA_END_MIN_CAL_READS {
+            return None;
+        }
+        // Two passes of [0.25, 0.50, 0.25] smoothing with edge reflection
+        let mut cur = self.bins;
+        let mut nxt = [0.0f64; APA_END_BINS];
+        for _ in 0..2 {
+            for i in 0..APA_END_BINS {
+                let lo = cur[i.saturating_sub(1)];
+                let hi = cur[(i + 1).min(APA_END_BINS - 1)];
+                nxt[i] = 0.25 * lo + 0.50 * cur[i] + 0.25 * hi;
+            }
+            cur = nxt;
+        }
+        // Interior plateau = median of bins 16..40 (400..1000 bp upstream of cleavage site)
+        let mut plateau_vals: [f64; 24] = [0.0; 24];
+        plateau_vals.copy_from_slice(&cur[16..40]);
+        plateau_vals.sort_by(|a, b| a.total_cmp(b));
+        let plateau = 0.5 * (plateau_vals[11] + plateau_vals[12]);
+        if !plateau.is_finite() || plateau <= 0.0 {
+            return None;
+        }
+        let mut weights = [1.0f64; APA_END_BINS];
+        for i in 0..APA_END_BINS {
+            weights[i] = (cur[i] / plateau).clamp(0.15, 2.0);
+        }
+        Some(ApaEndProfile {
+            weights,
+            cal_reads: self.total,
+        })
+    }
+}
+
+/// Fitted per-sample 3'-end relative capture profile `w(d_3')`.
+#[derive(Clone, Debug)]
+pub struct ApaEndProfile {
+    pub weights: [f64; APA_END_BINS],
+    pub cal_reads: f64,
+}
+
+/// Compact metadata for a long single-PAS terminal exon used to learn `ApaEndProfile`.
+#[derive(Clone, Debug)]
+pub struct SinglePasCalGene {
+    pub u_start: u16,
+    pub u_end: u16,
+    pub node_prefix_bp: SmallVec<[u32; 8]>,
+    pub utr_len: u32,
+}
+
+impl SinglePasCalGene {
     #[inline]
     pub fn node_pos_in_utr(&self, node_id: u16, node_offset: u32) -> Option<u32> {
         if node_id < self.u_start || node_id > self.u_end {
@@ -96,11 +182,122 @@ impl ApaGene {
     }
 }
 
+/// Orientation of FASTQ 5'-hexamers relative to 5'->3' transcript sense for `BiasModel` lookup.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum ApaHexamerStrand {
+    /// Reads align strictly sense (FR single-end).
+    Sense,
+    /// Reads align strictly antisense (RF / dUTP single-end).
+    Antisense,
+    /// Reads pool sense and antisense orientations (paired-end or unstranded).
+    Both,
+}
+
+/// Structural class of a gene's unified 3'-end APA locus.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum ApaType {
+    /// Tandem 3'-UTR APA (`>= 2` PAS sites on a single contiguous terminal exon).
+    Tutr,
+    /// Pure Alternative Last Exon switching (`>= 2` exclusive terminal exons, 1 PAS each).
+    Ale,
+    /// Composite 3'-end locus (`>= 2` exclusive terminal exons, at least one with `>= 2` tandem PASs).
+    Composite,
+}
+
+impl ApaType {
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Tutr => "TUTR",
+            Self::Ale => "ALE",
+            Self::Composite => "Composite",
+        }
+    }
+}
+
+/// One exclusive contiguous terminal-exon block within a unified `ApaGene`.
+#[derive(Clone, Debug)]
+pub struct ApaBlock {
+    pub u_start: u16,
+    pub u_end: u16,
+    /// Cumulative transcript-oriented offset of each node `u_start..=u_end` within this block.
+    pub node_prefix_bp: SmallVec<[u32; 8]>,
+    pub block_len: u32,
+    /// Representative spliced upstream transcript length (bp) preceding `u_start`.
+    pub upstream_bp: u32,
+    /// Half-open segment index range `[seg_start..seg_end)` inside `ApaGene::pas_offsets`.
+    pub seg_start: u8,
+    pub seg_end: u8,
+    /// Local 1-based PAS cleavage offsets within `(0..=block_len]` for this block.
+    pub local_pas_offsets: SmallVec<[u32; 4]>,
+}
+
+impl ApaBlock {
+    #[inline]
+    pub fn node_pos_in_block(&self, node_id: u16, node_offset: u32) -> Option<u32> {
+        if node_id < self.u_start || node_id > self.u_end {
+            return None;
+        }
+        let rel = (node_id - self.u_start) as usize;
+        Some(
+            self.node_prefix_bp[rel]
+                .saturating_add(node_offset)
+                .min(self.block_len),
+        )
+    }
+
+    #[inline]
+    pub fn local_segment_for_pos(&self, pos: u32) -> u8 {
+        for (i, &p) in self.local_pas_offsets.iter().enumerate() {
+            if pos < p {
+                return i as u8;
+            }
+        }
+        (self.local_pas_offsets.len().saturating_sub(1)) as u8
+    }
+}
+
+/// One multi-PAS gene's unified 3'-end decomposition (`TUTR`, `ALE`, or `Composite`).
+#[derive(Clone, Debug)]
+pub struct ApaGene {
+    pub gene_id: u32,
+    pub apa_type: ApaType,
+    /// Ordered 5' -> 3' exclusive terminal-exon blocks (1 for `TUTR`, >= 2 for `ALE`/`Composite`).
+    pub blocks: SmallVec<[ApaBlock; 2]>,
+    pub utr_len: u32,
+    pub utr_genomic_start: u32,
+    pub utr_genomic_end: u32,
+    /// Strictly increasing 1-based exonic PAS cleavage offsets (`0 < p_1 < ... < p_K = utr_len`;
+    /// intron-free concatenated exonic coordinates across `blocks` for `ALE`/`Composite`).
+    pub pas_offsets: SmallVec<[u32; 4]>,
+    /// Corresponding 1-based genomic cleavage coordinates.
+    pub pas_genomic: SmallVec<[u32; 4]>,
+}
+
+impl ApaGene {
+    /// Map a 0-based exonic offset inside `[0, utr_len)` to its global segment index `0..K`.
+    #[inline]
+    pub fn segment_for_pos(&self, pos: u32) -> u8 {
+        for (i, &p) in self.pas_offsets.iter().enumerate() {
+            if pos < p {
+                return i as u8;
+            }
+        }
+        (self.pas_offsets.len().saturating_sub(1)) as u8
+    }
+}
+
 /// Read-only index of multi-PAS terminal 3'-UTRs built once per `quant` / `--batch` invocation.
 #[derive(Clone, Debug)]
 pub struct ApaIndex {
     pub genes: Vec<ApaGene>,
-    /// Dense `gene_id -> apa_gene_idx` map (`u32::MAX` if not a multi-PAS gene).
+    /// Single-PAS long terminal exons (`utr_len >= 1200 bp`) used to learn the empirical 3'-end
+    /// coverage profile `w(d_3')` in the same alignment pass.
+    pub single_pas_cal: Vec<SinglePasCalGene>,
+    /// Dense `gene_id -> slot` map:
+    /// - `u32::MAX`: neither multi-PAS nor calibration gene
+    /// - `slot < SINGLE_PAS_TAG`: `genes[slot]`
+    /// - `slot | SINGLE_PAS_TAG`: `single_pas_cal[slot]`
     gene_to_apa: Vec<u32>,
     pub total_raw_pas: usize,
     pub masked_priming_pas: usize,
@@ -110,10 +307,20 @@ impl ApaIndex {
     #[inline]
     pub fn get(&self, gene_id: u32) -> Option<(u32, &ApaGene)> {
         let slot = *self.gene_to_apa.get(gene_id as usize)?;
-        if slot == u32::MAX {
+        if slot == u32::MAX || (slot & SINGLE_PAS_TAG) != 0 {
             None
         } else {
             Some((slot, &self.genes[slot as usize]))
+        }
+    }
+
+    #[inline]
+    pub fn get_single_pas_cal(&self, gene_id: u32) -> Option<&SinglePasCalGene> {
+        let slot = *self.gene_to_apa.get(gene_id as usize)?;
+        if slot == u32::MAX || (slot & SINGLE_PAS_TAG) == 0 {
+            None
+        } else {
+            Some(&self.single_pas_cal[(slot & !SINGLE_PAS_TAG) as usize])
         }
     }
 }
@@ -122,6 +329,7 @@ impl ApaIndex {
 #[derive(Clone, Debug)]
 pub struct ApaQuantRow {
     pub gene_id: u32,
+    pub apa_type: ApaType,
     pub coord: String,
     pub strand: char,
     pub num_pas: usize,
@@ -187,10 +395,20 @@ fn parse_pas_bed(path: &Path) -> Result<BedPasMap> {
         source,
     })?;
     let mut magic = [0u8; 2];
-    let n = f.read(&mut magic).map_err(|source| LangurError::IoPath {
-        path: path.to_path_buf(),
-        source,
-    })?;
+    let mut n = 0usize;
+    while n < 2 {
+        match f.read(&mut magic[n..]) {
+            Ok(0) => break,
+            Ok(k) => n += k,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(source) => {
+                return Err(LangurError::IoPath {
+                    path: path.to_path_buf(),
+                    source,
+                });
+            }
+        }
+    }
     let chained = std::io::Cursor::new(magic[..n].to_vec()).chain(f);
     let reader: Box<dyn BufRead> = if n == 2 && magic == [0x1F, 0x8B] {
         Box::new(BufReader::with_capacity(256 * 1024, MultiGzDecoder::new(chained)))
@@ -199,9 +417,14 @@ fn parse_pas_bed(path: &Path) -> Result<BedPasMap> {
     };
 
     let mut map: BedPasMap = FxHashMap::default();
-    for line_res in reader.lines() {
+    for (line_idx, line_res) in reader.lines().enumerate() {
         let line = line_res?;
-        let trimmed = line.trim();
+        let raw_line = if line_idx == 0 {
+            line.strip_prefix('\u{FEFF}').unwrap_or(&line)
+        } else {
+            &line
+        };
+        let trimmed = raw_line.trim();
         if trimmed.is_empty()
             || trimmed.starts_with('#')
             || trimmed.starts_with("track ")
@@ -226,13 +449,12 @@ fn parse_pas_bed(path: &Path) -> Result<BedPasMap> {
             .get(4)
             .and_then(|s| s.parse::<f64>().ok())
             .filter(|v| v.is_finite() && *v >= 0.0)
-            .unwrap_or(1.0);
+            .unwrap_or(0.0);
         // PolyASite 2.0 BED6+ encodes exact 1-based representative cleavage peak in col 3 (`chrom:pos:strand`).
-        // Fall back to interval midpoint for multi-bp clusters (or exact 1-bp coordinate for 1-bp BED entries).
+        // Parse from the right (`rsplit_once`) so chromosome names containing `:` work cleanly.
         let rep_peak = cols.get(3).and_then(|name| {
-            let mut it = name.split(':');
-            let _c = it.next()?;
-            let pos_s = it.next()?;
+            let (before_strand, _) = name.rsplit_once(':')?;
+            let (_, pos_s) = before_strand.rsplit_once(':')?;
             let pos = pos_s.parse::<u32>().ok()?;
             if pos >= start0.saturating_add(1) && pos <= end1 {
                 Some(pos)
@@ -334,6 +556,118 @@ fn cluster_pas_sites(mut cands: Vec<(u32, f64)>, utr_len: u32, min_sep_bp: u32) 
     out
 }
 
+#[inline]
+fn is_contiguous_nodes(prev: &NodeRecord, cur: &NodeRecord, is_pos: bool) -> bool {
+    if is_pos {
+        prev.genomic_coord.saturating_add(prev.len) == cur.genomic_coord
+    } else {
+        cur.genomic_coord.saturating_add(cur.len) == prev.genomic_coord
+    }
+}
+
+/// Return `true` if a backward walk from `u_start` to `u_start - 1` must stop to stay strictly
+/// inside the current terminal exon:
+/// - Always stops at node 0, genomic intron gaps, and hard inter-exon boundaries (`LR | SR | LS`).
+/// - For interior A3SS acceptors (`RR`), scans backward across contiguous nodes and stops ONLY
+///   if an internal retained-intron donor (`LL`) is encountered before the exon's 5' boundary
+///   (node 0, any hard boundary `LR | SR | LS`, or a genomic gap); purely exonic interior `RR`
+///   acceptors are traversed cleanly even on 0-bp abutting exons.
+#[inline]
+fn stops_terminal_exon_walk(nodes: &[NodeRecord], u_start: usize, is_pos: bool) -> bool {
+    if u_start == 0 {
+        return true;
+    }
+    if !is_contiguous_nodes(&nodes[u_start - 1], &nodes[u_start], is_pos) {
+        return true;
+    }
+    match nodes[u_start].left_edge() {
+        e if e.is_hard_edge() => true,
+        EdgeType::RR => {
+            let mut k = u_start - 1;
+            loop {
+                if k == 0
+                    || nodes[k].left_edge().is_hard_edge()
+                    || nodes[k].left_edge() == EdgeType::RR
+                    || !is_contiguous_nodes(&nodes[k - 1], &nodes[k], is_pos)
+                {
+                    return false;
+                }
+                if nodes[k].left_edge() == EdgeType::LL {
+                    return true;
+                }
+                k -= 1;
+            }
+        }
+        _ => false,
+    }
+}
+
+/// Discover all disjoint contiguous terminal-exon node blocks `[u_start..=u_end]` for `gid`
+/// directly from annotated transcripts in `.lidx` (returning `(u_start, u_end, tx_count)`).
+///
+/// Walking backward from every transcript's terminal node via [`stops_terminal_exon_walk`]:
+/// - Recovers canonical multi-PAS 3'-UTRs hidden behind minor downstream `AL` / readthrough exons,
+/// - Traverses purely exonic interior A3SS (`RR`) / `--sj` acceptors without splitting the 3'-UTR,
+/// - Never fuses `penultimate CDS exon + retained intron + terminal 3'-UTR`, and
+/// - Never bridges across genuine intron gaps.
+fn discover_terminal_exon_blocks(
+    idx: &MmapIndex,
+    gid: u32,
+    is_pos: bool,
+) -> SmallVec<[(usize, usize, u32); 4]> {
+    let nodes = idx.gene_nodes(gid);
+    if nodes.is_empty() {
+        return SmallVec::new();
+    }
+    let tx_nodes_all = idx.tx_nodes();
+    let mut raw: SmallVec<[(usize, usize); 8]> = SmallVec::new();
+    for tx in idx.gene_transcripts(gid) {
+        let ts = tx.tx_node_offset as usize;
+        let tn = tx.num_nodes as usize;
+        if tn == 0 || ts + tn > tx_nodes_all.len() {
+            continue;
+        }
+        let tnodes = &tx_nodes_all[ts..ts + tn];
+        let u_end = tnodes[tn - 1] as usize;
+        if u_end >= nodes.len() {
+            continue;
+        }
+        let mut u_start = u_end;
+        while !stops_terminal_exon_walk(nodes, u_start, is_pos) {
+            u_start -= 1;
+        }
+        raw.push((u_start, u_end));
+    }
+
+    if raw.is_empty() {
+        // Defensive fallback for indexes without transcript paths: walk backward from 3'-most node.
+        let u_end = nodes.len() - 1;
+        let mut u_start = u_end;
+        while !stops_terminal_exon_walk(nodes, u_start, is_pos) {
+            u_start -= 1;
+        }
+        let mut out = SmallVec::new();
+        out.push((u_start, u_end, 1));
+        return out;
+    }
+
+    raw.sort_unstable();
+    let mut blocks: SmallVec<[(usize, usize, u32); 4]> = SmallVec::new();
+    for (s, e) in raw {
+        if let Some(last) = blocks.last_mut() {
+            if s <= last.1 {
+                if e > last.1 {
+                    last.1 = e;
+                }
+                last.2 = last.2.saturating_add(1);
+                continue;
+            }
+        }
+        blocks.push((s, e, 1));
+    }
+    blocks
+}
+
 /// Build the read-only `ApaIndex` from `.lidx` and optional curated `--pas` BED file.
 pub fn build_apa_index(idx: &MmapIndex, cfg: &ApaConfig) -> Result<ApaIndex> {
     let bed_map = if let Some(ref p) = cfg.pas_bed {
@@ -345,9 +679,11 @@ pub fn build_apa_index(idx: &MmapIndex, cfg: &ApaConfig) -> Result<ApaIndex> {
     let num_genes = idx.genes().len();
     let mut gene_to_apa = vec![u32::MAX; num_genes];
     let mut genes = Vec::new();
+    let mut single_pas_cal = Vec::new();
     let mut total_raw_pas = 0usize;
     let mut masked_priming_pas = 0usize;
     let min_sep = cfg.min_sep_bp.max(1);
+    let min_pas_score = cfg.min_pas_score.max(0.0);
 
     for (gid, apa_slot) in gene_to_apa.iter_mut().enumerate() {
         let gene = &idx.genes()[gid];
@@ -356,315 +692,942 @@ pub fn build_apa_index(idx: &MmapIndex, cfg: &ApaConfig) -> Result<ApaIndex> {
             continue;
         }
         let is_pos = gene.is_pos_strand();
-
-        // Walk backward from the 3'-most node across genomically contiguous terminal exon nodes
-        // until reaching a splice acceptor or non-contiguous intron gap.
-        let u_end = nodes.len() - 1;
-        let mut u_start = u_end;
-        while u_start > 0 {
-            if nodes[u_start].left_edge().is_acceptor() {
-                break;
-            }
-            let prev = &nodes[u_start - 1];
-            let cur = &nodes[u_start];
-            let contiguous = if is_pos {
-                prev.genomic_coord + prev.len == cur.genomic_coord
-            } else {
-                cur.genomic_coord + cur.len == prev.genomic_coord
-            };
-            if !contiguous {
-                break;
-            }
-            u_start -= 1;
-        }
-
-        let mut node_prefix_bp: SmallVec<[u32; 8]> = SmallVec::with_capacity(u_end - u_start + 1);
-        let mut utr_len = 0u32;
-        for node in &nodes[u_start..=u_end] {
-            node_prefix_bp.push(utr_len);
-            utr_len = utr_len.saturating_add(node.len);
-        }
-        if utr_len < min_sep.saturating_mul(2) || nodes[u_start].len == 0 || nodes[u_end].len == 0 {
+        let blocks = discover_terminal_exon_blocks(idx, gid as u32, is_pos);
+        if blocks.is_empty() {
             continue;
         }
 
-        let (utr_g_start, utr_g_end) = if is_pos {
-            let s = nodes[u_start].genomic_coord;
-            let e = nodes[u_end]
-                .genomic_coord
-                .saturating_add(nodes[u_end].len)
-                .saturating_sub(1);
-            (s, e)
-        } else {
-            let s = nodes[u_end].genomic_coord;
-            let e = nodes[u_start]
-                .genomic_coord
-                .saturating_add(nodes[u_start].len)
-                .saturating_sub(1);
-            (s, e)
-        };
-
-        // Compute representative spliced upstream transcript length (bp) before `u_start`
-        // (0 for single-exon genes; median upstream prefix across transcripts entering `[u_start..=u_end]`).
-        let upstream_bp = if u_start == 0 {
-            0u32
-        } else {
-            let mut ups: SmallVec<[u32; 8]> = SmallVec::new();
-            let tx_pref = idx.tx_node_prefix_len();
-            for tx in idx.gene_transcripts(gid as u32) {
-                let ts = tx.tx_node_offset as usize;
-                let tn = tx.num_nodes as usize;
-                let tnodes = &idx.tx_nodes()[ts..ts + tn];
-                if let Some(&last_nid) = tnodes.last() {
-                    if (last_nid as usize) >= u_start && (last_nid as usize) <= u_end {
-                        if let Some(rel_idx) = tnodes
-                            .iter()
-                            .position(|&nid| (nid as usize) >= u_start && (nid as usize) <= u_end)
-                        {
-                            ups.push(tx_pref[ts + rel_idx]);
-                        }
-                    }
+        // Identify nodes that belong to any internal (non-terminal) exon of an annotated transcript
+        // so upstream alternative last exon (ALE) candidates never include constitutive internal CDS
+        // exons where a partial/truncated transcript happens to end.
+        let mut continues_downstream = vec![false; nodes.len()];
+        let tx_nodes_all = idx.tx_nodes();
+        for tx in idx.gene_transcripts(gid as u32) {
+            let ts = tx.tx_node_offset as usize;
+            let tn = tx.num_nodes as usize;
+            if tn <= 1 || ts + tn > tx_nodes_all.len() {
+                continue;
+            }
+            let tnodes = &tx_nodes_all[ts..ts + tn];
+            let last_nid = tnodes[tn - 1] as usize;
+            if last_nid >= nodes.len() {
+                continue;
+            }
+            let mut term_start = last_nid;
+            while !stops_terminal_exon_walk(nodes, term_start, is_pos) {
+                term_start -= 1;
+            }
+            for &nid_u16 in tnodes {
+                let nid = nid_u16 as usize;
+                if nid < term_start && nid < nodes.len() {
+                    continues_downstream[nid] = true;
                 }
             }
-            if ups.is_empty() {
-                0u32
-            } else {
-                ups.sort_unstable();
-                ups[ups.len() / 2]
-            }
-        };
+        }
 
-        // Gather candidate (pos_1based, score) PAS cleavage offsets within [1..=utr_len]
-        let mut cands: Vec<(u32, f64)> = Vec::new();
-        if let Some(ref bmap) = bed_map {
+        // Collect all valid exclusive terminal-exon blocks (ordered 5' -> 3') and their PAS sites.
+        struct BlockCandidate {
+            u_start: usize,
+            u_end: usize,
+            node_prefix_bp: SmallVec<[u32; 8]>,
+            block_len: u32,
+            upstream_bp: u32,
+            g_start: u32,
+            g_end: u32,
+            local_pas: SmallVec<[u32; 4]>,
+            pas_genomic: SmallVec<[u32; 4]>,
+            raw_pas: usize,
+            masked_pas: usize,
+            is_single_cal_eligible: bool,
+            is_donor_readthrough: bool,
+        }
+        let mut valid_blocks: SmallVec<[BlockCandidate; 4]> = SmallVec::new();
+        let n_blocks = blocks.len();
+        // D1: Trim leading nodes shared with downstream-continuing transcripts (upstream IPA/donor-readthrough
+        // tails) and tag them with `is_donor_readthrough`. Pure exclusive blocks are always kept; trimmed
+        // donor-readthrough tails are retained only when >= 250 bp AND no exclusive multi-PAS TUTR block
+        // already exists in the same gene (preventing 3-5% pre-mRNA splice-donor bleed from hijacking
+        // canonical TUTRs while preserving genuine intronic-polyadenylation ALE loci).
+        let exclusive_blocks: SmallVec<[(usize, usize, bool); 4]> = blocks
+            .into_iter()
+            .enumerate()
+            .filter_map(|(b_idx, (raw_u_start, u_end, _))| {
+                let mut u_start = raw_u_start;
+                if b_idx + 1 < n_blocks {
+                    while u_start <= u_end && continues_downstream[u_start] {
+                        u_start += 1;
+                    }
+                    if u_start > u_end || (u_start..=u_end).any(|nid| continues_downstream[nid]) {
+                        return None;
+                    }
+                }
+                let is_donor_readthrough = u_start > raw_u_start;
+                Some((u_start, u_end, is_donor_readthrough))
+            })
+            .collect();
+
+        let bed_sites = bed_map.as_ref().and_then(|bmap| {
             let chrom = strip_chr_prefix(idx.get_str(idx.chroms()[gene.chrom_id as usize].name));
-            if let Some(sites) = bmap.get(&(chrom.to_owned(), is_pos)) {
-                let lo_g = utr_g_start.saturating_sub(cfg.bed_end_pad_bp);
-                let hi_g = utr_g_end.saturating_add(cfg.bed_end_pad_bp);
+            bmap.get(&(chrom.to_owned(), is_pos)).map(Vec::as_slice)
+        });
+
+        // D2 + M5: Gene-level adaptive relative BED score pruning for heterogeneous-score atlases
+        // (computed over unmasked BED sites so a high-scoring A-rich internal-priming artifact
+        // cannot inflate `gene_max_score` and prune genuine lower-scoring sites).
+        // Never drops sites on unweighted/uniform BEDs (min == max -> adaptive_min == 0.0) and
+        // preserves low-expression genes while pruning < min(0.5% of gene max, 0.05) noise splits.
+        let eff_min_score = if let Some(sites) = bed_sites {
+            let mut excl_min = f64::INFINITY;
+            let mut excl_max = f64::NEG_INFINITY;
+            let mut all_min = f64::INFINITY;
+            let mut all_max = f64::NEG_INFINITY;
+            let gene_seq = if cfg.priming_mask {
+                Some(idx.gene_seq(gid as u32))
+            } else {
+                None
+            };
+            for &(u_start, u_end, is_dr) in &exclusive_blocks {
+                let block_len: u32 = nodes[u_start..=u_end]
+                    .iter()
+                    .fold(0u32, |acc, n| acc.saturating_add(n.len));
+                if block_len < min_sep
+                    || (is_dr && block_len < 250)
+                    || nodes[u_start].len == 0
+                    || nodes[u_end].len == 0
+                {
+                    continue;
+                }
+                let (gs, ge) = if is_pos {
+                    (
+                        nodes[u_start].genomic_coord,
+                        nodes[u_end]
+                            .genomic_coord
+                            .saturating_add(nodes[u_end].len)
+                            .saturating_sub(1),
+                    )
+                } else {
+                    (
+                        nodes[u_end].genomic_coord,
+                        nodes[u_start]
+                            .genomic_coord
+                            .saturating_add(nodes[u_start].len)
+                            .saturating_sub(1),
+                    )
+                };
+                let lo_g = gs.saturating_sub(cfg.bed_end_pad_bp);
+                let hi_g = ge.saturating_add(cfg.bed_end_pad_bp);
                 let lo_idx = sites.partition_point(|s| s.cleavage_1based < lo_g);
+                if lo_idx >= sites.len() || sites[lo_idx].cleavage_1based > hi_g {
+                    continue;
+                }
+                let utr_seq_opt = gene_seq.and_then(|gseq| {
+                    let mut buf = Vec::with_capacity(block_len as usize);
+                    for node in &nodes[u_start..=u_end] {
+                        let s = node.gene_seq_offset as usize;
+                        let e = s + (node.len as usize);
+                        if e > gseq.len() {
+                            return None;
+                        }
+                        buf.extend_from_slice(&gseq[s..e]);
+                    }
+                    (buf.len() == block_len as usize).then_some(buf)
+                });
                 for s in &sites[lo_idx..] {
                     if s.cleavage_1based > hi_g {
                         break;
                     }
                     let raw_pos = if is_pos {
-                        if s.cleavage_1based < utr_g_start {
+                        if s.cleavage_1based < gs {
                             continue;
                         }
-                        (s.cleavage_1based - utr_g_start + 1).min(utr_len)
+                        (s.cleavage_1based - gs + 1).min(block_len)
                     } else {
-                        if s.cleavage_1based > utr_g_end {
+                        if s.cleavage_1based > ge {
                             continue;
                         }
-                        (utr_g_end - s.cleavage_1based + 1).min(utr_len)
+                        (ge - s.cleavage_1based + 1).min(block_len)
                     };
                     if raw_pos >= min_sep {
-                        cands.push((raw_pos, s.score.max(0.1)));
-                    }
-                }
-            }
-            // Ensure distal annotated 3' end is present as anchor if any proximal BED site was found
-            if !cands.is_empty() {
-                cands.push((utr_len, 1.0));
-            }
-        } else {
-            // Automatic GTF/CSG terminal 3'-UTR cleavage sites from transcripts ending in [u_start..=u_end]
-            for tx in idx.gene_transcripts(gid as u32) {
-                let ts = tx.tx_node_offset as usize;
-                let tnodes = &idx.tx_nodes()[ts..ts + (tx.num_nodes as usize)];
-                if let Some(&last_nid) = tnodes.last() {
-                    if (last_nid as usize) >= u_start && (last_nid as usize) <= u_end {
-                        let rel = (last_nid as usize) - u_start;
-                        let pos = node_prefix_bp[rel] + nodes[last_nid as usize].len;
-                        if pos >= min_sep {
-                            cands.push((pos, 1.0));
+                        if let Some(ref useq) = utr_seq_opt {
+                            if raw_pos != block_len
+                                && is_internal_priming_tract(useq, raw_pos as usize)
+                            {
+                                continue;
+                            }
+                        }
+                        all_min = all_min.min(s.score);
+                        all_max = all_max.max(s.score);
+                        if !is_dr {
+                            excl_min = excl_min.min(s.score);
+                            excl_max = excl_max.max(s.score);
                         }
                     }
                 }
             }
-        }
+            let (gene_min_score, gene_max_score) = if excl_max.is_finite() {
+                (excl_min, excl_max)
+            } else {
+                (all_min, all_max)
+            };
+            let adaptive_min = if gene_max_score.is_finite()
+                && gene_min_score.is_finite()
+                && gene_max_score > gene_min_score
+            {
+                (gene_max_score * 0.005).min(0.05)
+            } else {
+                0.0
+            };
+            min_pas_score.max(adaptive_min)
+        } else {
+            min_pas_score
+        };
 
-        if cands.len() < 2 {
-            continue;
-        }
-        total_raw_pas += cands.len();
+        // M6: Cap single-PAS calibration proximity tolerance at 100 bp so large user `--pas-min-sep`
+        // never leaks genuine multi-PAS exons into `single_pas_cal`.
+        let cal_tol = min_sep.min(100);
 
-        // Genomic A-rich internal priming tract mask (on proximal candidates; never mask distal utr_len)
-        if cfg.priming_mask {
-            let gene_seq = idx.gene_seq(gid as u32);
-            let mut utr_seq = Vec::with_capacity(utr_len as usize);
+        for (u_start, u_end, is_donor_readthrough) in exclusive_blocks {
+            let mut node_prefix_bp: SmallVec<[u32; 8]> = SmallVec::with_capacity(u_end - u_start + 1);
+            let mut block_len = 0u32;
             for node in &nodes[u_start..=u_end] {
-                let s = node.gene_seq_offset as usize;
-                let e = s + (node.len as usize);
-                if e <= gene_seq.len() {
-                    utr_seq.extend_from_slice(&gene_seq[s..e]);
+                node_prefix_bp.push(block_len);
+                block_len = block_len.saturating_add(node.len);
+            }
+            if block_len < min_sep
+                || (is_donor_readthrough && block_len < 250)
+                || nodes[u_start].len == 0
+                || nodes[u_end].len == 0
+            {
+                continue;
+            }
+
+            let (utr_g_start, utr_g_end) = if is_pos {
+                let s = nodes[u_start].genomic_coord;
+                let e = nodes[u_end]
+                    .genomic_coord
+                    .saturating_add(nodes[u_end].len)
+                    .saturating_sub(1);
+                (s, e)
+            } else {
+                let s = nodes[u_end].genomic_coord;
+                let e = nodes[u_start]
+                    .genomic_coord
+                    .saturating_add(nodes[u_start].len)
+                    .saturating_sub(1);
+                (s, e)
+            };
+
+            // Compute representative spliced upstream transcript length (bp) before `u_start`
+            let upstream_bp = if u_start == 0 {
+                0u32
+            } else {
+                let mut ups: SmallVec<[u32; 8]> = SmallVec::new();
+                let tx_pref = idx.tx_node_prefix_len();
+                for tx in idx.gene_transcripts(gid as u32) {
+                    let ts = tx.tx_node_offset as usize;
+                    let tn = tx.num_nodes as usize;
+                    let tnodes = &tx_nodes_all[ts..ts + tn];
+                    if let Some(&last_nid) = tnodes.last() {
+                        if (last_nid as usize) >= u_start && (last_nid as usize) <= u_end {
+                            if let Some(rel_idx) = tnodes
+                                .iter()
+                                .position(|&nid| (nid as usize) >= u_start && (nid as usize) <= u_end)
+                            {
+                                ups.push(tx_pref[ts + rel_idx]);
+                            }
+                        }
+                    }
+                }
+                if ups.is_empty() {
+                    0u32
+                } else {
+                    ups.sort_unstable();
+                    ups[ups.len() / 2]
+                }
+            };
+
+            let is_single_tx_end = {
+                if block_len < APA_CAL_MIN_UTR_LEN
+                    || upstream_bp.saturating_add(block_len) < APA_CAL_MIN_TX_LEN
+                {
+                    false
+                } else {
+                    let mut saw_end = false;
+                    let mut all_near = true;
+                    for tx in idx.gene_transcripts(gid as u32) {
+                        let ts = tx.tx_node_offset as usize;
+                        let tnodes = &tx_nodes_all[ts..ts + (tx.num_nodes as usize)];
+                        if let Some(&last_nid) = tnodes.last() {
+                            if (last_nid as usize) >= u_start && (last_nid as usize) <= u_end {
+                                let rel = (last_nid as usize) - u_start;
+                                let pos = node_prefix_bp[rel] + nodes[last_nid as usize].len;
+                                if block_len.saturating_sub(pos) >= cal_tol {
+                                    all_near = false;
+                                    break;
+                                }
+                                saw_end = true;
+                            }
+                        }
+                    }
+                    saw_end && all_near
+                }
+            };
+
+            // Gather candidate (pos_1based, score) PAS cleavage offsets within [min_sep..=block_len]
+            let mut cands: Vec<(u32, f64)> = Vec::new();
+            let mut saw_proximal_bed_pas = false;
+            if bed_map.is_some() {
+                if let Some(sites) = bed_sites {
+                    let lo_g = utr_g_start.saturating_sub(cfg.bed_end_pad_bp);
+                    let hi_g = utr_g_end.saturating_add(cfg.bed_end_pad_bp);
+                    let lo_idx = sites.partition_point(|s| s.cleavage_1based < lo_g);
+                    for s in &sites[lo_idx..] {
+                        if s.cleavage_1based > hi_g {
+                            break;
+                        }
+                        let raw_pos = if is_pos {
+                            if s.cleavage_1based < utr_g_start {
+                                continue;
+                            }
+                            (s.cleavage_1based - utr_g_start + 1).min(block_len)
+                        } else {
+                            if s.cleavage_1based > utr_g_end {
+                                continue;
+                            }
+                            (utr_g_end - s.cleavage_1based + 1).min(block_len)
+                        };
+                        if raw_pos >= cal_tol && block_len.saturating_sub(raw_pos) >= cal_tol {
+                            saw_proximal_bed_pas = true;
+                        }
+                        if s.score < eff_min_score {
+                            continue;
+                        }
+                        if raw_pos >= min_sep {
+                            cands.push((raw_pos, s.score.max(1e-12)));
+                        }
+                    }
+                }
+                // Only anchor annotated distal 3' end on blocks with >= 1 matching external BED site
+                // (prevents unexpressed/unmatched minor exons from fabricating phantom ALE/Composite blocks).
+                if !cands.is_empty() {
+                    cands.push((block_len, 1.0));
+                }
+            } else {
+                for tx in idx.gene_transcripts(gid as u32) {
+                    let ts = tx.tx_node_offset as usize;
+                    let tnodes = &tx_nodes_all[ts..ts + (tx.num_nodes as usize)];
+                    if let Some(&last_nid) = tnodes.last() {
+                        if (last_nid as usize) >= u_start && (last_nid as usize) <= u_end {
+                            let rel = (last_nid as usize) - u_start;
+                            let pos = node_prefix_bp[rel] + nodes[last_nid as usize].len;
+                            if pos >= min_sep {
+                                cands.push((pos, 1.0));
+                            }
+                        }
+                    }
+                }
+                if cands.is_empty() {
+                    cands.push((block_len, 1.0));
                 }
             }
-            if utr_seq.len() == utr_len as usize {
-                let before = cands.len();
-                cands.retain(|&(pos, _)| {
-                    pos == utr_len || !is_internal_priming_tract(&utr_seq, pos as usize)
-                });
-                masked_priming_pas += before - cands.len();
+
+            if cands.is_empty() {
+                continue;
             }
+            let block_raw_pas = cands.len();
+            let mut block_masked = 0usize;
+
+            // Genomic A-rich internal priming tract mask (on proximal candidates; never mask block_len)
+            if cfg.priming_mask && cands.len() >= 2 {
+                let gene_seq = idx.gene_seq(gid as u32);
+                let mut utr_seq = Vec::with_capacity(block_len as usize);
+                for node in &nodes[u_start..=u_end] {
+                    let s = node.gene_seq_offset as usize;
+                    let e = s + (node.len as usize);
+                    if e <= gene_seq.len() {
+                        utr_seq.extend_from_slice(&gene_seq[s..e]);
+                    }
+                }
+                if utr_seq.len() == block_len as usize {
+                    let before = cands.len();
+                    cands.retain(|&(pos, _)| {
+                        pos == block_len || !is_internal_priming_tract(&utr_seq, pos as usize)
+                    });
+                    block_masked = before - cands.len();
+                }
+            }
+
+            let clustered = cluster_pas_sites(cands, block_len, min_sep);
+            if clustered.is_empty() || clustered[0] < min_sep {
+                continue;
+            }
+            let mut pas_genomic: SmallVec<[u32; 4]> = SmallVec::with_capacity(clustered.len());
+            for &p in &clustered {
+                let gc = if is_pos {
+                    utr_g_start + p - 1
+                } else {
+                    utr_g_end + 1 - p
+                };
+                pas_genomic.push(gc);
+            }
+            valid_blocks.push(BlockCandidate {
+                u_start,
+                u_end,
+                node_prefix_bp,
+                block_len,
+                upstream_bp,
+                g_start: utr_g_start,
+                g_end: utr_g_end,
+                local_pas: clustered,
+                pas_genomic,
+                raw_pas: block_raw_pas,
+                masked_pas: block_masked,
+                is_single_cal_eligible: !is_donor_readthrough
+                    && is_single_tx_end
+                    && !saw_proximal_bed_pas,
+                is_donor_readthrough,
+            });
         }
 
-        let clustered = cluster_pas_sites(cands, utr_len, min_sep);
-        if clustered.len() < 2 || clustered[0] < min_sep {
+        if valid_blocks.len() >= 2
+            && valid_blocks
+                .iter()
+                .any(|b| !b.is_donor_readthrough && b.local_pas.len() >= 2)
+        {
+            valid_blocks.retain(|b| !b.is_donor_readthrough);
+        }
+
+        if valid_blocks.is_empty() {
             continue;
         }
 
-        let mut pas_genomic: SmallVec<[u32; 4]> = SmallVec::with_capacity(clustered.len());
-        for &p in &clustered {
-            let gc = if is_pos {
-                utr_g_start + p - 1
-            } else {
-                utr_g_end + 1 - p
-            };
-            pas_genomic.push(gc);
+        // Case 1: Single terminal-exon block -> either pure TUTR (>=2 PAS) or single-PAS calibration
+        if valid_blocks.len() == 1 {
+            let b = valid_blocks.pop().unwrap();
+            if b.local_pas.len() >= 2 && b.block_len >= min_sep.saturating_mul(2) {
+                total_raw_pas += b.raw_pas;
+                masked_priming_pas += b.masked_pas;
+                let k = b.local_pas.len();
+                let mut apa_blocks = SmallVec::new();
+                apa_blocks.push(ApaBlock {
+                    u_start: b.u_start as u16,
+                    u_end: b.u_end as u16,
+                    node_prefix_bp: b.node_prefix_bp,
+                    block_len: b.block_len,
+                    upstream_bp: b.upstream_bp,
+                    seg_start: 0,
+                    seg_end: k as u8,
+                    local_pas_offsets: b.local_pas.clone(),
+                });
+                let slot = genes.len() as u32;
+                *apa_slot = slot;
+                genes.push(ApaGene {
+                    gene_id: gid as u32,
+                    apa_type: ApaType::Tutr,
+                    blocks: apa_blocks,
+                    utr_len: b.block_len,
+                    utr_genomic_start: b.g_start,
+                    utr_genomic_end: b.g_end,
+                    pas_offsets: b.local_pas,
+                    pas_genomic: b.pas_genomic,
+                });
+            } else if b.local_pas.len() == 1 && b.is_single_cal_eligible {
+                let cal_slot = single_pas_cal.len() as u32;
+                *apa_slot = cal_slot | SINGLE_PAS_TAG;
+                single_pas_cal.push(SinglePasCalGene {
+                    u_start: b.u_start as u16,
+                    u_end: b.u_end as u16,
+                    node_prefix_bp: b.node_prefix_bp,
+                    utr_len: b.block_len,
+                });
+            }
+            continue;
+        }
+
+        // Case 2: Multiple exclusive terminal-exon blocks -> unified ALE or Composite 3'-end locus.
+        // Keep the 3'-most blocks fitting within MAX_PAS_PER_GENE (64), falling back to the
+        // highest-PAS block if dropping 5' blocks would leave < 2 sites.
+        let mut keep_start = 0usize;
+        let mut tot_pas: usize = valid_blocks.iter().map(|b| b.local_pas.len()).sum();
+        while tot_pas > MAX_PAS_PER_GENE && keep_start + 1 < valid_blocks.len() {
+            let next_tot = tot_pas - valid_blocks[keep_start].local_pas.len();
+            if next_tot < 2 {
+                break;
+            }
+            tot_pas = next_tot;
+            keep_start += 1;
+        }
+        let kept_range = if (2..=MAX_PAS_PER_GENE).contains(&tot_pas) {
+            keep_start..valid_blocks.len()
+        } else if let Some((best_i, best_b)) = valid_blocks
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| (2..=MAX_PAS_PER_GENE).contains(&b.local_pas.len()))
+            .max_by_key(|(i, b)| (b.local_pas.len(), *i))
+        {
+            tot_pas = best_b.local_pas.len();
+            best_i..best_i + 1
+        } else {
+            continue;
+        };
+        let kept = &valid_blocks[kept_range];
+        let any_tandem = kept.iter().any(|b| b.local_pas.len() >= 2);
+        let apa_type = if kept.len() == 1 {
+            ApaType::Tutr
+        } else if any_tandem {
+            ApaType::Composite
+        } else {
+            ApaType::Ale
+        };
+
+        let mut apa_blocks: SmallVec<[ApaBlock; 2]> = SmallVec::with_capacity(kept.len());
+        let mut pas_offsets: SmallVec<[u32; 4]> = SmallVec::with_capacity(tot_pas);
+        let mut pas_genomic: SmallVec<[u32; 4]> = SmallVec::with_capacity(tot_pas);
+        let mut cum_exonic = 0u32;
+        let mut seg_cursor = 0u8;
+        let mut min_g = u32::MAX;
+        let mut max_g = 0u32;
+        for b in kept {
+            total_raw_pas += b.raw_pas;
+            masked_priming_pas += b.masked_pas;
+            min_g = min_g.min(b.g_start);
+            max_g = max_g.max(b.g_end);
+            let k_b = b.local_pas.len() as u8;
+            for &lp in &b.local_pas {
+                pas_offsets.push(cum_exonic.saturating_add(lp));
+            }
+            pas_genomic.extend_from_slice(&b.pas_genomic);
+            apa_blocks.push(ApaBlock {
+                u_start: b.u_start as u16,
+                u_end: b.u_end as u16,
+                node_prefix_bp: b.node_prefix_bp.clone(),
+                block_len: b.block_len,
+                upstream_bp: b.upstream_bp,
+                seg_start: seg_cursor,
+                seg_end: seg_cursor + k_b,
+                local_pas_offsets: b.local_pas.clone(),
+            });
+            cum_exonic = cum_exonic.saturating_add(b.block_len);
+            seg_cursor += k_b;
         }
 
         let slot = genes.len() as u32;
         *apa_slot = slot;
         genes.push(ApaGene {
             gene_id: gid as u32,
-            u_start: u_start as u16,
-            u_end: u_end as u16,
-            node_prefix_bp,
-            utr_len,
-            upstream_bp,
-            utr_genomic_start: utr_g_start,
-            utr_genomic_end: utr_g_end,
-            pas_offsets: clustered,
+            apa_type,
+            blocks: apa_blocks,
+            utr_len: cum_exonic,
+            utr_genomic_start: min_g,
+            utr_genomic_end: max_g,
+            pas_offsets,
             pas_genomic,
         });
     }
 
     Ok(ApaIndex {
         genes,
+        single_pas_cal,
         gene_to_apa,
         total_raw_pas,
         masked_priming_pas,
     })
 }
 
-/// Record a uniquely mapped paired-end fragment into `apa_counts` if it lands inside an APA
-/// gene's terminal 3'-UTR exon block. Assigns by the fragment's 3'-most aligned coordinate
-/// `hi - 1` inside `[0, utr_len)` so the effective-length matrix `build_apa_eff_len_matrix`
-/// is exact for both multi-exon (immune to upstream-mate clipping) and single-exon genes, and
-/// free of `pas_sep <= mean_frag_len / 2` dead-zone collapse.
+/// Record a uniquely mapped paired-end fragment into `apa_counts` (for multi-PAS `TUTR`/`ALE`/`Composite`
+/// genes) or `end_profile` (for single-PAS calibration exons >= 1200 bp). Assigns by the fragment's
+/// 3'-most aligned coordinate inside the matching exclusive terminal-exon block.
 #[inline]
 pub fn record_paired_apa(
     apa: &ApaIndex,
     pair: &PairedAlignment,
     weight: f64,
     out: &mut FxHashMap<(u32, u8), f64>,
+    end_profile: &mut ApaEndProfileAccum,
 ) {
-    let Some((apa_idx, ag)) = apa.get(pair.gene_id) else {
+    if pair.mate_5p.has_circ || pair.mate_3p.has_circ {
         return;
-    };
-    let mut hi = 0u32;
-    for seg in pair.mate_5p.segs.iter().chain(pair.mate_3p.segs.iter()) {
-        if let Some(s) = ag.node_pos_in_utr(seg.node_id, seg.node_offset) {
-            let e = s.saturating_add(seg.ref_len).min(ag.utr_len);
-            if e > s {
-                hi = hi.max(e);
+    }
+    if let Some((apa_idx, ag)) = apa.get(pair.gene_id) {
+        if ag.blocks.len() == 1 {
+            let b = &ag.blocks[0];
+            let mut hi = 0u32;
+            for seg in pair.mate_5p.segs.iter().chain(pair.mate_3p.segs.iter()) {
+                if seg.node_id > b.u_end {
+                    return;
+                }
+                if let Some(s) = b.node_pos_in_block(seg.node_id, seg.node_offset) {
+                    let e = s.saturating_add(seg.ref_len).min(b.block_len);
+                    if e > s {
+                        hi = hi.max(e);
+                    }
+                }
+            }
+            if hi > 0 {
+                let seg_idx = b.local_segment_for_pos(hi - 1);
+                *out.entry((apa_idx, seg_idx)).or_insert(0.0) += weight;
+            }
+        } else {
+            let mut best_block: Option<(usize, u32)> = None;
+            let mut max_node_id = 0u16;
+            for seg in pair.mate_5p.segs.iter().chain(pair.mate_3p.segs.iter()) {
+                max_node_id = max_node_id.max(seg.node_id);
+                for (bi, b) in ag.blocks.iter().enumerate() {
+                    if let Some(s) = b.node_pos_in_block(seg.node_id, seg.node_offset) {
+                        let e = s.saturating_add(seg.ref_len).min(b.block_len);
+                        if e > s {
+                            match best_block {
+                                Some((prev_bi, _)) if bi < prev_bi => {}
+                                Some((prev_bi, prev_hi)) if bi == prev_bi => {
+                                    best_block = Some((bi, prev_hi.max(e)));
+                                }
+                                _ => {
+                                    best_block = Some((bi, e));
+                                }
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+            if let Some((bi, hi)) = best_block {
+                let b = &ag.blocks[bi];
+                if max_node_id > b.u_end {
+                    return;
+                }
+                let seg_idx = b.seg_start + b.local_segment_for_pos(hi - 1);
+                *out.entry((apa_idx, seg_idx)).or_insert(0.0) += weight;
             }
         }
-    }
-    if hi > 0 {
-        let seg_idx = ag.segment_for_pos(hi - 1);
-        *out.entry((apa_idx, seg_idx)).or_insert(0.0) += weight;
+    } else if let Some(sp) = apa.get_single_pas_cal(pair.gene_id) {
+        let mut hi = 0u32;
+        for seg in pair.mate_5p.segs.iter().chain(pair.mate_3p.segs.iter()) {
+            if seg.node_id > sp.u_end {
+                return;
+            }
+            if let Some(s) = sp.node_pos_in_utr(seg.node_id, seg.node_offset) {
+                let e = s.saturating_add(seg.ref_len).min(sp.utr_len);
+                if e > s {
+                    hi = hi.max(e);
+                }
+            }
+        }
+        if hi > 0 {
+            let d3 = sp.utr_len.saturating_sub(hi);
+            end_profile.observe(d3, weight);
+        }
     }
 }
 
-/// Record a uniquely mapped single-end read into `apa_counts` if it lands inside an APA gene's
-/// terminal 3'-UTR exon block (assigned by 3'-most aligned UTR coordinate `hi - 1`).
+/// Record a uniquely mapped single-end read into `apa_counts` (for multi-PAS `TUTR`/`ALE`/`Composite`
+/// genes) or `end_profile` (for single-PAS calibration exons >= 1200 bp).
 #[inline]
 pub fn record_single_apa(
     apa: &ApaIndex,
     aln: &ReadAlignment,
     weight: f64,
     out: &mut FxHashMap<(u32, u8), f64>,
+    end_profile: &mut ApaEndProfileAccum,
 ) {
-    let Some((apa_idx, ag)) = apa.get(aln.gene_id) else {
+    if aln.has_circ {
         return;
-    };
-    let mut hi = 0u32;
-    for seg in &aln.segs {
-        if let Some(s) = ag.node_pos_in_utr(seg.node_id, seg.node_offset) {
-            let e = s.saturating_add(seg.ref_len).min(ag.utr_len);
-            if e > s {
-                hi = hi.max(e);
+    }
+    if let Some((apa_idx, ag)) = apa.get(aln.gene_id) {
+        if ag.blocks.len() == 1 {
+            let b = &ag.blocks[0];
+            let mut hi = 0u32;
+            for seg in &aln.segs {
+                if seg.node_id > b.u_end {
+                    return;
+                }
+                if let Some(s) = b.node_pos_in_block(seg.node_id, seg.node_offset) {
+                    let e = s.saturating_add(seg.ref_len).min(b.block_len);
+                    if e > s {
+                        hi = hi.max(e);
+                    }
+                }
+            }
+            if hi > 0 {
+                let seg_idx = b.local_segment_for_pos(hi - 1);
+                *out.entry((apa_idx, seg_idx)).or_insert(0.0) += weight;
+            }
+        } else {
+            let mut best_block: Option<(usize, u32)> = None;
+            let mut max_node_id = 0u16;
+            for seg in &aln.segs {
+                max_node_id = max_node_id.max(seg.node_id);
+                for (bi, b) in ag.blocks.iter().enumerate() {
+                    if let Some(s) = b.node_pos_in_block(seg.node_id, seg.node_offset) {
+                        let e = s.saturating_add(seg.ref_len).min(b.block_len);
+                        if e > s {
+                            match best_block {
+                                Some((prev_bi, _)) if bi < prev_bi => {}
+                                Some((prev_bi, prev_hi)) if bi == prev_bi => {
+                                    best_block = Some((bi, prev_hi.max(e)));
+                                }
+                                _ => {
+                                    best_block = Some((bi, e));
+                                }
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+            if let Some((bi, hi)) = best_block {
+                let b = &ag.blocks[bi];
+                if max_node_id > b.u_end {
+                    return;
+                }
+                let seg_idx = b.seg_start + b.local_segment_for_pos(hi - 1);
+                *out.entry((apa_idx, seg_idx)).or_insert(0.0) += weight;
             }
         }
-    }
-    if hi > 0 {
-        let seg_idx = ag.segment_for_pos(hi - 1);
-        *out.entry((apa_idx, seg_idx)).or_insert(0.0) += weight;
+    } else if let Some(sp) = apa.get_single_pas_cal(aln.gene_id) {
+        let mut hi = 0u32;
+        for seg in &aln.segs {
+            if seg.node_id > sp.u_end {
+                return;
+            }
+            if let Some(s) = sp.node_pos_in_utr(seg.node_id, seg.node_offset) {
+                let e = s.saturating_add(seg.ref_len).min(sp.utr_len);
+                if e > s {
+                    hi = hi.max(e);
+                }
+            }
+        }
+        if hi > 0 {
+            let d3 = sp.utr_len.saturating_sub(hi);
+            end_profile.observe(d3, weight);
+        }
     }
 }
 
 /// Build the exact column-invariant upper-triangular 3'-end segment effective-length matrix
 /// `L[m][s]` (`m >= s`) for isoforms terminating at `pas_offsets[m]` given `mean_frag_len`,
 /// `upstream_bp`, and optional empirical paired-end `FragLenDist`.
-///
-/// A fragment whose 3' end lands at terminal-exon position `x in (prev, p_s]` sits at transcript
-/// coordinate `L = upstream_bp + x` and can originate from any fragment length `d <= L`.
-/// - When `fld` is `Some(f)` (paired-end), integrates `sum_{x = prev+1..=p_s} f.cdf[min(u_up + x, FLD_MAX_LEN)]`,
-///   smoothly handling single-exon genes with short proximal PAS (`u_up + p_0 <= mean_frag_len`).
-/// - When `fld` is `None` (single-end), uses `(p_s - max(prev, (mean_frag_len - u_up).max(0))).max(0)`.
-/// - Enforces strict column invariance `mat[m][s] == col_len[s].max(1e-6)` across all `m >= s` so
-///   short proximal segments never receive asymmetric diagonal-only clamps.
 pub fn build_apa_eff_len_matrix(
     pas_offsets: &[u32],
     mean_frag_len: f64,
     upstream_bp: u32,
     fld: Option<&FragLenDist>,
 ) -> Vec<Vec<f64>> {
+    build_apa_eff_len_matrix_with_bias(pas_offsets, mean_frag_len, upstream_bp, fld, None, None)
+}
+
+/// Build the 3'-end segment effective-length matrix `L[m][s]` (`m >= s`) incorporating:
+/// - Exact 5'-edge fragment-length CDF (`fld` or `mean_frag_len`)
+/// - Optional per-sample empirical 3'-end coverage profile `w(d_3')` (`end_profile`), which
+///   depends on distance `p_m - x` from isoform `m`'s cleavage site
+/// - Optional per-segment expected sequence capture rate (`seg_bias`, from `BiasModel` GC + 5'-hexamer)
+pub fn build_apa_eff_len_matrix_with_bias(
+    pas_offsets: &[u32],
+    mean_frag_len: f64,
+    upstream_bp: u32,
+    fld: Option<&FragLenDist>,
+    end_profile: Option<&ApaEndProfile>,
+    seg_bias: Option<&[f64]>,
+) -> Vec<Vec<f64>> {
     let k = pas_offsets.len();
-    let mut col_len = vec![0.0f64; k];
-    if let Some(f) = fld {
-        let cdf = &f.cdf;
-        let max_d = FLD_MAX_LEN.min(cdf.len().saturating_sub(1));
-        let u_up = upstream_bp as usize;
+    let u_up = upstream_bp as usize;
+    let min_end_se = (mean_frag_len - (upstream_bp as f64)).max(0.0);
+
+    let fld_interval_sum = |lo_x: usize, hi_x: usize| -> f64 {
+        if hi_x <= lo_x {
+            return 0.0;
+        }
+        if let Some(f) = fld {
+            let cdf = &f.cdf;
+            let max_d = FLD_MAX_LEN.min(cdf.len().saturating_sub(1));
+            let lo_t = u_up.saturating_add(lo_x + 1);
+            let hi_t = u_up.saturating_add(hi_x);
+            if lo_t >= max_d {
+                (hi_x - lo_x) as f64
+            } else {
+                let mid_t = hi_t.min(max_d);
+                let mut acc = 0.0f64;
+                for &v in &cdf[lo_t..=mid_t] {
+                    acc += v;
+                }
+                if hi_t > max_d {
+                    acc += (hi_t - max_d) as f64;
+                }
+                acc
+            }
+        } else {
+            ((hi_x as f64) - (lo_x as f64).max(min_end_se)).max(0.0)
+        }
+    };
+
+    let mut mat = vec![vec![0.0f64; k]; k];
+    if let Some(ep) = end_profile {
+        let max_d3 = APA_END_MAX_BP as usize;
+        let bin_bp = APA_END_BIN_BP as usize;
+        for (m, row) in mat.iter_mut().enumerate() {
+            let p_m = pas_offsets[m] as usize;
+            let far_cut = p_m.saturating_sub(max_d3);
+            let mut prev = 0usize;
+            for (s, cell) in row.iter_mut().enumerate().take(m + 1) {
+                let seg_hi = pas_offsets[s] as usize;
+                let mut acc = 0.0f64;
+                if seg_hi > prev {
+                    // Far region (d_3' >= APA_END_MAX_BP): plateau weight = 1.0
+                    let far_hi = seg_hi.min(far_cut);
+                    if far_hi > prev {
+                        acc += fld_interval_sum(prev, far_hi);
+                    }
+                    // Near-3'-end region: exact 25 bp piecewise partition of (far_hi.max(prev), seg_hi]
+                    let near_lo = prev.max(far_cut);
+                    if seg_hi > near_lo {
+                        let d3_min = p_m.saturating_sub(seg_hi);
+                        let d3_max = p_m.saturating_sub(near_lo); // exclusive upper bound on d3
+                        let b_start = (d3_min / bin_bp).min(APA_END_BINS);
+                        let b_end = d3_max.div_ceil(bin_bp).min(APA_END_BINS);
+                        for (b, &w) in ep.weights.iter().enumerate().take(b_end).skip(b_start) {
+                            let bx_lo = p_m.saturating_sub((b + 1) * bin_bp).max(near_lo);
+                            let bx_hi = p_m.saturating_sub(b * bin_bp).min(seg_hi);
+                            if bx_hi > bx_lo {
+                                acc += w * fld_interval_sum(bx_lo, bx_hi);
+                            }
+                        }
+                    }
+                }
+                let bias_mul = seg_bias.and_then(|sb| sb.get(s).copied()).unwrap_or(1.0);
+                *cell = (acc * bias_mul).max(1e-6);
+                prev = seg_hi;
+            }
+        }
+    } else {
+        let mut col_len = vec![0.0f64; k];
         let mut prev = 0usize;
         for (s, slot) in col_len.iter_mut().enumerate() {
-            let b = pas_offsets[s] as usize;
-            let mut acc = 0.0f64;
-            if b > prev {
-                let lo_t = u_up.saturating_add(prev + 1);
-                let hi_t = u_up.saturating_add(b);
-                if lo_t >= max_d {
-                    acc = (b - prev) as f64;
+            let seg_hi = pas_offsets[s] as usize;
+            let bias_mul = seg_bias.and_then(|sb| sb.get(s).copied()).unwrap_or(1.0);
+            *slot = (fld_interval_sum(prev, seg_hi) * bias_mul).max(1e-6);
+            prev = seg_hi;
+        }
+        for (m, row) in mat.iter_mut().enumerate() {
+            row[..=m].copy_from_slice(&col_len[..=m]);
+        }
+    }
+    mat
+}
+
+/// Compute expected per-segment relative capture rate from Langur's fitted `BiasModel`
+/// (20-bin GC capture rate `1 / gc_weight[b]` * 5'-hexamer capture rate `1 / primer_weight[h]`)
+/// for one exclusive terminal-exon block, matching the library's read-strand orientation.
+fn compute_block_bias_rates(
+    idx: &MmapIndex,
+    gene_id: u32,
+    block: &ApaBlock,
+    bias_model: &BiasModel,
+    hex_strand: ApaHexamerStrand,
+) -> Option<SmallVec<[f64; 8]>> {
+    let nodes = idx.gene_nodes(gene_id);
+    let gene_seq = idx.gene_seq(gene_id);
+    let mut utr_seq = Vec::with_capacity(block.block_len as usize);
+    for node in &nodes[block.u_start as usize..=block.u_end as usize] {
+        let s = node.gene_seq_offset as usize;
+        let e = s + (node.len as usize);
+        if e > gene_seq.len() {
+            return None;
+        }
+        utr_seq.extend_from_slice(&gene_seq[s..e]);
+    }
+    if utr_seq.len() != block.block_len as usize {
+        return None;
+    }
+
+    let safe_inv = |w: f64| -> f64 {
+        if w.is_finite() && w > 0.0 {
+            1.0 / w
+        } else {
+            1.0
+        }
+    };
+
+    let k = block.local_pas_offsets.len();
+    let mut rates: SmallVec<[f64; 8]> = SmallVec::with_capacity(k);
+    let has_primer = bias_model.primer_weight.len() == HEXAMER_SPACE;
+    let mut prev = 0usize;
+    for &p_end in &block.local_pas_offsets {
+        let end = (p_end as usize).min(utr_seq.len());
+        let seg = if end > prev { &utr_seq[prev..end] } else { &[] };
+        prev = end;
+
+        // 1. Expected 50 bp sliding-window GC capture rate (`1.0 / gc_weight[b]`)
+        let gc_rate = if seg.is_empty() {
+            1.0
+        } else if seg.len() <= GC_WINDOW_LEN {
+            let gc: usize = seg.iter().map(|&b| ((b & 0xDB) == 0x43) as usize).sum();
+            let bin = (gc * GC_BINS / seg.len()).min(GC_BINS - 1);
+            safe_inv(bias_model.gc_weight[bin]).clamp(0.25, 4.0)
+        } else {
+            let mut gc: usize = seg[..GC_WINDOW_LEN]
+                .iter()
+                .map(|&b| ((b & 0xDB) == 0x43) as usize)
+                .sum();
+            let mut sum_rate = safe_inv(
+                bias_model.gc_weight[(gc * GC_BINS / GC_WINDOW_LEN).min(GC_BINS - 1)],
+            );
+            let mut n_win = 1usize;
+            for i in GC_WINDOW_LEN..seg.len() {
+                gc += ((seg[i] & 0xDB) == 0x43) as usize;
+                gc -= ((seg[i - GC_WINDOW_LEN] & 0xDB) == 0x43) as usize;
+                let bin = (gc * GC_BINS / GC_WINDOW_LEN).min(GC_BINS - 1);
+                sum_rate += safe_inv(bias_model.gc_weight[bin]);
+                n_win += 1;
+            }
+            (sum_rate / (n_win as f64)).clamp(0.25, 4.0)
+        };
+
+        // 2. Expected 5'-hexamer sequence capture rate (`1.0 / primer_weight[h]`),
+        //    evaluating sense, antisense (reverse-complement), or symmetric average (`Both`)
+        //    so PE / RF-stranded libraries query the actual sequenced read-5' orientation.
+        let hex_rate = if has_primer && seg.len() >= HEXAMER_K {
+            let mut sum_h = 0.0f64;
+            let mut n_h = 0usize;
+            let mut code = 0usize;
+            let mut rc_code = 0usize;
+            let mut valid_run = 0usize;
+            for &b in seg {
+                let c = ASCII_TO_2BIT[b as usize];
+                if c == 0xFF {
+                    valid_run = 0;
+                    code = 0;
+                    rc_code = 0;
                 } else {
-                    let mid_t = hi_t.min(max_d);
-                    for &v in &cdf[lo_t..=mid_t] {
-                        acc += v;
-                    }
-                    if hi_t > max_d {
-                        acc += (hi_t - max_d) as f64;
+                    code = ((code << 2) | (c as usize)) & (HEXAMER_SPACE - 1);
+                    rc_code = (rc_code >> 2) | (((3 - c) as usize) << (2 * (HEXAMER_K - 1)));
+                    valid_run += 1;
+                    if valid_run >= HEXAMER_K {
+                        let r = match hex_strand {
+                            ApaHexamerStrand::Sense => safe_inv(bias_model.primer_weight[code]),
+                            ApaHexamerStrand::Antisense => {
+                                safe_inv(bias_model.primer_weight[rc_code])
+                            }
+                            ApaHexamerStrand::Both => {
+                                0.5 * (safe_inv(bias_model.primer_weight[code])
+                                    + safe_inv(bias_model.primer_weight[rc_code]))
+                            }
+                        };
+                        sum_h += r;
+                        n_h += 1;
                     }
                 }
             }
-            *slot = acc.max(1e-6);
-            prev = b;
-        }
-    } else {
-        let min_end = (mean_frag_len - (upstream_bp as f64)).max(0.0);
-        let mut prev = 0.0f64;
-        for (s, slot) in col_len.iter_mut().enumerate() {
-            let b = pas_offsets[s] as f64;
-            let overlap = (b - prev.max(min_end)).max(0.0);
-            *slot = overlap.max(1e-6);
-            prev = b;
-        }
-    }
+            if n_h > 0 {
+                (sum_h / (n_h as f64)).clamp(0.4, 2.5)
+            } else {
+                1.0
+            }
+        } else {
+            1.0
+        };
 
-    let mut mat = vec![vec![0.0f64; k]; k];
-    for (m, row) in mat.iter_mut().enumerate() {
-        row[..=m].copy_from_slice(&col_len[..=m]);
+        rates.push((gc_rate * hex_rate).clamp(0.2, 5.0));
     }
-    mat
+    Some(rates)
 }
 
 #[inline]
@@ -707,11 +1670,23 @@ pub fn solve_apa_em(
     max_iters: usize,
 ) -> (Vec<f64>, f64) {
     let k = pas_offsets.len();
-    if k == 0 {
+    if k == 0
+        || counts.len() != k
+        || eff_len.len() != k
+        || eff_len.iter().any(|row| row.len() < k)
+    {
         return (Vec::new(), f64::NAN);
     }
+    if counts.iter().any(|&c| !c.is_finite() || c < 0.0)
+        || eff_len
+            .iter()
+            .enumerate()
+            .any(|(m, row)| row[..=m].iter().any(|&v| !v.is_finite() || v < 0.0))
+    {
+        return (vec![f64::NAN; k], f64::NAN);
+    }
     let total: f64 = counts.iter().sum();
-    if total <= 0.0 {
+    if !total.is_finite() || total <= 0.0 {
         return (vec![1.0 / (k as f64); k], f64::NAN);
     }
     // Exact O(1) KKT global MLE for 2-PAS genes (the majority of mammalian APA loci)
@@ -719,10 +1694,12 @@ pub fn solve_apa_em(
         let l00 = eff_len[0][0].max(1e-12);
         let l10 = eff_len[1][0].max(0.0);
         let l11 = eff_len[1][1].max(1e-12);
-        let t1 = counts[1] / l11;
-        let t0 = ((counts[0] - t1 * l10) / l00).max(0.0);
+        let c0 = counts[0] / total;
+        let c1 = counts[1] / total;
+        let t1 = c1 / l11;
+        let t0 = ((c0 - t1 * l10) / l00).max(0.0);
         let sum = t0 + t1;
-        let pi = if sum > 0.0 {
+        let pi = if sum.is_finite() && sum > 0.0 {
             vec![t0 / sum, t1 / sum]
         } else {
             vec![0.5, 0.5]
@@ -733,7 +1710,8 @@ pub fn solve_apa_em(
 
     let e_tot: Vec<f64> = eff_len
         .iter()
-        .map(|row| row.iter().sum::<f64>().max(1e-12))
+        .enumerate()
+        .map(|(m, row)| row[..=m].iter().sum::<f64>().max(1e-12))
         .collect();
     let em_step = |cur: &[f64], out: &mut [f64], lam: &mut [f64]| {
         for s in 0..k {
@@ -803,7 +1781,7 @@ pub fn solve_apa_em(
                     let r = pi1[m] - pi[m];
                     let v = (pi2[m] - pi1[m]) - r;
                     let val = pi[m] - 2.0 * alpha * r + alpha * alpha * v;
-                    if !val.is_finite() || val <= 0.0 {
+                    if !val.is_finite() || val < 0.0 || (pi[m] > 0.0 && val <= 0.0) {
                         all_pos = false;
                         break;
                     }
@@ -911,7 +1889,7 @@ impl ApaRng {
 }
 
 /// Deterministic Dirichlet-bootstrap inferential variance `Inf_Var` of `Psi_Distal`.
-fn estimate_apa_inf_var(
+pub(crate) fn estimate_apa_inf_var(
     counts: &[f64],
     eff_len: &[Vec<f64>],
     pas_offsets: &[u32],
@@ -919,8 +1897,20 @@ fn estimate_apa_inf_var(
     gene_id: u32,
 ) -> f64 {
     let k = counts.len();
+    if k < 2
+        || pas_offsets.len() != k
+        || eff_len.len() != k
+        || eff_len.iter().any(|row| row.len() < k)
+        || counts.iter().any(|&c| !c.is_finite() || c < 0.0)
+        || eff_len
+            .iter()
+            .enumerate()
+            .any(|(m, row)| row[..=m].iter().any(|&v| !v.is_finite() || v < 0.0))
+    {
+        return 0.25;
+    }
     let total: f64 = counts.iter().sum();
-    if k < 2 || total <= 0.0 {
+    if !total.is_finite() || total <= 0.0 {
         return 0.25;
     }
     let mut rng = ApaRng::new(
@@ -928,12 +1918,13 @@ fn estimate_apa_inf_var(
             ^ (gene_id as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9),
     );
     const DRAWS: usize = 64;
+    let alpha_seg = (1.0 / (k as f64)).max(0.05);
     let mut boot_counts = vec![0.0f64; k];
     let mut vals = [0.0f64; DRAWS];
     for val in &mut vals {
         let mut s_sum = 0.0;
         for (s, &c) in counts.iter().enumerate() {
-            let shape = (c + 0.5).max(0.5);
+            let shape = (c + alpha_seg).max(alpha_seg);
             let g = rng.next_gamma(shape);
             boot_counts[s] = g;
             s_sum += g;
@@ -953,13 +1944,18 @@ fn estimate_apa_inf_var(
 }
 
 /// Quantify all multi-PAS genes in parallel given merged `apa_counts`, empirical fragment/read length,
-/// and optional paired-end `FragLenDist`.
+/// optional paired-end `FragLenDist`, optional per-sample 3'-end coverage profile `ApaEndProfile`,
+/// and optional fitted `BiasModel` (when `--biascorrect` is enabled).
+#[allow(clippy::too_many_arguments)]
 pub fn quantify_all_apa(
     idx: &MmapIndex,
     apa: &ApaIndex,
     apa_counts: &FxHashMap<(u32, u8), f64>,
     mean_frag_len: f64,
     fld: Option<&FragLenDist>,
+    end_profile: Option<&ApaEndProfile>,
+    bias_model: Option<&BiasModel>,
+    hex_strand: ApaHexamerStrand,
     seed: u64,
 ) -> Vec<ApaQuantRow> {
     apa.genes
@@ -974,7 +1970,43 @@ pub fn quantify_all_apa(
                 *slot = c;
                 total += c;
             }
-            let eff_len = build_apa_eff_len_matrix(&ag.pas_offsets, mean_frag_len, ag.upstream_bp, fld);
+            let eff_len = if ag.blocks.len() == 1 {
+                let b = &ag.blocks[0];
+                let seg_bias = bias_model
+                    .and_then(|bm| compute_block_bias_rates(idx, ag.gene_id, b, bm, hex_strand));
+                build_apa_eff_len_matrix_with_bias(
+                    &b.local_pas_offsets,
+                    mean_frag_len,
+                    b.upstream_bp,
+                    fld,
+                    end_profile,
+                    seg_bias.as_deref(),
+                )
+            } else {
+                // Block-lower-triangular effective-length matrix across exclusive terminal exons
+                // (block-diagonal for pure ALE, block-lower-triangular for Composite TUTR + ALE).
+                let mut mat = vec![vec![0.0f64; k]; k];
+                for b in &ag.blocks {
+                    let seg_bias = bias_model.and_then(|bm| {
+                        compute_block_bias_rates(idx, ag.gene_id, b, bm, hex_strand)
+                    });
+                    let sub = build_apa_eff_len_matrix_with_bias(
+                        &b.local_pas_offsets,
+                        mean_frag_len,
+                        b.upstream_bp,
+                        fld,
+                        end_profile,
+                        seg_bias.as_deref(),
+                    );
+                    let off = b.seg_start as usize;
+                    for (lm, sub_row) in sub.iter().enumerate() {
+                        for (ls, &val) in sub_row.iter().enumerate().take(lm + 1) {
+                            mat[off + lm][off + ls] = val;
+                        }
+                    }
+                }
+                mat
+            };
             let (paus, psi_distal) = solve_apa_em(&counts, &eff_len, &ag.pas_offsets, 800);
             let inf_var = if total >= 1.0 {
                 estimate_apa_inf_var(&counts, &eff_len, &ag.pas_offsets, seed, ag.gene_id)
@@ -990,6 +2022,7 @@ pub fn quantify_all_apa(
             let utr_span_bp = ag.pas_offsets[k - 1].saturating_sub(ag.pas_offsets[0]);
             ApaQuantRow {
                 gene_id: ag.gene_id,
+                apa_type: ag.apa_type,
                 coord,
                 strand,
                 num_pas: k,
@@ -1017,7 +2050,7 @@ pub fn write_apa_gz(idx: &MmapIndex, rows: &[ApaQuantRow], path: &Path) -> Resul
     })?;
     let mut gz = GzEncoder::new(BufWriter::with_capacity(256 * 1024, f), Compression::fast());
     gz.write_all(
-        b"Gene\tGene_Name\tCoord\tStrand\tNum_PAS\tProximal_PAS\tDistal_PAS\tUTR_Span_bp\tPsi_Distal\tPAU_Proximal\tPAU_Distal\tTotal_Reads\tSeg_Reads\tInf_Var\tPAS_Coords\tPAS_PAUs\n",
+        b"Gene\tGene_Name\tCoord\tStrand\tNum_PAS\tProximal_PAS\tDistal_PAS\tUTR_Span_bp\tPsi_Distal\tPAU_Proximal\tPAU_Distal\tTotal_Reads\tSeg_Reads\tInf_Var\tPAS_Coords\tPAS_PAUs\tAPA_Type\n",
     )?;
     for r in rows {
         let g = &idx.genes()[r.gene_id as usize];
@@ -1051,7 +2084,7 @@ pub fn write_apa_gz(idx: &MmapIndex, rows: &[ApaQuantRow], path: &Path) -> Resul
             .join(",");
         writeln!(
             gz,
-            "{gid_str}\t{gname}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.1}\t{seg_str}\t{:.6}\t{coord_str}\t{pau_str}",
+            "{gid_str}\t{gname}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.1}\t{seg_str}\t{:.6}\t{coord_str}\t{pau_str}\t{}",
             r.coord,
             r.strand,
             r.num_pas,
@@ -1063,6 +2096,7 @@ pub fn write_apa_gz(idx: &MmapIndex, rows: &[ApaQuantRow], path: &Path) -> Resul
             fmt_f(r.pau_distal),
             r.total_reads,
             r.inf_var,
+            r.apa_type.as_str(),
         )?;
     }
     let mut bw = gz.finish()?;
@@ -1399,7 +2433,7 @@ mod tests {
         let mut saw_neg = false;
         for line in &lines[1..] {
             let cols: Vec<&str> = line.split('\t').collect();
-            assert_eq!(cols.len(), 16);
+            assert_eq!(cols.len(), 17);
             let psi: f64 = cols[8].parse().unwrap();
             let tot: f64 = cols[11].parse().unwrap();
             let iv: f64 = cols[13].parse().unwrap();
@@ -1532,5 +2566,584 @@ mod tests {
                 assert!(psi <= 0.12, "C2 regression: 95/5 close-PAS gene inflated to Psi_Distal={psi}");
             }
         }
+    }
+
+    #[test]
+    fn test_apa_end_profile_bias_matrix_and_em_exact_recovery() {
+        // 1. Low-depth accumulator returns None (preserving flat default in small synthetic runs)
+        let mut acc = ApaEndProfileAccum::default();
+        acc.observe(10, 50.0);
+        assert!(acc.finalize().is_none());
+
+        // 2. Sufficient calibration depth produces plateau-normalized 3'-end decay curve
+        let mut acc = ApaEndProfileAccum::default();
+        for b in 0..APA_END_BINS {
+            let d3 = (b as u32) * APA_END_BIN_BP + 5;
+            let rate = if b < 12 { 0.25 + 0.75 * (b as f64 / 12.0) } else { 1.0 };
+            acc.observe(d3, 100.0 * rate);
+        }
+        let prof = acc.finalize().expect("expected fitted ApaEndProfile");
+        assert!(prof.weights[0] < 0.5, "expected 3'-end dropoff near cleavage, got {}", prof.weights[0]);
+        assert!((prof.weights[25] - 1.0).abs() < 0.05, "expected interior plateau ~1.0, got {}", prof.weights[25]);
+
+        // 3. Flat all-1.0 profile must match end_profile=None to machine precision
+        let flat = ApaEndProfile {
+            weights: [1.0f64; APA_END_BINS],
+            cal_reads: 10_000.0,
+        };
+        let pas3 = [300u32, 750, 1400];
+        let m_none = build_apa_eff_len_matrix(&pas3, 250.0, 500, None);
+        let m_flat = build_apa_eff_len_matrix_with_bias(&pas3, 250.0, 500, None, Some(&flat), None);
+        for m in 0..3 {
+            for s in 0..=m {
+                assert!((m_none[m][s] - m_flat[m][s]).abs() < 1e-11);
+            }
+        }
+
+        // 4. Non-uniform 3'-end decay + segment GC bias: both K=2 (closed-form KKT) and K=3 (SQUAREM)
+        //    must recover exact ground-truth PAUs when counts follow the biased effective-length matrix.
+        let pas2 = [300u32, 550];
+        let seg_bias2 = [0.75f64, 1.40];
+        let m2 = build_apa_eff_len_matrix_with_bias(&pas2, 250.0, 500, None, Some(&prof), Some(&seg_bias2));
+        // Isoform 0 ends at 300 (3'-drop inside seg 0), isoform 1 ends at 550 (further from seg 0 -> m2[1][0] > m2[0][0])
+        assert!(m2[1][0] > m2[0][0], "expected isoform-dependent 3'-dropoff: m2={m2:?}");
+        let true2 = [0.65f64, 0.35];
+        let c2 = [
+            100.0 * (true2[0] * m2[0][0] + true2[1] * m2[1][0]),
+            100.0 * (true2[1] * m2[1][1]),
+        ];
+        let (est2, psi2) = solve_apa_em(&c2, &m2, &pas2, 400);
+        assert!((est2[1] - 0.35).abs() < 1e-6 && (psi2 - 0.35).abs() < 1e-6);
+
+        let seg_bias3 = [0.80f64, 1.25, 0.65];
+        let m3 = build_apa_eff_len_matrix_with_bias(&pas3, 250.0, 500, None, Some(&prof), Some(&seg_bias3));
+        let true3 = [0.25f64, 0.45, 0.30];
+        let mut c3 = [0.0f64; 3];
+        for s in 0..3 {
+            for m in s..3 {
+                c3[s] += 50.0 * true3[m] * m3[m][s];
+            }
+        }
+        let (est3, _) = solve_apa_em(&c3, &m3, &pas3, 800);
+        for m in 0..3 {
+            assert!((est3[m] - true3[m]).abs() < 1e-4, "K=3 biased recovery mismatch: {est3:?}");
+        }
+    }
+
+    #[test]
+    fn test_csg_terminal_exon_recovers_hidden_utr_and_guards_retained_intron() {
+        use crate::index::{build_index_from_files, DecoyMode, IndexBuildConfig};
+
+        let dir = tempfile::tempdir().unwrap();
+        let fa = dir.path().join("g.fa");
+        let gtf = dir.path().join("g.gtf");
+        let idx_p = dir.path().join("g.lidx");
+
+        let mut seq = vec![b'C'; 7000];
+        let bases = *b"ACGT";
+        let mut x = 0x1234_5678_9ABC_DEF0_u64;
+        for (i, b) in seq.iter_mut().enumerate() {
+            x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let mut ch = bases[((x >> 32) & 3) as usize];
+            if i % 3 == 0 && ch == b'A' {
+                ch = b'G';
+            }
+            *b = ch;
+        }
+        std::fs::write(&fa, format!(">chr1\n{}\n", String::from_utf8(seq).unwrap())).unwrap();
+
+        // G_HIDDEN_AL: Composite 3'-end locus (2 tandem PASs at 1500, 2500 on exon 1001..2500
+        //              PLUS exclusive downstream ALE exon 3501..3650 ending at 3650).
+        // G_RETAINED_INTRON: Pure TUTR 2-PAS 3'-UTR at 4501..6000 (T4 ends 5000, T5 ends 6000),
+        //                    with a retained-intron isoform T6 spanning 4001..6000 across the last intron.
+        //                    Must NOT fuse penultimate CDS (4001..4200) + intron into the 3'-UTR!
+        // G_PURE_ALE: Pure mutually exclusive ALE (T7 ends at 6250 on exon 6101..6250,
+        //             T8 skips 6101..6250 and ends at 6700 on exon 6501..6700).
+        std::fs::write(
+            &gtf,
+            "chr1\tt\texon\t101\t300\t.\t+\t.\tgene_id \"G_HIDDEN_AL\"; transcript_id \"T1\";\n\
+             chr1\tt\texon\t1001\t1500\t.\t+\t.\tgene_id \"G_HIDDEN_AL\"; transcript_id \"T1\";\n\
+             chr1\tt\texon\t101\t300\t.\t+\t.\tgene_id \"G_HIDDEN_AL\"; transcript_id \"T2\";\n\
+             chr1\tt\texon\t1001\t2500\t.\t+\t.\tgene_id \"G_HIDDEN_AL\"; transcript_id \"T2\";\n\
+             chr1\tt\texon\t101\t300\t.\t+\t.\tgene_id \"G_HIDDEN_AL\"; transcript_id \"T3\";\n\
+             chr1\tt\texon\t3501\t3650\t.\t+\t.\tgene_id \"G_HIDDEN_AL\"; transcript_id \"T3\";\n\
+             chr1\tt\texon\t4001\t4200\t.\t+\t.\tgene_id \"G_RETAINED_INTRON\"; transcript_id \"T4\";\n\
+             chr1\tt\texon\t4501\t5000\t.\t+\t.\tgene_id \"G_RETAINED_INTRON\"; transcript_id \"T4\";\n\
+             chr1\tt\texon\t4001\t4200\t.\t+\t.\tgene_id \"G_RETAINED_INTRON\"; transcript_id \"T5\";\n\
+             chr1\tt\texon\t4501\t6000\t.\t+\t.\tgene_id \"G_RETAINED_INTRON\"; transcript_id \"T5\";\n\
+             chr1\tt\texon\t4001\t6000\t.\t+\t.\tgene_id \"G_RETAINED_INTRON\"; transcript_id \"T6\";\n\
+             chr1\tt\texon\t5901\t6050\t.\t+\t.\tgene_id \"G_PURE_ALE\"; transcript_id \"T7\";\n\
+             chr1\tt\texon\t6101\t6250\t.\t+\t.\tgene_id \"G_PURE_ALE\"; transcript_id \"T7\";\n\
+             chr1\tt\texon\t5901\t6050\t.\t+\t.\tgene_id \"G_PURE_ALE\"; transcript_id \"T8\";\n\
+             chr1\tt\texon\t6501\t6700\t.\t+\t.\tgene_id \"G_PURE_ALE\"; transcript_id \"T8\";\n",
+        )
+        .unwrap();
+
+        let icfg = IndexBuildConfig {
+            minimizer_k: 13,
+            minimizer_w: 5,
+            decoy_mode: DecoyMode::None,
+            ..Default::default()
+        };
+        build_index_from_files(&fa, &gtf, &idx_p, &icfg).unwrap();
+        let idx = MmapIndex::open(&idx_p).unwrap();
+
+        let apa_idx = build_apa_index(
+            &idx,
+            &ApaConfig {
+                enabled: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(apa_idx.genes.len(), 3, "Composite, TUTR+RI, and pure ALE genes must all be indexed");
+        for g in &apa_idx.genes {
+            let gid_str = idx.get_str(idx.genes()[g.gene_id as usize].gene_id);
+            if gid_str == "G_HIDDEN_AL" {
+                assert_eq!(g.apa_type, ApaType::Composite);
+                assert_eq!(g.blocks.len(), 2);
+                assert_eq!(g.pas_genomic.as_slice(), &[1500, 2500, 3650]);
+            } else if gid_str == "G_RETAINED_INTRON" {
+                assert_eq!(g.apa_type, ApaType::Tutr);
+                assert_eq!((g.utr_genomic_start, g.utr_genomic_end), (4501, 6000));
+                assert_eq!(g.pas_genomic.as_slice(), &[5000, 6000]);
+            } else if gid_str == "G_PURE_ALE" {
+                assert_eq!(g.apa_type, ApaType::Ale);
+                assert_eq!(g.blocks.len(), 2);
+                assert_eq!(g.pas_genomic.as_slice(), &[6250, 6700]);
+            } else {
+                panic!("unexpected gene {gid_str}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_apa_audit_fixes_qh1_qh2_qm1_qm2_ql2() {
+        use crate::index::{build_index_from_files, DecoyMode, IndexBuildConfig};
+        use crate::quant::bias::BiasModel;
+
+        let dir = tempfile::tempdir().unwrap();
+        let fa = dir.path().join("g.fa");
+        let gtf = dir.path().join("g.gtf");
+        let bed = dir.path().join("pas.bed");
+        let idx_p = dir.path().join("g.lidx");
+
+        // Build a synthetic chr1 with:
+        // - G_QH1: 2 exclusive terminal blocks (1001..2500 and 3001..3300). BED has 2 sites ONLY in block 0.
+        //   Q-H1 fix: block 1 has 0 BED hits -> must remain pure Tutr (not phantom Composite).
+        // - G_QM1: single 1500 bp terminal exon (4001..5500, single tx end) with a low-score proximal BED site at 4600
+        //   (filtered by min_pas_score = 5.0) and high-score distal at 5500.
+        //   Q-M1 fix: must NOT enter single_pas_cal because a proximal BED site exists in the atlas.
+        // - G_QH2: 400 bp terminal exon (6001..6400) where seg 0 (6001..6200) is all 'A' (6-mer AAAAAA, rc TTTTTT)
+        //   and seg 1 (6201..6400) is all 'C' (6-mer CCCCCC, rc GGGGGG).
+        let mut seq = vec![b'G'; 7000];
+        let bases = *b"CGT";
+        let mut x = 0xCAFE_BABE_1234_5678_u64;
+        for b in &mut seq[0..6000] {
+            x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            *b = bases[((x >> 32) % 3) as usize];
+        }
+        for b in &mut seq[6000..6200] {
+            *b = b'A';
+        }
+        for b in &mut seq[6200..6400] {
+            *b = b'C';
+        }
+        std::fs::write(&fa, format!(">chr1\n{}\n", String::from_utf8(seq).unwrap())).unwrap();
+
+        std::fs::write(
+            &gtf,
+            "chr1\tt\texon\t101\t300\t.\t+\t.\tgene_id \"G_QH1\"; transcript_id \"T1\";\n\
+             chr1\tt\texon\t1001\t2500\t.\t+\t.\tgene_id \"G_QH1\"; transcript_id \"T1\";\n\
+             chr1\tt\texon\t101\t300\t.\t+\t.\tgene_id \"G_QH1\"; transcript_id \"T2\";\n\
+             chr1\tt\texon\t3001\t3300\t.\t+\t.\tgene_id \"G_QH1\"; transcript_id \"T2\";\n\
+             chr1\tt\texon\t3501\t3800\t.\t+\t.\tgene_id \"G_QM1\"; transcript_id \"T3\";\n\
+             chr1\tt\texon\t4001\t5500\t.\t+\t.\tgene_id \"G_QM1\"; transcript_id \"T3\";\n\
+             chr1\tt\texon\t5601\t5900\t.\t+\t.\tgene_id \"G_QH2\"; transcript_id \"T4\";\n\
+             chr1\tt\texon\t6001\t6200\t.\t+\t.\tgene_id \"G_QH2\"; transcript_id \"T4\";\n\
+             chr1\tt\texon\t5601\t5900\t.\t+\t.\tgene_id \"G_QH2\"; transcript_id \"T5\";\n\
+             chr1\tt\texon\t6001\t6400\t.\t+\t.\tgene_id \"G_QH2\"; transcript_id \"T5\";\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &bed,
+            "chr1\t1499\t1500\tp1\t10.0\t+\n\
+             chr1\t2499\t2500\tp2\t20.0\t+\n\
+             chr1\t4599\t4600\tp_low\t1.0\t+\n\
+             chr1\t5499\t5500\tp_hi\t20.0\t+\n\
+             chr1\t6199\t6200\tp_a\t10.0\t+\n\
+             chr1\t6399\t6400\tp_c\t10.0\t+\n",
+        )
+        .unwrap();
+
+        let icfg = IndexBuildConfig {
+            minimizer_k: 13,
+            minimizer_w: 5,
+            decoy_mode: DecoyMode::None,
+            ..Default::default()
+        };
+        build_index_from_files(&fa, &gtf, &idx_p, &icfg).unwrap();
+        let idx = MmapIndex::open(&idx_p).unwrap();
+
+        let apa_idx = build_apa_index(
+            &idx,
+            &ApaConfig {
+                enabled: true,
+                pas_bed: Some(bed),
+                min_pas_score: 5.0,
+                priming_mask: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        // Q-H1: G_QH1 must be pure Tutr with 1 block (block 1 had 0 BED hits -> excluded)
+        let g_qh1 = apa_idx
+            .genes
+            .iter()
+            .find(|g| idx.get_str(idx.genes()[g.gene_id as usize].gene_id) == "G_QH1")
+            .expect("G_QH1 must be indexed");
+        assert_eq!(g_qh1.apa_type, ApaType::Tutr);
+        assert_eq!(g_qh1.blocks.len(), 1);
+        assert_eq!(g_qh1.pas_genomic.as_slice(), &[1500, 2500]);
+
+        // Q-M1: G_QM1 must NOT enter single_pas_cal despite its proximal BED site failing min_pas_score
+        assert!(
+            apa_idx.single_pas_cal.is_empty(),
+            "Q-M1 regression: filtered proximal BED PAS gene leaked into single_pas_cal"
+        );
+
+        // Q-H2 + Q-L2: Strand-aware hexamer lookup + safe_inv guard for zero/NaN weights
+        let g_qh2 = apa_idx
+            .genes
+            .iter()
+            .find(|g| idx.get_str(idx.genes()[g.gene_id as usize].gene_id) == "G_QH2")
+            .expect("G_QH2 must be indexed");
+        let mut bm = BiasModel::default();
+        // AAAAAA = 0x000 (0), TTTTTT = 0xFFF (4095); CCCCCC = 0x555 (1365), GGGGGG = 0xAAA (2730)
+        bm.primer_weight[0] = 0.5; // sense AAAAAA capture rate = 2.0
+        bm.primer_weight[4095] = 2.0; // antisense TTTTTT capture rate = 0.5
+        bm.primer_weight[1365] = 0.0; // Q-L2 guard: 0.0 must safely become 1.0
+        bm.gc_weight[0] = f64::NAN; // Q-L2 guard: NaN must safely become 1.0
+
+        let r_sense = compute_block_bias_rates(&idx, g_qh2.gene_id, &g_qh2.blocks[0], &bm, ApaHexamerStrand::Sense)
+            .unwrap();
+        let r_anti = compute_block_bias_rates(&idx, g_qh2.gene_id, &g_qh2.blocks[0], &bm, ApaHexamerStrand::Antisense)
+            .unwrap();
+        let r_both = compute_block_bias_rates(&idx, g_qh2.gene_id, &g_qh2.blocks[0], &bm, ApaHexamerStrand::Both)
+            .unwrap();
+        assert!((r_sense[0] - 2.0).abs() < 1e-6, "Sense rate mismatch: {r_sense:?}");
+        assert!((r_anti[0] - 0.5).abs() < 1e-6, "Antisense rate mismatch: {r_anti:?}");
+        assert!((r_both[0] - 1.25).abs() < 1e-6, "Both rate mismatch: {r_both:?}");
+        assert!((r_sense[1] - 1.0).abs() < 1e-6, "Q-L2 zero-weight guard failed: {r_sense:?}");
+
+        // Q-M2: SQUAREM must handle an inactive 0-read ALE block cleanly while accelerating active blocks
+        let mut mat = vec![vec![0.0f64; 3]; 3];
+        mat[0][0] = 200.0;
+        mat[1][1] = 200.0;
+        mat[2][1] = 200.0;
+        mat[2][2] = 300.0;
+        let pas = [200u32, 400, 700];
+        // Block 0 = 0 reads; Block 1 (seg 1,2) has true pi = [0.0, 0.4, 0.6]
+        let counts = [0.0, 0.4 * 200.0 + 0.6 * 200.0, 0.6 * 300.0];
+        let (pi, _) = solve_apa_em(&counts, &mat, &pas, 400);
+        assert!(pi[0] < 1e-9 && (pi[1] - 0.4).abs() < 1e-4 && (pi[2] - 0.6).abs() < 1e-4, "Q-M2 mismatch: {pi:?}");
+    }
+
+    #[test]
+    fn test_apa_batch_d_donor_readthrough_exclusion_and_adaptive_bed_pruning() {
+        use crate::index::{build_index_from_files, DecoyMode, IndexBuildConfig};
+
+        let dir = tempfile::tempdir().unwrap();
+        let fa = dir.path().join("g.fa");
+        let gtf = dir.path().join("g.gtf");
+        let bed = dir.path().join("pas.bed");
+        let idx_p = dir.path().join("g.lidx");
+
+        let mut seq = vec![b'C'; 9000];
+        let bases = *b"CGT";
+        let mut x = 0x1357_2468_ABCD_EF01_u64;
+        for b in &mut seq {
+            x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            *b = bases[((x >> 32) % 3) as usize];
+        }
+        std::fs::write(&fa, format!(">chr1\n{}\n", String::from_utf8(seq).unwrap())).unwrap();
+
+        // G_IPA (D1): T1 ends in an intronic readthrough tail (501..1200) whose 5' exon (501..650)
+        //   is an internal CDS exon of canonical T2 (501..650 -> 2001..3500).
+        //   D1 must reject the shared-5'-exon donor-readthrough block and keep pure TUTR (2001..3500)!
+        // G_HI (D2): High-expression TUTR (4001..5500) with junk BED site 0.005 TPM at 4200,
+        //   real proximal 50.0 at 4700, real distal 20.0 at 5500. Adaptive min = min(0.5, 0.1) = 0.1
+        //   must prune 0.005 while keeping 50.0 and 20.0!
+        // G_LO (D2): Low-expression TUTR (6001..7500) with real sites 0.02 at 6600 and 0.05 at 7500.
+        //   Adaptive min = 0.0005 must KEEP BOTH sites!
+        std::fs::write(
+            &gtf,
+            "chr1\tt\texon\t101\t300\t.\t+\t.\tgene_id \"G_IPA\"; transcript_id \"T1\";\n\
+             chr1\tt\texon\t501\t1200\t.\t+\t.\tgene_id \"G_IPA\"; transcript_id \"T1\";\n\
+             chr1\tt\texon\t101\t300\t.\t+\t.\tgene_id \"G_IPA\"; transcript_id \"T2\";\n\
+             chr1\tt\texon\t501\t650\t.\t+\t.\tgene_id \"G_IPA\"; transcript_id \"T2\";\n\
+             chr1\tt\texon\t2001\t3500\t.\t+\t.\tgene_id \"G_IPA\"; transcript_id \"T2\";\n\
+             chr1\tt\texon\t3601\t3800\t.\t+\t.\tgene_id \"G_HI\"; transcript_id \"T3\";\n\
+             chr1\tt\texon\t4001\t5500\t.\t+\t.\tgene_id \"G_HI\"; transcript_id \"T3\";\n\
+             chr1\tt\texon\t5601\t5800\t.\t+\t.\tgene_id \"G_LO\"; transcript_id \"T4\";\n\
+             chr1\tt\texon\t6001\t7500\t.\t+\t.\tgene_id \"G_LO\"; transcript_id \"T4\";\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &bed,
+            "chr1\t999\t1000\tipa\t1.0\t+\n\
+             chr1\t2599\t2600\tp1\t10.0\t+\n\
+             chr1\t3499\t3500\tp2\t20.0\t+\n\
+             chr1\t4199\t4200\tjunk\t0.005\t+\n\
+             chr1\t4699\t4700\treal1\t50.0\t+\n\
+             chr1\t5499\t5500\treal2\t20.0\t+\n\
+             chr1\t6599\t6600\tlo1\t0.02\t+\n\
+             chr1\t7499\t7500\tlo2\t0.05\t+\n",
+        )
+        .unwrap();
+
+        let icfg = IndexBuildConfig {
+            minimizer_k: 13,
+            minimizer_w: 5,
+            decoy_mode: DecoyMode::None,
+            ..Default::default()
+        };
+        build_index_from_files(&fa, &gtf, &idx_p, &icfg).unwrap();
+        let idx = MmapIndex::open(&idx_p).unwrap();
+
+        let apa_idx = build_apa_index(
+            &idx,
+            &ApaConfig {
+                enabled: true,
+                pas_bed: Some(bed),
+                min_pas_score: 0.0,
+                priming_mask: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let find = |name: &str| {
+            apa_idx
+                .genes
+                .iter()
+                .find(|g| idx.get_str(idx.genes()[g.gene_id as usize].gene_id) == name)
+                .unwrap_or_else(|| panic!("{name} missing from ApaIndex"))
+        };
+
+        let g_ipa = find("G_IPA");
+        assert_eq!(g_ipa.apa_type, ApaType::Tutr, "D1: donor-readthrough tail must not form Composite");
+        assert_eq!(g_ipa.blocks.len(), 1);
+        assert_eq!(g_ipa.pas_genomic.as_slice(), &[2600, 3500]);
+
+        let g_hi = find("G_HI");
+        assert_eq!(g_hi.pas_genomic.as_slice(), &[4700, 5500], "D2: 0.005 TPM trace site must be pruned");
+
+        let g_lo = find("G_LO");
+        assert_eq!(g_lo.pas_genomic.as_slice(), &[6600, 7500], "D2: low-expression gene sites must be preserved");
+    }
+
+    #[test]
+    fn test_apa_audit2_h2_interior_rr_m4_m5_m6_m7_and_bed_hardening() {
+        use crate::index::{build_index_from_files, DecoyMode, IndexBuildConfig};
+
+        let dir = tempfile::tempdir().unwrap();
+        let fa = dir.path().join("g.fa");
+        let gtf = dir.path().join("g.gtf");
+        let bed = dir.path().join("pas.bed");
+        let idx_p = dir.path().join("g.lidx");
+
+        let mut seq = vec![b'C'; 9000];
+        let bases = *b"CGT";
+        let mut x = 0x55AA_33CC_7788_1122_u64;
+        for b in &mut seq {
+            x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            *b = bases[((x >> 32) % 3) as usize];
+        }
+        // Place genomic A-rich priming tract right downstream of 1-based 4300 (0-based 4300..4312)
+        seq[4300..4312].copy_from_slice(b"AAAAAAAAAAAA");
+        std::fs::write(&fa, format!(">chr1\n{}\n", String::from_utf8(seq).unwrap())).unwrap();
+
+        // G_A3SS (H2): terminal exon 1001..2500 has an interior purely exonic A3SS (`RR`) at 1401
+        //   (T1 uses 1001..2500, T2 splices into 1401..2500, T3 uses 1001..1800).
+        //   H2 fix: must stay ONE intact Tutr block 1001..2500 (NOT split at 1401!).
+        // G_M4M5 (M4+M5): terminal exon 4001..5500 has a high-scoring priming artifact at 4300 (100.0),
+        //   plus real proximal candidates at 4500 (score 0.08) and 4540 (score 0.002, within 100 bp),
+        //   and distal at 5500 (0.05). M5 must ignore 100.0 priming artifact before computing gene_max_score,
+        //   and M4 (.max(1e-12)) must let 4500 (0.08) beat 4540 (0.002) in NMS!
+        // G_M6 (M6): 1500 bp terminal exon 6001..7500 with two tx ends separated by 250 bp (7250 & 7500).
+        //   With min_sep_bp = 400, G_M6 must NOT enter single_pas_cal!
+        std::fs::write(
+            &gtf,
+            "chr1\tt\texon\t101\t300\t.\t+\t.\tgene_id \"G_A3SS\"; transcript_id \"T1\";\n\
+             chr1\tt\texon\t1001\t2500\t.\t+\t.\tgene_id \"G_A3SS\"; transcript_id \"T1\";\n\
+             chr1\tt\texon\t101\t300\t.\t+\t.\tgene_id \"G_A3SS\"; transcript_id \"T2\";\n\
+             chr1\tt\texon\t1401\t2500\t.\t+\t.\tgene_id \"G_A3SS\"; transcript_id \"T2\";\n\
+             chr1\tt\texon\t101\t300\t.\t+\t.\tgene_id \"G_A3SS\"; transcript_id \"T3\";\n\
+             chr1\tt\texon\t1001\t1800\t.\t+\t.\tgene_id \"G_A3SS\"; transcript_id \"T3\";\n\
+             chr1\tt\texon\t3501\t3800\t.\t+\t.\tgene_id \"G_M4M5\"; transcript_id \"T4\";\n\
+             chr1\tt\texon\t4001\t5500\t.\t+\t.\tgene_id \"G_M4M5\"; transcript_id \"T4\";\n\
+             chr1\tt\texon\t5601\t5850\t.\t+\t.\tgene_id \"G_M6\"; transcript_id \"T5\";\n\
+             chr1\tt\texon\t6001\t7250\t.\t+\t.\tgene_id \"G_M6\"; transcript_id \"T5\";\n\
+             chr1\tt\texon\t5601\t5850\t.\t+\t.\tgene_id \"G_M6\"; transcript_id \"T6\";\n\
+             chr1\tt\texon\t6001\t7500\t.\t+\t.\tgene_id \"G_M6\"; transcript_id \"T6\";\n",
+        )
+        .unwrap();
+        // Include UTF-8 BOM and colon-containing name `chr1:4500:+` to test parse_pas_bed hardening too
+        std::fs::write(
+            &bed,
+            "\u{FEFF}chr1\t4299\t4300\tchr1:4300:+\t100.0\t+\n\
+             chr1\t4495\t4505\tchr1:4500:+\t0.08\t+\n\
+             chr1\t4539\t4540\tchr1:4540:+\t0.002\t+\n\
+             chr1\t5499\t5500\tchr1:5500:+\t0.05\t+\n",
+        )
+        .unwrap();
+
+        let icfg = IndexBuildConfig {
+            minimizer_k: 13,
+            minimizer_w: 5,
+            decoy_mode: DecoyMode::None,
+            ..Default::default()
+        };
+        build_index_from_files(&fa, &gtf, &idx_p, &icfg).unwrap();
+        let idx = MmapIndex::open(&idx_p).unwrap();
+
+        // H2 + M6 in GTF-only mode with large min_sep_bp=400
+        let apa_gtf = build_apa_index(
+            &idx,
+            &ApaConfig {
+                enabled: true,
+                min_sep_bp: 400,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let g_a3ss = apa_gtf
+            .genes
+            .iter()
+            .find(|g| idx.get_str(idx.genes()[g.gene_id as usize].gene_id) == "G_A3SS")
+            .expect("H2: G_A3SS must be indexed as intact TUTR");
+        assert_eq!(g_a3ss.apa_type, ApaType::Tutr);
+        assert_eq!((g_a3ss.utr_genomic_start, g_a3ss.utr_genomic_end), (1001, 2500));
+        assert_eq!(g_a3ss.pas_genomic.as_slice(), &[1800, 2500]);
+        let g_m6_gid = (0..idx.genes().len() as u32)
+            .find(|&gid| idx.get_str(idx.genes()[gid as usize].gene_id) == "G_M6")
+            .unwrap();
+        let g_m4m5_gid = (0..idx.genes().len() as u32)
+            .find(|&gid| idx.get_str(idx.genes()[gid as usize].gene_id) == "G_M4M5")
+            .unwrap();
+        assert!(
+            apa_gtf.get_single_pas_cal(g_m6_gid).is_none(),
+            "M6: 250 bp 2-PAS exon G_M6 leaked into single_pas_cal under min_sep_bp=400"
+        );
+        assert!(
+            apa_gtf.get_single_pas_cal(g_m4m5_gid).is_some(),
+            "true single-PAS calibration exon G_M4M5 should remain eligible in GTF-only mode"
+        );
+
+        // M4 + M5 in --pas mode with priming_mask = true
+        let apa_pas = build_apa_index(
+            &idx,
+            &ApaConfig {
+                enabled: true,
+                pas_bed: Some(bed.clone()),
+                priming_mask: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let g_m4m5 = apa_pas
+            .genes
+            .iter()
+            .find(|g| idx.get_str(idx.genes()[g.gene_id as usize].gene_id) == "G_M4M5")
+            .expect("M5: high-scoring priming artifact must not prune real 0.08/0.05 sites");
+        assert_eq!(
+            g_m4m5.pas_genomic.as_slice(),
+            &[4500, 5500],
+            "M4: 0.08 site at 4500 must win NMS over 0.002 site at 4540"
+        );
+
+        // M7: Non-finite/negative/mismatched inputs to solve_apa_em & estimate_apa_inf_var
+        let l2 = vec![vec![200.0, 0.0], vec![200.0, 300.0]];
+        let (_, psi_nan) = solve_apa_em(&[f64::NAN, 10.0], &l2, &[200, 500], 50);
+        assert!(psi_nan.is_nan(), "M7: NaN count must return NaN Psi_Distal");
+        let (_, psi_neg) = solve_apa_em(&[-5.0, 10.0], &l2, &[200, 500], 50);
+        assert!(psi_neg.is_nan(), "M7: negative count must return NaN Psi_Distal");
+        let (pi_mm, psi_mm) = solve_apa_em(&[10.0], &l2, &[200, 500], 50);
+        assert!(pi_mm.is_empty() && psi_mm.is_nan(), "M7: mismatched slice length must not panic");
+        assert_eq!(estimate_apa_inf_var(&[f64::INFINITY, 10.0], &l2, &[200, 500], 42, 0), 0.25);
+        assert_eq!(estimate_apa_inf_var(&[10.0], &l2, &[200, 500], 42, 0), 0.25);
+
+        // Low parse_pas_bed: colon chrom name + unscored '.' col 5
+        let bed2 = dir.path().join("colon.bed");
+        std::fs::write(&bed2, "HLA:A\t100\t120\tHLA:A:112:+\t.\t+\n").unwrap();
+        let bmap = parse_pas_bed(&bed2).unwrap();
+        let sites = &bmap[&("HLA:A".to_owned(), true)];
+        assert_eq!(sites.len(), 1);
+        assert_eq!(sites[0].cleavage_1based, 112);
+        assert_eq!(sites[0].score, 0.0);
+    }
+
+    #[test]
+    fn test_apa_audit3_ri_plus_interior_rr_and_numeric_guards() {
+        use crate::index::{build_index_from_files, DecoyMode, IndexBuildConfig};
+        use crate::quant::apa::{build_apa_index, ApaConfig};
+
+        let dir = tempfile::tempdir().unwrap();
+        let fa = dir.path().join("ri_rr.fa");
+        let gtf = dir.path().join("ri_rr.gtf");
+        let lidx = dir.path().join("ri_rr.lidx");
+        let mut seq = vec![b'C'; 4000];
+        let bases = *b"ACGT";
+        let mut x = 0x1234_5678_9ABC_DEF0_u64;
+        for b in &mut seq {
+            x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            *b = bases[((x >> 32) & 3) as usize];
+        }
+        std::fs::write(&fa, format!(">chr1\n{}\n", std::str::from_utf8(&seq).unwrap())).unwrap();
+        // Gene with BOTH an upstream retained intron (T_RI: 101..1500) AND a 2-PAS terminal exon
+        // (T_PROX: 101..300 + 601..1100, T_DIST: 101..300 + 601..2000) AND an interior A3SS RR
+        // isoform (T_A3SS: 101..300 + 1301..2000).
+        // CSG chain: Node 0 (101..300 SL..LL), Node 1 (301..600 LL..RR retained intron),
+        // Node 2 (601..1100 RR..RS), Node 3 (1101..1300 RS..RR), Node 4 (1301..2000 RR..RS).
+        // Walking back from Node 4 must cross interior RR at Node 4, stop at Node 2's RR (which
+        // closes the retained intron Node 1 LL), and preserve BOTH proximal 1100 and distal 2000!
+        std::fs::write(
+            &gtf,
+            "chr1\tt\texon\t101\t1500\t.\t+\t.\tgene_id \"G_RI_RR\"; transcript_id \"T_RI\";\n\
+             chr1\tt\texon\t101\t300\t.\t+\t.\tgene_id \"G_RI_RR\"; transcript_id \"T_PROX\";\n\
+             chr1\tt\texon\t601\t1100\t.\t+\t.\tgene_id \"G_RI_RR\"; transcript_id \"T_PROX\";\n\
+             chr1\tt\texon\t101\t300\t.\t+\t.\tgene_id \"G_RI_RR\"; transcript_id \"T_DIST\";\n\
+             chr1\tt\texon\t601\t2000\t.\t+\t.\tgene_id \"G_RI_RR\"; transcript_id \"T_DIST\";\n\
+             chr1\tt\texon\t101\t300\t.\t+\t.\tgene_id \"G_RI_RR\"; transcript_id \"T_A3SS\";\n\
+             chr1\tt\texon\t1301\t2000\t.\t+\t.\tgene_id \"G_RI_RR\"; transcript_id \"T_A3SS\";\n",
+        )
+        .unwrap();
+        let icfg = IndexBuildConfig {
+            minimizer_k: 13,
+            minimizer_w: 5,
+            decoy_mode: DecoyMode::None,
+            ..Default::default()
+        };
+        build_index_from_files(&fa, &gtf, &lidx, &icfg).unwrap();
+        let idx = MmapIndex::open_no_decoys(&lidx).unwrap();
+        let apa = build_apa_index(&idx, &ApaConfig { enabled: true, ..Default::default() }).unwrap();
+        let g = apa
+            .genes
+            .iter()
+            .find(|g| idx.get_str(idx.genes()[g.gene_id as usize].gene_id) == "G_RI_RR")
+            .expect("H1 regression: combined RI (LL->RR_1) + interior A3SS (RR_2) must retain TUTR");
+        assert_eq!(g.blocks.len(), 1);
+        assert_eq!(g.utr_genomic_start, 601, "must stop at RI closing RR_1 (601), not fuse intron");
+        assert_eq!(g.utr_genomic_end, 2000);
+        assert_eq!(g.pas_genomic.as_slice(), &[1100, 1500, 2000]);
+
+        // Numeric edge guards: extreme 1e305 counts in k=2 KKT & NaN eff_len in estimate_apa_inf_var
+        let l_tiny = vec![vec![1e-12, 0.0], vec![1e-12, 1e-12]];
+        let (pi_big, psi_big) = solve_apa_em(&[1e305, 1e305], &l_tiny, &[200, 500], 50);
+        assert!(psi_big.is_finite() && pi_big.iter().all(|v| v.is_finite()));
+        let l_nan = vec![vec![f64::NAN, 0.0], vec![200.0, 300.0]];
+        assert_eq!(estimate_apa_inf_var(&[50.0, 50.0], &l_nan, &[200, 500], 42, 0), 0.25);
     }
 }

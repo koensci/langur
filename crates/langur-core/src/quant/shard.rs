@@ -4,6 +4,7 @@
 use crate::align::paired::is_mate_compatible_with_tx;
 use crate::align::{PairedAlignment, ReadAlignment};
 use crate::index::MmapIndex;
+use crate::quant::apa::ApaEndProfileAccum;
 use crate::quant::bias::{BiasAccum, BiasModel, FeatureBias};
 use crate::quant::fld::FragLenAccum;
 use rustc_hash::FxHashMap;
@@ -235,6 +236,8 @@ pub struct QuantShard {
     /// Optional PAS-anchored terminal 3'-UTR segment counts: `(apa_gene_idx, seg_idx) -> weight`.
     /// Empty (zero allocation) unless `langur quant --apa` or `--pas` is enabled.
     pub apa_counts: FxHashMap<(u32, u8), f64>,
+    /// Empirical 3'-end coverage profile `w(d_3')` accumulated from single-PAS calibration exons.
+    pub apa_end_profile: ApaEndProfileAccum,
 }
 
 impl QuantShard {
@@ -263,6 +266,7 @@ impl QuantShard {
             multi_groups: FxHashMap::with_capacity_and_hasher(est / 8, Default::default()),
             decay_quartiles: FxHashMap::with_capacity_and_hasher((est / 4).clamp(32, 4096), Default::default()),
             apa_counts: FxHashMap::default(),
+            apa_end_profile: ApaEndProfileAccum::default(),
         }
     }
 
@@ -276,6 +280,7 @@ impl QuantShard {
         self.multi_groups.clear();
         self.decay_quartiles.clear();
         self.apa_counts.clear();
+        self.apa_end_profile.clear();
     }
 
     /// Collapse Wave 0 exact hexamer vectors into scalar `(primer_weighted, primer_den)`
@@ -487,6 +492,7 @@ impl QuantShard {
         for (k, v) in other.apa_counts {
             *self.apa_counts.entry(k).or_insert(0.0) += v;
         }
+        self.apa_end_profile.merge_from(&other.apa_end_profile);
     }
 }
 
@@ -502,6 +508,7 @@ pub struct SampleCounts {
     pub multi_groups: FxHashMap<MultiGroupKey, FeatureCount>,
     pub decay_quartiles: FxHashMap<u32, (u32, u32)>,
     pub apa_counts: FxHashMap<(u32, u8), f64>,
+    pub apa_end_profile: ApaEndProfileAccum,
 }
 
 impl SampleCounts {
@@ -527,6 +534,7 @@ impl SampleCounts {
                 Default::default(),
             ),
             apa_counts: FxHashMap::default(),
+            apa_end_profile: ApaEndProfileAccum::default(),
         }
     }
 
@@ -578,6 +586,7 @@ impl SampleCounts {
         for (k, v) in shard.apa_counts {
             *self.apa_counts.entry(k).or_insert(0.0) += v;
         }
+        self.apa_end_profile.merge_from(&shard.apa_end_profile);
     }
 }
 
