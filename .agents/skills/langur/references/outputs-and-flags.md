@@ -1,4 +1,4 @@
-# Langur `v1.5.0` Output Schemas & Advanced Flags
+# Langur `v1.6.0` Output Schemas & Advanced Flags
 
 ## Output File Schemas
 
@@ -8,20 +8,21 @@
 Gene  Node  Coord  Strand  Type  Psi  CI_Width  CI_Lo,Hi  Total_Reads  Complexity  Entropy  Inc_Paths  Exc_Paths  Edges  Inf_Var
 ```
 
-- **`Type`:** `CE` (core/cassette exon), `AA` (alt. 3' acceptor), `AD` (alt. 5' donor), `RI` (retained intron), `AF` (alt. first exon), `AL` (alt. last exon), `TS` (tandem TSS), `TE` (tandem APA/3' end), `BS` (back-splice/circRNA, requires `--circ`).
+- **`Type`:** `CE` (core/cassette exon), `AA` (alt. 3' acceptor), `AD` (alt. 5' donor), `RI` (retained intron), `AF` (alt. first exon), `AL` (alt. last exon), `IPA` (composite donor-readthrough intronic polyadenylation, `(LL, SR)`), `TS` (tandem TSS), `TE` (tandem APA/3' end), `BS` (back-splice/circRNA, requires `--circ`).
 - **`Complexity`:** `K0`/`K1` (binary, ≤ 2 paths) vs. `K2+` (complex multi-path hub; $K_n = \lceil\log_2(\text{paths})\rceil$).
 - **`Inf_Var`:** Posterior variance of $\Psi$ (exact Beta variance for binary/unambiguous nodes; targeted collapsed Gibbs variance for ambiguous $K_n \ge 2$ nodes, clamped to $[0, 0.25]$). Automatically propagated by `langur delta`.
 
 ### `cohort_qc.tsv` (auto-emitted by `langur quant --batch`; customizable via `--qc-out`)
 
 ```text
-Sample  Total_Reads  Mapped_Pct  Decoy_Filtered_Pct  Resolved_Strand  Strand_Sense_Pct  FLD_Mean  FLD_SD  Decay_3p_5p  Median_RI_Psi  Inferred_Sex  Adapter_Pct  PolyG_Pct  Adapter_Rescued_Pct  Out_Prefix  [...custom batch metadata columns]
+Sample  Total_Reads  Mapped_Pct  Decoy_Filtered_Pct  Resolved_Strand  Strand_Sense_Pct  FLD_Mean  FLD_SD  Decay_3p_5p  Median_RI_Psi  Inferred_Sex  Adapter_Pct  PolyG_Pct  Adapter_Rescued_Pct  Junction_Start_Entropy  Unique_Start_Ratio  Binary_CE_Frac  APA_Viable  Out_Prefix  [...custom batch metadata columns]
 ```
 
 - **`Decay_3p_5p`:** 3'/5' coverage-decay ratio across expressed long genes (prioritizing compact/single-isoform genes); `~1.0` = uniform, `> 2.0` = 3'-biased/degraded.
 - **`Median_RI_Psi`:** Median retained-intron $\Psi$ across expressed `RI` nodes (`Total_Reads >= 10`).
 - **`Inferred_Sex`:** `F`, `M`, or `NA` from case-insensitive human (`XIST` vs. chrY markers) or mouse (`Xist` vs. chrY markers) TPMs (`>= 1.0` TPM floor, `5×` dominance ratio guard).
 - **`Adapter_Pct` / `PolyG_Pct` / `Adapter_Rescued_Pct`:** Wave-0 (`<= 50,000` reads/pairs) detected 3'-adapter rate, 2-color NovaSeq/NextSeq poly-G tail rate (`>= 10 bp`, `>= 85%` `G`), and percentage of total reads/pairs rescued via deferred verified raw-3' soft-clip/dovetail rescue (verified synthetic tails are stripped before `--biascorrect` and suppressed symmetrically in `discover`).
+- **`Junction_Start_Entropy` / `Unique_Start_Ratio` / `Binary_CE_Frac` / `APA_Viable`:** Zero-BAM clinical/FFPE library diagnostics — median normalized junction overhang Shannon entropy, coupon-collector depth-invariant unique overhang ratio (`~1.0` high complexity vs `~0.05–0.30` PCR-jackpotted FFPE), fraction of `N >= 20` `CE` events strictly binary (`0.0`/`1.0`), and 3'-UTR APA viability (`true` / `false` / `NA`, flagging exome-capture or 3'-depleted libraries).
 - **`Out_Prefix`:** Directly usable via `langur delta --design cohort_qc.tsv` (`Out_Prefix` auto-detected when `--file-col` is omitted; mode-aware resolution for splicing `.psi.gz` vs. `--dge-only` `.gene.tpm.gz`).
 
 ### `.diff.gz` (from `langur delta`)
@@ -40,13 +41,15 @@ Gene  Node  Coord  Strand  Type  Complexity  Entropy  SampleCnt  MeanReads  Mean
 
 ### `.annotated.diff.gz` (from `langur annotate`)
 
-Appends 8 columns to `.diff.gz`:
+Appends 9 base columns to `.diff.gz` (plus 4 optional `--dge` columns):
 ```text
-...  Ref_Tx  Region  Event_Len_bp  Frame_Effect  Delta_AA  PTC_Inc  PTC_Exc  Consequence
+...  Ref_Tx  Region  Event_Len_bp  Frame_Effect  Delta_AA  PTC_Inc  PTC_Exc  Consequence  NMD_Escape  [DGE_Log2FC  DGE_Pvalue  DGE_FDR  Mechanism_Tag]
 ```
 - **`Region`:** `5UTR`, `CDS`, `3UTR`, `ncRNA`, or `NA` (when unmapped/`BS`).
-- **`Frame_Effect`:** `In-frame`, `Frameshift`, `In-frame_PTC`, `Start_or_Stop_Altered`, `UTR_Only`, `Circular_RNA`, or `NA`.
-- **`Consequence`:** `NMD_on_Inclusion`, `NMD_on_Exclusion`, `PTC_Both`, `In-frame_CDS`, `Frameshift_NoNMD`, `Start_or_Stop_Altered`, `UTR_Only`, `Non-coding`, `Circular_RNA`.
+- **`Frame_Effect`:** `In-frame`, `Frameshift`, `In-frame_PTC`, `3UTR_EJC`, `Start_or_Stop_Altered`, `UTR_Only`, `Circular_RNA`, or `NA`.
+- **`Consequence`:** `NMD_on_Inclusion`, `NMD_on_Exclusion`, `3UTR_NMD_on_Inclusion`, `3UTR_NMD_on_Exclusion`, `PTC_Both`, `In-frame_CDS`, `Frameshift_NoNMD`, `Start_or_Stop_Altered`, `UTR_Only`, `Non-coding`, `Circular_RNA`.
+- **`NMD_Escape`:** Lindeboom escape heuristics for CDS NMD/PTC calls (`None`, `Start_Proximal` [phase-0 `ATG` <= 150 nt], `Long_Exon` [> 407 nt, excluding `RI` inclusion], `Start_Proximal;Long_Exon`, or `NA`).
+- **`Mechanism_Tag` (when `--dge` is passed):** `Poison_Exon_NMD_Down`, `NMD_Rescue_Up`, `IPA_Truncated_Down`, `IPA_Rescue_Up`, `NMD_Discordant`, `Poison_Exon_NMD_Likely`, `NMD_Rescue_Likely`, `Protein_Isoform_Switch`, `Termini_or_Cterm_Switch`, `Complex_Coupled`, `Splicing_Only`, `DGE_Only`, `Background`.
 
 ### `.gene.diff.gz` (from `langur delta --gene-summary` / `--all`)
 
@@ -100,14 +103,14 @@ Isoform  TpM  Read_Counts  Length  EffectiveLength
 ### `langur run`
 - `--samples <samples.csv>`, `-f / --formula <FORMULA>`, `--test <TERM>`, `-o / --out-dir <./langur_run>`: Sample sheet (`sample,r1[,r2],<covariates...>`), DESeq2-style formula, contrast/term, and pipeline output root.
 - `-x / --index <index.lidx>` or `--fasta <genome.fa[.gz]> --gtf <annotations.gtf[.gz]>`: Reuse an existing index or build one automatically (providing `--fasta` + `--gtf` also enables ORF/NMD annotation and `--discover`).
-- `--discover`, `--discover-min-reads <3>`, `--discover-min-samples <2>`: Run zero-STAR cryptic-exon (and de novo PAS if `--pas` omitted) discovery and rebuild an augmented index automatically.
-- `--pas <BED[.gz]>`, `--pas-min-score <0.0>`, `--circ`, `--no-apa`, `--no-biascorrect`: Modality controls.
+- `--discover`, `--discover-min-reads <3>`, `--discover-min-samples <2>`, `--discover-min-frac <0.0>`: Run zero-STAR cryptic-exon (and de novo PAS if `--pas` omitted, auto-merging with GTF ends) discovery and rebuild an augmented index automatically.
+- `--pas <BED[.gz]>`, `--pas-min-score <0.0>`, `--pas-merge-gtf`, `--circ`, `--no-apa`, `--no-biascorrect`: Modality controls.
 - `--stranded <auto|fr|rf|unstranded>`, `--pair-same-strand`, `--force-gz`, `--no-report`, `--title <TITLE>`: Library & Marimo report controls.
 
 ### `langur discover`
 - `-x <index.lidx>`, `--fasta <genome.fa[.gz]>`: Required base `.lidx` v2 index and matching reference genome FASTA (provide plain FASTA + `.fai` for `25×` faster parallel Pass 2).
 - `--batch <cohort.csv>`: Aggregate soft-clipped novel junctions (and optional `--pas-out` poly(A) cleavage sites) across a multi-sample cohort.
-- `--pas-out <discovered.pas.bed>`: Emit de novo poly(A)-clipped cleavage sites in PolyASite-2.0-compatible BED6+3 format (filtered for genomic A-rich internal priming and annotated with canonical `[-40,-10]` 12-hexamer motifs; directly consumable by `langur quant --pas`).
+- `--pas-out <discovered.pas.bed>`: Emit de novo poly(A)-clipped cleavage sites in PolyASite-2.0-compatible BED6+3 format (filtered for genomic A-rich internal priming and annotated with canonical `[-40,-10]` 12-hexamer motifs; use with `langur quant --pas <bed> --pas-merge-gtf`).
 - `--min-reads <3>`: Minimum aggregated supporting reads across the run.
 - `--min-sample-reads <0>`, `--min-samples <1>`, `--min-frac <0.0>`: Joint per-sample depth-invariant & cohort recurrence filters requiring at least `--min-samples` distinct samples with `reads >= min_sample_reads` and `novel / (annotated + novel) >= min_frac`.
 - `--min-clip <12>`, `--min-anchor <20>`, `--min-intron <20>`, `--max-intron <500000>`, `--flank-pad <10000>`: Overhang, intronic span, and cryptic first/last-exon flank padding bounds.
@@ -118,13 +121,14 @@ Isoform  TpM  Read_Counts  Length  EffectiveLength
 - `--basic-or-ss-only`: Restrict transcripts to GENCODE `basic` while using other transcripts for splice sites.
 - `--suppress-low-tsl`: Drop low-quality TSL 3+ transcripts.
 - `--sj <table[,table2]>`, `--sj-min-reads <1>`, `--sj-min-frac <0.0>`, `--sj-both-novel`, `--sj-format <auto|star|bed12|bed|jnc|tsv>`: Supplement index with lightweight junction tables (per-file anti-dilution `--sj-min-frac`).
+- `--pas <BED[.gz]>`, `--pas-min-score <0.0>`: Optional PAS BED used alongside `--sj` to bound orphan intronic spliced-IPA acceptors (*STMN2*-style) into exact `AL` terminal exons.
 - `--bam <sorted.bam>` + `--bam-min-reads <1>` + `--bam-both-novel`: Supplement index with BAM-supported novel splice sites.
 - `--no-decoys` / `--decoys <fa>`: Customize selective genomic decoy screening.
 
 ### `langur quant`
 - `--batch <manifest.csv>` + `-o <out_dir>` + `--qc-out <cohort_qc.tsv>`: Cohort mode (maps `.lidx` once, emits `cohort_qc.tsv`; `out_prefix` column optional in headered manifests).
 - `--stranded [auto|fr|rf|unstranded]` / `--pair-same-strand` / `--force-gz`: Library strand orientation (defaults to `auto`).
-- `--pas <BED[.gz]>` + `--pas-min-score <0.0>`: External curated PAS cleavage-site BED for APA (weighted BEDs also apply adaptive gene-relative pruning).
+- `--pas <BED[.gz]>` + `--pas-min-score <0.0>` + `--pas-merge-gtf`: External curated PAS cleavage-site BED for APA (weighted BEDs also apply adaptive gene-relative pruning; pass `--pas-merge-gtf` with sparse de novo `discover --pas-out` BEDs to retain all GTF multi-PAS genes with BED coordinate priority).
 - `--circ`: Enable circular back-splicing (`BS`) detection.
 - `--no-apa`, `--no-biascorrect`: Opt out of APA quantification or 5'-hexamer + 20-bin GC bias correction (both ON by default).
 - `--sam`: Stream SAM alignments to stdout (cannot be combined with `--batch`).
@@ -149,6 +153,7 @@ Isoform  TpM  Read_Counts  Length  EffectiveLength
 - `-i / --input <out.manifest.json | out.diff.gz>`: Input manifest (recommended — atomically updated with annotated table) or splicing diff table.
 - `-o / --out <out.annotated.diff.gz>`: Output path (auto-gzipped when ending in `.gz`).
 - `--ejc-dist <50>`: Distance (nt) upstream of the last exon-exon junction triggering NMD (`dist > ejc_dist`).
+- `--dge <out.dge.diff.gz>`, `--fdr-cut <0.05>`, `--dpsi-cut <0.10>`, `--lfc-cut <0.50>`: Optional sibling DGE join appending `DGE_Log2FC`, `DGE_Pvalue`, `DGE_FDR`, and decoupled event-level `Mechanism_Tag` (auto-wired by `langur run`).
 
 ### `langur report`
 - `<MANIFEST>`: Path to `<out>.manifest.json` from `langur delta` (optionally updated by `langur annotate`).

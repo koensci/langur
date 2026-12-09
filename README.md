@@ -6,7 +6,7 @@
 
 **Rapid, BAM-free profiling of alternative splicing, alternative polyadenylation (APA), and gene expression from short-read bulk RNA-seq in Rust, using 1–2 GB RAM (`<6 GB` with discovery).**
 
-`langur` unifies BAM-free *de novo* discovery (cryptic splice junctions, 6–36 bp microexons, and poly(A) cleavage sites), binary and complex local splicing ($\Psi$), PAS-anchored 3'-UTR APA, circular RNA back-splicing, gene/isoform TPMs, library QC, covariate-aware differential testing, ORF/50-nt EJC NMD annotation, and interactive reporting in a single deterministic executable with **100% bit-for-bit reproducibility across thread counts**.
+`langur` unifies BAM-free *de novo* discovery (cryptic splice junctions, 3–36 bp microexons, and poly(A) cleavage sites), binary and complex local splicing ($\Psi$, including composite intronic polyadenylation `IPA`), PAS-anchored 3'-UTR APA, circular RNA back-splicing, gene/isoform TPMs, clinical/FFPE library QC, covariate-aware differential testing, ORF / 50-nt EJC & 3'-UTR dEJC NMD annotation with Splicing × DGE `Mechanism_Tag` coupling, and interactive reporting in a single deterministic executable with **100% bit-for-bit reproducibility across thread counts**.
 
 ![Langur BAM-free multi-modal architecture](docs/figures/fig1_overview.png)
 
@@ -14,10 +14,10 @@
 
 - **One command, start to interactive report:** `langur run` orchestrates indexing, optional BAM-free discovery, cohort quantification, covariate-aware differential testing, NMD annotation, and a zero-install Marimo workbook.
 - **Scales cleanly to modern `GENCODE v50` (347,111 transcripts):** Indexes GRCh38 `v50` in **12.6 s** (`1.42 GB` `.lidx`, `< 1 ms` lazy `mmap` load) and quantifies 773 M LongBench reads (splicing + APA + TPMs + QC) in **5.4 min at 2.1 GB RAM** (`8.4 min` at `5.8 GB` with discovery): **7.3×–15.4× faster** than `STAR`-based and `Salmon 2 + SUPPA2` pipelines (`1.6×–3.4×` faster than `QAPA` and `LABRAT`) and **12×–32× leaner** in peak memory depending on metric.
-- **BAM-free discovery of cryptic exons, 6–36 bp microexons, and poly(A) sites:** `langur discover` uses a two-step soft-clip jump to recover unannotated 6–12 bp neural microexons missed by default 1-pass `STAR` overhang heuristics (e.g., *PACSIN2*, *CLIP1*, and *FRYL*, confirmed in 472.9 M matched long reads) alongside cryptic splice junctions (`95.9%` exact-coordinate concordance vs. `STAR` on *TDP-43* KD) and *de novo* poly(A) cleavage sites (`--pas-out`).
+- **BAM-free discovery of cryptic exons, 3–36 bp microexons, spliced IPA, and poly(A) sites:** `langur discover` uses a two-step soft-clip jump to recover unannotated 3–12 bp neural microexons missed by default 1-pass `STAR` overhang heuristics (e.g., *PACSIN2*, *CLIP1*, and *FRYL*, confirmed in 472.9 M matched long reads) alongside cryptic splice junctions (`95.9%` exact-coordinate concordance vs. `STAR` on *TDP-43* KD) and *de novo* poly(A) cleavage sites (`--pas-out`), with `--sj --pas` bounding *STMN2*-style spliced IPA exons into exact `AL` nodes and hybrid `--pas-merge-gtf` preserving full GTF APA coverage during atlas-free discovery.
 - **Validated against 472.9 M PacBio Kinnex + ONT direct RNA reads:** Achieves `r = 0.978`, `AUPRC = 0.872` (`96.3%` precision at `70%` recall) in differential splicing and `r = 0.747`, `AUPRC = 0.939` (`98.1%` precision at `70%` recall) in native RT-free APA on LongBench `GENCODE v50`.
 - **Smart, resilient defaults:** Auto-detects library strandness (`--stranded auto`), applies unified 5'-hexamer + 20-bin GC bias correction, rescues 3'-adapter / 2-color poly-G tails automatically, and filters processed pseudogenes via decoupled selective genomic decoys.
-- **Statistically calibrated across cohorts:** Covariate-aware depth-trended Beta-Binomial QLF (`BB-QLF`) with active residual degrees of freedom and optional Student-$t_2$ Empirical Bayes shrinkage for splicing and APA, plus length-offset `NB-QLF` DGE matching `edgeR::glmQLFTest`, achieving `0.00` mean null false positives (`|ΔΨ| ≥ 0.10`) across 100-donor Geuvadis permutations.
+- **Statistically calibrated across cohorts:** Covariate-aware depth-trended Beta-Binomial QLF (`BB-QLF`) with active residual degrees of freedom, exact finite-df $\log F$ MAD dispersion prior inversion, per-event-type stratified BH, and optional Student-$t_2$ Empirical Bayes shrinkage for splicing and APA, plus length-offset `NB-QLF` DGE matching `edgeR::glmQLFTest`, achieving `0.00` mean null false positives (`|ΔΨ| ≥ 0.10`) across 100-donor Geuvadis permutations.
 
 ---
 
@@ -35,7 +35,7 @@ cargo install langur
 
 ```bash
 RUSTFLAGS="-C target-cpu=native" cargo build --release
-cargo test --workspace   # 157 workspace tests (including 6 proptest suites)
+cargo test --workspace   # 186 workspace tests (including 6 proptest suites)
 ./target/release/langur --help
 ```
 
@@ -108,12 +108,12 @@ langur report results/treated_vs_ctrl.manifest.json -o results/report.py
 
 | File | Contents |
 |---|---|
-| `*.psi.gz` | Whippet-compatible local splicing $\Psi$ (`CE`, `AA`, `AD`, `RI`, `AF`, `AL`, `TS`, `TE`, optional `BS`) + Gibbs `Inf_Var` |
+| `*.psi.gz` | Whippet-compatible local splicing $\Psi$ (`CE`, `AA`, `AD`, `RI`, `AF`, `AL`, `IPA`, `TS`, `TE`, optional `BS`) + Gibbs `Inf_Var` |
 | `*.apa.gz` | PAS-anchored 3'-UTR APA (`Psi_Distal` / WUI, proximal/distal PAU, per-PAS coordinates, Dirichlet-bootstrap `Inf_Var`) |
 | `*.gene.tpm.gz` / `*.isoform.tpm.gz` | `CC-VBEM` gene & isoform TPMs, expected counts, and `tximport`-compatible effective lengths |
-| `cohort_qc.tsv` | Mapping/decoy rates, auto-detected strandness, FLD, `Decay_3p_5p`, `Median_RI_Psi`, `Inferred_Sex`, `Adapter_Pct`, `PolyG_Pct`, `Adapter_Rescued_Pct` |
+| `cohort_qc.tsv` | Mapping/decoy rates, auto-detected strandness, FLD, `Decay_3p_5p`, `Median_RI_Psi`, `Inferred_Sex`, `Adapter_Pct`, `PolyG_Pct`, `Adapter_Rescued_Pct`, `Junction_Start_Entropy`, `Unique_Start_Ratio`, `Binary_CE_Frac`, `APA_Viable` |
 | `*.diff.gz` / `*.apa.diff.gz` / `*.dge.diff.gz` | Covariate-adjusted `BB-QLF` splicing & APA, `NB-QLF` DGE, optional Student-$t_2$ EB posteriors & Simes gene summaries |
-| `*.annotated.diff.gz` & `langur_report.py` | ORF/frameshift/50-nt EJC NMD-PTC predictions + interactive Marimo app with inline-SVG Mini-Sashimi schematics |
+| `*.annotated.diff.gz` & `langur_report.py` | ORF/frameshift/50-nt EJC & 3'-UTR dEJC NMD predictions, `NMD_Escape`, optional `--dge` `Mechanism_Tag` + interactive Marimo app with inline-SVG Mini-Sashimi schematics |
 
 ---
 
@@ -161,7 +161,7 @@ Evaluated on LongBench (`3 LUAD` vs. `3 SCLC-A`, `773 M` PE reads, `GRCh38 GENCO
 - **100-Donor Geuvadis Scaling (`5.211 B` reads, Linux `x86_64`):** Quantifies all 100 donors in **39.8 min** (`23.9 s/donor`) at a flat **1.59 GB** anonymous RSS (`1.69 GB` `.psi.gz`, `0` BAMs). Stratified `50 vs. 50` multivariable nulls (`~ center + pop + sex + null_grp`) yield **0.00 mean FPs/split** at `FDR ≤ 0.05, |ΔΨ| ≥ 0.10` (`0.30` at `|ΔΨ| ≥ 0.05`); biological contrast recovers `2/2` (`100%`) `chrX` spliced hits (*MSL3*) with `0` autosomal calls.
 - **Stranded *PTBP1* KD (`255.3 M` reads) & Zero-STAR *TDP-43* Cryptic Exons (`779.7 M` reads):** On K562 *PTBP1* KD, finishes in `94.3 s` at `1.02 GB RAM` (`eCLIP OR = 10.4, p = 2.7e-8`) while eliminating `201` antisense-bleed genes. On SH-SY5Y *TDP-43* KD (Linux `x86_64`), `langur discover` finishes end-to-end in `14.2 min` (`4.3×–4.9×` faster than `STAR` pipelines; `6.4 min` annotated) at `1.57 GB` `RssAnon` (`95.9%` exact-coordinate concordance vs. `STAR`), recovering cryptic exons in *STMN2* (`+0.652`, DGE `log2FC = -2.28`), *STRA6*, *ELAVL3*, and *PFKP* (`TARDBP` eCLIP enrichment comparable to `STAR + MAJIQ v3`).
 - **Integrated DGE (`--dge`), Circular RNA (`--circ`) & Synthetic Microexons:** Built-in `NB-QLF` tracks `edgeR::glmQLFTest` across four human cohorts (`r = 0.948–0.9999`, `3.29 s` for 100 donors); `--circ` on HeLa RiboMinus (`234.9 M` reads) matches `CIRCexplorer2` (`499/500 = 99.8%`) and `CIRI2` (`r = 0.973` linear) in `114.6 s`; `3–27 bp` synthetic microexons achieve `MAE = 0.0192` (`r = 0.9952`).
-- **Safety & Determinism:** `157/157` CI tests on Linux `x86_64` and macOS `arm64`, `0` Clippy warnings, `6` `proptest` suites (`5,000` stress cases via `PROPTEST_CASES=1000`), `#![forbid(unsafe_code)]` (`langur`) / `#![deny(unsafe_code)]` (`langur-core`).
+- **Safety & Determinism:** `186/186` CI tests on Linux `x86_64` and macOS `arm64`, `0` Clippy warnings, `6` `proptest` suites (`5,000` stress cases via `PROPTEST_CASES=1000`), `#![forbid(unsafe_code)]` (`langur`) / `#![deny(unsafe_code)]` (`langur-core`).
 
 ---
 
