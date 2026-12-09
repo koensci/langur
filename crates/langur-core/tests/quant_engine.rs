@@ -1261,7 +1261,7 @@ chr1\tT\texon\t7101\t7500\t.\t-\t.\tgene_id \"G_EIF\"; gene_name \"Eif2s3y\"; tr
     assert_eq!(lines.len(), 3);
     assert_eq!(
         lines[0],
-        "Sample\tTotal_Reads\tMapped_Pct\tDecoy_Filtered_Pct\tResolved_Strand\tStrand_Sense_Pct\tFLD_Mean\tFLD_SD\tDecay_3p_5p\tMedian_RI_Psi\tInferred_Sex\tAdapter_Pct\tPolyG_Pct\tAdapter_Rescued_Pct\tOut_Prefix\tcondition\tdonor_batch"
+        "Sample\tTotal_Reads\tMapped_Pct\tDecoy_Filtered_Pct\tResolved_Strand\tStrand_Sense_Pct\tFLD_Mean\tFLD_SD\tDecay_3p_5p\tMedian_RI_Psi\tInferred_Sex\tAdapter_Pct\tPolyG_Pct\tAdapter_Rescued_Pct\tJunction_Start_Entropy\tUnique_Start_Ratio\tBinary_CE_Frac\tAPA_Viable\tOut_Prefix\tcondition\tdonor_batch"
     );
     assert!(lines[1].ends_with("\tctrl\tB1"), "missing metadata on row 1: {}", lines[1]);
     assert!(lines[2].ends_with("\ttrt\tB2"), "missing metadata on row 2: {}", lines[2]);
@@ -1271,6 +1271,185 @@ chr1\tT\texon\t7101\t7500\t.\t-\t.\tgene_id \"G_EIF\"; gene_name \"Eif2s3y\"; tr
         qc_t1.replace("out_t1_", "out_XX_"),
         qc_t4.replace("out_t4_", "out_XX_"),
         "cohort_qc.tsv must be bit-for-bit identical between -t 1 and -t 4"
+    );
+}
+
+#[test]
+fn test_clinical_ffpe_complexity_pcr_jackpot_and_exome_capture_apa_viable() {
+    use langur_core::index::{build_index_from_files, DecoyMode, IndexBuildConfig};
+    use langur_core::io::{quantify_batch_manifest_with_qc, QuantConfig};
+    use langur_core::quant::ApaConfig;
+
+    let dir = tempdir().unwrap();
+
+    // Deterministic 5 kb chromosome without poly-A tracts (so APA priming mask keeps both PAS)
+    let mut seq = vec![b'C'; 5000];
+    let bases = *b"ACGT";
+    let mut x = 0x9876_5432_10FE_DCBA_u64;
+    for (i, b) in seq.iter_mut().enumerate() {
+        x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        let mut ch = bases[((x >> 32) & 3) as usize];
+        if i % 3 == 0 && ch == b'A' {
+            ch = b'G';
+        }
+        *b = ch;
+    }
+    let seq_str = String::from_utf8(seq).unwrap();
+
+    // Two genes:
+    //   G_CE: 3-exon cassette gene (E1: 101..300, CE: 501..650, E3: 901..1100)
+    //   G_LONG_APA: 2000 bp gene with 2 PAS (E1: 1501..2500, terminal 3'-UTR: 2801..3300 vs 2801..3800)
+    let fa = dir.path().join("clin.fa");
+    let gtf = dir.path().join("clin.gtf");
+    let lidx = dir.path().join("clin.lidx");
+    std::fs::write(&fa, format!(">chr1\n{seq_str}\n")).unwrap();
+    std::fs::write(
+        &gtf,
+        "chr1\tT\texon\t101\t300\t.\t+\t.\tgene_id \"G_CE\"; transcript_id \"TC1\";\n\
+         chr1\tT\texon\t501\t650\t.\t+\t.\tgene_id \"G_CE\"; transcript_id \"TC1\";\n\
+         chr1\tT\texon\t901\t1100\t.\t+\t.\tgene_id \"G_CE\"; transcript_id \"TC1\";\n\
+         chr1\tT\texon\t101\t300\t.\t+\t.\tgene_id \"G_CE\"; transcript_id \"TC2\";\n\
+         chr1\tT\texon\t901\t1100\t.\t+\t.\tgene_id \"G_CE\"; transcript_id \"TC2\";\n\
+         chr1\tT\texon\t1501\t2500\t.\t+\t.\tgene_id \"G_LONG_APA\"; transcript_id \"TA1\";\n\
+         chr1\tT\texon\t2801\t3300\t.\t+\t.\tgene_id \"G_LONG_APA\"; transcript_id \"TA1\";\n\
+         chr1\tT\texon\t1501\t2500\t.\t+\t.\tgene_id \"G_LONG_APA\"; transcript_id \"TA2\";\n\
+         chr1\tT\texon\t2801\t3800\t.\t+\t.\tgene_id \"G_LONG_APA\"; transcript_id \"TA2\";\n",
+    )
+    .unwrap();
+    let bcfg = IndexBuildConfig {
+        minimizer_k: 13,
+        minimizer_w: 5,
+        decoy_mode: DecoyMode::None,
+        ..Default::default()
+    };
+    build_index_from_files(&fa, &gtf, &lidx, &bcfg).unwrap();
+    let idx = MmapIndex::open(&lidx).unwrap();
+
+    let q100 = "I".repeat(100);
+    // Sample 1 (HEALTHY): 30 distinct junction overhangs across inc (E1->CE, CE->E3) and exc (E1->E3)
+    //   -> PSI ~ 0.50 (non-binary), high Junction_Start_Entropy & Unique_Start_Ratio;
+    //   plus uniform 5' and 3'-UTR reads across G_LONG_APA -> Decay ~ 1.0, APA_Viable = true!
+    let mut fq_healthy = String::new();
+    for i in 0..30usize {
+        let ov = 15 + i * 2; // 15, 17, ..., 73 (30 distinct positions!)
+        let rv = 100 - ov;
+        let inc1 = format!("{}{}", &seq_str[300 - ov..300], &seq_str[500..500 + rv]);
+        let inc2 = format!("{}{}", &seq_str[650 - ov..650], &seq_str[900..900 + rv]);
+        let exc = format!("{}{}", &seq_str[300 - ov..300], &seq_str[900..900 + rv]);
+        fq_healthy.push_str(&format!("@h_i1_{i}\n{inc1}\n+\n{q100}\n"));
+        fq_healthy.push_str(&format!("@h_i2_{i}\n{inc2}\n+\n{q100}\n"));
+        fq_healthy.push_str(&format!("@h_ex_{i}\n{exc}\n+\n{q100}\n"));
+    }
+    for i in 0..40usize {
+        let s5 = 1520 + i * 10;
+        let s3 = 2850 + i * 20;
+        fq_healthy.push_str(&format!("@h_5p_{i}\n{}\n+\n{q100}\n", &seq_str[s5..s5 + 100]));
+        fq_healthy.push_str(&format!("@h_3p_{i}\n{}\n+\n{q100}\n", &seq_str[s3..s3 + 100]));
+    }
+
+    // Sample 2 (FFPE_EXOME): 40 IDENTICAL PCR-jackpotted copies at a single overhang on E1->CE & CE->E3
+    //   (strictly binary PSI = 1.0, Junction_Start_Entropy == 0.0, Unique_Start_Ratio < 0.10),
+    //   plus 5'-only CDS reads on G_LONG_APA (0 reads in 3'-UTR -> Decay < 0.10, APA_Viable = false!)
+    let mut fq_ffpe = String::new();
+    let jp_inc1 = format!("{}{}", &seq_str[250..300], &seq_str[500..550]);
+    let jp_inc2 = format!("{}{}", &seq_str[600..650], &seq_str[900..950]);
+    for i in 0..40usize {
+        fq_ffpe.push_str(&format!("@f_i1_{i}\n{jp_inc1}\n+\n{q100}\n"));
+        fq_ffpe.push_str(&format!("@f_i2_{i}\n{jp_inc2}\n+\n{q100}\n"));
+        let s5 = 1520 + i * 10;
+        fq_ffpe.push_str(&format!("@f_5p_{i}\n{}\n+\n{q100}\n", &seq_str[s5..s5 + 100]));
+    }
+
+    let p_h = dir.path().join("healthy.fq");
+    let p_f = dir.path().join("ffpe.fq");
+    std::fs::write(&p_h, fq_healthy).unwrap();
+    std::fs::write(&p_f, fq_ffpe).unwrap();
+
+    let run_clin = |threads: usize, tag: &str| {
+        let man = dir.path().join(format!("clin_{tag}.tsv"));
+        let out_h = dir.path().join(format!("out_{tag}_healthy"));
+        let out_f = dir.path().join(format!("out_{tag}_ffpe"));
+        let qc_out = dir.path().join(format!("qc_{tag}.tsv"));
+        std::fs::write(
+            &man,
+            format!(
+                "sample\tr1\tout_prefix\nHEALTHY\t{}\t{}\nFFPE_EXOME\t{}\t{}\n",
+                p_h.display(),
+                out_h.display(),
+                p_f.display(),
+                out_f.display()
+            ),
+        )
+        .unwrap();
+        let cfg = QuantConfig {
+            chunk_size: 16,
+            apa: ApaConfig {
+                enabled: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()
+            .unwrap();
+        let (res, _) = pool.install(|| {
+            quantify_batch_manifest_with_qc(&idx, &man, &cfg, Some(&qc_out)).unwrap()
+        });
+        let qc_txt = std::fs::read_to_string(&qc_out).unwrap();
+        let mut map_f = String::new();
+        flate2::read::MultiGzDecoder::new(
+            std::fs::File::open(format!("{}.map.gz", out_f.display())).unwrap(),
+        )
+        .read_to_string(&mut map_f)
+        .unwrap();
+        (res, qc_txt, map_f)
+    };
+
+    let (res1, qc1, map_f1) = run_clin(1, "t1");
+    let (_res4, qc4, _map_f4) = run_clin(4, "t4");
+
+    // Verify HEALTHY sample
+    let qh = &res1[0].1.qc;
+    assert!(
+        qh.junction_start_entropy.unwrap() > 0.90,
+        "healthy library must have high Junction_Start_Entropy, got {:?}",
+        qh.junction_start_entropy
+    );
+    assert!(
+        qh.unique_start_ratio.unwrap() > 0.85,
+        "healthy library must have high Unique_Start_Ratio, got {:?}",
+        qh.unique_start_ratio
+    );
+    assert_eq!(qh.binary_ce_frac.unwrap(), 0.0, "50% CE must have Binary_CE_Frac = 0.0");
+    assert_eq!(qh.apa_viable, "true", "healthy APA library must have APA_Viable = true");
+
+    // Verify FFPE_EXOME sample
+    let qf = &res1[1].1.qc;
+    assert_eq!(
+        qf.junction_start_entropy.unwrap(),
+        0.0,
+        "PCR-jackpotted FFPE must have Junction_Start_Entropy = 0.0"
+    );
+    assert!(
+        qf.unique_start_ratio.unwrap() < 0.05,
+        "PCR-jackpotted FFPE must have collapsed Unique_Start_Ratio, got {:?}",
+        qf.unique_start_ratio
+    );
+    assert_eq!(qf.binary_ce_frac.unwrap(), 1.0, "binary CE must have Binary_CE_Frac = 1.0");
+    assert_eq!(qf.apa_viable, "false", "5'-only exome-capture FFPE must have APA_Viable = false");
+
+    // Verify `.map.gz` emits all 4 new QC rows
+    assert!(map_f1.contains("Junction_Start_Entropy\t0.0000\n"), "missing in map.gz:\n{map_f1}");
+    assert!(map_f1.contains("Unique_Start_Ratio\t"), "missing in map.gz:\n{map_f1}");
+    assert!(map_f1.contains("Binary_CE_Frac\t1.0000\n"), "missing in map.gz:\n{map_f1}");
+    assert!(map_f1.contains("APA_Viable\tfalse\n"), "missing in map.gz:\n{map_f1}");
+
+    // Verify bit-for-bit thread determinism (-t 1 vs -t 4)
+    assert_eq!(
+        qc1.replace("out_t1_", "out_XX_"),
+        qc4.replace("out_t4_", "out_XX_"),
+        "clinical QC cohort_qc.tsv must be bit-for-bit deterministic across threads"
     );
 }
 

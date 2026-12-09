@@ -1101,6 +1101,9 @@ fn test_cli_delta_all_index_gene_names_manifest_and_marimo_report() {
     assert!(!rnp_txt.starts_with("# /// script\n"), "--no-pep723 must omit PEP 723 block");
     assert!(r1_txt.contains("DEFAULT_MANIFEST_REL = \"study.manifest.json\""));
     assert!(r1_txt.contains("Poison_Exon_NMD_Down"));
+    assert!(r1_txt.contains("Library Complexity (FFPE / PCR Jackpotting)"));
+    assert!(r1_txt.contains("pcr_jackpot"));
+    assert!(r1_txt.contains("apa_unviable"));
 
     // Validate generated Python syntax via `python3 -m py_compile` if python3 is present
     if let Ok(st_py) = Command::new("python3")
@@ -1141,14 +1144,19 @@ fn test_cli_delta_all_index_gene_names_manifest_and_marimo_report() {
     // cleanly even when `.psi.gz` is absent (mode-aware resolution)
     let qc_rel = dir.join("rel_cohort_qc.tsv");
     let mut qc_rel_lines = Vec::new();
+    let mut out_prefix_col = 0usize;
     for (i, line) in fs::read_to_string(&cohort_qc).unwrap().lines().enumerate() {
         if i == 0 {
+            out_prefix_col = line
+                .split('\t')
+                .position(|h| h == "Out_Prefix")
+                .expect("cohort_qc.tsv missing Out_Prefix header");
             qc_rel_lines.push(line.to_owned());
         } else {
             let mut cols: Vec<String> = line.split('\t').map(str::to_owned).collect();
-            let abs_p = std::path::Path::new(&cols[11]);
+            let abs_p = std::path::Path::new(&cols[out_prefix_col]);
             let fname = abs_p.file_name().unwrap().to_string_lossy();
-            cols[11] = format!("q/{fname}");
+            cols[out_prefix_col] = format!("q/{fname}");
             qc_rel_lines.push(cols.join("\t"));
         }
     }

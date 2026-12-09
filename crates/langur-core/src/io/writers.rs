@@ -394,6 +394,14 @@ pub fn write_map_gz(
     let _ = writeln!(s, "PolyG_Pct\t{}", fmt_qc_pct(qc.polyg_pct));
     let _ = writeln!(s, "Adapter_Rescued_Reads\t{}", qc.adapter_rescued_reads);
     let _ = writeln!(s, "Adapter_Rescued_Pct\t{}", fmt_qc_pct(qc.adapter_rescued_pct));
+    let _ = writeln!(
+        s,
+        "Junction_Start_Entropy\t{}",
+        fmt_qc(qc.junction_start_entropy, 4)
+    );
+    let _ = writeln!(s, "Unique_Start_Ratio\t{}", fmt_qc(qc.unique_start_ratio, 4));
+    let _ = writeln!(s, "Binary_CE_Frac\t{}", fmt_qc(qc.binary_ce_frac, 4));
+    let _ = writeln!(s, "APA_Viable\t{}", qc.apa_viable);
 
     let file = File::create(path).map_err(|source| LangurError::IoPath {
         path: path.to_path_buf(),

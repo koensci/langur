@@ -171,6 +171,7 @@ def _():
         "Gene_Log2FC", "LogOddsRatio", "SE", "Dispersion", "LRT",
         "Prob_Dpsi", "Max_Prob_Dpsi", "Prob_LFC", "Entropy",
         "Decay_3p_5p", "Median_RI_Psi",
+        "Junction_Start_Entropy", "Unique_Start_Ratio", "Binary_CE_Frac",
     }
     _DEC1_COLS = {
         "BaseMean", "DGE_BaseMean", "Gene_BaseMean", "MeanReads_A", "MeanReads_B", "MeanReads",
@@ -579,7 +580,7 @@ def _(NULL_VALUES, Path, json, manifest_path_ui, mo, pl):
         "Strand", "Top_Strand", "Type", "Top_Type", "Ref_Tx", "Region",
         "Frame_Effect", "Consequence", "Sample", "Resolved_Strand",
         "Inferred_Sex", "Out_Prefix", "Complexity", "PTC_Inc", "PTC_Exc",
-        "APA_Shift", "APA_Type",
+        "APA_Shift", "APA_Type", "APA_Viable",
     }
     _FLOAT_COLS = {
         "Psi_A", "Psi_B", "DeltaPsi", "Top_DeltaPsi", "Post_DeltaPsi",
@@ -594,6 +595,7 @@ def _(NULL_VALUES, Path, json, manifest_path_ui, mo, pl):
         "Mapped_Pct", "Decoy_Filtered_Pct", "Strand_Sense_Pct",
         "FLD_Mean", "FLD_SD", "Decay_3p_5p", "Median_RI_Psi",
         "Adapter_Pct", "PolyG_Pct", "Adapter_Rescued_Pct",
+        "Junction_Start_Entropy", "Unique_Start_Ratio", "Binary_CE_Frac",
         "Delta_AA", "Event_Len_bp", "Num_Tested", "Num_Sig_Events",
         "Total_Reads", "XIST_TPM", "ChrY_TPM", "MeanReads_A", "MeanReads_B",
         "MeanPsi", "MeanReads", "SampleCnt", "DF",
@@ -1110,6 +1112,52 @@ def _(build_fmt_map, df_qc, has_qc, manifest, mo, pl):
             _flag_parts.append(
                 pl.when(pl.col("Mapped_Pct") < 50.0).then(pl.lit("low_map")).otherwise(pl.lit(""))
             )
+        if "Junction_Start_Entropy" in df_qc.columns and "Unique_Start_Ratio" in df_qc.columns:
+            _flag_parts.append(
+                pl.when(
+                    (pl.col("Junction_Start_Entropy") < 0.50)
+                    | (pl.col("Unique_Start_Ratio") < 0.40)
+                )
+                .then(pl.lit("pcr_jackpot"))
+                .otherwise(pl.lit(""))
+            )
+        elif "Junction_Start_Entropy" in df_qc.columns:
+            _flag_parts.append(
+                pl.when(pl.col("Junction_Start_Entropy") < 0.50)
+                .then(pl.lit("pcr_jackpot"))
+                .otherwise(pl.lit(""))
+            )
+        elif "Unique_Start_Ratio" in df_qc.columns:
+            _flag_parts.append(
+                pl.when(pl.col("Unique_Start_Ratio") < 0.40)
+                .then(pl.lit("pcr_jackpot"))
+                .otherwise(pl.lit(""))
+            )
+        if "Binary_CE_Frac" in df_qc.columns:
+            if "Junction_Start_Entropy" in df_qc.columns:
+                _flag_parts.append(
+                    pl.when(
+                        (pl.col("Binary_CE_Frac") > 0.90)
+                        & (
+                            pl.col("Junction_Start_Entropy").is_null()
+                            | (pl.col("Junction_Start_Entropy") < 0.70)
+                        )
+                    )
+                    .then(pl.lit("binary_CE"))
+                    .otherwise(pl.lit(""))
+                )
+            else:
+                _flag_parts.append(
+                    pl.when(pl.col("Binary_CE_Frac") > 0.90)
+                    .then(pl.lit("binary_CE"))
+                    .otherwise(pl.lit(""))
+                )
+        if "APA_Viable" in df_qc.columns:
+            _flag_parts.append(
+                pl.when(pl.col("APA_Viable").cast(pl.Utf8).str.to_lowercase() == "false")
+                .then(pl.lit("apa_unviable"))
+                .otherwise(pl.lit(""))
+            )
         if _flag_parts:
             df_qc_flagged = df_qc.with_columns(
                 pl.concat_str(_flag_parts, separator=";")
@@ -1360,9 +1408,118 @@ def _(alt, df_qc_flagged, has_qc, html, inward_label_layers, manifest, mo, padde
                 _c2 = alt.layer(*_c2_layers).properties(title="Per-Sample Alignment Rate", width=430, height=270)
                 _qc_charts.append(mo.ui.altair_chart(_c2, chart_selection=False, legend_selection=False))
 
+        # Clinical / FFPE Library Complexity scatter (Junction_Start_Entropy vs Binary_CE_Frac)
+        _cx_col = (
+            "Junction_Start_Entropy"
+            if "Junction_Start_Entropy" in _qc_plot_df.columns
+            else ("Unique_Start_Ratio" if "Unique_Start_Ratio" in _qc_plot_df.columns else None)
+        )
+        if _cx_col is not None and "Binary_CE_Frac" in _qc_plot_df.columns:
+            _qc_cx_df = _qc_plot_df.filter(
+                pl.col(_cx_col).is_not_null()
+                & pl.col(_cx_col).is_finite()
+                & pl.col("Binary_CE_Frac").is_not_null()
+                & pl.col("Binary_CE_Frac").is_finite()
+            )
+            if _qc_cx_df.height > 0:
+                _cx_title = (
+                    "Junction Start Entropy (0-1)"
+                    if _cx_col == "Junction_Start_Entropy"
+                    else "Unique Start Ratio (0-1)"
+                )
+                _cx_warn = 0.50 if _cx_col == "Junction_Start_Entropy" else 0.40
+                _c3_pts = (
+                    alt.Chart(_qc_cx_df)
+                    .mark_circle(size=110, clip=True)
+                    .encode(
+                        x=alt.X(f"{_cx_col}:Q", title=_cx_title, scale=alt.Scale(domain=[-0.04, 1.04])),
+                        y=alt.Y("Binary_CE_Frac:Q", title="Binary CE Fraction (N >= 20)", scale=alt.Scale(domain=[-0.04, 1.04])),
+                        color=alt.Color(f"{_color_col}:N") if _color_col else alt.value("#2563eb"),
+                        opacity=(
+                            alt.condition(alt.datum._is_sel, alt.value(1.0), alt.value(0.32))
+                            if _has_sel_qc
+                            else alt.value(0.9)
+                        ),
+                        tooltip=[
+                            c for c in [
+                                "Sample", "Group", "Junction_Start_Entropy", "Unique_Start_Ratio",
+                                "Binary_CE_Frac", "Decay_3p_5p", "APA_Viable", "QC_Flags",
+                            ] if c in _qc_cx_df.columns
+                        ],
+                    )
+                )
+                _c3_layers = [
+                    alt.Chart(pl.DataFrame({"x": [_cx_warn]}))
+                    .mark_rule(strokeDash=[4, 4], color="#f59e0b", opacity=0.7, clip=True)
+                    .encode(x="x:Q"),
+                    _c3_pts,
+                ]
+                if "Sample" in _qc_cx_df.columns and _qc_cx_df.height <= 30:
+                    _unsel_cx = _qc_cx_df.filter(~pl.col("_is_sel")) if _has_sel_qc else _qc_cx_df
+                    _c3_layers.extend(
+                        inward_label_layers(
+                            _unsel_cx,
+                            _cx_col,
+                            "Binary_CE_Frac",
+                            "Sample",
+                            mid_x=0.5,
+                            dx=8,
+                            dy=-6,
+                            font_size=11,
+                            font_weight="normal",
+                            color="#64748b" if _has_sel_qc else "#334155",
+                        )
+                    )
+                _qc_cx_sel = _qc_cx_df.filter(pl.col("_is_sel")) if _has_sel_qc else None
+                if _qc_cx_sel is not None and _qc_cx_sel.height > 0:
+                    _c3_layers.append(
+                        alt.Chart(_qc_cx_sel)
+                        .mark_point(size=240, filled=False, stroke="#0f172a", strokeWidth=2.8, clip=True)
+                        .encode(x=alt.X(f"{_cx_col}:Q"), y=alt.Y("Binary_CE_Frac:Q"))
+                    )
+                    if "Sample" in _qc_cx_sel.columns:
+                        _c3_layers.extend(
+                            inward_label_layers(
+                                _qc_cx_sel,
+                                _cx_col,
+                                "Binary_CE_Frac",
+                                "Sample",
+                                mid_x=0.5,
+                                dx=10,
+                                dy=-7,
+                                font_size=12,
+                                font_weight="bold",
+                                color="#b91c1c",
+                            )
+                        )
+                _c3 = alt.layer(*_c3_layers).properties(title="Library Complexity (FFPE / PCR Jackpotting)", width=430, height=270).interactive()
+                _qc_charts.append(mo.ui.altair_chart(_c3, chart_selection=False, legend_selection=False))
+
+        _qc_alerts = []
+        if "QC_Flags" in df_qc_flagged.columns:
+            _n_jp = int(df_qc_flagged.filter(pl.col("QC_Flags").str.contains("pcr_jackpot")).height)
+            _n_apa_bad = int(df_qc_flagged.filter(pl.col("QC_Flags").str.contains("apa_unviable")).height)
+            if _n_jp > 0:
+                _qc_alerts.append(
+                    f"**PCR jackpotting / low library complexity detected** in **{_n_jp}** sample(s) "
+                    "(`Junction_Start_Entropy < 0.50` or `Unique_Start_Ratio < 0.40`). "
+                    "Inspect isolated single-exon splicing calls carefully."
+                )
+            if _n_apa_bad > 0:
+                _qc_alerts.append(
+                    f"**3'-UTR APA coverage depleted (`APA_Viable = false`)** in **{_n_apa_bad}** sample(s) "
+                    "(e.g., exome-capture or degraded 3'-end library); splicing quantification remains unaffected."
+                )
+        _qc_alert_box = (
+            mo.callout(mo.md("\n\n".join(_qc_alerts)), kind="warn")
+            if _qc_alerts
+            else mo.md("")
+        )
+
         _qc_section = mo.vstack(
             [
                 mo.md("### Cohort Library QC"),
+                _qc_alert_box,
                 mo.hstack(_qc_charts, justify="start", align="start", wrap=True, gap=1.0) if _qc_charts else mo.md(""),
                 mo.md("*Check sample(s) in the table below to highlight them on the QC charts.*"),
                 qc_table_ui,

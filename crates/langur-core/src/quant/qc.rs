@@ -5,9 +5,9 @@
 use crate::align::{AdapterProfile, StrandMode};
 use crate::error::{LangurError, Result};
 use crate::events::EventRecord;
-use crate::index::MmapIndex;
+use crate::index::{MmapIndex, NodeRecord};
 use crate::quant::fld::FragLenAccum;
-use crate::quant::shard::SampleMapStats;
+use crate::quant::shard::{JunctionStats, SampleMapStats};
 use crate::quant::vbem::VbemResult;
 use rustc_hash::FxHashMap;
 use std::fmt::Write as FmtWrite;
@@ -43,6 +43,22 @@ pub struct SampleQcMetrics {
     pub adapter_rescued_reads: u64,
     /// Percentage of total reads/pairs rescued via deferred 3' adapter/poly-G/dovetail rescue (`0..=100`).
     pub adapter_rescued_pct: Option<f64>,
+    /// Median normalized Shannon entropy of read start-overhang positions across qualifying
+    /// (`raw_reads >= 20`, non-contiguous) splice junctions (`[0.0, 1.0]`). Low values flag
+    /// PCR jackpotting in ultra-low-input / FFPE libraries without requiring a BAM.
+    pub junction_start_entropy: Option<f64>,
+    /// Median coupon-collector-normalized unique overhang ratio `D / [M * (1 - (1 - 1/M)^N)]`
+    /// across qualifying (`raw_reads >= 20`, non-contiguous) splice junctions (`[0.0, 1.0]`).
+    /// Stays `~1.0` across depths on complex libraries; collapses (`~0.05–0.30`) under PCR jackpotting.
+    pub unique_start_ratio: Option<f64>,
+    /// Fraction of quantified (`Total_Reads >= 20`) cassette-exon (`CE`) events with strictly
+    /// binary PSI (`0.0` or `1.0`). Elevated together with low `Junction_Start_Entropy` in
+    /// PCR-jackpotted FFPE biopsies.
+    pub binary_ce_frac: Option<f64>,
+    /// Whether the library has sufficient 3'-UTR coverage for reliable APA quantification:
+    /// `"true"`, `"false"`, or `"NA"` (insufficient data). Flags exome-capture / 3'-depleted
+    /// libraries while avoiding false warnings on mildly 5'-biased total RNA with strong 3'-UTR depth.
+    pub apa_viable: &'static str,
 }
 
 impl Default for SampleQcMetrics {
@@ -61,6 +77,56 @@ impl Default for SampleQcMetrics {
             polyg_pct: None,
             adapter_rescued_reads: 0,
             adapter_rescued_pct: None,
+            junction_start_entropy: None,
+            unique_start_ratio: None,
+            binary_ce_frac: None,
+            apa_viable: "NA",
+        }
+    }
+}
+
+/// Summary of 3'-UTR APA read coverage passed to [`compute_sample_qc`] when APA is enabled.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ApaQcSignal {
+    /// Total multi-PAS APA genes present in the active `ApaIndex`.
+    pub indexed_apa_genes: usize,
+    /// Total single-PAS 3'-end calibration genes present in the active `ApaIndex`.
+    pub indexed_cal_genes: usize,
+    /// Multi-PAS APA genes reaching `>= 20` raw 3'-UTR reads (matching `delta --apa-min-reads`).
+    pub apa_active_genes: usize,
+    /// Total reads assigned to multi-PAS 3'-UTR segments (`apa_counts`).
+    pub apa_utr_reads: f64,
+    /// Total reads assigned to terminal 1 kb single-PAS 3'-UTR calibration bins (`apa_end_profile.total`).
+    pub apa_end_reads: f64,
+}
+
+impl ApaQcSignal {
+    /// Deterministically summarize `apa_counts` and `apa_end_profile.total` in O(#active segments).
+    pub fn from_sample_counts(
+        indexed_apa_genes: usize,
+        indexed_cal_genes: usize,
+        apa_counts: &FxHashMap<(u32, u8), f64>,
+        apa_end_reads: f64,
+    ) -> Self {
+        let mut per_gene: FxHashMap<u32, f64> = FxHashMap::default();
+        let mut apa_utr_reads = 0.0f64;
+        for (&(apa_gid, _), &cnt) in apa_counts {
+            if cnt.is_finite() && cnt > 0.0 {
+                apa_utr_reads += cnt;
+                *per_gene.entry(apa_gid).or_insert(0.0) += cnt;
+            }
+        }
+        let apa_active_genes = per_gene.values().filter(|&&tot| tot >= 20.0).count();
+        Self {
+            indexed_apa_genes,
+            indexed_cal_genes,
+            apa_active_genes,
+            apa_utr_reads,
+            apa_end_reads: if apa_end_reads.is_finite() && apa_end_reads > 0.0 {
+                apa_end_reads
+            } else {
+                0.0
+            },
         }
     }
 }
@@ -109,8 +175,213 @@ pub const RESERVED_QC_HEADERS: &[&str] = &[
     "Adapter_Pct",
     "PolyG_Pct",
     "Adapter_Rescued_Pct",
+    "Junction_Start_Entropy",
+    "Unique_Start_Ratio",
+    "Binary_CE_Frac",
+    "APA_Viable",
     "Out_Prefix",
 ];
+
+#[inline]
+fn nodes_contiguous_qc(prev: &NodeRecord, next: &NodeRecord, is_pos_strand: bool) -> bool {
+    if is_pos_strand {
+        prev.genomic_coord + prev.len == next.genomic_coord
+    } else {
+        next.genomic_coord + next.len == prev.genomic_coord
+    }
+}
+
+/// Minimum raw read depth on a non-contiguous splice junction to contribute to complexity QC.
+const QC_MIN_JNC_READS: u64 = 20;
+/// Minimum total read depth on a `CE` event to contribute to `Binary_CE_Frac`.
+const QC_MIN_CE_READS: f64 = 20.0;
+
+/// Compute depth-invariant BAM-free splice-junction complexity metrics:
+/// `(Junction_Start_Entropy, Unique_Start_Ratio)` across all non-contiguous linear splice
+/// junctions with `raw_reads >= 20`.
+///
+/// Both metrics are exact medians (sorted with `f64::total_cmp`), guaranteeing bit-for-bit
+/// thread determinism regardless of `FxHashMap` iteration order.
+pub fn compute_junction_complexity(
+    idx: &MmapIndex,
+    edge_counts: &FxHashMap<(u32, u16, u16), JunctionStats>,
+    mean_read_len: f64,
+    min_anno_overhang: u32,
+    min_novel_overhang: u32,
+) -> (Option<f64>, Option<f64>) {
+    if edge_counts.is_empty() || !mean_read_len.is_finite() || mean_read_len <= 0.0 {
+        return (None, None);
+    }
+    let r_int = mean_read_len.floor();
+    let genes = idx.genes();
+    let mut entropies: Vec<f64> = Vec::new();
+    let mut uniq_ratios: Vec<f64> = Vec::new();
+
+    for (&(gid, u, v), st) in edge_counts {
+        if u >= v || (st.raw_reads as u64) < QC_MIN_JNC_READS || st.pos_counts.is_empty() {
+            continue;
+        }
+        let Some(gene) = genes.get(gid as usize) else {
+            continue;
+        };
+        let nodes = idx.gene_nodes(gid);
+        let (Some(nu), Some(nv)) = (nodes.get(u as usize), nodes.get(v as usize)) else {
+            continue;
+        };
+        if v == u + 1 && nodes_contiguous_qc(nu, nv, gene.is_pos_strand()) {
+            continue;
+        }
+        let n_u64: u64 = st.pos_counts.iter().map(|&(_, c)| c as u64).sum();
+        if n_u64 < QC_MIN_JNC_READS {
+            continue;
+        }
+        let is_anno = idx
+            .gene_anno_junctions(gid)
+            .binary_search_by_key(&(u, v), |j| (j.src_node, j.dst_node))
+            .is_ok();
+        let min_ov = if is_anno {
+            min_anno_overhang
+        } else {
+            min_novel_overhang
+        };
+        let d_pos = st.pos_counts.iter().filter(|&&(_, c)| c > 0).count() as f64;
+        let m_geom = (r_int - 2.0 * (min_ov as f64) + 1.0).max(1.0);
+        let m_eff = m_geom.max(d_pos);
+        if m_eff < 2.0 {
+            continue;
+        }
+
+        let n_f = n_u64 as f64;
+        let mut h = 0.0f64;
+        for &(_, c) in &st.pos_counts {
+            if c > 0 {
+                let p = (c as f64) / n_f;
+                h -= p * p.log2();
+            }
+        }
+        let max_k = n_f.min(m_eff);
+        let h_norm = (h / max_k.log2()).clamp(0.0, 1.0);
+        if h_norm.is_finite() {
+            entropies.push(h_norm);
+        }
+
+        // Exact coupon-collector expectation: E[D | N, M] = M * (1 - (1 - 1/M)^N)
+        // Computed via `ln_1p` + `exp_m1` to avoid catastrophic cancellation at large M or N.
+        let one_minus_prob = -(n_f * (-1.0 / m_eff).ln_1p()).exp_m1();
+        let expected_d = m_eff * one_minus_prob;
+        if expected_d.is_finite() && expected_d > 0.0 {
+            let ratio = (d_pos / expected_d).max(0.0);
+            if ratio.is_finite() {
+                uniq_ratios.push(ratio);
+            }
+        }
+    }
+
+    let med_ent = exact_median(entropies).map(|v| v.clamp(0.0, 1.0));
+    let med_ratio = exact_median(uniq_ratios).map(|v| v.clamp(0.0, 1.0));
+    (med_ent, med_ratio)
+}
+
+/// Fraction of quantified (`Total_Reads >= 20`) cassette-exon (`CE`) events with strictly binary
+/// `PSI == 0.0` or `PSI == 1.0`.
+pub fn compute_binary_ce_frac(events: &[EventRecord]) -> Option<f64> {
+    let mut qual = 0usize;
+    let mut binary = 0usize;
+    for ev in events {
+        if ev.event_type != "CE"
+            || !ev.total_reads.is_finite()
+            || ev.total_reads < QC_MIN_CE_READS
+        {
+            continue;
+        }
+        let Some(p) = ev.psi.filter(|v| v.is_finite()) else {
+            continue;
+        };
+        qual += 1;
+        if p <= 1e-6 || p >= 1.0 - 1e-6 {
+            binary += 1;
+        }
+    }
+    if qual == 0 {
+        None
+    } else {
+        Some((binary as f64) / (qual as f64))
+    }
+}
+
+/// Classify whether a library is viable for 3'-UTR Alternative Polyadenylation (`"true"`, `"false"`,
+/// or `"NA"`), combining `Decay_3p_5p >= 0.25` with direct 3'-UTR APA read coverage when available.
+///
+/// - Flags exome-capture / 3'-depleted libraries (`Decay_3p_5p ~ 0.03`, collapsed 3'-UTR signal)
+///   and CDS-only panels (normal `Decay_3p_5p` but zero active APA 3'-UTR genes) as `"false"`.
+/// - Avoids false warnings on mildly 5'-biased total RNA (`0.15 <= Decay_3p_5p < 0.25`) that still
+///   carries robust 3'-UTR APA read depth (`>= 500` calibration end reads, `>= 50` active APA genes,
+///   and `>= 1%` of mapped reads in 3'-UTRs).
+pub fn classify_apa_viable(
+    decay_3p_5p: Option<f64>,
+    mapped_reads: u64,
+    apa_signal: Option<ApaQcSignal>,
+) -> &'static str {
+    const DECAY_MIN: f64 = 0.25;
+    const DECAY_RESCUE_MIN: f64 = 0.15;
+
+    if mapped_reads == 0 {
+        return "NA";
+    }
+    let decay = decay_3p_5p.filter(|v| v.is_finite() && *v >= 0.0);
+
+    if let Some(sig) = apa_signal.filter(|s| s.indexed_apa_genes > 0) {
+        let total_3p = sig.apa_utr_reads + sig.apa_end_reads;
+        let utr_frac = total_3p / (mapped_reads as f64);
+        let has_3p_signal = sig.apa_active_genes >= 1
+            && total_3p >= 20.0
+            && (mapped_reads < 10_000 || utr_frac >= 0.002);
+        return match decay {
+            Some(d) if d >= DECAY_MIN => {
+                if has_3p_signal {
+                    "true"
+                } else {
+                    "false"
+                }
+            }
+            Some(d) => {
+                // Mildly 5'-biased total RNA rescue: require strong, unambiguous 3'-UTR APA signal
+                // (use single-PAS end calibration depth when calibration genes exist in the index;
+                // fall back to multi-PAS 3'-UTR depth for short-UTR species / dense --pas atlases).
+                let end_depth_ok = if sig.indexed_cal_genes > 0 {
+                    sig.apa_end_reads >= 500.0
+                } else {
+                    sig.apa_utr_reads >= 2_000.0
+                };
+                let strong_utr_rescue = d >= DECAY_RESCUE_MIN
+                    && end_depth_ok
+                    && sig.apa_active_genes >= 50
+                    && utr_frac >= 0.01;
+                if strong_utr_rescue {
+                    "true"
+                } else {
+                    "false"
+                }
+            }
+            None => {
+                if has_3p_signal {
+                    "true"
+                } else if mapped_reads >= 10_000 {
+                    "false"
+                } else {
+                    "NA"
+                }
+            }
+        };
+    }
+
+    // Fallback when `--no-apa` was passed or index has no multi-PAS APA genes
+    match decay {
+        Some(d) if d >= DECAY_MIN => "true",
+        Some(_) => "false",
+        None => "NA",
+    }
+}
 
 /// Sanitize a single TSV field so embedded tabs or line breaks never corrupt column layout.
 pub fn sanitize_tsv_cell(raw: &str) -> String {
@@ -182,6 +453,10 @@ pub fn compute_sample_qc(
     adapter_profile: Option<&AdapterProfile>,
     fld_accum: Option<&FragLenAccum>,
     decay_quartiles: &FxHashMap<u32, (u32, u32)>,
+    edge_counts: &FxHashMap<(u32, u16, u16), JunctionStats>,
+    min_anno_overhang: u32,
+    min_novel_overhang: u32,
+    apa_signal: Option<ApaQcSignal>,
     vbem: &VbemResult,
     events: &[EventRecord],
 ) -> SampleQcMetrics {
@@ -291,6 +566,18 @@ pub fn compute_sample_qc(
     } else {
         None
     };
+
+    // 4. Zero-BAM clinical / FFPE complexity & APA viability diagnostics
+    let (junction_start_entropy, unique_start_ratio) = compute_junction_complexity(
+        idx,
+        edge_counts,
+        stats.mean_read_len(),
+        min_anno_overhang,
+        min_novel_overhang,
+    );
+    let binary_ce_frac = compute_binary_ce_frac(events);
+    let apa_viable = classify_apa_viable(decay_3p_5p, stats.mapped_reads, apa_signal);
+
     SampleQcMetrics {
         resolved_strand,
         strand_sense_pct,
@@ -305,6 +592,10 @@ pub fn compute_sample_qc(
         polyg_pct,
         adapter_rescued_reads,
         adapter_rescued_pct,
+        junction_start_entropy,
+        unique_start_ratio,
+        binary_ce_frac,
+        apa_viable,
     }
 }
 
@@ -349,7 +640,7 @@ pub fn write_cohort_qc_tsv(
     let mut bw = BufWriter::new(file);
 
     let mut hdr = String::from(
-        "Sample\tTotal_Reads\tMapped_Pct\tDecoy_Filtered_Pct\tResolved_Strand\tStrand_Sense_Pct\tFLD_Mean\tFLD_SD\tDecay_3p_5p\tMedian_RI_Psi\tInferred_Sex\tAdapter_Pct\tPolyG_Pct\tAdapter_Rescued_Pct\tOut_Prefix",
+        "Sample\tTotal_Reads\tMapped_Pct\tDecoy_Filtered_Pct\tResolved_Strand\tStrand_Sense_Pct\tFLD_Mean\tFLD_SD\tDecay_3p_5p\tMedian_RI_Psi\tInferred_Sex\tAdapter_Pct\tPolyG_Pct\tAdapter_Rescued_Pct\tJunction_Start_Entropy\tUnique_Start_Ratio\tBinary_CE_Frac\tAPA_Viable\tOut_Prefix",
     );
     for eh in extra_headers {
         hdr.push('\t');
@@ -368,7 +659,7 @@ pub fn write_cohort_qc_tsv(
         let prefix_clean = sanitize_tsv_cell(&row.out_prefix.to_string_lossy());
         let _ = write!(
             line,
-            "{}\t{}\t{:.2}\t{:.2}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            "{}\t{}\t{:.2}\t{:.2}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
             sample_clean,
             row.total_reads,
             mapped_pct,
@@ -383,6 +674,10 @@ pub fn write_cohort_qc_tsv(
             fmt_opt_f64(row.qc.adapter_pct, 2),
             fmt_opt_f64(row.qc.polyg_pct, 2),
             fmt_opt_f64(row.qc.adapter_rescued_pct, 2),
+            fmt_opt_f64(row.qc.junction_start_entropy, 4),
+            fmt_opt_f64(row.qc.unique_start_ratio, 4),
+            fmt_opt_f64(row.qc.binary_ce_frac, 4),
+            row.qc.apa_viable,
             prefix_clean,
         );
         for val in &row.extra_cols {
@@ -441,5 +736,173 @@ mod tests {
         assert!((m.unwrap() - 210.0).abs() < 1e-9);
         // Unbiased sample SD of [200, 220] is sqrt(((10^2 + 10^2) / 1)) = sqrt(200) ~ 14.1421
         assert!((sd.unwrap() - 200.0f64.sqrt()).abs() < 1e-9);
+    }
+
+    #[test]
+    fn test_milestone1_junction_complexity_depth_invariance_binary_ce_and_apa_viable() {
+        use crate::index::{build_index_from_files, DecoyMode, IndexBuildConfig};
+
+        // Build a tiny 2-gene index: G1 has 3 exons (E0: 101..300, E1: 501..600, E2: 901..1100)
+        // plus an alternative donor splitting E0 into contiguous sub-nodes (101..250, 251..300)
+        // so we verify contiguous edges are excluded while spliced junctions are measured.
+        let dir = tempfile::tempdir().unwrap();
+        let seq = "ACGT".repeat(400);
+        let fa = dir.path().join("qc.fa");
+        let gtf = dir.path().join("qc.gtf");
+        let lidx = dir.path().join("qc.lidx");
+        std::fs::write(&fa, format!(">chr1\n{seq}\n")).unwrap();
+        std::fs::write(
+            &gtf,
+            "chr1\tT\texon\t101\t300\t.\t+\t.\tgene_id \"G1\"; transcript_id \"T1\";\n\
+             chr1\tT\texon\t501\t600\t.\t+\t.\tgene_id \"G1\"; transcript_id \"T1\";\n\
+             chr1\tT\texon\t901\t1100\t.\t+\t.\tgene_id \"G1\"; transcript_id \"T1\";\n\
+             chr1\tT\texon\t101\t250\t.\t+\t.\tgene_id \"G1\"; transcript_id \"T2\";\n\
+             chr1\tT\texon\t901\t1100\t.\t+\t.\tgene_id \"G1\"; transcript_id \"T2\";\n",
+        )
+        .unwrap();
+        let bcfg = IndexBuildConfig {
+            minimizer_k: 13,
+            minimizer_w: 5,
+            decoy_mode: DecoyMode::None,
+            ..Default::default()
+        };
+        build_index_from_files(&fa, &gtf, &lidx, &bcfg).unwrap();
+        let idx = MmapIndex::open(&lidx).unwrap();
+        // Nodes for G1: 0=(101..250), 1=(251..300 contiguous with 0!), 2=(501..600), 3=(901..1100).
+        // Annotated spliced junctions include (1, 2) and (2, 3) and (0, 3).
+
+        // 1a. PCR-jackpotted junction: 100 reads all at overhang=40 on (1, 2); plus a contiguous
+        //     edge (0, 1) with 100 uniform positions that MUST be ignored!
+        let mut edges_jp: FxHashMap<(u32, u16, u16), JunctionStats> = FxHashMap::default();
+        let mut st_jp = JunctionStats::default();
+        for _ in 0..100 {
+            st_jp.record_overhang(40);
+        }
+        edges_jp.insert((0, 1, 2), st_jp);
+        let mut st_contig = JunctionStats::default();
+        for p in 10..60 {
+            st_contig.record_overhang(p);
+        }
+        edges_jp.insert((0, 0, 1), st_contig);
+        // Sub-threshold spliced junction (19 reads) and circular BS edge (2, 1) must also be ignored
+        let mut st_low = JunctionStats::default();
+        for p in 10..29 {
+            st_low.record_overhang(p);
+        }
+        edges_jp.insert((0, 2, 3), st_low);
+        let mut st_bs = JunctionStats::default();
+        for p in 10..40 {
+            st_bs.record_overhang(p);
+        }
+        edges_jp.insert((0, 2, 1), st_bs);
+
+        let (ent_jp, ratio_jp) = compute_junction_complexity(&idx, &edges_jp, 100.0, 8, 10);
+        assert_eq!(ent_jp.unwrap(), 0.0, "single-stack PCR jackpot must have entropy 0.0");
+        assert!(
+            ratio_jp.unwrap() < 0.03,
+            "single-stack PCR jackpot must have tiny unique_start_ratio, got {:?}",
+            ratio_jp
+        );
+
+        // 1b. Depth-invariance on high-complexity uniform libraries:
+        //     N = 20 distinct positions vs N = 850 (10 reads at each of all 85 positions, M = 85 for R=100, min_ov=8)
+        let mut edges_lo_d: FxHashMap<(u32, u16, u16), JunctionStats> = FxHashMap::default();
+        let mut st_lo = JunctionStats::default();
+        for p in 8..28 {
+            st_lo.record_overhang(p);
+        }
+        edges_lo_d.insert((0, 1, 2), st_lo);
+        let (ent_lo, rat_lo) = compute_junction_complexity(&idx, &edges_lo_d, 100.0, 8, 10);
+        assert!((ent_lo.unwrap() - 1.0).abs() < 1e-9);
+        assert!((rat_lo.unwrap() - 1.0).abs() < 1e-9);
+
+        let mut edges_hi_d: FxHashMap<(u32, u16, u16), JunctionStats> = FxHashMap::default();
+        let mut st_hi = JunctionStats::default();
+        for p in 8..=92 {
+            for _ in 0..10 {
+                st_hi.record_overhang(p);
+            }
+        }
+        edges_hi_d.insert((0, 1, 2), st_hi);
+        let (ent_hi, rat_hi) = compute_junction_complexity(&idx, &edges_hi_d, 100.0, 8, 10);
+        assert!((ent_hi.unwrap() - 1.0).abs() < 1e-9);
+        assert!((rat_hi.unwrap() - 1.0).abs() < 1e-6);
+
+        // 2. compute_binary_ce_frac
+        let mk_evt = |etype: &'static str, psi: Option<f64>, reads: f64| EventRecord {
+            gene_id: 0,
+            node_1based: 1,
+            chrom_id: 0,
+            coord_start: 1,
+            coord_end: 100,
+            is_pos_strand: true,
+            event_type: etype,
+            psi,
+            ci_lo: None,
+            ci_hi: None,
+            total_reads: reads,
+            complexity: 0,
+            entropy: 0.0,
+            inc_paths: Vec::new(),
+            exc_paths: Vec::new(),
+            edges: Vec::new(),
+            inf_var: None,
+        };
+        let evts = vec![
+            mk_evt("CE", Some(0.0), 25.0),  // binary #1
+            mk_evt("CE", Some(1.0), 40.0),  // binary #2
+            mk_evt("CE", Some(0.5), 30.0),  // non-binary
+            mk_evt("CE", Some(1.0), 19.0),  // < 20 reads -> ignored
+            mk_evt("RI", Some(0.0), 100.0), // non-CE -> ignored
+            mk_evt("CE", None, 50.0),       // NA -> ignored
+            mk_evt("CE", Some(1.0), f64::NAN), // NaN reads -> ignored
+        ];
+        let bcf = compute_binary_ce_frac(&evts).unwrap();
+        assert!((bcf - (2.0 / 3.0)).abs() < 1e-9, "expected 2/3, got {bcf}");
+
+        // 3. classify_apa_viable across clinical failure modes & edge cases
+        let sig_empty = ApaQcSignal {
+            indexed_apa_genes: 5000,
+            indexed_cal_genes: 1000,
+            apa_active_genes: 0,
+            apa_utr_reads: 10.0,
+            apa_end_reads: 5.0,
+        };
+        let sig_healthy = ApaQcSignal {
+            indexed_apa_genes: 5000,
+            indexed_cal_genes: 1000,
+            apa_active_genes: 1200,
+            apa_utr_reads: 150_000.0,
+            apa_end_reads: 40_000.0,
+        };
+        let sig_no_cal_short_utr = ApaQcSignal {
+            indexed_apa_genes: 500,
+            indexed_cal_genes: 0,
+            apa_active_genes: 120,
+            apa_utr_reads: 50_000.0,
+            apa_end_reads: 0.0,
+        };
+        // Exome-capture FFPE (Decay ~ 0.03, collapsed 3'-UTR) -> false
+        assert_eq!(classify_apa_viable(Some(0.03), 1_000_000, Some(sig_empty)), "false");
+        // Healthy poly-A RNA-seq -> true
+        assert_eq!(classify_apa_viable(Some(1.05), 1_000_000, Some(sig_healthy)), "true");
+        // Mildly 5'-biased total RNA (Decay = 0.20) with strong 3'-UTR APA signal -> true (no false alarm)
+        assert_eq!(classify_apa_viable(Some(0.20), 1_000_000, Some(sig_healthy)), "true");
+        // Short-UTR species / dense --pas atlas with indexed_cal_genes == 0 still rescues on strong apa_utr_reads
+        assert_eq!(classify_apa_viable(Some(0.20), 1_000_000, Some(sig_no_cal_short_utr)), "true");
+        // Shallow sample (mapped_reads = 500) with Decay = None -> "NA" (not false alarm!)
+        assert_eq!(classify_apa_viable(None, 500, Some(sig_empty)), "NA");
+        // Deep sample (mapped_reads = 100_000) with Decay = None and 0 active APA genes -> "false"
+        assert_eq!(classify_apa_viable(None, 100_000, Some(sig_empty)), "false");
+        // Severe 3'-depletion (Decay = 0.05) -> false even if stray reads exist
+        assert_eq!(classify_apa_viable(Some(0.05), 1_000_000, Some(sig_healthy)), "false");
+        // Targeted CDS panel (normal Decay = 0.90, 0 active APA genes) -> false
+        assert_eq!(classify_apa_viable(Some(0.90), 1_000_000, Some(sig_empty)), "false");
+        // `--no-apa` fallback (apa_signal = None)
+        assert_eq!(classify_apa_viable(Some(0.80), 100_000, None), "true");
+        assert_eq!(classify_apa_viable(Some(0.04), 100_000, None), "false");
+        assert_eq!(classify_apa_viable(None, 100_000, None), "NA");
+        // Zero mapped reads -> NA
+        assert_eq!(classify_apa_viable(Some(1.0), 0, Some(sig_healthy)), "NA");
     }
 }

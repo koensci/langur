@@ -18,8 +18,9 @@ pub use apa::{
 pub use bias::{BiasAccum, BiasModel, FeatureBias};
 pub use fld::{FragLenAccum, FragLenDist};
 pub use qc::{
-    classify_inferred_sex, compute_sample_qc, sanitize_tsv_cell, write_cohort_qc_tsv, CohortQcRow,
-    SampleQcMetrics, RESERVED_QC_HEADERS,
+    classify_apa_viable, classify_inferred_sex, compute_binary_ce_frac,
+    compute_junction_complexity, compute_sample_qc, sanitize_tsv_cell, write_cohort_qc_tsv,
+    ApaQcSignal, CohortQcRow, SampleQcMetrics, RESERVED_QC_HEADERS,
 };
 pub use shard::{
     JunctionStats, MultiAlignCandidate, MultiGroupKey, QuantShard, SampleCounts, SampleMapStats,

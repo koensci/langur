@@ -23,7 +23,7 @@ use crate::quant::shard::ReadBiasObs;
 use crate::quant::{
     build_apa_index, compute_sample_qc, quantify_all_apa, record_paired_apa, record_single_apa,
     route_multimappers_to_stage2, sanitize_tsv_cell, write_apa_gz, write_cohort_qc_tsv, ApaConfig,
-    ApaHexamerStrand, ApaIndex, CohortQcRow, QuantShard, SampleCounts, SampleQcMetrics,
+    ApaHexamerStrand, ApaIndex, ApaQcSignal, CohortQcRow, QuantShard, SampleCounts, SampleQcMetrics,
     VbemCcGraph, VbemConfig, RESERVED_QC_HEADERS,
 };
 use rayon::prelude::*;
@@ -1572,6 +1572,14 @@ pub fn quantify_sample_with_apa(
     let events_secs = t_ev0.elapsed().as_secs_f64();
 
     // 7b. Compute deterministic per-sample library QC metrics
+    let apa_qc_sig = apa_ref.map(|apa| {
+        ApaQcSignal::from_sample_counts(
+            apa.genes.len(),
+            apa.single_pas_cal.len(),
+            &sample_counts.apa_counts,
+            sample_counts.apa_end_profile.total,
+        )
+    });
     let qc = compute_sample_qc(
         idx,
         active_cfg.align.strand_mode,
@@ -1588,6 +1596,10 @@ pub fn quantify_sample_with_apa(
             None
         },
         &sample_counts.decay_quartiles,
+        &sample_counts.edge_counts,
+        active_cfg.align.min_anno_overhang,
+        active_cfg.align.min_novel_overhang,
+        apa_qc_sig,
         &vbem_final,
         &events,
     );
