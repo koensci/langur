@@ -67,6 +67,15 @@ pub struct IndexArgs {
     #[arg(long = "sj-format", default_value = "auto", help_heading = "Annotation & Supplementation")]
     pub sj_format: String,
 
+    /// Optional PAS cleavage-site BED file (PolyASite 2.0 / PolyA_DB / `discover --pas-out`; plain or .gz)
+    /// used alongside --sj to bound orphan intronic spliced-IPA acceptors into exact `AL` terminal exons
+    #[arg(long = "pas", help_heading = "Annotation & Supplementation")]
+    pub pas: Option<PathBuf>,
+
+    /// Minimum BED col-5 score floor for --pas sites when bounding orphan intronic spliced IPA (default: 0.0)
+    #[arg(long = "pas-min-score", default_value_t = 0.0, help_heading = "Annotation & Supplementation")]
+    pub pas_min_score: f64,
+
     /// Optional coordinate-sorted and indexed (.bai) BAM file for de novo splice-site supplementation
     #[arg(long = "bam", help_heading = "Annotation & Supplementation")]
     pub bam: Option<PathBuf>,
@@ -92,6 +101,26 @@ pub fn run(args: IndexArgs) -> Result<()> {
     };
 
     let sj_format = SjFormat::parse_flag(&args.sj_format)?;
+    if !args.pas_min_score.is_finite() || args.pas_min_score < 0.0 {
+        return Err(langur_core::LangurError::InvalidParam(format!(
+            "--pas-min-score must be finite and >= 0, got {}",
+            args.pas_min_score
+        )));
+    }
+    if let Some(ref pas_path) = args.pas {
+        if !pas_path.is_file() {
+            return Err(langur_core::LangurError::InvalidParam(format!(
+                "--pas BED file not found: '{}'",
+                pas_path.display()
+            )));
+        }
+        if args.sj.is_empty() {
+            eprintln!(
+                "langur index: WARNING — --pas '{}' is only used alongside --sj to bound orphan intronic spliced-IPA acceptors; ignoring --pas because no --sj files were provided.",
+                pas_path.display()
+            );
+        }
+    }
 
     let cfg = IndexBuildConfig {
         minimizer_k: args.kmer,
@@ -113,6 +142,8 @@ pub fn run(args: IndexArgs) -> Result<()> {
             min_frac: args.sj_min_frac,
             allow_both_novel: args.sj_both_novel,
             format: sj_format,
+            pas_bed: args.pas.clone(),
+            pas_min_score: args.pas_min_score,
         },
         ..Default::default()
     };

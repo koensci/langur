@@ -1,7 +1,7 @@
 //! Biological consequence annotation (`langur annotate`): deterministic ORF,
 //! frameshift, and 50-nt EJC NMD-PTC classification for every splicing event in
 //! a `langur delta` `.diff.gz` table (including unannotated intronic cryptic `CE`
-//! exons, annotated `CE`, `AA`, `AD`, `RI`, `AF`, `AL`, `TS`, `TE`, and `BS`).
+//! exons, annotated `CE`, `AA`, `AD`, `RI`, `AF`, `AL`, `IPA`, `TS`, `TE`, and `BS`).
 //!
 //! Architecture:
 //! - FIFO-safe (`Cursor::chain`, `EINTR`-safe magic read) and UTF-8 BOM-safe GTF,
@@ -33,11 +33,27 @@ pub struct AnnotateConfig {
     /// Distance threshold (nt) downstream of a termination codon to the last
     /// exon-exon junction (`dist > ejc_dist` triggers NMD / PTC prediction, default `50`).
     pub ejc_dist: usize,
+    /// Optional sibling differential gene expression table (`<out>.dge.diff.gz`) to join
+    /// per-gene DGE statistics (`DGE_Log2FC`, `DGE_Pvalue`, `DGE_FDR`) and compute
+    /// event-level Splicing × DGE `Mechanism_Tag` classifications.
+    pub dge_path: Option<PathBuf>,
+    /// FDR significance threshold for `Mechanism_Tag` when `--dge` is supplied (default `0.05`).
+    pub fdr_cut: f64,
+    /// Minimum `|DeltaPsi|` threshold for 2-group splicing significance in `Mechanism_Tag` (default `0.10`).
+    pub dpsi_cut: f64,
+    /// Minimum `|Log2FC|` threshold for non-NMD/non-IPA DGE significance in `Mechanism_Tag` (default `0.50`).
+    pub lfc_cut: f64,
 }
 
 impl Default for AnnotateConfig {
     fn default() -> Self {
-        Self { ejc_dist: 50 }
+        Self {
+            ejc_dist: 50,
+            dge_path: None,
+            fdr_cut: 0.05,
+            dpsi_cut: 0.10,
+            lfc_cut: 0.50,
+        }
     }
 }
 
@@ -48,6 +64,32 @@ impl AnnotateConfig {
                 "--ejc-dist must be <= 10000, got {}",
                 self.ejc_dist
             )));
+        }
+        if !self.fdr_cut.is_finite() || self.fdr_cut <= 0.0 || self.fdr_cut > 1.0 {
+            return Err(LangurError::InvalidParam(format!(
+                "--fdr-cut must be finite and in (0, 1], got {}",
+                self.fdr_cut
+            )));
+        }
+        if !self.dpsi_cut.is_finite() || self.dpsi_cut < 0.0 || self.dpsi_cut > 1.0 {
+            return Err(LangurError::InvalidParam(format!(
+                "--dpsi-cut must be finite and in [0, 1], got {}",
+                self.dpsi_cut
+            )));
+        }
+        if !self.lfc_cut.is_finite() || self.lfc_cut < 0.0 {
+            return Err(LangurError::InvalidParam(format!(
+                "--lfc-cut must be finite and >= 0, got {}",
+                self.lfc_cut
+            )));
+        }
+        if let Some(ref dp) = self.dge_path {
+            if !dp.is_file() {
+                return Err(LangurError::InvalidParam(format!(
+                    "--dge file not found: '{}'",
+                    dp.display()
+                )));
+            }
         }
         Ok(())
     }
@@ -60,6 +102,8 @@ pub struct AnnotateSummary {
     pub annotated_coding: usize,
     pub nmd_on_inclusion: usize,
     pub nmd_on_exclusion: usize,
+    pub utr3_nmd_inc: usize,
+    pub utr3_nmd_exc: usize,
     pub ptc_both: usize,
     pub in_frame_cds: usize,
     pub frameshift_no_nmd: usize,
@@ -593,6 +637,10 @@ struct OrfEval {
     start_codon: Option<[u8; 3]>,
     /// Number of amino acids before the first in-frame stop codon (if a stop codon was found).
     aa_len: Option<usize>,
+    /// Nucleotide distance from start codon to the first base of the stop codon (`sp - spos`).
+    cds_nt_to_stop: Option<usize>,
+    /// Length (bp) of the spliced exon containing the first base of the stop codon.
+    stop_exon_len: Option<usize>,
     /// 1-based genomic coordinate of the first base of the termination codon (in 5'->3' sense).
     stop_genomic: Option<u32>,
     /// Whether the stop codon satisfies the EJC NMD rule (`stop_to_last_jnc > ejc_dist`).
@@ -620,6 +668,8 @@ fn evaluate_isoform_orf(
             start_preserved: false,
             start_codon: None,
             aa_len: None,
+            cds_nt_to_stop: None,
+            stop_exon_len: None,
             stop_genomic: None,
             is_ptc: false,
         });
@@ -682,6 +732,8 @@ fn evaluate_isoform_orf(
             start_preserved: false,
             start_codon: None,
             aa_len: None,
+            cds_nt_to_stop: None,
+            stop_exon_len: None,
             stop_genomic: None,
             is_ptc: false,
         });
@@ -691,24 +743,27 @@ fn evaluate_isoform_orf(
             start_preserved: false,
             start_codon: None,
             aa_len: None,
+            cds_nt_to_stop: None,
+            stop_exon_len: None,
             stop_genomic: None,
             is_ptc: false,
         });
     }
     let start_codon = [tx_seq[spos], tx_seq[spos + 1], tx_seq[spos + 2]];
 
-    // Helper mapping a 0-based 5'->3' transcript coordinate back to 1-based genomic coord.
-    let tx_to_genomic = |tpos: usize| -> Option<u32> {
+    // Helper mapping a 0-based 5'->3' transcript coordinate back to `(1-based genomic coord, exon_len_bp)`.
+    let tx_to_genomic_and_exon_len = |tpos: usize| -> (Option<u32>, Option<usize>) {
         let mut cursor = 0usize;
         for &(s, e) in &ordered {
             let len = ((e as u64) - (s as u64) + 1) as usize;
             if tpos < cursor + len {
                 let d = (tpos - cursor) as u32;
-                return Some(if is_pos { s + d } else { e - d });
+                let g = if is_pos { s + d } else { e - d };
+                return (Some(g), Some(len));
             }
             cursor += len;
         }
-        None
+        (None, None)
     };
 
     // Translate 5'->3' from `spos` in steps of 3 until first in-frame stop codon
@@ -724,18 +779,22 @@ fn evaluate_isoform_orf(
 
     match stop_pos {
         Some(sp) => {
-            let aa_len = (sp - spos) / 3;
+            let nt_to_stop = sp - spos;
+            let aa_len = nt_to_stop / 3;
             let stop_end = sp + 3;
             let dist = match last_jnc {
                 Some(jnc) if stop_end < jnc => jnc - stop_end,
                 _ => 0,
             };
             let is_ptc = dist > ejc_dist;
+            let (stop_genomic, stop_exon_len) = tx_to_genomic_and_exon_len(sp);
             Some(OrfEval {
                 start_preserved: true,
                 start_codon: Some(start_codon),
                 aa_len: Some(aa_len),
-                stop_genomic: tx_to_genomic(sp),
+                cds_nt_to_stop: Some(nt_to_stop),
+                stop_exon_len,
+                stop_genomic,
                 is_ptc,
             })
         }
@@ -743,9 +802,36 @@ fn evaluate_isoform_orf(
             start_preserved: true,
             start_codon: Some(start_codon),
             aa_len: None,
+            cds_nt_to_stop: None,
+            stop_exon_len: None,
             stop_genomic: None,
             is_ptc: false,
         }),
+    }
+}
+
+/// Evaluate Lindeboom NMD-escape heuristics (`Start_Proximal` <= 150 nt, `Long_Exon` > 407 nt)
+/// on one PTC-bearing CDS isoform.
+/// - `Start_Proximal` requires an intact phase-0 `ATG` start codon (avoiding `cds_start_NF` artifacts).
+/// - `Long_Exon` is suppressed on the `RI` inclusion isoform (`is_inc == true`), where `union_interval`
+///   merges `E1 + RI + E2` into a synthetic >407 bp exon on ~85–95% of genuine physiological NMD-inducing
+///   retained introns, while still allowing `Long_Exon` on the spliced `RI` exclusion isoform (`is_inc == false`).
+#[inline]
+fn eval_nmd_escape_flags(tx: &GtfTx, ev_type: &str, is_inc: bool, eval: &OrfEval) -> (bool, bool) {
+    let start_prox = tx.cds_start_phase == 0
+        && eval.start_codon == Some(*b"ATG")
+        && eval.cds_nt_to_stop.is_some_and(|nt| nt <= 150);
+    let long_exon = !(ev_type == "RI" && is_inc) && eval.stop_exon_len.is_some_and(|len| len > 407);
+    (start_prox, long_exon)
+}
+
+#[inline]
+fn format_nmd_escape_flags(start_prox: bool, long_exon: bool) -> &'static str {
+    match (start_prox, long_exon) {
+        (true, true) => "Start_Proximal;Long_Exon",
+        (true, false) => "Start_Proximal",
+        (false, true) => "Long_Exon",
+        (false, false) => "None",
     }
 }
 
@@ -760,6 +846,7 @@ struct EventAnnotation {
     ptc_inc: Option<bool>,
     ptc_exc: Option<bool>,
     consequence: &'static str,
+    nmd_escape: &'static str,
 }
 
 impl EventAnnotation {
@@ -773,6 +860,7 @@ impl EventAnnotation {
             ptc_inc: None,
             ptc_exc: None,
             consequence: "NA",
+            nmd_escape: "NA",
         }
     }
 
@@ -796,8 +884,16 @@ impl EventAnnotation {
             None => "NA",
         };
         format!(
-            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
-            self.ref_tx, self.region, len_s, self.frame_effect, daa_s, pi_s, pe_s, self.consequence
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            self.ref_tx,
+            self.region,
+            len_s,
+            self.frame_effect,
+            daa_s,
+            pi_s,
+            pe_s,
+            self.consequence,
+            self.nmd_escape
         )
     }
 }
@@ -873,9 +969,10 @@ fn build_inc_exc_exons(tx: &GtfTx, ev_type: &str, ev: (u32, u32)) -> (ExonList, 
             let exc = trim_exon_edge(&tx.exons, ev, tx.is_pos);
             (inc, exc)
         }
-        "AL" => {
-            // Alternative Last exon: included isoform terminates at `ev`, clipping any composite
-            // terminal exon that contains `ev` rather than dropping its upstream coding body.
+        "AL" | "IPA" => {
+            // Alternative Last exon or composite/readthrough Intronic Polyadenylation:
+            // included isoform terminates at `ev`, truncating all downstream exons and clipping
+            // any composite exon that contains `ev` rather than dropping its upstream coding body.
             let mut inc_raw: Vec<(u32, u32)> = vec![ev];
             if tx.is_pos {
                 for &(s, e) in &tx.exons {
@@ -939,6 +1036,7 @@ fn annotate_single_event(
                 ptc_inc: None,
                 ptc_exc: None,
                 consequence: "Circular_RNA",
+                nmd_escape: "NA",
             };
         }
         return EventAnnotation::na(Some(ev_len));
@@ -957,6 +1055,7 @@ fn annotate_single_event(
             ptc_inc: None,
             ptc_exc: None,
             consequence: "Circular_RNA",
+            nmd_escape: "NA",
         };
     }
 
@@ -971,34 +1070,139 @@ fn annotate_single_event(
             ptc_inc: None,
             ptc_exc: None,
             consequence: "Non-coding",
+            nmd_escape: "NA",
         };
     }
 
-    // Pure 5'UTR or 3'UTR events (coding gene, outside annotated CDS bounds)
-    if region == "5UTR" || region == "3UTR" {
+    // Pure 5'UTR events (coding gene, upstream of annotated CDS start).
+    // Exception: 5'UTR `AL`/`IPA` prematurely terminates transcription upstream of the start codon,
+    // destroying the entire downstream CDS — let it evaluate via `build_inc_exc_exons` -> `Start_or_Stop_Altered`.
+    if region == "5UTR" && !matches!(ev_type, "AL" | "IPA") {
         return EventAnnotation {
             ref_tx: tx.tx_id.clone(),
-            region,
+            region: "5UTR",
             event_len_bp: Some(ev_len),
             frame_effect: "UTR_Only",
             delta_aa: Some(0),
             ptc_inc: Some(false),
             ptc_exc: Some(false),
             consequence: "UTR_Only",
+            nmd_escape: "NA",
         };
     }
 
-    // CDS event: requires chromosome sequence from FASTA
+    // Dedicated 3'UTR branch (never falls through into CDS branches):
+    // Evaluates downstream 3'-UTR EJC-triggered NMD (dEJC NMD, e.g. ARC / SRSF2 / HNRNPD / CIRBP)
+    // strictly for `RI`, non-interior `CE`, `AA`, `AD`; keeps `TS`, `TE`, `AF`, `AL`, `IPA`,
+    // interior-`CE`, missing-FASTA, and constitutive both-PTC 3'-UTR events as `UTR_Only`.
+    if region == "3UTR" {
+        let utr3_only = |ptc_inc: Option<bool>, ptc_exc: Option<bool>| EventAnnotation {
+            ref_tx: tx.tx_id.clone(),
+            region: "3UTR",
+            event_len_bp: Some(ev_len),
+            frame_effect: "UTR_Only",
+            delta_aa: Some(0),
+            ptc_inc,
+            ptc_exc,
+            consequence: "UTR_Only",
+            nmd_escape: "NA",
+        };
+        if !matches!(ev_type, "RI" | "CE" | "AA" | "AD") {
+            return utr3_only(Some(false), Some(false));
+        }
+        // Guard against splitting a retained-intron reference exon on a strictly interior 3'-UTR CE
+        if ev_type == "CE"
+            && tx.exons.iter().any(|&(s, e)| s < ev_start && ev_end < e)
+        {
+            return utr3_only(Some(false), Some(false));
+        }
+        let Some(seq) = chrom_seq else {
+            return utr3_only(Some(false), Some(false));
+        };
+        let start_genomic = tx.cds_start_genomic;
+        let (inc_exons, exc_exons) = build_inc_exc_exons(tx, ev_type, (ev_start, ev_end));
+        let ref_eval = evaluate_isoform_orf(
+            seq,
+            tx.is_pos,
+            &tx.exons,
+            start_genomic,
+            tx.cds_start_phase,
+            ejc_dist,
+        );
+        let inc_eval = evaluate_isoform_orf(
+            seq,
+            tx.is_pos,
+            &inc_exons,
+            start_genomic,
+            tx.cds_start_phase,
+            ejc_dist,
+        );
+        let exc_eval = evaluate_isoform_orf(
+            seq,
+            tx.is_pos,
+            &exc_exons,
+            start_genomic,
+            tx.cds_start_phase,
+            ejc_dist,
+        );
+        let (Some(inc), Some(exc)) = (inc_eval, exc_eval) else {
+            return utr3_only(Some(false), Some(false));
+        };
+        let ref_start_codon = ref_eval.as_ref().and_then(|r| r.start_codon);
+        let inc_start_ok = inc.start_preserved
+            && (ref_start_codon.is_none() || inc.start_codon == ref_start_codon);
+        let exc_start_ok = exc.start_preserved
+            && (ref_start_codon.is_none() || exc.start_codon == ref_start_codon);
+        if !inc_start_ok
+            || !exc_start_ok
+            || inc.aa_len.is_none()
+            || exc.aa_len.is_none()
+            || inc.aa_len != exc.aa_len
+            || inc.stop_genomic != exc.stop_genomic
+        {
+            return utr3_only(Some(false), Some(false));
+        }
+        if inc.is_ptc && !exc.is_ptc {
+            return EventAnnotation {
+                ref_tx: tx.tx_id.clone(),
+                region: "3UTR",
+                event_len_bp: Some(ev_len),
+                frame_effect: "3UTR_EJC",
+                delta_aa: Some(0),
+                ptc_inc: Some(true),
+                ptc_exc: Some(false),
+                consequence: "3UTR_NMD_on_Inclusion",
+                nmd_escape: "NA",
+            };
+        }
+        if !inc.is_ptc && exc.is_ptc {
+            return EventAnnotation {
+                ref_tx: tx.tx_id.clone(),
+                region: "3UTR",
+                event_len_bp: Some(ev_len),
+                frame_effect: "3UTR_EJC",
+                delta_aa: Some(0),
+                ptc_inc: Some(false),
+                ptc_exc: Some(true),
+                consequence: "3UTR_NMD_on_Exclusion",
+                nmd_escape: "NA",
+            };
+        }
+        return utr3_only(Some(inc.is_ptc), Some(exc.is_ptc));
+    }
+
+    // CDS event (or 5'UTR AL/IPA): requires chromosome sequence from FASTA
     let Some(seq) = chrom_seq else {
         return EventAnnotation {
             ref_tx: tx.tx_id.clone(),
-            region: "CDS",
+            region,
             event_len_bp: Some(ev_len),
             frame_effect: "NA",
             delta_aa: None,
             ptc_inc: None,
             ptc_exc: None,
             consequence: "NA",
+            nmd_escape: "NA",
         };
     };
 
@@ -1033,13 +1237,14 @@ fn annotate_single_event(
     let (Some(inc), Some(exc)) = (inc_eval, exc_eval) else {
         return EventAnnotation {
             ref_tx: tx.tx_id.clone(),
-            region: "CDS",
+            region,
             event_len_bp: Some(ev_len),
             frame_effect: "NA",
             delta_aa: None,
             ptc_inc: None,
             ptc_exc: None,
             consequence: "NA",
+            nmd_escape: "NA",
         };
     };
 
@@ -1061,13 +1266,14 @@ fn annotate_single_event(
     if !inc_start_ok || !exc_start_ok {
         return EventAnnotation {
             ref_tx: tx.tx_id.clone(),
-            region: "CDS",
+            region,
             event_len_bp: Some(ev_len),
             frame_effect: "Start_or_Stop_Altered",
             delta_aa,
             ptc_inc,
             ptc_exc,
             consequence: "Start_or_Stop_Altered",
+            nmd_escape: "NA",
         };
     }
 
@@ -1094,13 +1300,14 @@ fn annotate_single_event(
 
     // 2. Differential NMD-PTC (50-nt EJC rule)
     if inc.is_ptc && !exc.is_ptc {
-        let fe = if ev_type == "AL" {
+        let fe = if matches!(ev_type, "AL" | "IPA") {
             "Start_or_Stop_Altered"
         } else if is_mod3 {
             "In-frame_PTC"
         } else {
             "Frameshift"
         };
+        let (sp, le) = eval_nmd_escape_flags(tx, ev_type, true, &inc);
         return EventAnnotation {
             ref_tx: tx.tx_id.clone(),
             region: "CDS",
@@ -1110,6 +1317,7 @@ fn annotate_single_event(
             ptc_inc: Some(true),
             ptc_exc: Some(false),
             consequence: "NMD_on_Inclusion",
+            nmd_escape: format_nmd_escape_flags(sp, le),
         };
     }
     if !inc.is_ptc && exc.is_ptc {
@@ -1118,6 +1326,7 @@ fn annotate_single_event(
         } else {
             "Frameshift"
         };
+        let (sp, le) = eval_nmd_escape_flags(tx, ev_type, false, &exc);
         return EventAnnotation {
             ref_tx: tx.tx_id.clone(),
             region: "CDS",
@@ -1127,6 +1336,7 @@ fn annotate_single_event(
             ptc_inc: Some(false),
             ptc_exc: Some(true),
             consequence: "NMD_on_Exclusion",
+            nmd_escape: format_nmd_escape_flags(sp, le),
         };
     }
     if inc.is_ptc && exc.is_ptc {
@@ -1135,6 +1345,9 @@ fn annotate_single_event(
         } else {
             "Frameshift"
         };
+        // Conservative intersection across both PTC-bearing isoforms
+        let (sp_i, le_i) = eval_nmd_escape_flags(tx, ev_type, true, &inc);
+        let (sp_e, le_e) = eval_nmd_escape_flags(tx, ev_type, false, &exc);
         return EventAnnotation {
             ref_tx: tx.tx_id.clone(),
             region: "CDS",
@@ -1144,11 +1357,12 @@ fn annotate_single_event(
             ptc_inc: Some(true),
             ptc_exc: Some(true),
             consequence: "PTC_Both",
+            nmd_escape: format_nmd_escape_flags(sp_i && sp_e, le_i && le_e),
         };
     }
 
-    // 3. Missing stop codon (nonstop / run-through) or AL truncating CDS in terminal exon
-    if inc.aa_len.is_none() || exc.aa_len.is_none() || ev_type == "AL" || ev_type == "AF" {
+    // 3. Missing stop codon (nonstop / run-through) or AL/IPA/AF altering terminal CDS
+    if inc.aa_len.is_none() || exc.aa_len.is_none() || matches!(ev_type, "AL" | "IPA" | "AF") {
         return EventAnnotation {
             ref_tx: tx.tx_id.clone(),
             region: "CDS",
@@ -1158,6 +1372,7 @@ fn annotate_single_event(
             ptc_inc: Some(inc.is_ptc),
             ptc_exc: Some(exc.is_ptc),
             consequence: "Start_or_Stop_Altered",
+            nmd_escape: "NA",
         };
     }
 
@@ -1172,6 +1387,7 @@ fn annotate_single_event(
             ptc_inc: Some(inc.is_ptc),
             ptc_exc: Some(exc.is_ptc),
             consequence: "UTR_Only",
+            nmd_escape: "NA",
         };
     }
 
@@ -1186,6 +1402,7 @@ fn annotate_single_event(
             ptc_inc: Some(inc.is_ptc),
             ptc_exc: Some(exc.is_ptc),
             consequence: "Start_or_Stop_Altered",
+            nmd_escape: "NA",
         }
     } else if !is_mod3 {
         EventAnnotation {
@@ -1197,6 +1414,7 @@ fn annotate_single_event(
             ptc_inc: Some(inc.is_ptc),
             ptc_exc: Some(exc.is_ptc),
             consequence: "Frameshift_NoNMD",
+            nmd_escape: "NA",
         }
     } else if inc.stop_genomic == exc.stop_genomic {
         EventAnnotation {
@@ -1208,6 +1426,7 @@ fn annotate_single_event(
             ptc_inc: Some(inc.is_ptc),
             ptc_exc: Some(exc.is_ptc),
             consequence: "In-frame_CDS",
+            nmd_escape: "NA",
         }
     } else {
         // Length divisible by 3, yet stop codon moved (e.g. in-frame stop in final exon or
@@ -1226,6 +1445,7 @@ fn annotate_single_event(
             ptc_inc: Some(inc.is_ptc),
             ptc_exc: Some(exc.is_ptc),
             consequence: "Start_or_Stop_Altered",
+            nmd_escape: "NA",
         }
     }
 }
@@ -1242,6 +1462,190 @@ fn parse_event_coord(coord: &str) -> Option<(&str, u32, u32)> {
     Some((chrom, s, e))
 }
 
+#[inline]
+fn parse_opt_f64(s: &str) -> Option<f64> {
+    let t = s.trim();
+    if t.is_empty() || t.eq_ignore_ascii_case("NA") || t.eq_ignore_ascii_case("NaN") {
+        return None;
+    }
+    t.parse::<f64>().ok().filter(|v| v.is_finite())
+}
+
+#[derive(Copy, Clone, Debug, Default)]
+struct DgeGeneStat {
+    log2fc: Option<f64>,
+    pvalue: Option<f64>,
+    fdr: Option<f64>,
+}
+
+struct LoadedDgeTable {
+    by_gene: FxHashMap<String, DgeGeneStat>,
+    is_continuous: bool,
+}
+
+fn load_dge_table(path: &Path) -> Result<LoadedDgeTable> {
+    let mut reader = open_text_or_gz_fifo_safe(path)?;
+    let mut header_line = String::new();
+    let mut is_first = true;
+    loop {
+        header_line.clear();
+        let n = reader.read_line(&mut header_line)?;
+        if n == 0 {
+            return Err(LangurError::InvalidParam(format!(
+                "empty DGE file '{}'",
+                path.display()
+            )));
+        }
+        let s = if is_first {
+            is_first = false;
+            header_line.strip_prefix('\u{FEFF}').unwrap_or(&header_line)
+        } else {
+            header_line.as_str()
+        };
+        let t = s.trim_end_matches(&['\r', '\n'][..]);
+        if !t.is_empty() {
+            header_line = t.to_owned();
+            break;
+        }
+    }
+    let cols: Vec<&str> = header_line.split('\t').collect();
+    let gene_ci = cols
+        .iter()
+        .position(|&c| c == "Gene")
+        .ok_or_else(|| {
+            LangurError::InvalidParam(format!("missing 'Gene' column in DGE file '{}'", path.display()))
+        })?;
+    let fdr_ci = cols
+        .iter()
+        .position(|&c| c == "FDR")
+        .ok_or_else(|| {
+            LangurError::InvalidParam(format!("missing 'FDR' column in DGE file '{}'", path.display()))
+        })?;
+    let lfc_ci = cols.iter().position(|&c| c == "Log2FC");
+    let pval_ci = cols.iter().position(|&c| c == "Pvalue");
+    let is_continuous = cols.contains(&"Mean_TPM") && !cols.contains(&"Mean_TPM_A");
+
+    let mut by_gene: FxHashMap<String, DgeGeneStat> = FxHashMap::default();
+    let mut buf = String::new();
+    loop {
+        buf.clear();
+        if reader.read_line(&mut buf)? == 0 {
+            break;
+        }
+        let raw = buf.trim_end_matches(&['\r', '\n'][..]);
+        if raw.is_empty() {
+            continue;
+        }
+        let f: Vec<&str> = raw.split('\t').collect();
+        if f.len() <= gene_ci.max(fdr_ci) {
+            continue;
+        }
+        let gid = f[gene_ci].to_owned();
+        if gid.is_empty() {
+            continue;
+        }
+        let stat = DgeGeneStat {
+            log2fc: lfc_ci.and_then(|i| f.get(i).and_then(|s| parse_opt_f64(s))),
+            pvalue: pval_ci.and_then(|i| f.get(i).and_then(|s| parse_opt_f64(s))),
+            fdr: parse_opt_f64(f[fdr_ci]),
+        };
+        by_gene.entry(gid).or_insert(stat);
+    }
+    Ok(LoadedDgeTable {
+        by_gene,
+        is_continuous,
+    })
+}
+
+/// Exact 10-tier Splicing × DGE mechanistic classification (shared semantics with `cmd_report.rs`).
+#[allow(clippy::too_many_arguments)]
+fn classify_mechanism_tag(
+    ev_type: &str,
+    cons: &str,
+    delta_aa: Option<i64>,
+    sp_dpsi: Option<f64>,
+    sp_fdr: Option<f64>,
+    sp_df: Option<f64>,
+    sp_is_continuous: bool,
+    dge: Option<DgeGeneStat>,
+    dge_is_continuous: bool,
+    cfg: &AnnotateConfig,
+) -> &'static str {
+    let sp_is_omnibus = sp_df.is_some_and(|df| df > 1.0) || sp_dpsi.is_none();
+    let sig_sp = sp_fdr.is_some_and(|f| f <= cfg.fdr_cut)
+        && if sp_is_continuous || sp_is_omnibus {
+            true
+        } else {
+            sp_dpsi.is_some_and(|d| d.abs() >= cfg.dpsi_cut)
+        };
+
+    let dge_lfc = dge.and_then(|d| d.log2fc);
+    let dge_pval = dge.and_then(|d| d.pvalue);
+    let dge_fdr = dge.and_then(|d| d.fdr);
+    let dge_sig_no_lfc = dge_fdr.is_some_and(|f| f <= cfg.fdr_cut);
+    let sig_dge = dge_sig_no_lfc
+        && if dge_is_continuous || dge_lfc.is_none() {
+            true
+        } else {
+            dge_lfc.is_some_and(|l| l.abs() >= cfg.lfc_cut)
+        };
+
+    if !sp_is_omnibus {
+        if let (Some(dpsi), Some(lfc)) = (sp_dpsi, dge_lfc) {
+            let is_nmd_inc = matches!(cons, "NMD_on_Inclusion" | "3UTR_NMD_on_Inclusion");
+            let is_nmd_exc = matches!(cons, "NMD_on_Exclusion" | "3UTR_NMD_on_Exclusion");
+            let nmd_down = (is_nmd_inc && dpsi > 0.0 && lfc < 0.0)
+                || (is_nmd_exc && dpsi < 0.0 && lfc < 0.0);
+            let nmd_up = (is_nmd_inc && dpsi < 0.0 && lfc > 0.0)
+                || (is_nmd_exc && dpsi > 0.0 && lfc > 0.0);
+            let nmd_disc = (is_nmd_inc && ((dpsi > 0.0 && lfc > 0.0) || (dpsi < 0.0 && lfc < 0.0)))
+                || (is_nmd_exc && ((dpsi < 0.0 && lfc > 0.0) || (dpsi > 0.0 && lfc < 0.0)));
+
+            let is_ipa_trunc = matches!(ev_type, "AL" | "IPA")
+                && (delta_aa.is_some_and(|d| d < 0)
+                    || (cons == "Start_or_Stop_Altered" && delta_aa.is_none()));
+            let ipa_down = is_ipa_trunc && dpsi > 0.0 && lfc < 0.0;
+            let ipa_up = is_ipa_trunc && dpsi < 0.0 && lfc > 0.0;
+
+            if sig_sp && dge_sig_no_lfc && nmd_down {
+                return "Poison_Exon_NMD_Down";
+            }
+            if sig_sp && dge_sig_no_lfc && nmd_up {
+                return "NMD_Rescue_Up";
+            }
+            if sig_sp && dge_sig_no_lfc && ipa_down {
+                return "IPA_Truncated_Down";
+            }
+            if sig_sp && dge_sig_no_lfc && ipa_up {
+                return "IPA_Rescue_Up";
+            }
+            if sig_sp && dge_sig_no_lfc && nmd_disc {
+                return "NMD_Discordant";
+            }
+            if sig_sp && !dge_sig_no_lfc && dge_pval.is_some_and(|p| p < 0.05) && nmd_down {
+                return "Poison_Exon_NMD_Likely";
+            }
+            if sig_sp && !dge_sig_no_lfc && dge_pval.is_some_and(|p| p < 0.05) && nmd_up {
+                return "NMD_Rescue_Likely";
+            }
+        }
+    }
+
+    if sig_sp && sig_dge {
+        "Complex_Coupled"
+    } else if sig_sp && !sig_dge && cons == "In-frame_CDS" {
+        "Protein_Isoform_Switch"
+    } else if sig_sp && !sig_dge && matches!(cons, "Frameshift_NoNMD" | "Start_or_Stop_Altered") {
+        "Termini_or_Cterm_Switch"
+    } else if sig_sp {
+        "Splicing_Only"
+    } else if sig_dge {
+        "DGE_Only"
+    } else {
+        "Background"
+    }
+}
+
 struct ParsedDiffRow {
     raw_line: String,
     gene_id: String,
@@ -1250,6 +1654,9 @@ struct ParsedDiffRow {
     ev_end: u32,
     is_pos: bool,
     ev_type: String,
+    sp_dpsi: Option<f64>,
+    sp_fdr: Option<f64>,
+    sp_df: Option<f64>,
 }
 
 /// Resolve `-i <delta.diff.gz | out.manifest.json>` to `(diff_path, optional_manifest_path)`.
@@ -1308,6 +1715,9 @@ pub fn annotate_diff_file(
     if let Some(ref mp) = manifest_path_opt {
         protected_inputs.push(("manifest JSON", mp.as_path()));
     }
+    if let Some(ref dp) = cfg.dge_path {
+        protected_inputs.push(("DGE table", dp.as_path()));
+    }
     for (label, p) in protected_inputs {
         let norm_in = p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
         if norm_in == norm_out {
@@ -1345,10 +1755,15 @@ pub fn annotate_diff_file(
         }
     }
 
+    let dge_table: Option<LoadedDgeTable> = match cfg.dge_path.as_ref() {
+        Some(dp) => Some(load_dge_table(dp)?),
+        None => None,
+    };
+
     let hdr_cols: Vec<&str> = header_line.split('\t').collect();
     if hdr_cols
         .iter()
-        .any(|&c| c == "Consequence" || c == "Ref_Tx")
+        .any(|&c| c == "Consequence" || c == "Ref_Tx" || c == "NMD_Escape")
     {
         return Err(LangurError::InvalidParam(format!(
             "input '{}' already contains langur annotate columns ('Ref_Tx' / 'Consequence'); pass the original .diff.gz instead",
@@ -1391,6 +1806,10 @@ pub fn annotate_diff_file(
                 diff_path.display()
             ))
         })?;
+    let dpsi_ci = hdr_cols.iter().position(|&c| c == "DeltaPsi");
+    let fdr_ci = hdr_cols.iter().position(|&c| c == "FDR");
+    let df_ci = hdr_cols.iter().position(|&c| c == "DF");
+    let sp_is_continuous = hdr_cols.contains(&"MeanPsi") && !hdr_cols.contains(&"Psi_A");
     let max_req_ci = gene_ci.max(coord_ci).max(strand_ci).max(type_ci);
 
     let mut rows: Vec<ParsedDiffRow> = Vec::new();
@@ -1417,12 +1836,18 @@ pub fn annotate_diff_file(
                 ev_end: 0,
                 is_pos: true,
                 ev_type: String::new(),
+                sp_dpsi: None,
+                sp_fdr: None,
+                sp_df: None,
             });
             continue;
         }
         let gene_id = cols[gene_ci].to_owned();
         let ev_type = cols[type_ci].to_owned();
         let is_pos = cols[strand_ci] != "-";
+        let sp_dpsi = dpsi_ci.and_then(|i| cols.get(i).and_then(|s| parse_opt_f64(s)));
+        let sp_fdr = fdr_ci.and_then(|i| cols.get(i).and_then(|s| parse_opt_f64(s)));
+        let sp_df = df_ci.and_then(|i| cols.get(i).and_then(|s| parse_opt_f64(s)));
         if let Some((chrom, s, e)) = parse_event_coord(cols[coord_ci]) {
             by_chrom.entry(chrom.to_owned()).or_default().push(row_idx);
             rows.push(ParsedDiffRow {
@@ -1433,6 +1858,9 @@ pub fn annotate_diff_file(
                 ev_end: e,
                 is_pos,
                 ev_type,
+                sp_dpsi,
+                sp_fdr,
+                sp_df,
             });
         } else {
             rows.push(ParsedDiffRow {
@@ -1443,6 +1871,9 @@ pub fn annotate_diff_file(
                 ev_end: 0,
                 is_pos,
                 ev_type,
+                sp_dpsi,
+                sp_fdr,
+                sp_df,
             });
         }
     }
@@ -1542,13 +1973,27 @@ pub fn annotate_diff_file(
         ..Default::default()
     };
 
-    let out_header = format!(
-        "{header_line}\tRef_Tx\tRegion\tEvent_Len_bp\tFrame_Effect\tDelta_AA\tPTC_Inc\tPTC_Exc\tConsequence\n"
-    );
+    let out_header = if dge_table.is_some() {
+        format!(
+            "{header_line}\tRef_Tx\tRegion\tEvent_Len_bp\tFrame_Effect\tDelta_AA\tPTC_Inc\tPTC_Exc\tConsequence\tNMD_Escape\tDGE_Log2FC\tDGE_Pvalue\tDGE_FDR\tMechanism_Tag\n"
+        )
+    } else {
+        format!(
+            "{header_line}\tRef_Tx\tRegion\tEvent_Len_bp\tFrame_Effect\tDelta_AA\tPTC_Inc\tPTC_Exc\tConsequence\tNMD_Escape\n"
+        )
+    };
+
+    let fmt_opt_stat = |v: Option<f64>, is_sci: bool| -> String {
+        match v {
+            Some(x) if is_sci => format!("{x:.4e}"),
+            Some(x) => format!("{x:.5}"),
+            None => "NA".to_owned(),
+        }
+    };
 
     let write_rows = |writer: &mut dyn Write, sum: &mut AnnotateSummary| -> io::Result<()> {
         writer.write_all(out_header.as_bytes())?;
-        let mut line_out = String::with_capacity(256);
+        let mut line_out = String::with_capacity(320);
         for (r, ann_opt) in rows.iter().zip(results.iter()) {
             let ann = ann_opt.as_ref().expect("all rows populated");
             match ann.consequence {
@@ -1560,6 +2005,8 @@ pub fn annotate_diff_file(
                     sum.annotated_coding += 1;
                     sum.nmd_on_exclusion += 1;
                 }
+                "3UTR_NMD_on_Inclusion" => sum.utr3_nmd_inc += 1,
+                "3UTR_NMD_on_Exclusion" => sum.utr3_nmd_exc += 1,
                 "PTC_Both" => {
                     sum.annotated_coding += 1;
                     sum.ptc_both += 1;
@@ -1585,6 +2032,29 @@ pub fn annotate_diff_file(
             line_out.push_str(&r.raw_line);
             line_out.push('\t');
             line_out.push_str(&ann.fmt_columns());
+            if let Some(ref dt) = dge_table {
+                let dstat = dt.by_gene.get(&r.gene_id).copied();
+                let tag = classify_mechanism_tag(
+                    &r.ev_type,
+                    ann.consequence,
+                    ann.delta_aa,
+                    r.sp_dpsi,
+                    r.sp_fdr,
+                    r.sp_df,
+                    sp_is_continuous,
+                    dstat,
+                    dt.is_continuous,
+                    cfg,
+                );
+                line_out.push('\t');
+                line_out.push_str(&fmt_opt_stat(dstat.and_then(|d| d.log2fc), false));
+                line_out.push('\t');
+                line_out.push_str(&fmt_opt_stat(dstat.and_then(|d| d.pvalue), true));
+                line_out.push('\t');
+                line_out.push_str(&fmt_opt_stat(dstat.and_then(|d| d.fdr), true));
+                line_out.push('\t');
+                line_out.push_str(tag);
+            }
             line_out.push('\n');
             writer.write_all(line_out.as_bytes())?;
         }
@@ -1621,8 +2091,8 @@ pub fn annotate_diff_file(
                     .unwrap_or_else(|_| out_path.to_path_buf());
                 manifest.files.annotated = Some(relative_path_string(&abs_mdir, &abs_out));
                 manifest.modalities.annotated = true;
-                manifest.summary.events_nmd_inc = summary.nmd_on_inclusion;
-                manifest.summary.events_nmd_exc = summary.nmd_on_exclusion;
+                manifest.summary.events_nmd_inc = summary.nmd_on_inclusion + summary.utr3_nmd_inc;
+                manifest.summary.events_nmd_exc = summary.nmd_on_exclusion + summary.utr3_nmd_exc;
                 manifest.write_atomic(&mpath)?;
                 summary.updated_manifest = Some(mpath);
             }
@@ -2075,5 +2545,334 @@ GPAR\t1\tchr2:150-158\t+\tCE\t0.5\t0.1\t0.4\t1e-3\t1e-2
         assert_eq!(rows_m0[0][17], "Start_or_Stop_Altered");
         // Row 1: 60-bp mod-3 CE in 3'UTR downstream of stop -> UTR_Only
         assert_eq!(rows_m0[1][17], "UTR_Only");
+    }
+
+    #[test]
+    fn test_milestone6_ipa_truncation_and_5utr_al_ipa_cds_destruction() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut seq = "GCCGCTGCA".repeat(300).into_bytes();
+        // G_POS (+):
+        //   E1 (5'UTR): 101..250
+        //   E2 (start + CDS): 501..650 (ATG at 511..513)
+        //   E3 (CDS + stop): 1201..1450 (E2 CDS 511..650 = 140 bp; + 145 bp 1201..1345 = 285 bp -> TAA at 1346..1348, 95 aa)
+        //   Composite IPA tail in intron 2: 651..800 with stop TAA at 661..663 (140 + 10 = 150 bp -> 50 aa, no downstream EEJ because E3 is truncated!)
+        //   5'UTR AL/IPA in intron 1: 301..420 (destroys CDS start at 511!)
+        seq[510..513].copy_from_slice(b"ATG");
+        seq[660..663].copy_from_slice(b"TAA");
+        seq[1345..1348].copy_from_slice(b"TAA");
+
+        // G_NEG (-):
+        //   E1 (5'UTR, high coord): 2401..2550
+        //   E2 (start + CDS): 1901..2050 (rc ATG = CAT at 2040..2042 -> 0-based 2039..2042)
+        //   E3 (CDS + stop): 1501..1700 (rc TAA = TTA at 1599..1601)
+        //   5'UTR AL in intron 1: 2151..2280 (between 2050 and 2401, strictly upstream of CDS start -> destroys CDS!)
+        seq[2039..2042].copy_from_slice(b"CAT");
+        seq[1598..1601].copy_from_slice(b"TTA");
+
+        let fa = dir.path().join("m6_ipa.fa");
+        std::fs::write(&fa, format!(">chr1\n{}\n", String::from_utf8(seq).unwrap())).unwrap();
+        let gtf = dir.path().join("m6_ipa.gtf");
+        std::fs::write(
+            &gtf,
+            "chr1\tT\texon\t101\t250\t.\t+\t.\tgene_id \"G_POS\"; transcript_id \"TP1\";\n\
+             chr1\tT\texon\t501\t650\t.\t+\t.\tgene_id \"G_POS\"; transcript_id \"TP1\";\n\
+             chr1\tT\texon\t1201\t1450\t.\t+\t.\tgene_id \"G_POS\"; transcript_id \"TP1\";\n\
+             chr1\tT\tCDS\t511\t650\t.\t+\t0\tgene_id \"G_POS\"; transcript_id \"TP1\";\n\
+             chr1\tT\tCDS\t1201\t1345\t.\t+\t1\tgene_id \"G_POS\"; transcript_id \"TP1\";\n\
+             chr1\tT\tstop_codon\t1346\t1348\t.\t+\t0\tgene_id \"G_POS\"; transcript_id \"TP1\";\n\
+             chr1\tT\texon\t2401\t2550\t.\t-\t.\tgene_id \"G_NEG\"; transcript_id \"TN1\";\n\
+             chr1\tT\texon\t1901\t2050\t.\t-\t.\tgene_id \"G_NEG\"; transcript_id \"TN1\";\n\
+             chr1\tT\texon\t1501\t1700\t.\t-\t.\tgene_id \"G_NEG\"; transcript_id \"TN1\";\n\
+             chr1\tT\tCDS\t1901\t2042\t.\t-\t0\tgene_id \"G_NEG\"; transcript_id \"TN1\";\n\
+             chr1\tT\tCDS\t1602\t1700\t.\t-\t2\tgene_id \"G_NEG\"; transcript_id \"TN1\";\n\
+             chr1\tT\tstop_codon\t1599\t1601\t.\t-\t0\tgene_id \"G_NEG\"; transcript_id \"TN1\";\n",
+        )
+        .unwrap();
+        let diff = dir.path().join("m6_ipa.diff");
+        std::fs::write(
+            &diff,
+            "Gene\tNode\tCoord\tStrand\tType\tPsi_A\tPsi_B\tDeltaPsi\tPvalue\tFDR\n\
+             G_POS\t1\tchr1:651-800\t+\tIPA\t0.1\t0.6\t0.5\t1e-6\t1e-5\n\
+             G_POS\t2\tchr1:301-420\t+\tIPA\t0.1\t0.6\t0.5\t1e-6\t1e-5\n\
+             G_POS\t3\tchr1:301-420\t+\tAL\t0.1\t0.6\t0.5\t1e-6\t1e-5\n\
+             G_NEG\t1\tchr1:2151-2280\t-\tAL\t0.1\t0.6\t0.5\t1e-6\t1e-5\n\
+             G_POS\t4\tchr1:1360-1420\t+\tIPA\t0.1\t0.6\t0.5\t1e-6\t1e-5\n",
+        )
+        .unwrap();
+        let out = dir.path().join("m6_ipa.annot.diff.gz");
+        annotate_diff_file(&gtf, &fa, &diff, &out, &AnnotateConfig::default()).unwrap();
+        let txt = read_gz_or_plain(&out);
+        let rows: Vec<Vec<&str>> = txt.lines().skip(1).map(|l| l.split('\t').collect()).collect();
+
+        // Row 0: CDS composite IPA truncates E3 (no fake downstream EJC -> PTC_Inc=false), negative Delta_AA, Start_or_Stop_Altered
+        assert_eq!(rows[0][11], "CDS");
+        assert_eq!(rows[0][15], "false", "IPA must truncate E3 and NOT fabricate a downstream EJC: {:?}", rows[0]);
+        assert!(rows[0][14].parse::<i64>().unwrap() < 0, "expected negative Delta_AA, got {:?}", rows[0]);
+        assert_eq!(rows[0][17], "Start_or_Stop_Altered");
+
+        // Row 1 & 2: + strand 5'UTR IPA & AL destroy downstream CDS start -> Region=5UTR, Start_or_Stop_Altered, Delta_AA=NA
+        for r in [&rows[1], &rows[2]] {
+            assert_eq!(r[11], "5UTR", "5'UTR AL/IPA must preserve Region=5UTR: {r:?}");
+            assert_eq!(r[14], "NA");
+            assert_eq!(r[17], "Start_or_Stop_Altered", "5'UTR AL/IPA must NOT short-circuit to UTR_Only: {r:?}");
+        }
+
+        // Row 3: - strand 5'UTR AL destroys downstream CDS start -> Region=5UTR, Start_or_Stop_Altered
+        assert_eq!(rows[3][11], "5UTR");
+        assert_eq!(rows[3][17], "Start_or_Stop_Altered");
+
+        // Row 4: 3'UTR IPA remains UTR_Only
+        assert_eq!(rows[4][11], "3UTR");
+        assert_eq!(rows[4][17], "UTR_Only");
+    }
+
+    #[test]
+    fn test_milestone5_3utr_nmd_escape_and_dge_mechanism_tags() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut seq = coding_filler(4500).into_bytes();
+
+        // G_3UTR_P (+):
+        //   E1: 101..300 (ATG at 101, native TAA at 191..193 -> 30 aa; 194..300 = 107 nt 3'UTR before E1|E2!)
+        //   E2: 501..700 (3'UTR exon; E1|E2 EEJ is 107 nt > 50 nt after stop!)
+        //   Wait: if ref tx has E1(101..300) + E2(501..700), then:
+        //   - RI 301..500 merges E1+RI+E2 -> NO EEJ after stop (inc.is_ptc=false), exc has EEJ 107 nt after stop (exc.is_ptc=true)
+        //     => 3UTR_NMD_on_Exclusion!
+        //   - TE 550..650 inside E2 -> MUST stay UTR_Only (NO fake EEJ!)
+        //   - AL 501..700 -> MUST stay UTR_Only
+        seq[100..103].copy_from_slice(b"ATG");
+        seq[190..193].copy_from_slice(b"TAA");
+
+        // G_3UTR_CE (+):
+        //   E1: 901..1200 (ATG at 901, native TAA at 991..993 -> 207 nt 3'UTR; single-exon tx -> exc.is_ptc=false)
+        //   Unannotated 3'UTR CE downstream at 1401..1500 -> inc adds EEJ 207 nt > 50 nt after stop (inc.is_ptc=true)
+        //   => 3UTR_NMD_on_Inclusion!
+        //   Also strictly interior 3'UTR CE at 1050..1120 inside E1 -> MUST stay UTR_Only!
+        seq[900..903].copy_from_slice(b"ATG");
+        seq[990..993].copy_from_slice(b"TAA");
+
+        // G_3UTR_CONST (+):
+        //   E1: 1701..1900 (ATG at 1701, TAA at 1791..1793 -> 107 nt before EEJ), E2: 2001..2150, E3: 2301..2450
+        //   CE at E3 (2301..2450): both inc (last jnc after E2) and exc (last jnc after E1 = 107 nt > 50 nt) are PTC!
+        //   => constitutive 3'UTR both-PTC stays UTR_Only (PTC_Inc=true, PTC_Exc=true)!
+        seq[1700..1703].copy_from_slice(b"ATG");
+        seq[1790..1793].copy_from_slice(b"TAA");
+
+        // G_ESC (+):
+        //   E1: 2601..3150 (550 bp long exon > 407 nt! ATG at 2601..2603)
+        //   E2: 3301..3450 (frameshift CE 3301..3400 or PTC inside E1!)
+        //   For Start_Proximal: place stop at 2691..2693 (90 nt <= 150 nt from ATG) inside E1 (len 550 > 407)
+        //   on exclusion of an upstream CE? Simpler:
+        //   - G_ESC_SP_LE (+): E1 2601..3150 (len 550 > 407; ATG at 2601, stop TAA at 2691 -> nt=90 <= 150 inside 550-bp exon)
+        //     Wait: to make stop occur ONLY on inclusion, put CE 2651..2700 (50 bp, contains TAA at 2661 -> nt=60 <= 150!)
+        //     Actually let's make two super clear escape genes:
+        //   - G_SP_EX (+): E1 2601..2660 (ATG at 2601, 60 bp), cryptic CE 2701..2760 (TAA at 2710 -> nt=69 <= 150, exon len 60 <= 407),
+        //     E2 2901..3100 (TAA at 3051 -> native stop) => NMD_on_Inclusion + NMD_Escape = Start_Proximal!
+        //   - G_PHASE1 (+): same geometry but cds_start_phase=1 (cds_start_NF) => NMD_Escape = None!
+        //   - G_LONG_EX (+): E1 3301..3800 (500 bp > 407, ATG at 3301), E2 3901..4050 (native TAA at 3991).
+        //     Put an in-frame stop TAA inside E1's AD extension 3751..3800 at 3772 (nt=471 > 150, exon len 500 > 407)
+        //     with E1|E2 EEJ > 50 nt after 3772? Wait: 3800 - 3774 = 26 <= 50. Put TAA at 3721 (3800 - 3723 = 77 > 50, nt=420 > 150)!
+        //     AD event 3701..3800: inc has E1=3301..3800 (500 bp > 407, TAA at 3721 -> 77 nt before EEJ -> PTC!), exc trims to 3301..3700 -> native TAA at 3991 (no PTC!)
+        //     => NMD_on_Inclusion + NMD_Escape = Long_Exon!
+        seq[2600..2603].copy_from_slice(b"ATG");
+        seq[2709..2712].copy_from_slice(b"TAA");
+        seq[3050..3053].copy_from_slice(b"TAA");
+
+        seq[3300..3303].copy_from_slice(b"ATG");
+        seq[3720..3723].copy_from_slice(b"TAA");
+        seq[3990..3993].copy_from_slice(b"TAA");
+
+        // RI gene with E1(4051..4250, 200 bp) + RI(4251..4400, 150 bp, TAA at 4261) + E2(4401..4490, 90 bp) -> merged 440 bp > 407!
+        // Plus E3(4495..4500? Use larger seq 5000). Let's extend seq to 5500!
+        seq.extend_from_slice(coding_filler(1000).as_bytes());
+        seq[4100..4103].copy_from_slice(b"ATG"); // E1: 4101..4300 (200 bp)
+        seq[4310..4313].copy_from_slice(b"TAA"); // RI: 4301..4450 (150 bp), TAA at 4311 (nt=210 > 150)
+        // E2: 4451..4600 (150 bp -> merged E1+RI+E2 = 500 bp > 407!), E3: 4801..5000 (native TAA at 4951)
+        seq[4950..4953].copy_from_slice(b"TAA");
+
+        let fa = dir.path().join("m5.fa");
+        std::fs::write(&fa, format!(">chr1\n{}\n", String::from_utf8(seq).unwrap())).unwrap();
+        let gtf = dir.path().join("m5.gtf");
+        std::fs::write(
+            &gtf,
+            "chr1\tT\texon\t101\t300\t.\t+\t.\tgene_id \"G_3UTR_P\"; transcript_id \"T1\";\n\
+             chr1\tT\texon\t501\t700\t.\t+\t.\tgene_id \"G_3UTR_P\"; transcript_id \"T1\";\n\
+             chr1\tT\tCDS\t101\t190\t.\t+\t0\tgene_id \"G_3UTR_P\"; transcript_id \"T1\";\n\
+             chr1\tT\tstop_codon\t191\t193\t.\t+\t0\tgene_id \"G_3UTR_P\"; transcript_id \"T1\";\n\
+             chr1\tT\texon\t901\t1200\t.\t+\t.\tgene_id \"G_3UTR_CE\"; transcript_id \"T2\";\n\
+             chr1\tT\tCDS\t901\t990\t.\t+\t0\tgene_id \"G_3UTR_CE\"; transcript_id \"T2\";\n\
+             chr1\tT\tstop_codon\t991\t993\t.\t+\t0\tgene_id \"G_3UTR_CE\"; transcript_id \"T2\";\n\
+             chr1\tT\texon\t1701\t1900\t.\t+\t.\tgene_id \"G_3UTR_CONST\"; transcript_id \"T3\";\n\
+             chr1\tT\texon\t2001\t2150\t.\t+\t.\tgene_id \"G_3UTR_CONST\"; transcript_id \"T3\";\n\
+             chr1\tT\texon\t2301\t2450\t.\t+\t.\tgene_id \"G_3UTR_CONST\"; transcript_id \"T3\";\n\
+             chr1\tT\tCDS\t1701\t1790\t.\t+\t0\tgene_id \"G_3UTR_CONST\"; transcript_id \"T3\";\n\
+             chr1\tT\tstop_codon\t1791\t1793\t.\t+\t0\tgene_id \"G_3UTR_CONST\"; transcript_id \"T3\";\n\
+             chr1\tT\texon\t2601\t2660\t.\t+\t.\tgene_id \"G_SP_EX\"; transcript_id \"T4\";\n\
+             chr1\tT\texon\t2901\t3100\t.\t+\t.\tgene_id \"G_SP_EX\"; transcript_id \"T4\";\n\
+             chr1\tT\tCDS\t2601\t2660\t.\t+\t0\tgene_id \"G_SP_EX\"; transcript_id \"T4\";\n\
+             chr1\tT\tCDS\t2901\t3050\t.\t+\t0\tgene_id \"G_SP_EX\"; transcript_id \"T4\";\n\
+             chr1\tT\tstop_codon\t3051\t3053\t.\t+\t0\tgene_id \"G_SP_EX\"; transcript_id \"T4\";\n\
+             chr1\tT\texon\t2600\t2660\t.\t+\t.\tgene_id \"G_PHASE1\"; transcript_id \"T5\";\n\
+             chr1\tT\texon\t2901\t3100\t.\t+\t.\tgene_id \"G_PHASE1\"; transcript_id \"T5\";\n\
+             chr1\tT\tCDS\t2600\t2660\t.\t+\t1\tgene_id \"G_PHASE1\"; transcript_id \"T5\";\n\
+             chr1\tT\tCDS\t2901\t3050\t.\t+\t0\tgene_id \"G_PHASE1\"; transcript_id \"T5\";\n\
+             chr1\tT\tstop_codon\t3051\t3053\t.\t+\t0\tgene_id \"G_PHASE1\"; transcript_id \"T5\";\n\
+             chr1\tT\texon\t3301\t3800\t.\t+\t.\tgene_id \"G_LONG_EX\"; transcript_id \"T6\";\n\
+             chr1\tT\texon\t3901\t4050\t.\t+\t.\tgene_id \"G_LONG_EX\"; transcript_id \"T6\";\n\
+             chr1\tT\tCDS\t3301\t3800\t.\t+\t0\tgene_id \"G_LONG_EX\"; transcript_id \"T6\";\n\
+             chr1\tT\tCDS\t3901\t3990\t.\t+\t2\tgene_id \"G_LONG_EX\"; transcript_id \"T6\";\n\
+             chr1\tT\tstop_codon\t3991\t3993\t.\t+\t0\tgene_id \"G_LONG_EX\"; transcript_id \"T6\";\n\
+             chr1\tT\texon\t4101\t4300\t.\t+\t.\tgene_id \"G_RI_500\"; transcript_id \"T7\";\n\
+             chr1\tT\texon\t4451\t4600\t.\t+\t.\tgene_id \"G_RI_500\"; transcript_id \"T7\";\n\
+             chr1\tT\texon\t4801\t5000\t.\t+\t.\tgene_id \"G_RI_500\"; transcript_id \"T7\";\n\
+             chr1\tT\tCDS\t4101\t4300\t.\t+\t0\tgene_id \"G_RI_500\"; transcript_id \"T7\";\n\
+             chr1\tT\tCDS\t4451\t4600\t.\t+\t1\tgene_id \"G_RI_500\"; transcript_id \"T7\";\n\
+             chr1\tT\tCDS\t4801\t4950\t.\t+\t1\tgene_id \"G_RI_500\"; transcript_id \"T7\";\n\
+             chr1\tT\tstop_codon\t4951\t4953\t.\t+\t0\tgene_id \"G_RI_500\"; transcript_id \"T7\";\n",
+        )
+        .unwrap();
+
+        let diff = dir.path().join("m5.diff");
+        std::fs::write(
+            &diff,
+            "Gene\tNode\tCoord\tStrand\tType\tPsi_A\tPsi_B\tDeltaPsi\tPvalue\tFDR\n\
+             G_3UTR_P\t1\tchr1:301-500\t+\tRI\t0.1\t0.4\t0.30\t1e-6\t1e-5\n\
+             G_3UTR_P\t2\tchr1:550-650\t+\tTE\t0.1\t0.5\t0.40\t1e-6\t1e-5\n\
+             G_3UTR_P\t3\tchr1:501-700\t+\tAL\t0.1\t0.5\t0.40\t1e-6\t1e-5\n\
+             G_3UTR_CE\t1\tchr1:1401-1500\t+\tCE\t0.1\t0.4\t0.30\t1e-6\t1e-5\n\
+             G_3UTR_CE\t2\tchr1:1050-1120\t+\tCE\t0.1\t0.4\t0.30\t1e-6\t1e-5\n\
+             G_3UTR_CONST\t1\tchr1:2301-2450\t+\tCE\t0.1\t0.4\t0.30\t1e-6\t1e-5\n\
+             G_SP_EX\t1\tchr1:2701-2775\t+\tCE\t0.05\t0.30\t0.25\t1e-6\t1e-5\n\
+             G_PHASE1\t1\tchr1:2701-2775\t+\tCE\t0.05\t0.30\t0.25\t1e-6\t1e-5\n\
+             G_LONG_EX\t1\tchr1:3701-3800\t+\tAD\t0.10\t0.40\t0.30\t1e-6\t1e-5\n\
+             G_RI_500\t1\tchr1:4301-4450\t+\tRI\t0.10\t0.40\t0.30\t1e-6\t1e-5\n\
+             G_3UTR_P\t4\tchrMISSING:301-500\t+\tRI\t0.1\t0.4\t0.30\t1e-6\t1e-5\n",
+        )
+        .unwrap();
+
+        let dge = dir.path().join("m5.dge.diff");
+        std::fs::write(
+            &dge,
+            "Gene\tGene_Name\tBaseMean\tMean_TPM_A\tMean_TPM_B\tLog2FC\tPvalue\tFDR\n\
+             G_3UTR_P\tG_3UTR_P\t100\t10\t12\t0.25\t0.001\t0.01\n\
+             G_3UTR_CE\tG_3UTR_CE\t100\t10\t8\t-0.30\t0.001\t0.01\n\
+             G_SP_EX\tG_SP_EX\t100\t10\t8\t-0.30\t0.001\t0.01\n\
+             G_PHASE1\tG_PHASE1\t100\t10\t8\t-0.30\t0.02\t0.15\n\
+             G_LONG_EX\tG_LONG_EX\t100\t10\t13\t0.35\t0.001\t0.01\n\
+             G_RI_500\tG_RI_500\t100\t10\t8\t-0.30\t0.001\t0.01\n",
+        )
+        .unwrap();
+
+        // Clobber guard on --dge
+        let err_clob = annotate_diff_file(
+            &gtf,
+            &fa,
+            &diff,
+            &dge,
+            &AnnotateConfig {
+                dge_path: Some(dge.clone()),
+                ..Default::default()
+            },
+        );
+        assert!(err_clob.is_err(), "must refuse to overwrite --dge file in-place");
+
+        let out = dir.path().join("m5.annot.diff.gz");
+        let sum = annotate_diff_file(
+            &gtf,
+            &fa,
+            &diff,
+            &out,
+            &AnnotateConfig {
+                dge_path: Some(dge.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(sum.utr3_nmd_inc, 1);
+        assert_eq!(sum.utr3_nmd_exc, 1);
+
+        let txt = read_gz_or_plain(&out);
+        let hdr: Vec<&str> = txt.lines().next().unwrap().split('\t').collect();
+        assert_eq!(hdr[17], "Consequence");
+        assert_eq!(hdr[18], "NMD_Escape");
+        assert_eq!(hdr[19], "DGE_Log2FC");
+        assert_eq!(hdr[22], "Mechanism_Tag");
+        let rows: Vec<Vec<&str>> = txt.lines().skip(1).map(|l| l.split('\t').collect()).collect();
+
+        // Row 0: 3'UTR RI -> 3UTR_NMD_on_Exclusion + decoupled NMD_Rescue_Up (|Log2FC|=0.25 < 0.5!)
+        assert_eq!(rows[0][11], "3UTR");
+        assert_eq!(rows[0][13], "3UTR_EJC");
+        assert_eq!(rows[0][14], "0");
+        assert_eq!(rows[0][17], "3UTR_NMD_on_Exclusion");
+        assert_eq!(rows[0][18], "NA");
+        assert_eq!(rows[0][22], "NMD_Rescue_Up");
+
+        // Row 1 & 2: 3'UTR TE & AL -> UTR_Only (NO fake EEJ!)
+        assert_eq!(rows[1][17], "UTR_Only");
+        assert_eq!(rows[2][17], "UTR_Only");
+
+        // Row 3: 3'UTR CE -> 3UTR_NMD_on_Inclusion + decoupled Poison_Exon_NMD_Down
+        assert_eq!(rows[3][13], "3UTR_EJC");
+        assert_eq!(rows[3][17], "3UTR_NMD_on_Inclusion");
+        assert_eq!(rows[3][22], "Poison_Exon_NMD_Down");
+
+        // Row 4: interior 3'UTR CE -> UTR_Only
+        assert_eq!(rows[4][17], "UTR_Only");
+
+        // Row 5: constitutive 3'UTR both-PTC -> UTR_Only with PTC_Inc=true, PTC_Exc=true
+        assert_eq!(rows[5][15], "true");
+        assert_eq!(rows[5][16], "true");
+        assert_eq!(rows[5][17], "UTR_Only");
+
+        // Row 6: phase-0 ATG <= 150 nt -> NMD_Escape=Start_Proximal + decoupled Poison_Exon_NMD_Down
+        assert_eq!(rows[6][17], "NMD_on_Inclusion");
+        assert_eq!(rows[6][18], "Start_Proximal");
+        assert_eq!(rows[6][22], "Poison_Exon_NMD_Down");
+
+        // Row 7: phase=1 (cds_start_NF) -> NMD_Escape=None + Tier-2 Poison_Exon_NMD_Likely (FDR=0.15, p=0.02)
+        assert_eq!(rows[7][17], "NMD_on_Inclusion");
+        assert_eq!(rows[7][18], "None", "cds_start_phase=1 must NOT trigger Start_Proximal");
+        assert_eq!(rows[7][22], "Poison_Exon_NMD_Likely");
+
+        // Row 8: > 407 nt long exon AD -> NMD_Escape=Long_Exon + NMD_Discordant (DeltaPsi>0, Log2FC>0)
+        assert_eq!(rows[8][17], "NMD_on_Inclusion");
+        assert_eq!(rows[8][18], "Long_Exon");
+        assert_eq!(rows[8][22], "NMD_Discordant");
+
+        // Row 9: RI with merged E1+RI+E2 = 500 bp > 407 -> NMD_Escape=None (RI excluded from Long_Exon!)
+        assert_eq!(rows[9][17], "NMD_on_Inclusion");
+        assert_eq!(rows[9][18], "None", "RI merged exon must NOT trigger Long_Exon");
+        assert_eq!(rows[9][22], "Poison_Exon_NMD_Down");
+
+        // Row 10: missing chrom_seq -> falls back cleanly (no panic)
+        assert_eq!(rows[10][17], "NA");
+
+        // Direct unit check of `classify_mechanism_tag` for IPA symmetry, Delta_AA>=0 negative control,
+        // omnibus DF>1, and continuous splicing + continuous DGE slopes:
+        let cfg = AnnotateConfig::default();
+        let d_down = Some(DgeGeneStat { log2fc: Some(-0.25), pvalue: Some(1e-4), fdr: Some(0.01) });
+        let d_up = Some(DgeGeneStat { log2fc: Some(0.25), pvalue: Some(1e-4), fdr: Some(0.01) });
+        assert_eq!(
+            classify_mechanism_tag("IPA", "Start_or_Stop_Altered", Some(-120), Some(0.30), Some(0.001), Some(1.0), false, d_down, false, &cfg),
+            "IPA_Truncated_Down"
+        );
+        assert_eq!(
+            classify_mechanism_tag("AL", "Start_or_Stop_Altered", None, Some(-0.30), Some(0.001), Some(1.0), false, d_up, false, &cfg),
+            "IPA_Rescue_Up"
+        );
+        // Lengthening AL (Delta_AA = +50 >= 0) MUST NOT be labeled IPA_Truncated_Down!
+        assert_eq!(
+            classify_mechanism_tag("AL", "Start_or_Stop_Altered", Some(50), Some(0.30), Some(0.001), Some(1.0), false, d_down, false, &cfg),
+            "Termini_or_Cterm_Switch"
+        );
+        // Omnibus (DF=2, DeltaPsi=None, Log2FC=None) -> non-directional Complex_Coupled
+        assert_eq!(
+            classify_mechanism_tag("CE", "NMD_on_Inclusion", Some(-50), None, Some(0.001), Some(2.0), false, Some(DgeGeneStat { log2fc: None, pvalue: Some(1e-4), fdr: Some(0.01) }), false, &cfg),
+            "Complex_Coupled"
+        );
+        // Continuous splicing + continuous DGE with small per-unit slopes -> skips dpsi_cut & lfc_cut!
+        assert_eq!(
+            classify_mechanism_tag("CE", "In-frame_CDS", Some(20), Some(0.003), Some(0.001), Some(1.0), true, Some(DgeGeneStat { log2fc: Some(-0.008), pvalue: Some(1e-4), fdr: Some(0.01) }), true, &cfg),
+            "Complex_Coupled"
+        );
     }
 }

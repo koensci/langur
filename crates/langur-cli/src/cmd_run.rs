@@ -75,6 +75,10 @@ pub struct RunArgs {
     #[arg(long = "pas-min-score", default_value_t = 0.0, help_heading = "Discovery & Modalities")]
     pub pas_min_score: f64,
 
+    /// Merge annotated GTF terminal ends with --pas BED sites per block (auto-enabled when --discover generates PAS without --pas)
+    #[arg(long = "pas-merge-gtf", requires = "pas", conflicts_with = "no_apa", help_heading = "Discovery & Modalities")]
+    pub pas_merge_gtf: bool,
+
     /// Enable circular back-splicing (`BS`) quantification and differential testing
     #[arg(long = "circ", help_heading = "Discovery & Modalities")]
     pub circ: bool,
@@ -253,6 +257,8 @@ pub fn run(args: RunArgs) -> Result<()> {
             sj_min_frac: 0.0,
             sj_both_novel: false,
             sj_format: "auto".to_owned(),
+            pas: None,
+            pas_min_score: 0.0,
             bam: None,
             bam_min_reads: 1,
             bam_both_novel: false,
@@ -263,6 +269,7 @@ pub fn run(args: RunArgs) -> Result<()> {
     // --- Stage 2: Optional De Novo Discovery + Index Augmentation ---
     let mut active_idx_path = base_idx_path.clone();
     let mut active_pas_bed = args.pas.clone();
+    let mut merge_gtf_pas = args.pas_merge_gtf;
 
     if args.discover {
         step += 1;
@@ -320,6 +327,7 @@ pub fn run(args: RunArgs) -> Result<()> {
             );
             if dsum.pas_sites > 0 {
                 active_pas_bed = Some(pas_out);
+                merge_gtf_pas = true;
             }
         }
 
@@ -349,6 +357,8 @@ pub fn run(args: RunArgs) -> Result<()> {
                 sj_min_frac: 0.0,
                 sj_both_novel: false,
                 sj_format: "auto".to_owned(),
+                pas: active_pas_bed.clone(),
+                pas_min_score: args.pas_min_score,
                 bam: None,
                 bam_min_reads: 1,
                 bam_both_novel: false,
@@ -395,6 +405,7 @@ pub fn run(args: RunArgs) -> Result<()> {
                 enabled: !args.no_apa,
                 pas_bed: active_pas_bed,
                 min_pas_score: args.pas_min_score,
+                merge_gtf_pas,
                 ..Default::default()
             },
             ..Default::default()
@@ -456,12 +467,17 @@ pub fn run(args: RunArgs) -> Result<()> {
         eprintln!(
             "=== [{step}/{total_steps}] Annotate: ORF/frameshift/NMD-PTC consequences ==="
         );
+        let dge_sibling = Some(delta_dir.join("langur.dge.diff.gz")).filter(|p| p.is_file());
         cmd_annotate::run(AnnotateArgs {
             gtf: args.gtf.expect("checked above"),
             fasta: args.fasta.expect("checked above"),
             input: manifest_path.clone(),
             out: annotated_path.clone(),
             ejc_dist: 50,
+            dge: dge_sibling,
+            fdr_cut: 0.05,
+            dpsi_cut: 0.10,
+            lfc_cut: 0.50,
         })?;
     } else {
         eprintln!("  note: skipping ORF/NMD annotation (pass --gtf and --fasta to enable)");

@@ -144,6 +144,7 @@ pub enum EdgeMotif {
     AD = 6, // Alternative Donor (5'SS)
     AA = 7, // Alternative Acceptor (3'SS)
     NA = 8, // None / Constitutive
+    IPA = 9, // Composite / Donor-Readthrough Intronic Polyadenylation ((LL, SR))
 }
 
 impl EdgeMotif {
@@ -155,6 +156,7 @@ impl EdgeMotif {
             (RS, RS) | (RS, SR) => Self::TE,
             (LS, LL) | (LS, LR) | (LS, LS) => Self::AF,
             (RR, SR) | (LR, SR) | (SR, SR) => Self::AL,
+            (LL, SR) => Self::IPA,
             (LL, RR) => Self::RI,
             (RR, LL)
             | (RR, LR)
@@ -183,6 +185,7 @@ impl EdgeMotif {
             Self::AD => "AD",
             Self::AA => "AA",
             Self::NA => "NA",
+            Self::IPA => "IPA",
         }
     }
 }
@@ -209,5 +212,8 @@ mod tests {
         assert_eq!(EdgeMotif::from_edges(EdgeType::RS, EdgeType::RS), EdgeMotif::TE);
         assert_eq!(EdgeMotif::from_edges(EdgeType::LS, EdgeType::LR), EdgeMotif::AF);
         assert_eq!(EdgeMotif::from_edges(EdgeType::LR, EdgeType::SR), EdgeMotif::AL);
+        assert_eq!(EdgeMotif::from_edges(EdgeType::LL, EdgeType::SR), EdgeMotif::IPA);
+        assert_eq!(EdgeMotif::IPA.as_str(), "IPA");
+        assert_eq!(EdgeMotif::from_edges(EdgeType::LL, EdgeType::RS), EdgeMotif::NA);
     }
 }

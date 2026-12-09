@@ -20,7 +20,7 @@ pub struct EventConfig {
     pub allow_circ: bool,
     /// Minimum relative edge weight vs max edge in gene (matches Whippet2 `0.0001`).
     pub min_edge_weight: f64,
-    /// Enable MAJIQ-style PCR-stack soft-capping on novel/`RI` junctions (default `true`).
+    /// Enable MAJIQ-style PCR-stack soft-capping on novel/`RI`/`IPA` junctions (default `true`).
     pub stack_filter: bool,
     /// Minimum count threshold to trigger single-position PCR-stack soft-capping (default `10.0`).
     pub stack_min_count: f64,
@@ -70,7 +70,7 @@ pub struct EventRecord {
     pub coord_start: u32,
     pub coord_end: u32,
     pub is_pos_strand: bool,
-    pub event_type: &'static str, // "CE", "AA", "AD", "RI", "TS", "TE", "AF", "AL", "BS", "NA"
+    pub event_type: &'static str, // "CE", "AA", "AD", "RI", "TS", "TE", "AF", "AL", "IPA", "BS", "NA"
     pub psi: Option<f64>,
     pub ci_lo: Option<f64>,
     pub ci_hi: Option<f64>,
@@ -151,9 +151,9 @@ pub fn quantify_all_events_with_double_jnc(
     out
 }
 
-/// Apply MAJIQ-style single-position PCR-stack soft-capping ONLY to novel or RI-touching
+/// Apply MAJIQ-style single-position PCR-stack soft-capping ONLY to novel or RI/IPA-touching
 /// junctions when read geometry allows multiple overhang positions (`mean_read_len >= 2*min_ov + 4`).
-/// Annotated non-RI junctions are NEVER capped.
+/// Annotated non-RI/non-IPA junctions are NEVER capped.
 #[inline]
 pub fn apply_pcr_stack_cap(
     count: f64,
@@ -439,9 +439,14 @@ fn quantify_gene_events(
                 || anno_jncs
                     .binary_search_by_key(&(u, v), |j| (j.src_node, j.dst_node))
                     .is_ok();
-            let touches_ri =
-                nodes[u as usize].motif() == EdgeMotif::RI || nodes[v as usize].motif() == EdgeMotif::RI;
-            let adj_cnt = apply_pcr_stack_cap(raw_cnt, dpos, is_anno, touches_ri, cfg);
+            let touches_ri_or_ipa = matches!(
+                nodes[u as usize].motif(),
+                EdgeMotif::RI | EdgeMotif::IPA
+            ) || matches!(
+                nodes[v as usize].motif(),
+                EdgeMotif::RI | EdgeMotif::IPA
+            );
+            let adj_cnt = apply_pcr_stack_cap(raw_cnt, dpos, is_anno, touches_ri_or_ipa, cfg);
             let eff_len = edge_effective_length_with_jncs(
                 nodes,
                 Some(anno_jncs),
@@ -500,7 +505,7 @@ fn quantify_gene_events(
                 i = next_i.max(i + 1);
             }
             _ => {
-                // Spliced event: CE, AA, AD, RI, AF, AL
+                // Spliced / boundary event: CE, AA, AD, RI, AF, AL, IPA
                 let evt = quantify_spliced_node(
                     gene_id,
                     gene,
@@ -1814,5 +1819,120 @@ mod tests {
         assert!((ev.psi.unwrap() - 0.50).abs() < 1e-6);
         assert!((ev.total_reads - 174.0).abs() < 1e-6);
         assert!((ev.inf_var.unwrap() - beta_posterior_var(0.50, 174.0)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn test_milestone6_composite_ipa_quant_pcr_cap_and_neg_strand() {
+        use crate::index::{build_index_from_files, DecoyMode, IndexBuildConfig, MmapIndex};
+
+        let dir = tempfile::tempdir().unwrap();
+        let fa = dir.path().join("ipa_m6.fa");
+        let gtf = dir.path().join("ipa_m6.gtf");
+        let lidx = dir.path().join("ipa_m6.lidx");
+
+        let mut seq = vec![b'C'; 12_000];
+        let bases = *b"ACGT";
+        let mut x = 0x1122_3344_5566_7788_u64;
+        for b in &mut seq {
+            x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            *b = bases[((x >> 32) & 3) as usize];
+        }
+        std::fs::write(&fa, format!(">chr1\n{}\n", std::str::from_utf8(&seq).unwrap())).unwrap();
+
+        // 1. G_IPA_POS (+): E1 101..300, E2 501..650 (shared), T1 readthrough tail 651..1200 -> (LL, SR) = IPA,
+        //    T2 canonical splice 650 -> 2001..2500.
+        // 2. G_IPA_NEG (-): mirror on '-' strand (E1_up 5101..5300, E2_shared 4501..4650, T1 readthrough 4001..4500,
+        //    T2 canonical splice to 3001..3500).
+        // 3. G_MULTI_PAS_IPA (+): two tandem PASs in intronic tail (7651..8000 and 7651..8400) -> first sub-node is
+        //    (LL, RS) which MUST remain EdgeMotif::NA (never triggering reduce_graph halving).
+        std::fs::write(
+            &gtf,
+            "chr1\tt\texon\t101\t300\t.\t+\t.\tgene_id \"G_IPA_POS\"; transcript_id \"T1\";\n\
+             chr1\tt\texon\t501\t1200\t.\t+\t.\tgene_id \"G_IPA_POS\"; transcript_id \"T1\";\n\
+             chr1\tt\texon\t101\t300\t.\t+\t.\tgene_id \"G_IPA_POS\"; transcript_id \"T2\";\n\
+             chr1\tt\texon\t501\t650\t.\t+\t.\tgene_id \"G_IPA_POS\"; transcript_id \"T2\";\n\
+             chr1\tt\texon\t2001\t2500\t.\t+\t.\tgene_id \"G_IPA_POS\"; transcript_id \"T2\";\n\
+             chr1\tt\texon\t5101\t5300\t.\t-\t.\tgene_id \"G_IPA_NEG\"; transcript_id \"TN1\";\n\
+             chr1\tt\texon\t4001\t4650\t.\t-\t.\tgene_id \"G_IPA_NEG\"; transcript_id \"TN1\";\n\
+             chr1\tt\texon\t5101\t5300\t.\t-\t.\tgene_id \"G_IPA_NEG\"; transcript_id \"TN2\";\n\
+             chr1\tt\texon\t4501\t4650\t.\t-\t.\tgene_id \"G_IPA_NEG\"; transcript_id \"TN2\";\n\
+             chr1\tt\texon\t3001\t3500\t.\t-\t.\tgene_id \"G_IPA_NEG\"; transcript_id \"TN2\";\n\
+             chr1\tt\texon\t7101\t7300\t.\t+\t.\tgene_id \"G_MULTI_PAS_IPA\"; transcript_id \"TM1\";\n\
+             chr1\tt\texon\t7501\t8000\t.\t+\t.\tgene_id \"G_MULTI_PAS_IPA\"; transcript_id \"TM1\";\n\
+             chr1\tt\texon\t7101\t7300\t.\t+\t.\tgene_id \"G_MULTI_PAS_IPA\"; transcript_id \"TM2\";\n\
+             chr1\tt\texon\t7501\t8400\t.\t+\t.\tgene_id \"G_MULTI_PAS_IPA\"; transcript_id \"TM2\";\n\
+             chr1\tt\texon\t7101\t7300\t.\t+\t.\tgene_id \"G_MULTI_PAS_IPA\"; transcript_id \"TM3\";\n\
+             chr1\tt\texon\t7501\t7650\t.\t+\t.\tgene_id \"G_MULTI_PAS_IPA\"; transcript_id \"TM3\";\n\
+             chr1\tt\texon\t9001\t9500\t.\t+\t.\tgene_id \"G_MULTI_PAS_IPA\"; transcript_id \"TM3\";\n",
+        )
+        .unwrap();
+
+        let icfg = IndexBuildConfig {
+            minimizer_k: 13,
+            minimizer_w: 5,
+            decoy_mode: DecoyMode::None,
+            ..Default::default()
+        };
+        build_index_from_files(&fa, &gtf, &lidx, &icfg).unwrap();
+        let idx = MmapIndex::open_no_decoys(&lidx).unwrap();
+        let cfg = EventConfig {
+            mean_read_len: 100.0,
+            min_anno_overhang: 4,
+            ..Default::default()
+        };
+
+        for name in ["G_IPA_POS", "G_IPA_NEG"] {
+            let gid = (0..idx.genes().len())
+                .find(|&i| idx.get_str(idx.genes()[i].gene_id) == name)
+                .unwrap() as u32;
+            let nodes = idx.gene_nodes(gid);
+            let ipa_idx = nodes
+                .iter()
+                .position(|n| n.motif() == EdgeMotif::IPA)
+                .unwrap_or_else(|| panic!("{name}: expected an EdgeMotif::IPA node, got {nodes:?}"));
+            assert_eq!(ipa_idx, 2, "{name}: IPA tail should be node 2");
+
+            // Balanced readthrough (99 reads over avail=99) vs canonical spliced (93 reads over avail=93) -> Psi = 0.50
+            let empty_nodes: FxHashMap<(u32, u16), f64> = FxHashMap::default();
+            let mut edges_map: FxHashMap<(u32, u16, u16), (f64, u32, u32)> = FxHashMap::default();
+            edges_map.insert((gid, 1, 2), (99.0, 40, 3));
+            edges_map.insert((gid, 1, 3), (93.0, 40, 3));
+            let evs = quantify_all_events(&idx, &empty_nodes, &edges_map, &cfg);
+            let ipa_ev = evs
+                .iter()
+                .find(|e| e.gene_id == gid && e.node_1based == 3)
+                .unwrap(); // 1-based node 3 = idx 2
+            assert_eq!(ipa_ev.event_type, "IPA");
+            assert!(
+                (ipa_ev.psi.unwrap() - 0.50).abs() < 1e-6,
+                "{name}: expected unbiased Psi=0.50, got {:?}",
+                ipa_ev.psi
+            );
+
+            // PCR-stack capping on IPA contiguous edge: distinct_pos=1, raw=50 -> capped (much lower than 50)
+            let mut edges_stack: FxHashMap<(u32, u16, u16), (f64, u32, u32)> = FxHashMap::default();
+            edges_stack.insert((gid, 1, 2), (50.0, 1, 50));
+            edges_stack.insert((gid, 1, 3), (50.0, 30, 2));
+            let evs_stack = quantify_all_events(&idx, &empty_nodes, &edges_stack, &cfg);
+            let ipa_stack = evs_stack
+                .iter()
+                .find(|e| e.gene_id == gid && e.node_1based == 3)
+                .unwrap();
+            assert!(
+                ipa_stack.psi.unwrap() < 0.25,
+                "{name}: 1-position PCR stack on IPA boundary must be capped, got {:?}",
+                ipa_stack.psi
+            );
+        }
+
+        // Verify (LL, RS) multi-PAS composite IPA sub-node stays NA
+        let multi_gid = (0..idx.genes().len())
+            .find(|&i| idx.get_str(idx.genes()[i].gene_id) == "G_MULTI_PAS_IPA")
+            .unwrap() as u32;
+        let multi_nodes = idx.gene_nodes(multi_gid);
+        assert!(
+            !multi_nodes.iter().any(|n| n.motif() == EdgeMotif::IPA),
+            "(LL, RS) multi-PAS intronic tail must NOT be classified as EdgeMotif::IPA: {multi_nodes:?}"
+        );
     }
 }

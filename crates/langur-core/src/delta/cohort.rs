@@ -11,11 +11,13 @@ use std::fs::File;
 use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
 
-/// Default canonical spliced Whippet event types included in `langur delta`.
+/// Default canonical spliced + composite-IPA event types included in `langur delta`.
 /// Tandem UTR (`TS`/`TE`) nodes are excluded by default because exon-body coverage
 /// autocorrelation and 3'/5' decay produce 4.4-8.4x higher overdispersion; pass
 /// `--include-utr` (`include_utr: true`) to include them in a separate stratified EB/BH stratum.
-pub const DEFAULT_WHITELIST_EVENTS: [&str; 6] = ["AF", "AL", "RI", "CE", "AA", "AD"];
+/// Composite donor-readthrough intronic polyadenylation (`IPA`, `(LL, SR)`) gets its own isolated
+/// per-event-type BH stratum in `delta/glm.rs` so it never dilutes spliced `AL` power.
+pub const DEFAULT_WHITELIST_EVENTS: [&str; 7] = ["AF", "AL", "RI", "CE", "AA", "AD", "IPA"];
 
 #[derive(Clone, Debug)]
 pub struct CohortReadOptions {

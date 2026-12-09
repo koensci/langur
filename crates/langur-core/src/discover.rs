@@ -6560,8 +6560,8 @@ fn discover_novel_features_with_ablation(
 }
 
 /// Write discovered de novo poly(A) cleavage-site clusters to a PolyASite-2.0-compatible BED6+3
-/// file (`#chrom\tstart\tend\tname\tscore\tstrand\tgene\tsamples\tpas_signal`) directly
-/// consumable by `langur quant --pas`.
+/// file (`#chrom\tstart\tend\tname\tscore\tstrand\tgene\tsamples\tpas_signal`) consumable by
+/// `langur quant --pas <bed> --pas-merge-gtf`.
 pub fn write_discovered_pas_bed(path: &Path, sites: &[DiscoveredPasSite]) -> Result<()> {
     let f = File::create(path).map_err(|source| LangurError::IoPath {
         path: path.to_path_buf(),

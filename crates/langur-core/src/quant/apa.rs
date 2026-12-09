@@ -41,6 +41,11 @@ pub struct ApaConfig {
     pub priming_mask: bool,
     /// Tolerance (bp) around terminal 3'-UTR boundaries when matching external `--pas` BED sites (default `50`).
     pub bed_end_pad_bp: u32,
+    /// Merge annotated GTF terminal ends with `--pas` BED sites per exclusive block (default `false`).
+    /// Kept `false` for curated external atlases (PolyASite 2.0 / PolyA_DB) so `Q-H1` phantom-ALE
+    /// filtering stays intact; enabled automatically by `langur run --discover` when `--pas` is
+    /// sourced from sparse de novo `discover --pas-out` clips.
+    pub merge_gtf_pas: bool,
     /// Deterministic RNG seed for Dirichlet-bootstrap `Inf_Var` estimation (default `42`).
     pub seed: u64,
 }
@@ -54,6 +59,7 @@ impl Default for ApaConfig {
             min_pas_score: 0.0,
             priming_mask: true,
             bed_end_pad_bp: 50,
+            merge_gtf_pas: false,
             seed: 42,
         }
     }
@@ -374,22 +380,22 @@ pub fn is_internal_priming_tract(utr_seq: &[u8], pos_1based: usize) -> bool {
 }
 
 /// Normalize chromosome name for tolerant BED matching (accepts both `"chr1"` and `"1"`).
-fn strip_chr_prefix(name: &str) -> &str {
+pub(crate) fn strip_chr_prefix(name: &str) -> &str {
     name.strip_prefix("chr")
         .or_else(|| name.strip_prefix("CHR"))
         .unwrap_or(name)
 }
 
 #[derive(Clone, Debug)]
-struct BedPasSite {
+pub(crate) struct BedPasSite {
     /// 1-based genomic cleavage coordinate (`end_1` on `+`, `start_0 + 1` on `-`).
-    cleavage_1based: u32,
-    score: f64,
+    pub(crate) cleavage_1based: u32,
+    pub(crate) score: f64,
 }
 
-type BedPasMap = FxHashMap<(String, bool), Vec<BedPasSite>>;
+pub(crate) type BedPasMap = FxHashMap<(String, bool), Vec<BedPasSite>>;
 
-fn parse_pas_bed(path: &Path) -> Result<BedPasMap> {
+pub(crate) fn parse_pas_bed(path: &Path) -> Result<BedPasMap> {
     let mut f = File::open(path).map_err(|source| LangurError::IoPath {
         path: path.to_path_buf(),
         source,
@@ -513,38 +519,56 @@ fn parse_pas_bed(path: &Path) -> Result<BedPasMap> {
 /// Maximum PAS sites retained per gene (preserving distal `utr_len` plus highest-scoring peaks).
 const MAX_PAS_PER_GENE: usize = 64;
 
-/// Score-descending non-maximum suppression (NMS) of `(pos_1based, score)` PAS candidates:
+/// Two-tier score-descending non-maximum suppression (NMS) of `(pos_1based, score, is_bed)` PAS candidates:
 /// - Always pins `utr_len` first if present in `cands`.
-/// - Iterates remaining candidates by descending score (tie-breaking by distal-most position)
-///   and accepts `p` iff every already-accepted site `q` satisfies `p.abs_diff(q) >= min_sep_bp`.
+/// - Deduplicates identical coordinates while keeping BED tier (`is_bed == true`) strictly isolated
+///   from GTF transcript multiplicity (`is_bed == false`), summing scores only within the winning tier.
+/// - Iterates remaining candidates by `(is_bed DESC, score DESC, pos DESC)` so empirical BED cleavage
+///   sites strictly take coordinate priority over nearby GTF ends within `min_sep_bp` regardless of
+///   GTF transcript count or BED score scale, while remaining 100% bit-identical to single-tier NMS
+///   when all candidates share the same `is_bed` value.
 /// - Guarantees strictly `out[i] - out[i - 1] >= min_sep_bp` for all adjacent surviving sites
 ///   and retains at most `MAX_PAS_PER_GENE` highest-scoring sites (never drops long 3'-UTRs).
-fn cluster_pas_sites(mut cands: Vec<(u32, f64)>, utr_len: u32, min_sep_bp: u32) -> SmallVec<[u32; 4]> {
+fn cluster_pas_sites_tiered(
+    mut cands: Vec<(u32, f64, bool)>,
+    utr_len: u32,
+    min_sep_bp: u32,
+) -> SmallVec<[u32; 4]> {
     if cands.is_empty() {
         return SmallVec::new();
     }
     let min_sep_bp = min_sep_bp.max(1);
-    cands.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.total_cmp(&a.1)));
-    // Merge identical coordinates first (summing scores)
-    let mut dedup: Vec<(u32, f64)> = Vec::with_capacity(cands.len());
-    for (p, s) in cands {
+    cands.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| b.2.cmp(&a.2))
+            .then_with(|| b.1.total_cmp(&a.1))
+    });
+    // Merge identical coordinates within the winning tier (BED strictly beats GTF at identical pos)
+    let mut dedup: Vec<(u32, f64, bool)> = Vec::with_capacity(cands.len());
+    for (p, s, is_bed) in cands {
         if let Some(last) = dedup.last_mut() {
             if last.0 == p {
-                last.1 += s;
+                if last.2 == is_bed {
+                    last.1 += s;
+                }
                 continue;
             }
         }
-        dedup.push((p, s));
+        dedup.push((p, s, is_bed));
     }
 
     let mut out: SmallVec<[u32; 4]> = SmallVec::new();
-    let has_utr_end = dedup.iter().any(|&(p, _)| p == utr_len);
+    let has_utr_end = dedup.iter().any(|&(p, _, _)| p == utr_len);
     if has_utr_end {
         out.push(utr_len);
     }
-    // Sort remaining candidates by descending score, then descending position (distal-most on ties)
-    dedup.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| b.0.cmp(&a.0)));
-    for (p, _) in dedup {
+    // Sort remaining candidates by BED priority, then descending score, then descending position
+    dedup.sort_by(|a, b| {
+        b.2.cmp(&a.2)
+            .then_with(|| b.1.total_cmp(&a.1))
+            .then_with(|| b.0.cmp(&a.0))
+    });
+    for (p, _, _) in dedup {
         if out.len() >= MAX_PAS_PER_GENE {
             break;
         }
@@ -554,6 +578,15 @@ fn cluster_pas_sites(mut cands: Vec<(u32, f64)>, utr_len: u32, min_sep_bp: u32) 
     }
     out.sort_unstable();
     out
+}
+
+#[cfg(test)]
+fn cluster_pas_sites(cands: Vec<(u32, f64)>, utr_len: u32, min_sep_bp: u32) -> SmallVec<[u32; 4]> {
+    cluster_pas_sites_tiered(
+        cands.into_iter().map(|(p, s)| (p, s, true)).collect(),
+        utr_len,
+        min_sep_bp,
+    )
 }
 
 #[inline]
@@ -973,8 +1006,8 @@ pub fn build_apa_index(idx: &MmapIndex, cfg: &ApaConfig) -> Result<ApaIndex> {
                 }
             };
 
-            // Gather candidate (pos_1based, score) PAS cleavage offsets within [min_sep..=block_len]
-            let mut cands: Vec<(u32, f64)> = Vec::new();
+            // Gather candidate (pos_1based, score, is_bed) PAS cleavage offsets within [min_sep..=block_len]
+            let mut cands: Vec<(u32, f64, bool)> = Vec::new();
             let mut saw_proximal_bed_pas = false;
             if bed_map.is_some() {
                 if let Some(sites) = bed_sites {
@@ -1003,16 +1036,19 @@ pub fn build_apa_index(idx: &MmapIndex, cfg: &ApaConfig) -> Result<ApaIndex> {
                             continue;
                         }
                         if raw_pos >= min_sep {
-                            cands.push((raw_pos, s.score.max(1e-12)));
+                            cands.push((raw_pos, s.score.max(1e-12), true));
                         }
                     }
                 }
-                // Only anchor annotated distal 3' end on blocks with >= 1 matching external BED site
-                // (prevents unexpressed/unmatched minor exons from fabricating phantom ALE/Composite blocks).
-                if !cands.is_empty() {
-                    cands.push((block_len, 1.0));
+                if !cfg.merge_gtf_pas {
+                    // Only anchor annotated distal 3' end on blocks with >= 1 matching external BED site
+                    // (prevents unexpressed/unmatched minor exons from fabricating phantom ALE/Composite blocks).
+                    if !cands.is_empty() {
+                        cands.push((block_len, 1.0, true));
+                    }
                 }
-            } else {
+            }
+            if bed_map.is_none() || cfg.merge_gtf_pas {
                 for tx in idx.gene_transcripts(gid as u32) {
                     let ts = tx.tx_node_offset as usize;
                     let tnodes = &tx_nodes_all[ts..ts + (tx.num_nodes as usize)];
@@ -1021,13 +1057,13 @@ pub fn build_apa_index(idx: &MmapIndex, cfg: &ApaConfig) -> Result<ApaIndex> {
                             let rel = (last_nid as usize) - u_start;
                             let pos = node_prefix_bp[rel] + nodes[last_nid as usize].len;
                             if pos >= min_sep {
-                                cands.push((pos, 1.0));
+                                cands.push((pos, 1.0, false));
                             }
                         }
                     }
                 }
-                if cands.is_empty() {
-                    cands.push((block_len, 1.0));
+                if !cands.iter().any(|&(p, _, _)| p == block_len) {
+                    cands.push((block_len, 1.0, false));
                 }
             }
 
@@ -1050,14 +1086,14 @@ pub fn build_apa_index(idx: &MmapIndex, cfg: &ApaConfig) -> Result<ApaIndex> {
                 }
                 if utr_seq.len() == block_len as usize {
                     let before = cands.len();
-                    cands.retain(|&(pos, _)| {
+                    cands.retain(|&(pos, _, _)| {
                         pos == block_len || !is_internal_priming_tract(&utr_seq, pos as usize)
                     });
                     block_masked = before - cands.len();
                 }
             }
 
-            let clustered = cluster_pas_sites(cands, block_len, min_sep);
+            let clustered = cluster_pas_sites_tiered(cands, block_len, min_sep);
             if clustered.is_empty() || clustered[0] < min_sep {
                 continue;
             }
@@ -3145,5 +3181,232 @@ mod tests {
         assert!(psi_big.is_finite() && pi_big.iter().all(|v| v.is_finite()));
         let l_nan = vec![vec![f64::NAN, 0.0], vec![200.0, 300.0]];
         assert_eq!(estimate_apa_inf_var(&[50.0, 50.0], &l_nan, &[200, 500], 42, 0), 0.25);
+    }
+
+    #[test]
+    fn test_merge_gtf_pas_hybrid_mode_and_tiered_clustering() {
+        use crate::index::{build_index_from_files, DecoyMode, IndexBuildConfig};
+
+        // 1. Direct two-tier NMS priority tests in `cluster_pas_sites_tiered`:
+        //    a) Sparse BED (score = 3.0) at 520 strictly beats 5x GTF multiplicity (5.0) at 500
+        let c1 = cluster_pas_sites_tiered(
+            vec![
+                (500, 1.0, false),
+                (500, 1.0, false),
+                (500, 1.0, false),
+                (500, 1.0, false),
+                (500, 1.0, false),
+                (520, 3.0, true),
+                (1500, 1.0, false),
+            ],
+            1500,
+            100,
+        );
+        assert_eq!(c1.as_slice(), &[520, 1500], "BED must beat 5x GTF multiplicity within min_sep");
+
+        //    b) Low-TPM BED (0.05) at 520 strictly beats GTF (1.0) at 500
+        let c2 = cluster_pas_sites_tiered(
+            vec![(500, 1.0, false), (520, 0.05, true), (1500, 1.0, false)],
+            1500,
+            100,
+        );
+        assert_eq!(c2.as_slice(), &[520, 1500], "low-score BED must beat GTF end within min_sep");
+
+        //    c) GTF multiplicity at identical pos=500 must NOT inflate BED score at pos=500
+        let c3 = cluster_pas_sites_tiered(
+            vec![
+                (500, 0.05, true),
+                (500, 1.0, false),
+                (500, 1.0, false),
+                (500, 1.0, false),
+                (520, 1.0, true),
+                (1500, 1.0, false),
+            ],
+            1500,
+            100,
+        );
+        assert_eq!(
+            c3.as_slice(),
+            &[520, 1500],
+            "GTF multiplicity at same coord must not inflate BED score over stronger nearby BED"
+        );
+
+        //    d) Distal utr_len appearing as BOTH BED & GTF + BED within min_sep of utr_len keeps utr_len pinned
+        let c4 = cluster_pas_sites_tiered(
+            vec![
+                (500, 1.0, false),
+                (1460, 50.0, true),
+                (1500, 10.0, true),
+                (1500, 1.0, false),
+            ],
+            1500,
+            100,
+        );
+        assert_eq!(c4.as_slice(), &[500, 1500], "utr_len must stay pinned and suppress distal sliver");
+
+        // 2. Full `build_apa_index` comparison: `merge_gtf_pas = false` vs `true`
+        let dir = tempfile::tempdir().unwrap();
+        let fa = dir.path().join("m7.fa");
+        let gtf = dir.path().join("m7.gtf");
+        let bed = dir.path().join("m7.bed");
+        let lidx = dir.path().join("m7.lidx");
+
+        // Priming-free synthetic chromosome (C/G/T only) EXCEPT one explicit genomic A-tract
+        // immediately downstream of pos 18625 (1-based 18626..18635) for priming-mask hybrid testing.
+        let mut seq = vec![b'C'; 26_000];
+        let bases = *b"CGT";
+        let mut x = 0x7777_1234_ABCD_EF01_u64;
+        for b in &mut seq {
+            x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            *b = bases[((x >> 32) % 3) as usize];
+        }
+        // Genomic A-rich priming tract right after 1-based 18625 (0-based 18625..18635)
+        seq[18_625..18_635].copy_from_slice(b"AAAAAAAAAA");
+        std::fs::write(&fa, format!(">chr1\n{}\n", std::str::from_utf8(&seq).unwrap())).unwrap();
+
+        std::fs::write(
+            &gtf,
+            // G_GTF_ONLY: 2-PAS GTF TUTR (1200, 2000), 0 BED hits
+            "chr1\tt\texon\t101\t300\t.\t+\t.\tgene_id \"G_GTF_ONLY\"; transcript_id \"T1\";\n\
+             chr1\tt\texon\t601\t1200\t.\t+\t.\tgene_id \"G_GTF_ONLY\"; transcript_id \"T1\";\n\
+             chr1\tt\texon\t101\t300\t.\t+\t.\tgene_id \"G_GTF_ONLY\"; transcript_id \"T2\";\n\
+             chr1\tt\texon\t601\t2000\t.\t+\t.\tgene_id \"G_GTF_ONLY\"; transcript_id \"T2\";\n\
+             chr1\tt\texon\t2201\t2400\t.\t+\t.\tgene_id \"G_TUTR_1BED\"; transcript_id \"T3\";\n\
+             chr1\tt\texon\t2601\t3200\t.\t+\t.\tgene_id \"G_TUTR_1BED\"; transcript_id \"T3\";\n\
+             chr1\tt\texon\t2201\t2400\t.\t+\t.\tgene_id \"G_TUTR_1BED\"; transcript_id \"T4\";\n\
+             chr1\tt\texon\t2601\t4000\t.\t+\t.\tgene_id \"G_TUTR_1BED\"; transcript_id \"T4\";\n\
+             chr1\tt\texon\t4201\t4400\t.\t+\t.\tgene_id \"G_ALE_1BED\"; transcript_id \"T5\";\n\
+             chr1\tt\texon\t5001\t5500\t.\t+\t.\tgene_id \"G_ALE_1BED\"; transcript_id \"T5\";\n\
+             chr1\tt\texon\t4201\t4400\t.\t+\t.\tgene_id \"G_ALE_1BED\"; transcript_id \"T6\";\n\
+             chr1\tt\texon\t6001\t6500\t.\t+\t.\tgene_id \"G_ALE_1BED\"; transcript_id \"T6\";\n\
+             chr1\tt\texon\t7001\t7200\t.\t+\t.\tgene_id \"G_PROMOTE\"; transcript_id \"T7\";\n\
+             chr1\tt\texon\t7501\t9500\t.\t+\t.\tgene_id \"G_PROMOTE\"; transcript_id \"T7\";\n\
+             chr1\tt\texon\t9701\t9900\t.\t+\t.\tgene_id \"G_BED_PRIO\"; transcript_id \"T8a\";\n\
+             chr1\tt\texon\t10001\t10600\t.\t+\t.\tgene_id \"G_BED_PRIO\"; transcript_id \"T8a\";\n\
+             chr1\tt\texon\t9701\t9900\t.\t+\t.\tgene_id \"G_BED_PRIO\"; transcript_id \"T8b\";\n\
+             chr1\tt\texon\t10001\t10600\t.\t+\t.\tgene_id \"G_BED_PRIO\"; transcript_id \"T8b\";\n\
+             chr1\tt\texon\t9701\t9900\t.\t+\t.\tgene_id \"G_BED_PRIO\"; transcript_id \"T8c\";\n\
+             chr1\tt\texon\t10001\t10600\t.\t+\t.\tgene_id \"G_BED_PRIO\"; transcript_id \"T8c\";\n\
+             chr1\tt\texon\t9701\t9900\t.\t+\t.\tgene_id \"G_BED_PRIO\"; transcript_id \"T8d\";\n\
+             chr1\tt\texon\t10001\t10600\t.\t+\t.\tgene_id \"G_BED_PRIO\"; transcript_id \"T8d\";\n\
+             chr1\tt\texon\t9701\t9900\t.\t+\t.\tgene_id \"G_BED_PRIO\"; transcript_id \"T8e\";\n\
+             chr1\tt\texon\t10001\t10600\t.\t+\t.\tgene_id \"G_BED_PRIO\"; transcript_id \"T8e\";\n\
+             chr1\tt\texon\t9701\t9900\t.\t+\t.\tgene_id \"G_BED_PRIO\"; transcript_id \"T8f\";\n\
+             chr1\tt\texon\t10001\t11500\t.\t+\t.\tgene_id \"G_BED_PRIO\"; transcript_id \"T8f\";\n\
+             chr1\tt\texon\t12001\t12500\t.\t+\t.\tgene_id \"G_CAL_0BED\"; transcript_id \"T9\";\n\
+             chr1\tt\texon\t13001\t14500\t.\t+\t.\tgene_id \"G_CAL_0BED\"; transcript_id \"T9\";\n\
+             chr1\tt\texon\t15001\t15500\t.\t+\t.\tgene_id \"G_CAL_PROX_BED\"; transcript_id \"T10\";\n\
+             chr1\tt\texon\t16001\t17500\t.\t+\t.\tgene_id \"G_CAL_PROX_BED\"; transcript_id \"T10\";\n\
+             chr1\tt\texon\t17701\t17900\t.\t+\t.\tgene_id \"G_PRIME_HYB\"; transcript_id \"T11a\";\n\
+             chr1\tt\texon\t18001\t18600\t.\t+\t.\tgene_id \"G_PRIME_HYB\"; transcript_id \"T11a\";\n\
+             chr1\tt\texon\t17701\t17900\t.\t+\t.\tgene_id \"G_PRIME_HYB\"; transcript_id \"T11b\";\n\
+             chr1\tt\texon\t18001\t19500\t.\t+\t.\tgene_id \"G_PRIME_HYB\"; transcript_id \"T11b\";\n\
+             chr1\tt\texon\t22001\t22200\t.\t-\t.\tgene_id \"G_NEG_HYB\"; transcript_id \"T12a\";\n\
+             chr1\tt\texon\t20901\t21500\t.\t-\t.\tgene_id \"G_NEG_HYB\"; transcript_id \"T12a\";\n\
+             chr1\tt\texon\t22001\t22200\t.\t-\t.\tgene_id \"G_NEG_HYB\"; transcript_id \"T12b\";\n\
+             chr1\tt\texon\t20901\t21500\t.\t-\t.\tgene_id \"G_NEG_HYB\"; transcript_id \"T12b\";\n\
+             chr1\tt\texon\t22001\t22200\t.\t-\t.\tgene_id \"G_NEG_HYB\"; transcript_id \"T12c\";\n\
+             chr1\tt\texon\t20901\t21500\t.\t-\t.\tgene_id \"G_NEG_HYB\"; transcript_id \"T12c\";\n\
+             chr1\tt\texon\t22001\t22200\t.\t-\t.\tgene_id \"G_NEG_HYB\"; transcript_id \"T12d\";\n\
+             chr1\tt\texon\t20001\t21500\t.\t-\t.\tgene_id \"G_NEG_HYB\"; transcript_id \"T12d\";\n",
+        )
+        .unwrap();
+
+        std::fs::write(
+            &bed,
+            // Sparse BED: distal-only on G_TUTR_1BED, block2-only on G_ALE_1BED, proximal on G_PROMOTE,
+            // 3-read peak at 10625 on G_BED_PRIO (beating 5x GTF at 10600), low-score proximal on G_CAL_PROX_BED,
+            // priming-masked BED at 18625 on G_PRIME_HYB (25 bp from unmasked GTF end 18600),
+            // minus-strand BED at 20880 on G_NEG_HYB (21 bp from 3x GTF proximal end 20901).
+            "chr1\t3999\t4000\tdist_only\t10.0\t+\n\
+             chr1\t6499\t6500\tale_b2\t10.0\t+\n\
+             chr1\t8499\t8500\tprox_new\t6.0\t+\n\
+             chr1\t10624\t10625\tbed_prio\t3.0\t+\n\
+             chr1\t16699\t16700\tlow_prox\t1.0\t+\n\
+             chr1\t18624\t18625\tprimed_bed\t20.0\t+\n\
+             chr1\t20879\t20880\tneg_bed_prio\t3.0\t-\n",
+        )
+        .unwrap();
+
+        let icfg = IndexBuildConfig {
+            minimizer_k: 13,
+            minimizer_w: 5,
+            decoy_mode: DecoyMode::None,
+            ..Default::default()
+        };
+        build_index_from_files(&fa, &gtf, &lidx, &icfg).unwrap();
+        let idx = MmapIndex::open_no_decoys(&lidx).unwrap();
+
+        let find = |apa: &ApaIndex, name: &str| -> Option<ApaGene> {
+            apa.genes
+                .iter()
+                .find(|g| idx.get_str(idx.genes()[g.gene_id as usize].gene_id) == name)
+                .cloned()
+        };
+        let is_cal = |apa: &ApaIndex, name: &str| {
+            let gid = (0..idx.genes().len())
+                .find(|&i| idx.get_str(idx.genes()[i].gene_id) == name)
+                .unwrap();
+            let slot = apa.gene_to_apa[gid];
+            slot != u32::MAX && (slot & SINGLE_PAS_TAG) != 0
+        };
+
+        // BED-only mode (`merge_gtf_pas = false`): preserves strict v1.5.0 / Q-H1 behavior
+        let apa_bed = build_apa_index(
+            &idx,
+            &ApaConfig {
+                enabled: true,
+                pas_bed: Some(bed.clone()),
+                min_pas_score: 2.0,
+                merge_gtf_pas: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(find(&apa_bed, "G_GTF_ONLY").is_none());
+        assert!(find(&apa_bed, "G_TUTR_1BED").is_none());
+        assert!(find(&apa_bed, "G_ALE_1BED").is_none(), "Q-H1 must stay intact when merge_gtf_pas=false");
+        assert_eq!(find(&apa_bed, "G_PROMOTE").unwrap().pas_genomic.as_slice(), &[8500, 9500]);
+        assert!(!is_cal(&apa_bed, "G_CAL_0BED"));
+        assert!(!is_cal(&apa_bed, "G_CAL_PROX_BED"));
+
+        // Hybrid mode (`merge_gtf_pas = true`): strict superset of GTF + BED priority + cal recovery
+        let apa_hyb = build_apa_index(
+            &idx,
+            &ApaConfig {
+                enabled: true,
+                pas_bed: Some(bed),
+                min_pas_score: 2.0,
+                merge_gtf_pas: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(find(&apa_hyb, "G_GTF_ONLY").unwrap().pas_genomic.as_slice(), &[1200, 2000]);
+        assert_eq!(find(&apa_hyb, "G_TUTR_1BED").unwrap().pas_genomic.as_slice(), &[3200, 4000]);
+        let g_ale = find(&apa_hyb, "G_ALE_1BED").expect("2-block ALE with 1 sparse BED hit must survive");
+        assert_eq!(g_ale.apa_type, ApaType::Ale);
+        assert_eq!(g_ale.pas_genomic.as_slice(), &[5500, 6500]);
+        assert_eq!(find(&apa_hyb, "G_PROMOTE").unwrap().pas_genomic.as_slice(), &[8500, 9500]);
+        assert_eq!(
+            find(&apa_hyb, "G_BED_PRIO").unwrap().pas_genomic.as_slice(),
+            &[10625, 11500],
+            "3-read BED peak at 10625 must beat 5x GTF end at 10600"
+        );
+        assert!(is_cal(&apa_hyb, "G_CAL_0BED"), "0-BED single-PAS gene must recover into single_pas_cal");
+        assert!(
+            !is_cal(&apa_hyb, "G_CAL_PROX_BED"),
+            "score-filtered proximal BED site must still block single_pas_cal (Q-M1)"
+        );
+        assert_eq!(
+            find(&apa_hyb, "G_PRIME_HYB").unwrap().pas_genomic.as_slice(),
+            &[18600, 19500],
+            "priming-masked BED at 18625 must be dropped before NMS so unmasked GTF end 18600 survives"
+        );
+        assert_eq!(
+            find(&apa_hyb, "G_NEG_HYB").unwrap().pas_genomic.as_slice(),
+            &[20880, 20001],
+            "minus-strand BED at 20880 must beat 3x GTF proximal end 20901 while keeping distal 20001"
+        );
     }
 }

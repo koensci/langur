@@ -249,8 +249,8 @@ def _():
         mean_reads = _fval(row, "MeanReads")
         fdr = _fval(row, "FDR")
         sval = _fval(row, "Svalue")
-        ptc_inc = _truthy(row.get("PTC_Inc")) or cons in ("NMD_on_Inclusion", "PTC_Both")
-        ptc_exc = _truthy(row.get("PTC_Exc")) or cons in ("NMD_on_Exclusion", "PTC_Both")
+        ptc_inc = (cons != "UTR_Only" and _truthy(row.get("PTC_Inc"))) or cons in ("NMD_on_Inclusion", "3UTR_NMD_on_Inclusion", "PTC_Both")
+        ptc_exc = (cons != "UTR_Only" and _truthy(row.get("PTC_Exc"))) or cons in ("NMD_on_Exclusion", "3UTR_NMD_on_Exclusion", "PTC_Both")
 
         len_txt = f"{int(round(elen)):,} bp" if elen is not None else ""
         cons_parts = [p for p in [cons, frame, (f"ΔAA {fmt_int(daa)}" if daa is not None else "")] if p and p != "NA"]
@@ -401,6 +401,19 @@ def _():
                 if inc is not None:
                     parts.append(f'<text x="295" y="{cy - 29}" font-size="10" font-weight="600" fill="{col}" text-anchor="middle">incl {inc:.2f}{html.escape(inc_r)}</text>')
                     parts.append(f'<text x="382" y="{cy + 36}" font-size="10" fill="{exc_col}" text-anchor="middle">alt {exc:.2f}{html.escape(exc_r)}</text>')
+            elif etype == "IPA":
+                # Composite / Donor-Readthrough Intronic Polyadenylation: upstream exon + contiguous intronic tail terminating at PAS vs canonical downstream splicing
+                parts.append(f'<rect x="135" y="{cy - 11}" width="115" height="22" rx="3" fill="#334155"/>')
+                parts.append(f'<rect x="250" y="{cy - 11}" width="140" height="22" rx="2" fill="{alt_fill}" stroke="{alt_stroke}" stroke-width="1.4"/>')
+                parts.append(f'<line x1="250" y1="{cy - 17}" x2="250" y2="{cy + 17}" stroke="#64748b" stroke-width="1.4" stroke-dasharray="3,2"/>')
+                parts.append(f'<line x1="390" y1="{cy - 18}" x2="390" y2="{cy + 18}" stroke="{col}" stroke-width="2.2"/>')
+                parts.append(f'<rect x="515" y="{cy - 11}" width="110" height="22" rx="3" fill="#94a3b8"/>')
+                parts.append(f'<path d="M 250 {cy + 11} Q 382 {cy + 42} 515 {cy + 11}" fill="none" stroke="{exc_col}" stroke-width="{_sw(exc):.2f}" stroke-opacity="{_op(exc):.2f}"/>')
+                if pill_txt:
+                    parts.append(f'<text x="320" y="{cy + 4}" font-size="9.5" font-weight="700" fill="#ffffff" text-anchor="middle">{html.escape(pill_txt)}</text>')
+                if inc is not None:
+                    parts.append(f'<text x="320" y="{cy - 22}" font-size="10" font-weight="600" fill="{col}" text-anchor="middle">IPA {inc:.2f}{html.escape(inc_r)}</text>')
+                    parts.append(f'<text x="382" y="{cy + 36}" font-size="10" fill="{exc_col}" text-anchor="middle">spliced {exc:.2f}{html.escape(exc_r)}</text>')
             elif etype == "TS":
                 # Tandem Transcription Start Site: contiguous 5' extension abutting core exon
                 ext_op = (0.30 + 0.70 * inc) if inc is not None else 0.55
@@ -578,7 +591,8 @@ def _(NULL_VALUES, Path, json, manifest_path_ui, mo, pl):
     _STR_COLS = {
         "Gene", "Gene_Name", "Node", "Top_Node", "Coord", "Top_Coord",
         "Strand", "Top_Strand", "Type", "Top_Type", "Ref_Tx", "Region",
-        "Frame_Effect", "Consequence", "Sample", "Resolved_Strand",
+        "Frame_Effect", "Consequence", "NMD_Escape", "Mechanism_Tag",
+        "Sample", "Resolved_Strand",
         "Inferred_Sex", "Out_Prefix", "Complexity", "PTC_Inc", "PTC_Exc",
         "APA_Shift", "APA_Type", "APA_Viable",
     }
@@ -590,6 +604,7 @@ def _(NULL_VALUES, Path, json, manifest_path_ui, mo, pl):
         "Distal_PAS", "UTR_Span_bp", "Samples_A", "Samples_B", "Samples",
         "Mean_Reads_A", "Mean_Reads_B", "Mean_Reads",
         "Log2FC", "Post_Log2FC", "BaseMean", "Pvalue", "FDR",
+        "DGE_Log2FC", "DGE_Pvalue", "DGE_FDR",
         "Gene_Pvalue", "Gene_FDR", "Top_FDR", "LFSR", "Min_LFSR",
         "Svalue", "Min_Svalue", "Prob_Dpsi", "Max_Prob_Dpsi", "Prob_LFC",
         "Mapped_Pct", "Decoy_Filtered_Pct", "Strand_Sense_Pct",
@@ -841,6 +856,7 @@ def _(
                 coupled = coupled.with_columns(pl.col("Gene").alias("Gene_Name"))
             coupled = coupled.with_columns(
                 pl.lit(None, dtype=pl.Float64).alias("DGE_Log2FC"),
+                pl.lit(None, dtype=pl.Float64).alias("DGE_Pvalue"),
                 pl.lit(None, dtype=pl.Float64).alias("DGE_FDR"),
             )
         else:
@@ -856,11 +872,16 @@ def _(
             coupled = coupled.with_columns(
                 pl.lit(None, dtype=pl.Float64).alias("Top_DeltaPsi"),
                 pl.lit(None, dtype=pl.Float64).alias("Gene_FDR"),
+                pl.lit(None, dtype=pl.Utf8).alias("Top_Type"),
             )
 
         if has_annot and "Top_Node" in coupled.columns and "Top_Coord" in coupled.columns:
+            ann_sel = [
+                c for c in ["Gene", "Node", "Coord", "Strand", "Type", "Consequence", "NMD_Escape", "Frame_Effect", "Delta_AA"]
+                if c in df_diff.columns
+            ]
             ann_keys = (
-                df_diff.select(["Gene", "Node", "Coord", "Strand", "Type", "Consequence", "Frame_Effect", "Delta_AA"])
+                df_diff.select(ann_sel)
                 .unique(subset=["Gene", "Node", "Coord", "Strand", "Type"], keep="first")
                 .rename(
                     {
@@ -879,7 +900,24 @@ def _(
                 how="left",
             )
         else:
-            coupled = coupled.with_columns(pl.lit("NA").alias("Consequence"))
+            coupled = coupled.with_columns(
+                pl.lit("NA").alias("Consequence"),
+                pl.lit("NA").alias("Frame_Effect"),
+                pl.lit(None, dtype=pl.Float64).alias("Delta_AA"),
+            )
+
+        # Ensure optional partial-modality columns always exist with safe typed nulls
+        _def_adds = []
+        if "DGE_Pvalue" not in coupled.columns:
+            _def_adds.append(pl.lit(None, dtype=pl.Float64).alias("DGE_Pvalue"))
+        if "Top_Type" not in coupled.columns:
+            _def_adds.append(pl.lit(None, dtype=pl.Utf8).alias("Top_Type"))
+        if "Frame_Effect" not in coupled.columns:
+            _def_adds.append(pl.lit("NA", dtype=pl.Utf8).alias("Frame_Effect"))
+        if "Delta_AA" not in coupled.columns:
+            _def_adds.append(pl.lit(None, dtype=pl.Float64).alias("Delta_AA"))
+        if _def_adds:
+            coupled = coupled.with_columns(_def_adds)
 
         use_eb = bool(use_eb_toggle.value)
         sp_eff_col = (
@@ -907,6 +945,8 @@ def _(
         dpsi_cut = float(dpsi_slider.value)
         lfc_cut = float(lfc_slider.value)
 
+        sp_is_cont = df_diff is not None and ("MeanPsi" in df_diff.columns and "Psi_A" not in df_diff.columns)
+        dge_is_cont = has_dge and df_dge is not None and ("Mean_TPM" in df_dge.columns and "Mean_TPM_A" not in df_dge.columns)
         sp_has_eff = sp_eff_col in coupled.columns and coupled[sp_eff_col].is_not_null().sum() > 0
         dge_has_eff = dge_eff_col in coupled.columns and coupled[dge_eff_col].is_not_null().sum() > 0
 
@@ -915,50 +955,69 @@ def _(
             if sp_sig_col in coupled.columns
             else pl.lit(False)
         )
-        if sp_has_eff:
+        if sp_has_eff and not sp_is_cont:
             sig_sp = sig_sp & pl.col(sp_eff_col).is_not_null() & (pl.col(sp_eff_col).abs() >= dpsi_cut)
 
-        sig_dge = (
+        dge_sig_no_lfc = (
             (pl.col(dge_sig_col).is_not_null() & (pl.col(dge_sig_col) <= fdr_cut))
             if dge_sig_col in coupled.columns
             else pl.lit(False)
         )
-        if dge_has_eff:
+        sig_dge = dge_sig_no_lfc
+        if dge_has_eff and not dge_is_cont:
             sig_dge = sig_dge & pl.col(dge_eff_col).is_not_null() & (pl.col(dge_eff_col).abs() >= lfc_cut)
 
         cons = pl.col("Consequence").fill_null("NA")
+        top_type = pl.col("Top_Type").fill_null("NA")
         coupled = coupled.with_columns(
             (pl.col(sp_eff_col) if sp_eff_col in coupled.columns else pl.lit(None, dtype=pl.Float64)).alias("Plot_DeltaPsi"),
             (pl.col(dge_eff_col) if dge_eff_col in coupled.columns else pl.lit(None, dtype=pl.Float64)).alias("Plot_Log2FC"),
         )
 
+        has_dir = pl.col("Plot_DeltaPsi").is_not_null() & pl.col("Plot_Log2FC").is_not_null()
+        is_nmd_inc = cons.is_in(["NMD_on_Inclusion", "3UTR_NMD_on_Inclusion"])
+        is_nmd_exc = cons.is_in(["NMD_on_Exclusion", "3UTR_NMD_on_Exclusion"])
+        nmd_down = has_dir & (
+            (is_nmd_inc & (pl.col("Plot_DeltaPsi") > 0) & (pl.col("Plot_Log2FC") < 0))
+            | (is_nmd_exc & (pl.col("Plot_DeltaPsi") < 0) & (pl.col("Plot_Log2FC") < 0))
+        )
+        nmd_up = has_dir & (
+            (is_nmd_inc & (pl.col("Plot_DeltaPsi") < 0) & (pl.col("Plot_Log2FC") > 0))
+            | (is_nmd_exc & (pl.col("Plot_DeltaPsi") > 0) & (pl.col("Plot_Log2FC") > 0))
+        )
+        nmd_disc = has_dir & (
+            (is_nmd_inc & (((pl.col("Plot_DeltaPsi") > 0) & (pl.col("Plot_Log2FC") > 0)) | ((pl.col("Plot_DeltaPsi") < 0) & (pl.col("Plot_Log2FC") < 0))))
+            | (is_nmd_exc & (((pl.col("Plot_DeltaPsi") < 0) & (pl.col("Plot_Log2FC") > 0)) | ((pl.col("Plot_DeltaPsi") > 0) & (pl.col("Plot_Log2FC") < 0))))
+        )
+        is_ipa_trunc = top_type.is_in(["AL", "IPA"]) & (
+            (pl.col("Delta_AA").is_not_null() & (pl.col("Delta_AA") < 0))
+            | ((cons == "Start_or_Stop_Altered") & pl.col("Delta_AA").is_null())
+        )
+        ipa_down = has_dir & is_ipa_trunc & (pl.col("Plot_DeltaPsi") > 0) & (pl.col("Plot_Log2FC") < 0)
+        ipa_up = has_dir & is_ipa_trunc & (pl.col("Plot_DeltaPsi") < 0) & (pl.col("Plot_Log2FC") > 0)
+        dge_nom = pl.col("DGE_Pvalue").is_not_null() & (pl.col("DGE_Pvalue") < 0.05)
+
         tag_expr = (
-            pl.when(
-                sig_sp
-                & sig_dge
-                & pl.col("Plot_DeltaPsi").is_not_null()
-                & pl.col("Plot_Log2FC").is_not_null()
-                & (
-                    ((cons == "NMD_on_Inclusion") & (pl.col("Plot_DeltaPsi") > 0) & (pl.col("Plot_Log2FC") < 0))
-                    | ((cons == "NMD_on_Exclusion") & (pl.col("Plot_DeltaPsi") < 0) & (pl.col("Plot_Log2FC") < 0))
-                )
-            )
+            pl.when(sig_sp & dge_sig_no_lfc & nmd_down)
             .then(pl.lit("Poison_Exon_NMD_Down"))
-            .when(
-                sig_sp
-                & sig_dge
-                & pl.col("Plot_DeltaPsi").is_not_null()
-                & pl.col("Plot_Log2FC").is_not_null()
-                & (
-                    ((cons == "NMD_on_Inclusion") & (pl.col("Plot_DeltaPsi") < 0) & (pl.col("Plot_Log2FC") > 0))
-                    | ((cons == "NMD_on_Exclusion") & (pl.col("Plot_DeltaPsi") > 0) & (pl.col("Plot_Log2FC") > 0))
-                )
-            )
+            .when(sig_sp & dge_sig_no_lfc & nmd_up)
             .then(pl.lit("NMD_Rescue_Up"))
-            .when(sig_sp & (~sig_dge) & (cons == "In-frame_CDS"))
-            .then(pl.lit("Protein_Isoform_Switch"))
+            .when(sig_sp & dge_sig_no_lfc & ipa_down)
+            .then(pl.lit("IPA_Truncated_Down"))
+            .when(sig_sp & dge_sig_no_lfc & ipa_up)
+            .then(pl.lit("IPA_Rescue_Up"))
+            .when(sig_sp & dge_sig_no_lfc & nmd_disc)
+            .then(pl.lit("NMD_Discordant"))
+            .when(sig_sp & (~dge_sig_no_lfc) & dge_nom & nmd_down)
+            .then(pl.lit("Poison_Exon_NMD_Likely"))
+            .when(sig_sp & (~dge_sig_no_lfc) & dge_nom & nmd_up)
+            .then(pl.lit("NMD_Rescue_Likely"))
             .when(sig_sp & sig_dge)
             .then(pl.lit("Complex_Coupled"))
+            .when(sig_sp & (~sig_dge) & (cons == "In-frame_CDS"))
+            .then(pl.lit("Protein_Isoform_Switch"))
+            .when(sig_sp & (~sig_dge) & cons.is_in(["Frameshift_NoNMD", "Start_or_Stop_Altered"]))
+            .then(pl.lit("Termini_or_Cterm_Switch"))
             .when(sig_sp)
             .then(pl.lit("Splicing_Only"))
             .when(sig_dge)
@@ -1074,7 +1133,7 @@ def _(build_fmt_map, df_diff, gene_inspector_ui, has_diff, mo, pl, select_displa
             _ev_priority = [
                 "Node", "Type", "Coord", "Strand", "Post_DeltaPsi", "DeltaPsi",
                 "Svalue", "FDR", "Psi_A", "Psi_B", "MeanPsi", "MeanReads_A", "MeanReads_B", "MeanReads",
-                "Consequence", "Frame_Effect", "Delta_AA", "Event_Len_bp", "Pvalue",
+                "Consequence", "NMD_Escape", "Frame_Effect", "Delta_AA", "Event_Len_bp", "Pvalue",
             ]
             _ev_disp = select_display_df(_g_evts, _ev_priority, drop_cols=["Gene", "Gene_Name"])
             gene_events_table_ui = mo.ui.table(
@@ -1623,7 +1682,7 @@ def _(
 
         _sp_priority = [
             "Gene_Name", "Type", "Coord", "Strand", _d_eff_col, "DeltaPsi",
-            _d_sig_col, "FDR", "Consequence", "Frame_Effect", "Delta_AA",
+            _d_sig_col, "FDR", "Consequence", "NMD_Escape", "Frame_Effect", "Delta_AA",
             "Psi_A", "Psi_B", "MeanPsi", "MeanReads_A", "MeanReads_B", "MeanReads",
             "Event_Len_bp", "Node", "Gene",
         ]
@@ -2581,7 +2640,13 @@ def _(
     _TAG_DOMAIN = [
         "Poison_Exon_NMD_Down",
         "NMD_Rescue_Up",
+        "IPA_Truncated_Down",
+        "IPA_Rescue_Up",
+        "NMD_Discordant",
+        "Poison_Exon_NMD_Likely",
+        "NMD_Rescue_Likely",
         "Protein_Isoform_Switch",
+        "Termini_or_Cterm_Switch",
         "Complex_Coupled",
         "Splicing_Only",
         "DGE_Only",
@@ -2590,7 +2655,13 @@ def _(
     _TAG_COLORS = [
         "#dc2626",  # Poison_Exon_NMD_Down
         "#0d9488",  # NMD_Rescue_Up
+        "#be123c",  # IPA_Truncated_Down
+        "#047857",  # IPA_Rescue_Up
+        "#d946ef",  # NMD_Discordant
+        "#f87171",  # Poison_Exon_NMD_Likely
+        "#2dd4bf",  # NMD_Rescue_Likely
         "#2563eb",  # Protein_Isoform_Switch
+        "#0284c7",  # Termini_or_Cterm_Switch
         "#9333ea",  # Complex_Coupled
         "#f59e0b",  # Splicing_Only
         "#64748b",  # DGE_Only
@@ -2647,11 +2718,17 @@ def _(
             ]
 
             _nmd_hits = _sig_both.filter(
-                pl.col("Mechanism_Tag").is_in(["Poison_Exon_NMD_Down", "NMD_Rescue_Up"])
+                pl.col("Mechanism_Tag").is_in([
+                    "Poison_Exon_NMD_Down", "NMD_Rescue_Up",
+                    "IPA_Truncated_Down", "IPA_Rescue_Up",
+                    "NMD_Discordant", "Poison_Exon_NMD_Likely", "NMD_Rescue_Likely",
+                ])
             ).head(15)
             _other_hits = (
                 _sig_both.filter(
-                    pl.col("Mechanism_Tag").is_in(["Protein_Isoform_Switch", "Complex_Coupled"])
+                    pl.col("Mechanism_Tag").is_in([
+                        "Protein_Isoform_Switch", "Termini_or_Cterm_Switch", "Complex_Coupled"
+                    ])
                 )
                 .sort(pl.col("Plot_DeltaPsi").abs(), descending=True)
                 .head(6)
@@ -2891,7 +2968,12 @@ def _(df_coupled, filtered_apa, filtered_dge, filtered_diff, mo, pl):
             )
         )
     if df_coupled is not None and df_coupled.height > 0:
-        _dual_tags = ["Poison_Exon_NMD_Down", "NMD_Rescue_Up", "Protein_Isoform_Switch", "Complex_Coupled"]
+        _dual_tags = [
+            "Poison_Exon_NMD_Down", "NMD_Rescue_Up",
+            "IPA_Truncated_Down", "IPA_Rescue_Up",
+            "NMD_Discordant", "Poison_Exon_NMD_Likely", "NMD_Rescue_Likely",
+            "Protein_Isoform_Switch", "Termini_or_Cterm_Switch", "Complex_Coupled",
+        ]
         _dual_genes = df_coupled.filter(pl.col("Mechanism_Tag").is_in(_dual_tags)).drop(
             [c for c in ["Plot_DeltaPsi", "Plot_Log2FC"] if c in df_coupled.columns]
         )
@@ -2964,7 +3046,13 @@ spliced_genes = (
         pl.col("Mechanism_Tag").is_in([
             "Poison_Exon_NMD_Down",
             "NMD_Rescue_Up",
+            "IPA_Truncated_Down",
+            "IPA_Rescue_Up",
+            "NMD_Discordant",
+            "Poison_Exon_NMD_Likely",
+            "NMD_Rescue_Likely",
             "Protein_Isoform_Switch",
+            "Termini_or_Cterm_Switch",
             "Complex_Coupled",
             "Splicing_Only",
         ])

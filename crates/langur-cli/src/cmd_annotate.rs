@@ -25,12 +25,33 @@ pub struct AnnotateArgs {
     /// Distance threshold (nt) upstream of the last exon-exon junction (dist > ejc_dist triggers NMD/PTC)
     #[arg(long = "ejc-dist", default_value_t = 50)]
     pub ejc_dist: usize,
+
+    /// Optional sibling differential gene expression table (<out>.dge.diff.gz) to append
+    /// DGE_Log2FC, DGE_Pvalue, DGE_FDR, and event-level Splicing × DGE Mechanism_Tag columns
+    #[arg(long = "dge")]
+    pub dge: Option<PathBuf>,
+
+    /// FDR significance threshold used for Mechanism_Tag when --dge is provided (default: 0.05)
+    #[arg(long = "fdr-cut", default_value_t = 0.05)]
+    pub fdr_cut: f64,
+
+    /// Minimum |DeltaPsi| threshold for 2-group splicing significance in Mechanism_Tag (default: 0.10)
+    #[arg(long = "dpsi-cut", default_value_t = 0.10)]
+    pub dpsi_cut: f64,
+
+    /// Minimum |Log2FC| threshold for non-NMD/non-IPA DGE significance in Mechanism_Tag (default: 0.50)
+    #[arg(long = "lfc-cut", default_value_t = 0.50)]
+    pub lfc_cut: f64,
 }
 
 pub fn run(args: AnnotateArgs) -> Result<()> {
     let t0 = Instant::now();
     let cfg = AnnotateConfig {
         ejc_dist: args.ejc_dist,
+        dge_path: args.dge,
+        fdr_cut: args.fdr_cut,
+        dpsi_cut: args.dpsi_cut,
+        lfc_cut: args.lfc_cut,
     };
     cfg.validate()?;
 
@@ -43,7 +64,7 @@ pub fn run(args: AnnotateArgs) -> Result<()> {
         args.out.display()
     );
     eprintln!(
-        "  CDS: {} (NMD_on_Inclusion={}, NMD_on_Exclusion={}, PTC_Both={}, In-frame_CDS={}, Frameshift_NoNMD={}, Start_or_Stop_Altered={}) | UTR_Only={} | Non-coding={} | Circular_RNA={} | NA={}",
+        "  CDS: {} (NMD_on_Inclusion={}, NMD_on_Exclusion={}, PTC_Both={}, In-frame_CDS={}, Frameshift_NoNMD={}, Start_or_Stop_Altered={}) | 3UTR_NMD: inc={}, exc={} | UTR_Only={} | Non-coding={} | Circular_RNA={} | NA={}",
         sum.annotated_coding,
         sum.nmd_on_inclusion,
         sum.nmd_on_exclusion,
@@ -51,6 +72,8 @@ pub fn run(args: AnnotateArgs) -> Result<()> {
         sum.in_frame_cds,
         sum.frameshift_no_nmd,
         sum.start_or_stop_altered,
+        sum.utr3_nmd_inc,
+        sum.utr3_nmd_exc,
         sum.utr_only,
         sum.non_coding,
         sum.circular_rna,

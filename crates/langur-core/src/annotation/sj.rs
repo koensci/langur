@@ -13,6 +13,7 @@
 
 use crate::annotation::RefSet;
 use crate::error::{LangurError, Result};
+use crate::quant::apa::{parse_pas_bed, strip_chr_prefix, BedPasMap};
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::io::BufRead;
 use std::path::{Path, PathBuf};
@@ -63,6 +64,14 @@ pub struct SjSupplementOptions {
     pub allow_both_novel: bool,
     /// Input table format (default `Auto`).
     pub format: SjFormat,
+    /// Optional PAS cleavage-site BED file (PolyASite 2.0 / PolyA_DB / `discover --pas-out`;
+    /// plain or `.gz`) used alongside `--sj` to bound orphan intronic spliced-IPA acceptors
+    /// (e.g. *STMN2* cryptic exon 2a) into exact `AL` terminal exons instead of stretching to
+    /// the next exon as `AA`.
+    pub pas_bed: Option<PathBuf>,
+    /// Minimum BED column-5 score required for `--pas` sites when bounding orphan spliced IPA
+    /// (default `0.0` = keep all).
+    pub pas_min_score: f64,
 }
 
 impl Default for SjSupplementOptions {
@@ -72,8 +81,42 @@ impl Default for SjSupplementOptions {
             min_frac: 0.0,
             allow_both_novel: false,
             format: SjFormat::Auto,
+            pas_bed: None,
+            pas_min_score: 0.0,
         }
     }
+}
+
+/// Minimum distance (bp) from an orphan intronic novel acceptor to the next downstream boundary
+/// before searching `--pas` for spliced-IPA termination (protects proximal *SF3B1*/U2AF1 `AA` sites).
+const SPLICED_IPA_MIN_NEXT_BOUNDARY_DIST: u32 = 250;
+/// Minimum synthesized spliced-IPA terminal exon span (bp) from orphan splice site to PAS cleavage.
+const SPLICED_IPA_MIN_EXON_LEN: u32 = 50;
+/// Maximum synthesized spliced-IPA terminal exon span (bp) from orphan splice site to PAS cleavage.
+const SPLICED_IPA_MAX_EXON_LEN: u32 = 3_000;
+/// Minimum intronic clearance (bp) between synthesized spliced-IPA PAS and the next downstream boundary.
+const SPLICED_IPA_MIN_BOUNDARY_GAP: u32 = 100;
+
+#[inline]
+fn pos_in_merged_exons(merged_exons: &[(u32, u32)], pos: u32) -> bool {
+    let idx = merged_exons.partition_point(|&(s, _)| s <= pos);
+    idx > 0 && merged_exons[idx - 1].1 >= pos
+}
+
+fn build_merged_exons(exons: &[(u32, u32)]) -> Vec<(u32, u32)> {
+    let mut sorted: Vec<(u32, u32)> = exons.to_vec();
+    sorted.sort_unstable();
+    let mut merged: Vec<(u32, u32)> = Vec::with_capacity(sorted.len());
+    for (s, e) in sorted {
+        if let Some(last) = merged.last_mut() {
+            if s <= last.1.saturating_add(1) {
+                last.1 = last.1.max(e);
+                continue;
+            }
+        }
+        merged.push((s, e));
+    }
+    merged
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -394,9 +437,19 @@ pub fn supplement_refset_from_sj(
             opts.min_frac
         )));
     }
+    if !opts.pas_min_score.is_finite() || opts.pas_min_score < 0.0 {
+        return Err(LangurError::InvalidParam(format!(
+            "--pas-min-score must be finite and >= 0, got {}",
+            opts.pas_min_score
+        )));
+    }
     if sj_paths.is_empty() {
         return Ok((0, 0));
     }
+    let pas_map: Option<BedPasMap> = match opts.pas_bed.as_ref() {
+        Some(p) => Some(parse_pas_bed(p)?),
+        None => None,
+    };
 
     // Aggregate read counts across all input files by (chrom, donor, accep, strand_code).
     // When `opts.min_frac > 0.0`, also track per-file maximum anchor fractions (`max_don_frac_pos`,
@@ -700,6 +753,164 @@ pub fn supplement_refset_from_sj(
         gene.acc.extend_from_slice(&new_acc);
         gene.acc.sort_unstable();
         gene.acc.dedup();
+
+        // Bound orphan intronic spliced-IPA acceptors (e.g. STMN2 cryptic exon 2a) via `--pas`:
+        // - `+` strand: strictly novel internal intronic `a` in `new_acc` whose next downstream
+        //   boundary is NOT a `don`/`txen` (so paired cryptic `CE`s are never split) and lies
+        //   `>= 250 bp` away (protecting proximal *SF3B1*/U2AF1 novel `AA` sites).
+        // - `-` strand: exact genomic mirror — strictly novel internal intronic `d` in `new_don`
+        //   (transcript 3'SS acceptor) whose next upstream-genomic boundary is NOT an `acc`/`txst`
+        //   and lies `>= 250 bp` away.
+        // Synthesizes `(a, pas)` / `(pas, d)` with `txen`/`txst` so `builder.rs` emits `(LR, SR)` = `AL`.
+        if let Some(ref pmap) = pas_map {
+            let chrom_key = strip_chr_prefix(&gene.chrom).to_owned();
+            if let Some(sites) = pmap.get(&(chrom_key, gene.strand)) {
+                // Keep `merged_exons`, `gene.txst`, `gene.txen`, `gene.don`, and `gene.acc`
+                // strictly immutable and sorted throughout the bounding loop so `partition_point`
+                // and `binary_search` invariants always hold across multi-isoform and multi-site genes.
+                let merged_exons = build_merged_exons(&gene.exons);
+                let mut all_bounds: Vec<u32> = Vec::with_capacity(
+                    gene.acc.len() + gene.don.len() + gene.txst.len() + gene.txen.len(),
+                );
+                all_bounds.extend_from_slice(&gene.acc);
+                all_bounds.extend_from_slice(&gene.don);
+                all_bounds.extend_from_slice(&gene.txst);
+                all_bounds.extend_from_slice(&gene.txen);
+                all_bounds.sort_unstable();
+                all_bounds.dedup();
+
+                let mut pending_txst: Vec<u32> = Vec::new();
+                let mut pending_txen: Vec<u32> = Vec::new();
+                let mut pending_exons: Vec<(u32, u32)> = Vec::new();
+
+                if gene.strand {
+                    for &a in &new_acc {
+                        if anno_acc_set.contains(&a)
+                            || a <= min_s
+                            || a >= max_e
+                            || pos_in_merged_exons(&merged_exons, a)
+                            || gene.don.binary_search(&a).is_ok()
+                            || gene.txen.binary_search(&a).is_ok()
+                        {
+                            continue;
+                        }
+                        let nb_idx = all_bounds.partition_point(|&b| b <= a);
+                        if nb_idx >= all_bounds.len() {
+                            continue;
+                        }
+                        let next_b = all_bounds[nb_idx];
+                        if next_b.saturating_sub(a) < SPLICED_IPA_MIN_NEXT_BOUNDARY_DIST {
+                            continue;
+                        }
+                        // Skip if `a` is already closed by a downstream donor (cryptic CE) or txen
+                        if gene.don.binary_search(&next_b).is_ok()
+                            || gene.txen.binary_search(&next_b).is_ok()
+                        {
+                            continue;
+                        }
+                        let win_lo = a.saturating_add(SPLICED_IPA_MIN_EXON_LEN);
+                        let win_hi = a
+                            .saturating_add(SPLICED_IPA_MAX_EXON_LEN)
+                            .min(next_b.saturating_sub(SPLICED_IPA_MIN_BOUNDARY_GAP));
+                        if win_lo > win_hi {
+                            continue;
+                        }
+                        let lo_idx = sites.partition_point(|s| s.cleavage_1based < win_lo);
+                        let mut best: Option<(u32, f64)> = None;
+                        for s in &sites[lo_idx..] {
+                            if s.cleavage_1based > win_hi {
+                                break;
+                            }
+                            if s.score < opts.pas_min_score {
+                                continue;
+                            }
+                            let better = match best {
+                                None => true,
+                                Some((bp, bs)) => {
+                                    s.score > bs
+                                        || (s.score == bs && s.cleavage_1based < bp)
+                                }
+                            };
+                            if better {
+                                best = Some((s.cleavage_1based, s.score));
+                            }
+                        }
+                        if let Some((pas_pos, _)) = best {
+                            pending_txen.push(pas_pos);
+                            pending_exons.push((a, pas_pos));
+                        }
+                    }
+                } else {
+                    for &d in &new_don {
+                        if anno_don_set.contains(&d)
+                            || d <= min_s
+                            || d >= max_e
+                            || pos_in_merged_exons(&merged_exons, d)
+                            || gene.acc.binary_search(&d).is_ok()
+                            || gene.txst.binary_search(&d).is_ok()
+                        {
+                            continue;
+                        }
+                        let pb_idx = all_bounds.partition_point(|&b| b < d);
+                        if pb_idx == 0 {
+                            continue;
+                        }
+                        let prev_b = all_bounds[pb_idx - 1];
+                        if d.saturating_sub(prev_b) < SPLICED_IPA_MIN_NEXT_BOUNDARY_DIST {
+                            continue;
+                        }
+                        // Skip if `d` is already closed on its 3'-transcript (genomic-left) side by an acc (CE) or txst
+                        if gene.acc.binary_search(&prev_b).is_ok()
+                            || gene.txst.binary_search(&prev_b).is_ok()
+                        {
+                            continue;
+                        }
+                        let win_lo = d
+                            .saturating_sub(SPLICED_IPA_MAX_EXON_LEN)
+                            .max(prev_b.saturating_add(SPLICED_IPA_MIN_BOUNDARY_GAP));
+                        let win_hi = d.saturating_sub(SPLICED_IPA_MIN_EXON_LEN);
+                        if win_lo > win_hi {
+                            continue;
+                        }
+                        let lo_idx = sites.partition_point(|s| s.cleavage_1based < win_lo);
+                        let mut best: Option<(u32, f64)> = None;
+                        for s in &sites[lo_idx..] {
+                            if s.cleavage_1based > win_hi {
+                                break;
+                            }
+                            if s.score < opts.pas_min_score {
+                                continue;
+                            }
+                            let better = match best {
+                                None => true,
+                                Some((bp, bs)) => {
+                                    s.score > bs
+                                        || (s.score == bs && s.cleavage_1based > bp)
+                                }
+                            };
+                            if better {
+                                best = Some((s.cleavage_1based, s.score));
+                            }
+                        }
+                        if let Some((pas_pos, _)) = best {
+                            pending_txst.push(pas_pos);
+                            pending_exons.push((pas_pos, d));
+                        }
+                    }
+                }
+
+                if !pending_exons.is_empty() {
+                    gene.txst.extend_from_slice(&pending_txst);
+                    gene.txst.sort_unstable();
+                    gene.txst.dedup();
+                    gene.txen.extend_from_slice(&pending_txen);
+                    gene.txen.sort_unstable();
+                    gene.txen.dedup();
+                    gene.exons.extend_from_slice(&pending_exons);
+                    gene.exons = build_merged_exons(&gene.exons);
+                }
+            }
+        }
 
         // Re-clean txst/txen against updated splice sites
         let updated_acc: FxHashSet<u32> = gene.acc.iter().copied().collect();
@@ -1074,5 +1285,235 @@ chr2\tsrc\texon\t701\t900\t.\t-\t.\tgene_id \"G_NEG\"; transcript_id \"T2\";\n";
         .unwrap();
         assert_eq!(added_neg, 1);
         assert_eq!(rs_neg.genes[0].novel_acc, vec![1651]);
+    }
+
+    #[test]
+    fn test_spliced_ipa_pas_bounding_plus_minus_and_negative_controls() {
+        use crate::graph::EdgeMotif;
+        use crate::index::{build_index_from_files, DecoyMode, IndexBuildConfig, MmapIndex};
+
+        let dir = tempfile::tempdir().unwrap();
+        let fa = dir.path().join("ipa_c1.fa");
+        let gtf = dir.path().join("ipa_c1.gtf");
+        let sj = dir.path().join("ipa_c1.SJ.out.tab");
+        let pas = dir.path().join("ipa_c1.pas.bed");
+        let lidx = dir.path().join("ipa_c1.lidx");
+
+        // 45 kb synthetic chromosome
+        let mut seq = vec![b'C'; 45_000];
+        let bases = *b"ACGT";
+        let mut x = 0xCAFE_BABE_1234_5678_u64;
+        for b in &mut seq {
+            x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            *b = bases[((x >> 32) & 3) as usize];
+        }
+        std::fs::write(&fa, format!(">chr1\n{}\n", std::str::from_utf8(&seq).unwrap())).unwrap();
+
+        // 6 genes:
+        // 1. G_POS_IPA (+): E1 101..300, E2 5001..5300; orphan novel_acc=1501, PAS at 1700 (score 2) & 1800 (score 10) -> AL 1501..1800
+        // 2. G_NEG_IPA (-): E_down 6101..6400, E_up 11001..11300; orphan novel_don=9500 (transcript acc!),
+        //    equal-score PAS at 9250 (score 5) & 9100 (score 5) -> nearest (9250) wins -> AL 9250..9500
+        // 3. G_SF3B1_AA (+): E1 12101..12300, E2 13501..13800; novel_acc=13483 (18 bp before E2) -> stays AA
+        // 4. G_PAIR_CE (+): E1 15101..15300, E2 18501..18800; paired cryptic CE 16501..16900 with BED PAS at 16700 -> stays CE (not split!)
+        // 5. G_MID_EXON (+): E1 20101..20300, E2 21001..22500; novel_acc=21501 inside annotated E2 with BED PAS at 21800 -> NOT split into AL!
+        // 6. G_FAR_PAS (+): E1 25101..25300, E2 35001..35300; orphan novel_acc=26001, only PAS at 29500 (> 3000 bp) -> stays AA
+        std::fs::write(
+            &gtf,
+            "chr1\tt\texon\t101\t300\t.\t+\t.\tgene_id \"G_POS_IPA\"; transcript_id \"T1\";\n\
+             chr1\tt\texon\t5001\t5300\t.\t+\t.\tgene_id \"G_POS_IPA\"; transcript_id \"T1\";\n\
+             chr1\tt\texon\t6101\t6400\t.\t-\t.\tgene_id \"G_NEG_IPA\"; transcript_id \"T2\";\n\
+             chr1\tt\texon\t11001\t11300\t.\t-\t.\tgene_id \"G_NEG_IPA\"; transcript_id \"T2\";\n\
+             chr1\tt\texon\t12101\t12300\t.\t+\t.\tgene_id \"G_SF3B1_AA\"; transcript_id \"T3\";\n\
+             chr1\tt\texon\t13501\t13800\t.\t+\t.\tgene_id \"G_SF3B1_AA\"; transcript_id \"T3\";\n\
+             chr1\tt\texon\t15101\t15300\t.\t+\t.\tgene_id \"G_PAIR_CE\"; transcript_id \"T4\";\n\
+             chr1\tt\texon\t18501\t18800\t.\t+\t.\tgene_id \"G_PAIR_CE\"; transcript_id \"T4\";\n\
+             chr1\tt\texon\t20101\t20300\t.\t+\t.\tgene_id \"G_MID_EXON\"; transcript_id \"T5\";\n\
+             chr1\tt\texon\t21001\t22500\t.\t+\t.\tgene_id \"G_MID_EXON\"; transcript_id \"T5\";\n\
+             chr1\tt\texon\t25101\t25300\t.\t+\t.\tgene_id \"G_FAR_PAS\"; transcript_id \"T6\";\n\
+             chr1\tt\texon\t35001\t35300\t.\t+\t.\tgene_id \"G_FAR_PAS\"; transcript_id \"T6\";\n",
+        )
+        .unwrap();
+
+        std::fs::write(
+            &sj,
+            // G_POS_IPA (+): 300 -> 1501 (intron 301..1500)
+            "chr1\t301\t1500\t1\t1\t0\t20\t0\t35\n\
+             chr1\t9501\t11000\t2\t2\t0\t20\t0\t35\n\
+             chr1\t12301\t13482\t1\t1\t0\t20\t0\t35\n\
+             chr1\t15301\t16500\t1\t1\t0\t20\t0\t35\n\
+             chr1\t16901\t18500\t1\t1\t0\t20\t0\t35\n\
+             chr1\t20301\t21500\t1\t1\t0\t20\t0\t35\n\
+             chr1\t25301\t26000\t1\t1\t0\t20\t0\t35\n",
+        )
+        .unwrap();
+
+        // BED6 0-based: '+' cleavage = end_1; '-' cleavage = start_0 + 1
+        std::fs::write(
+            &pas,
+            // G_POS_IPA: low score at 1700, high score at 1800 -> 1800 wins
+            "1\t1699\t1700\tp_lo\t2.0\t+\n\
+             1\t1799\t1800\tp_hi\t10.0\t+\n\
+             chr1\t9249\t9250\tneg_near\t5.0\t-\n\
+             chr1\t9099\t9100\tneg_far\t5.0\t-\n\
+             chr1\t13494\t13495\taa_near\t50.0\t+\n\
+             chr1\t16699\t16700\tce_inner\t50.0\t+\n\
+             chr1\t21799\t21800\tmid_ex\t50.0\t+\n\
+             chr1\t29499\t29500\tfar_pas\t50.0\t+\n",
+        )
+        .unwrap();
+
+        let cfg = IndexBuildConfig {
+            minimizer_k: 13,
+            minimizer_w: 5,
+            decoy_mode: DecoyMode::None,
+            sj_paths: vec![sj],
+            sj_opts: SjSupplementOptions {
+                min_reads: 1,
+                pas_bed: Some(pas),
+                pas_min_score: 1.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        build_index_from_files(&fa, &gtf, &lidx, &cfg).unwrap();
+        let idx = MmapIndex::open_no_decoys(&lidx).unwrap();
+
+        let gene_nodes = |name: &str| {
+            let gid = (0..idx.genes().len())
+                .find(|&i| idx.get_str(idx.genes()[i].gene_id) == name)
+                .unwrap_or_else(|| panic!("missing gene {name}")) as u32;
+            idx.gene_nodes(gid)
+        };
+
+        // 1. G_POS_IPA (+): bounded AL node 1501..1800 (len=300), NOT 3500-bp AA!
+        let pos_n = gene_nodes("G_POS_IPA");
+        assert!(
+            pos_n.iter().any(|n| n.genomic_coord == 1501 && n.len == 300 && n.motif() == EdgeMotif::AL),
+            "expected + strand bounded AL 1501..1800, got: {pos_n:?}"
+        );
+
+        // 2. G_NEG_IPA (-): bounded AL node 9250..9500 (len=251), nearest tie-breaker wins!
+        let neg_n = gene_nodes("G_NEG_IPA");
+        assert!(
+            neg_n.iter().any(|n| n.genomic_coord == 9250 && n.len == 251 && n.motif() == EdgeMotif::AL),
+            "expected - strand bounded AL 9250..9500, got: {neg_n:?}"
+        );
+
+        // 3. G_SF3B1_AA (+): 18-bp proximal novel AA stays AA
+        let aa_n = gene_nodes("G_SF3B1_AA");
+        assert!(
+            aa_n.iter().any(|n| n.genomic_coord == 13483 && n.len == 18 && n.motif() == EdgeMotif::AA),
+            "expected SF3B1 proximal AA to stay AA, got: {aa_n:?}"
+        );
+
+        // 4. G_PAIR_CE (+): paired cryptic CE 16501..16900 (len=400) must NOT be split into AL
+        let ce_n = gene_nodes("G_PAIR_CE");
+        assert!(
+            ce_n.iter().any(|n| n.genomic_coord == 16501 && n.len == 400 && n.motif() == EdgeMotif::CE),
+            "paired cryptic CE must not be split by internal BED PAS, got: {ce_n:?}"
+        );
+
+        // 5. G_MID_EXON (+): mid-exon acceptor at 21501 must NOT emit AL or split E2 with txen
+        let mid_n = gene_nodes("G_MID_EXON");
+        assert!(
+            !mid_n.iter().any(|n| n.motif() == EdgeMotif::AL),
+            "mid-exon acceptor must not create AL, got: {mid_n:?}"
+        );
+
+        // 6. G_FAR_PAS (+): PAS > 3000 bp away ignored -> stays AA
+        let far_n = gene_nodes("G_FAR_PAS");
+        assert!(
+            far_n.iter().any(|n| n.genomic_coord == 26001 && n.motif() == EdgeMotif::AA),
+            "distant PAS > 3000 bp must be ignored, got: {far_n:?}"
+        );
+
+        // 7. Milestone 6 Audit Regressions (High #1, High #2, Low #3):
+        //    - G_OVLP_EXON (High #1): overlapping annotated exons (1001..2500) and (1201..1500)
+        //      from two isoforms; mid-exon novel_acc=1801 lies in (1500, 2500] -> must NOT split!
+        //    - G_MULTI_SITE (High #2): orphan novel_acc=1501 synthesizes AL 1501..1800, AND a
+        //      second novel_acc=5100 inside Exon 2 (5001..6000) in the SAME gene must still be
+        //      recognized as exonic (immutable sorted snapshot) and NOT split Exon 2!
+        //    - G_1BP_CE (Low #3): 1-bp novel cryptic CE (a == d == 1501) with downstream PAS at 1700
+        //      must stay a 1-bp CE and NOT get a spurious IPA txen!
+        let gtf_aud = dir.path().join("ipa_aud.gtf");
+        let sj_aud = dir.path().join("ipa_aud.SJ.out.tab");
+        let pas_aud = dir.path().join("ipa_aud.pas.bed");
+        let lidx_aud = dir.path().join("ipa_aud.lidx");
+        std::fs::write(
+            &gtf_aud,
+            "chr1\tt\texon\t101\t300\t.\t+\t.\tgene_id \"G_OVLP_EXON\"; transcript_id \"TO1\";\n\
+             chr1\tt\texon\t1001\t2500\t.\t+\t.\tgene_id \"G_OVLP_EXON\"; transcript_id \"TO1\";\n\
+             chr1\tt\texon\t2801\t3000\t.\t+\t.\tgene_id \"G_OVLP_EXON\"; transcript_id \"TO1\";\n\
+             chr1\tt\texon\t101\t300\t.\t+\t.\tgene_id \"G_OVLP_EXON\"; transcript_id \"TO2\";\n\
+             chr1\tt\texon\t1201\t1500\t.\t+\t.\tgene_id \"G_OVLP_EXON\"; transcript_id \"TO2\";\n\
+             chr1\tt\texon\t2801\t3000\t.\t+\t.\tgene_id \"G_OVLP_EXON\"; transcript_id \"TO2\";\n\
+             chr1\tt\texon\t4101\t4300\t.\t+\t.\tgene_id \"G_MULTI_SITE\"; transcript_id \"TM1\";\n\
+             chr1\tt\texon\t9001\t10000\t.\t+\t.\tgene_id \"G_MULTI_SITE\"; transcript_id \"TM1\";\n\
+             chr1\tt\texon\t11101\t11300\t.\t+\t.\tgene_id \"G_1BP_CE\"; transcript_id \"TC1\";\n\
+             chr1\tt\texon\t15001\t15300\t.\t+\t.\tgene_id \"G_1BP_CE\"; transcript_id \"TC1\";\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &sj_aud,
+            // G_OVLP_EXON: mid-exon novel_acc=1801 inside (1001..2500) after shorter (1201..1500)
+            "chr1\t301\t1800\t1\t1\t0\t20\t0\t35\n\
+             chr1\t4301\t5500\t1\t1\t0\t20\t0\t35\n\
+             chr1\t4301\t9100\t1\t1\t0\t20\t0\t35\n\
+             chr1\t11301\t12500\t1\t1\t0\t20\t0\t35\n\
+             chr1\t12502\t15000\t1\t1\t0\t20\t0\t35\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &pas_aud,
+            "chr1\t2099\t2100\tovlp_mid\t50.0\t+\n\
+             chr1\t5799\t5800\tmulti_ipa\t50.0\t+\n\
+             chr1\t9399\t9400\tmulti_mid\t50.0\t+\n\
+             chr1\t12799\t12800\tce1bp_pas\t50.0\t+\n",
+        )
+        .unwrap();
+        let cfg_aud = IndexBuildConfig {
+            minimizer_k: 13,
+            minimizer_w: 5,
+            decoy_mode: DecoyMode::None,
+            sj_paths: vec![sj_aud],
+            sj_opts: SjSupplementOptions {
+                min_reads: 1,
+                pas_bed: Some(pas_aud),
+                pas_min_score: 1.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        build_index_from_files(&fa, &gtf_aud, &lidx_aud, &cfg_aud).unwrap();
+        let idx_aud = MmapIndex::open_no_decoys(&lidx_aud).unwrap();
+        let nodes_aud = |name: &str| {
+            let gid = (0..idx_aud.genes().len())
+                .find(|&i| idx_aud.get_str(idx_aud.genes()[i].gene_id) == name)
+                .unwrap() as u32;
+            idx_aud.gene_nodes(gid)
+        };
+        assert!(
+            !nodes_aud("G_OVLP_EXON").iter().any(|n| n.motif() == EdgeMotif::AL),
+            "High #1: overlapping multi-isoform exon must NOT be split into AL: {:?}",
+            nodes_aud("G_OVLP_EXON")
+        );
+        let multi_n = nodes_aud("G_MULTI_SITE");
+        assert!(
+            multi_n.iter().any(|n| n.genomic_coord == 5501 && n.len == 300 && n.motif() == EdgeMotif::AL),
+            "High #2: first orphan site 5501..5800 must still produce AL: {multi_n:?}"
+        );
+        assert!(
+            !multi_n.iter().any(|n| n.genomic_coord == 9101 && n.motif() == EdgeMotif::AL),
+            "High #2: second mid-exon site 9101 must NOT be split into AL: {multi_n:?}"
+        );
+        let ce1_n = nodes_aud("G_1BP_CE");
+        assert!(
+            ce1_n.iter().any(|n| n.genomic_coord == 12501 && n.len == 1 && n.motif() == EdgeMotif::CE),
+            "Low #3: 1-bp novel CE at 12501 must stay 1-bp CE and not get IPA txen: {ce1_n:?}"
+        );
+        assert!(
+            !ce1_n.iter().any(|n| n.motif() == EdgeMotif::IPA || n.motif() == EdgeMotif::AL),
+            "Low #3: 1-bp novel CE must not synthesize IPA/AL: {ce1_n:?}"
+        );
     }
 }

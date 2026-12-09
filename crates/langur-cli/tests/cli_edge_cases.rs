@@ -2089,3 +2089,411 @@ fn test_cli_milestone0_no_apa_stale_files_lidx_auto_append_and_discover_min_frac
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_cli_pas_merge_gtf_and_run_discover_hybrid_apa() {
+    use flate2::read::MultiGzDecoder;
+    use std::io::Read;
+
+    let dir = std::env::temp_dir().join(format!("langur_cli_m7_merge_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    // Priming-free synthetic chromosome (C/G/T + explicit AATAAA at 1276)
+    let mut seq = vec![b'C'; 7000];
+    let bases = *b"CGT";
+    let mut x = 0x3141_5926_5358_9793u64;
+    for b in &mut seq {
+        x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        *b = bases[((x >> 32) % 3) as usize];
+    }
+    // G_DISC: single-PAS GTF (601..2600) with unannotated proximal poly(A) cleavage at 1300
+    seq[1275..1281].copy_from_slice(b"AATAAA");
+    let seq_s = String::from_utf8(seq).unwrap();
+
+    let fa = dir.join("g.fa");
+    let gtf = dir.join("g.gtf");
+    let idx = dir.join("g.lidx");
+    fs::write(&fa, format!(">chr1\n{seq_s}\n")).unwrap();
+    fs::write(
+        &gtf,
+        "chr1\tt\texon\t101\t300\t.\t+\t.\tgene_id \"G_DISC\"; gene_name \"DISC_GENE\"; transcript_id \"T1\";\n\
+         chr1\tt\texon\t601\t2600\t.\t+\t.\tgene_id \"G_DISC\"; gene_name \"DISC_GENE\"; transcript_id \"T1\";\n\
+         chr1\tt\texon\t3101\t3300\t.\t+\t.\tgene_id \"G_GTF\"; gene_name \"GTF_GENE\"; transcript_id \"T2a\";\n\
+         chr1\tt\texon\t3601\t4400\t.\t+\t.\tgene_id \"G_GTF\"; gene_name \"GTF_GENE\"; transcript_id \"T2a\";\n\
+         chr1\tt\texon\t3101\t3300\t.\t+\t.\tgene_id \"G_GTF\"; gene_name \"GTF_GENE\"; transcript_id \"T2b\";\n\
+         chr1\tt\texon\t3601\t5600\t.\t+\t.\tgene_id \"G_GTF\"; gene_name \"GTF_GENE\"; transcript_id \"T2b\";\n",
+    )
+    .unwrap();
+
+    let st_idx = Command::new(langur_bin())
+        .args(["index", "--fasta"])
+        .arg(&fa)
+        .args(["--gtf"])
+        .arg(&gtf)
+        .args(["-x"])
+        .arg(&idx)
+        .args(["-k", "13", "-w", "5", "--no-decoys"])
+        .output()
+        .expect("run langur index");
+    assert!(st_idx.status.success(), "index failed: {}", String::from_utf8_lossy(&st_idx.stderr));
+
+    // 1. CLI guard: --pas-merge-gtf without --pas must fail clap validation
+    let q100 = "I".repeat(100);
+    let polya = "A".repeat(20);
+    let r_pas = format!("{}{}", &seq_s[1220..1300], polya);
+    let r_disc_body = &seq_s[700..800];
+    let r_gtf_body = &seq_s[3800..3900];
+    let mut fq = String::new();
+    for i in 0..6 {
+        fq.push_str(&format!("@pa_{i}\n{r_pas}\n+\n{q100}\n"));
+    }
+    for i in 0..20 {
+        fq.push_str(&format!("@d_{i}\n{r_disc_body}\n+\n{q100}\n"));
+        fq.push_str(&format!("@g_{i}\n{r_gtf_body}\n+\n{q100}\n"));
+    }
+    let s1 = dir.join("s1.fq");
+    let s2 = dir.join("s2.fq");
+    let s3 = dir.join("s3.fq");
+    let s4 = dir.join("s4.fq");
+    for p in [&s1, &s2, &s3, &s4] {
+        fs::write(p, &fq).unwrap();
+    }
+
+    let st_bad = Command::new(langur_bin())
+        .args(["quant", "-x"])
+        .arg(&idx)
+        .args(["--pas-merge-gtf", "-o"])
+        .arg(dir.join("bad"))
+        .arg(&s1)
+        .output()
+        .expect("quant --pas-merge-gtf without --pas");
+    assert!(!st_bad.status.success(), "expected --pas-merge-gtf without --pas to fail");
+
+    // 2. Direct `langur quant --pas sparse.bed` (BED-only) vs `--pas sparse.bed --pas-merge-gtf` (hybrid)
+    let sparse_bed = dir.join("sparse.bed");
+    fs::write(&sparse_bed, "chr1\t1299\t1300\tdisc_p1\t6\t+\n").unwrap();
+
+    let st_bad_noapa = Command::new(langur_bin())
+        .args(["quant", "-x"])
+        .arg(&idx)
+        .args(["--pas"])
+        .arg(&sparse_bed)
+        .args(["--pas-merge-gtf", "--no-apa", "-o"])
+        .arg(dir.join("bad_noapa"))
+        .arg(&s1)
+        .output()
+        .expect("quant --pas --pas-merge-gtf --no-apa");
+    assert!(!st_bad_noapa.status.success(), "expected --pas-merge-gtf --no-apa conflict to fail");
+
+    let read_gz = |p: std::path::PathBuf| -> String {
+        let mut s = String::new();
+        MultiGzDecoder::new(fs::File::open(p).unwrap())
+            .read_to_string(&mut s)
+            .unwrap();
+        s
+    };
+
+    let st_q_bed = Command::new(langur_bin())
+        .args(["quant", "-x"])
+        .arg(&idx)
+        .args(["--stranded", "fr", "--pas"])
+        .arg(&sparse_bed)
+        .args(["-o"])
+        .arg(dir.join("q_bed"))
+        .arg(&s1)
+        .output()
+        .expect("quant --pas");
+    assert!(st_q_bed.status.success(), "{}", String::from_utf8_lossy(&st_q_bed.stderr));
+    let apa_bed = read_gz(dir.join("q_bed.apa.gz"));
+    assert!(apa_bed.contains("G_DISC\t"), "BED-only should include G_DISC:\n{apa_bed}");
+    assert!(!apa_bed.contains("G_GTF\t"), "BED-only should omit 0-BED G_GTF:\n{apa_bed}");
+
+    let st_q_hyb = Command::new(langur_bin())
+        .args(["quant", "-x"])
+        .arg(&idx)
+        .args(["--stranded", "fr", "--pas"])
+        .arg(&sparse_bed)
+        .args(["--pas-merge-gtf", "-o"])
+        .arg(dir.join("q_hyb"))
+        .arg(&s1)
+        .output()
+        .expect("quant --pas --pas-merge-gtf");
+    assert!(st_q_hyb.status.success(), "{}", String::from_utf8_lossy(&st_q_hyb.stderr));
+    let apa_hyb = read_gz(dir.join("q_hyb.apa.gz"));
+    assert!(apa_hyb.contains("G_DISC\t"), "hybrid should include G_DISC:\n{apa_hyb}");
+    assert!(apa_hyb.contains("G_GTF\t"), "hybrid should recover 0-BED G_GTF:\n{apa_hyb}");
+
+    // 3. End-to-end `langur run --discover` WITHOUT --pas auto-enables hybrid merge;
+    //    `langur run --discover --pas external.bed` keeps BED-only mode.
+    let manifest = dir.join("samples.csv");
+    fs::write(
+        &manifest,
+        format!(
+            "sample,r1,condition\n\
+             S1,{},ctrl\n\
+             S2,{},ctrl\n\
+             S3,{},kd\n\
+             S4,{},kd\n",
+            s1.display(),
+            s2.display(),
+            s3.display(),
+            s4.display()
+        ),
+    )
+    .unwrap();
+
+    let run_hyb = dir.join("run_discover_no_pas");
+    let st_r1 = Command::new(langur_bin())
+        .args(["run", "--index"])
+        .arg(&idx)
+        .args(["--fasta"])
+        .arg(&fa)
+        .args(["--gtf"])
+        .arg(&gtf)
+        .args(["--samples"])
+        .arg(&manifest)
+        .args(["--formula", "~ condition", "--stranded", "fr", "--discover", "--discover-min-reads", "3", "--discover-min-samples", "2", "--no-decoys", "-o"])
+        .arg(&run_hyb)
+        .output()
+        .expect("langur run --discover (atlas-free)");
+    assert!(st_r1.status.success(), "run --discover failed:\n{}", String::from_utf8_lossy(&st_r1.stderr));
+    let run_apa_hyb = read_gz(run_hyb.join("quant/S1.apa.gz"));
+    assert!(run_apa_hyb.contains("G_DISC\t"), "run --discover must keep discovered G_DISC:\n{run_apa_hyb}");
+    assert!(run_apa_hyb.contains("G_GTF\t"), "run --discover without --pas must recover GTF G_GTF:\n{run_apa_hyb}");
+
+    let run_ext = dir.join("run_discover_ext_pas");
+    let st_r2 = Command::new(langur_bin())
+        .args(["run", "--index"])
+        .arg(&idx)
+        .args(["--fasta"])
+        .arg(&fa)
+        .args(["--gtf"])
+        .arg(&gtf)
+        .args(["--samples"])
+        .arg(&manifest)
+        .args(["--formula", "~ condition", "--stranded", "fr", "--discover", "--pas"])
+        .arg(&sparse_bed)
+        .args(["--no-decoys", "-o"])
+        .arg(&run_ext)
+        .output()
+        .expect("langur run --discover --pas external.bed");
+    assert!(st_r2.status.success(), "run --discover --pas failed:\n{}", String::from_utf8_lossy(&st_r2.stderr));
+    let run_apa_ext = read_gz(run_ext.join("quant/S1.apa.gz"));
+    assert!(run_apa_ext.contains("G_DISC\t"), "external --pas should include G_DISC:\n{run_apa_ext}");
+    assert!(!run_apa_ext.contains("G_GTF\t"), "external --pas must keep merge_gtf_pas=false:\n{run_apa_ext}");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_cli_index_sj_pas_spliced_ipa_and_validation() {
+    use flate2::read::MultiGzDecoder;
+    use std::io::Read;
+
+    let dir = std::env::temp_dir().join(format!("langur_cli_m6_ipa_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    let mut seq = vec![b'C'; 7000];
+    let bases = *b"ACGT";
+    let mut x = 0x5555_AAAA_1234_5678u64;
+    for b in &mut seq {
+        x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        *b = bases[((x >> 32) & 3) as usize];
+    }
+    let fa = dir.join("g.fa");
+    let gtf = dir.join("g.gtf");
+    let sj = dir.join("s.SJ.out.tab");
+    let pas = dir.join("p.bed");
+    fs::write(&fa, format!(">chr1\n{}\n", std::str::from_utf8(&seq).unwrap())).unwrap();
+    fs::write(
+        &gtf,
+        "chr1\tt\texon\t101\t300\t.\t+\t.\tgene_id \"G_STMN\"; transcript_id \"T1\";\n\
+         chr1\tt\texon\t5001\t5300\t.\t+\t.\tgene_id \"G_STMN\"; transcript_id \"T1\";\n",
+    )
+    .unwrap();
+    fs::write(&sj, "chr1\t301\t1500\t1\t1\t0\t15\t0\t35\n").unwrap();
+    fs::write(&pas, "chr1\t1799\t1800\tipa_pas\t12.0\t+\n").unwrap();
+
+    // 1. Valid `langur index --sj ... --pas ...` produces bounded AL exon 1501..1800 in .exons.tsv.gz
+    let idx_ok = dir.join("ok");
+    let st_ok = Command::new(langur_bin())
+        .args(["index", "--fasta"])
+        .arg(&fa)
+        .args(["--gtf"])
+        .arg(&gtf)
+        .args(["--sj"])
+        .arg(&sj)
+        .args(["--pas"])
+        .arg(&pas)
+        .args(["--pas-min-score", "1.0", "-k", "13", "-w", "5", "--no-decoys", "-x"])
+        .arg(&idx_ok)
+        .output()
+        .expect("run langur index --sj --pas");
+    assert!(st_ok.status.success(), "index --sj --pas failed:\n{}", String::from_utf8_lossy(&st_ok.stderr));
+    let mut ex_txt = String::new();
+    MultiGzDecoder::new(fs::File::open(dir.join("ok.exons.tsv.gz")).unwrap())
+        .read_to_string(&mut ex_txt)
+        .unwrap();
+    assert!(
+        ex_txt.contains("G_STMN\tchr1:1501-1800:+\t2\tN"),
+        "expected bounded chr1:1501-1800:+ exon in .exons.tsv.gz:\n{ex_txt}"
+    );
+
+    // 2. `--pas` without `--sj` succeeds with explicit stderr warning
+    let idx_warn = dir.join("warn");
+    let st_warn = Command::new(langur_bin())
+        .args(["index", "--fasta"])
+        .arg(&fa)
+        .args(["--gtf"])
+        .arg(&gtf)
+        .args(["--pas"])
+        .arg(&pas)
+        .args(["-k", "13", "-w", "5", "--no-decoys", "-x"])
+        .arg(&idx_warn)
+        .output()
+        .expect("run langur index --pas without --sj");
+    assert!(st_warn.status.success());
+    assert!(
+        String::from_utf8_lossy(&st_warn.stderr).contains("WARNING — --pas"),
+        "expected --pas without --sj warning:\n{}",
+        String::from_utf8_lossy(&st_warn.stderr)
+    );
+
+    // 3. Missing `--pas` path and negative / NaN `--pas-min-score` rejected cleanly
+    let st_miss = Command::new(langur_bin())
+        .args(["index", "--fasta"])
+        .arg(&fa)
+        .args(["--gtf"])
+        .arg(&gtf)
+        .args(["--sj"])
+        .arg(&sj)
+        .args(["--pas"])
+        .arg(dir.join("does_not_exist.bed"))
+        .args(["-x"])
+        .arg(dir.join("m"))
+        .output()
+        .expect("index missing --pas");
+    assert!(!st_miss.status.success());
+
+    for bad in ["-1.0", "NaN"] {
+        let st_bad = Command::new(langur_bin())
+            .args(["index", "--fasta"])
+            .arg(&fa)
+            .args(["--gtf"])
+            .arg(&gtf)
+            .args(["--sj"])
+            .arg(&sj)
+            .args(["--pas"])
+            .arg(&pas)
+            .arg(format!("--pas-min-score={bad}"))
+            .args(["-x"])
+            .arg(dir.join("b"))
+            .output()
+            .expect("index bad --pas-min-score");
+        assert!(!st_bad.status.success(), "expected --pas-min-score={bad} to fail");
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_cli_annotate_dge_and_report_python_syntax() {
+    use flate2::read::MultiGzDecoder;
+    use std::io::Read;
+
+    let dir = std::env::temp_dir().join(format!("langur_cli_m5_dge_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    let mut seq = "GCCGCTGCA".repeat(200).into_bytes();
+    seq[100..103].copy_from_slice(b"ATG");
+    seq[209..212].copy_from_slice(b"TAA");
+    seq[550..553].copy_from_slice(b"TAA");
+    let fa = dir.join("g.fa");
+    let gtf = dir.join("g.gtf");
+    let diff = dir.join("d.diff");
+    let dge = dir.join("d.dge.diff");
+    let out_ann = dir.join("d.annot.diff.gz");
+    fs::write(&fa, format!(">chr1\n{}\n", std::str::from_utf8(&seq).unwrap())).unwrap();
+    fs::write(
+        &gtf,
+        "chr1\tT\texon\t101\t160\t.\t+\t.\tgene_id \"G1\"; transcript_id \"T1\";\n\
+         chr1\tT\texon\t401\t600\t.\t+\t.\tgene_id \"G1\"; transcript_id \"T1\";\n\
+         chr1\tT\tCDS\t101\t160\t.\t+\t0\tgene_id \"G1\"; transcript_id \"T1\";\n\
+         chr1\tT\tCDS\t401\t550\t.\t+\t0\tgene_id \"G1\"; transcript_id \"T1\";\n\
+         chr1\tT\tstop_codon\t551\t553\t.\t+\t0\tgene_id \"G1\"; transcript_id \"T1\";\n",
+    )
+    .unwrap();
+    fs::write(
+        &diff,
+        "Gene\tNode\tCoord\tStrand\tType\tPsi_A\tPsi_B\tDeltaPsi\tPvalue\tFDR\n\
+         G1\t1\tchr1:201-275\t+\tCE\t0.05\t0.30\t0.25\t1e-6\t1e-5\n",
+    )
+    .unwrap();
+    fs::write(
+        &dge,
+        "Gene\tGene_Name\tBaseMean\tMean_TPM_A\tMean_TPM_B\tLog2FC\tPvalue\tFDR\n\
+         G1\tG1\t100\t10\t8\t-0.30\t0.001\t0.01\n",
+    )
+    .unwrap();
+
+    let st = Command::new(langur_bin())
+        .args(["annotate", "-g"])
+        .arg(&gtf)
+        .args(["-f"])
+        .arg(&fa)
+        .args(["-i"])
+        .arg(&diff)
+        .args(["--dge"])
+        .arg(&dge)
+        .args(["-o"])
+        .arg(&out_ann)
+        .output()
+        .expect("run langur annotate --dge");
+    assert!(st.status.success(), "annotate --dge failed:\n{}", String::from_utf8_lossy(&st.stderr));
+
+    let mut txt = String::new();
+    MultiGzDecoder::new(fs::File::open(&out_ann).unwrap())
+        .read_to_string(&mut txt)
+        .unwrap();
+    assert!(
+        txt.contains("\tConsequence\tNMD_Escape\tDGE_Log2FC\tDGE_Pvalue\tDGE_FDR\tMechanism_Tag"),
+        "missing expected Milestone 5 header columns:\n{txt}"
+    );
+    assert!(
+        txt.contains("\tNMD_on_Inclusion\tStart_Proximal\t-0.30000\t1.0000e-3\t1.0000e-2\tPoison_Exon_NMD_Down"),
+        "missing expected Milestone 5 row output:\n{txt}"
+    );
+
+    // Emit a minimal report and verify Python syntax via `python3 -m py_compile` if python3 is available
+    let manifest_p = dir.join("m.manifest.json");
+    fs::write(
+        &manifest_p,
+        "{\"schema_version\":1,\"langur_version\":\"1.6.0\",\"design\":{\"mode\":\"glm\",\"formula\":\"~ condition\",\"test_label\":\"condition:B_vs_A\",\"is_omnibus\":false,\"n_samples\":4,\"samples\":[]},\"modalities\":{\"splicing\":true,\"eb_posterior\":false,\"gene_summary\":false,\"dge\":false,\"annotated\":true,\"qc\":false,\"apa\":false},\"files\":{\"diff\":\"d.diff\",\"annotated\":\"d.annot.diff.gz\"},\"summary\":{\"events_tested\":1,\"events_fdr_05\":1,\"genes_tested_dge\":0,\"genes_dge_fdr_05\":0,\"genes_splicing_fdr_05\":0,\"events_nmd_inc\":1,\"events_nmd_exc\":0,\"apa_tested\":0,\"apa_fdr_05\":0}}\n",
+    )
+    .unwrap();
+    let rep_p = dir.join("rep.py");
+    let st_rep = Command::new(langur_bin())
+        .args(["report"])
+        .arg(&manifest_p)
+        .args(["-o"])
+        .arg(&rep_p)
+        .output()
+        .expect("run langur report");
+    assert!(st_rep.status.success(), "report failed:\n{}", String::from_utf8_lossy(&st_rep.stderr));
+    let rep_txt = fs::read_to_string(&rep_p).unwrap();
+    assert!(rep_txt.contains("elif etype == \"IPA\":"));
+    assert!(rep_txt.contains("\"IPA_Truncated_Down\""));
+    assert!(rep_txt.contains("\"NMD_Discordant\""));
+    if let Ok(py_st) = Command::new("python3").args(["-m", "py_compile"]).arg(&rep_p).output() {
+        assert!(
+            py_st.status.success(),
+            "generated report.py failed python3 py_compile:\n{}",
+            String::from_utf8_lossy(&py_st.stderr)
+        );
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}

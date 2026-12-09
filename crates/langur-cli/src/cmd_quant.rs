@@ -66,6 +66,10 @@ pub struct QuantArgs {
     #[arg(long = "pas-min-score", default_value_t = 0.0, help_heading = "Modalities")]
     pub pas_min_score: f64,
 
+    /// Merge annotated GTF terminal ends with --pas BED sites per block (recommended for sparse `discover --pas-out` BEDs)
+    #[arg(long = "pas-merge-gtf", requires = "pas", conflicts_with = "no_apa", help_heading = "Modalities")]
+    pub pas_merge_gtf: bool,
+
     /// Enable circular back-splicing (`BS`) detection and quantification
     #[arg(long = "circ", help_heading = "Modalities")]
     pub circ: bool,
@@ -235,6 +239,7 @@ pub fn run(mut args: QuantArgs) -> Result<()> {
         enabled: !args.no_apa,
         pas_bed: args.pas.clone(),
         min_pas_score: args.pas_min_score,
+        merge_gtf_pas: args.pas_merge_gtf,
         ..Default::default()
     };
 
