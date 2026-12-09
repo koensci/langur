@@ -23,13 +23,23 @@
 
 ## Install
 
-Requires Rust (`cargo >= 1.75`). Built-in `zlib-ng` streams `.fq.gz` directly in-process with zero external runtime dependencies.
+Requires Rust (`cargo >= 1.75`) if building from source; built-in `zlib-ng` streams `.fq.gz` directly in-process with zero external runtime dependencies.
+
+**From crates.io:**
+
+```bash
+cargo install langur
+```
+
+**From source (native CPU optimization):**
 
 ```bash
 RUSTFLAGS="-C target-cpu=native" cargo build --release
 cargo test --workspace   # 157 workspace tests (including 6 proptest suites)
 ./target/release/langur --help
 ```
+
+Prebuilt Linux (`x86_64`, `aarch64`) and macOS (`arm64`, `x86_64`) binaries are attached to [GitHub Releases](https://github.com/koensci/langur/releases).
 
 ---
 
@@ -151,7 +161,7 @@ Evaluated on LongBench (`3 LUAD` vs. `3 SCLC-A`, `773 M` PE reads, `GRCh38 GENCO
 - **100-Donor Geuvadis Scaling (`5.211 B` reads, Linux `x86_64`):** Quantifies all 100 donors in **39.8 min** (`23.9 s/donor`) at a flat **1.59 GB** anonymous RSS (`1.69 GB` `.psi.gz`, `0` BAMs). Stratified `50 vs. 50` multivariable nulls (`~ center + pop + sex + null_grp`) yield **0.00 mean FPs/split** at `FDR ≤ 0.05, |ΔΨ| ≥ 0.10` (`0.30` at `|ΔΨ| ≥ 0.05`); biological contrast recovers `2/2` (`100%`) `chrX` spliced hits (*MSL3*) with `0` autosomal calls.
 - **Stranded *PTBP1* KD (`255.3 M` reads) & Zero-STAR *TDP-43* Cryptic Exons (`779.7 M` reads):** On K562 *PTBP1* KD, finishes in `94.3 s` at `1.02 GB RAM` (`eCLIP OR = 10.4, p = 2.7e-8`) while eliminating `201` antisense-bleed genes. On SH-SY5Y *TDP-43* KD (Linux `x86_64`), `langur discover` finishes end-to-end in `14.2 min` (`4.3×–4.9×` faster than `STAR` pipelines; `6.4 min` annotated) at `1.57 GB` `RssAnon` (`95.9%` exact-coordinate concordance vs. `STAR`), recovering cryptic exons in *STMN2* (`+0.652`, DGE `log2FC = -2.28`), *STRA6*, *ELAVL3*, and *PFKP* (`TARDBP` eCLIP enrichment comparable to `STAR + MAJIQ v3`).
 - **Integrated DGE (`--dge`), Circular RNA (`--circ`) & Synthetic Microexons:** Built-in `NB-QLF` tracks `edgeR::glmQLFTest` across four human cohorts (`r = 0.948–0.9999`, `3.29 s` for 100 donors); `--circ` on HeLa RiboMinus (`234.9 M` reads) matches `CIRCexplorer2` (`499/500 = 99.8%`) and `CIRI2` (`r = 0.973` linear) in `114.6 s`; `3–27 bp` synthetic microexons achieve `MAE = 0.0192` (`r = 0.9952`).
-- **Safety & Determinism:** `157/157` CI tests on Linux `x86_64` and macOS `arm64`, `0` Clippy warnings, `6` `proptest` suites (`5,000` stress cases via `PROPTEST_CASES=1000`), `#![forbid(unsafe_code)]` (`langur-cli`) / `#![deny(unsafe_code)]` (`langur-core`).
+- **Safety & Determinism:** `157/157` CI tests on Linux `x86_64` and macOS `arm64`, `0` Clippy warnings, `6` `proptest` suites (`5,000` stress cases via `PROPTEST_CASES=1000`), `#![forbid(unsafe_code)]` (`langur`) / `#![deny(unsafe_code)]` (`langur-core`).
 
 ---
 

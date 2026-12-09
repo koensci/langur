@@ -641,7 +641,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "langur-cli"
+name = "langur"
 version = "1.5.0"
 dependencies = [
  "clap",

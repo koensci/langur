@@ -1,10 +1,15 @@
 [package]
-name = "langur-cli"
+name = "langur"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Command-line interface for Langur"
+documentation.workspace = true
+keywords.workspace = true
+categories = ["science::bioinformatics", "command-line-utilities"]
+readme = "../../README.md"
+exclude = [".DS_Store"]
+description = "Rapid, BAM-free profiling of alternative splicing, alternative polyadenylation (APA), and gene expression from short-read bulk RNA-seq"
 
 [[bin]]
 name = "langur"
@@ -13,7 +18,7 @@ path = "src/main.rs"
 [dependencies]
 clap.workspace = true
 rayon.workspace = true
-langur-core = { path = "../langur-core" }
+langur-core = { version = "1.5.0", path = "../langur-core" }
 
 [dev-dependencies]
 flate2.workspace = true

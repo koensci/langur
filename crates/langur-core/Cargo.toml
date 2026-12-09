@@ -4,6 +4,11 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
+documentation.workspace = true
+keywords.workspace = true
+categories = ["science::bioinformatics"]
+readme = "../../README.md"
+exclude = [".DS_Store"]
 description = "Core splice-graph, zero-copy mmap index, quantification, and differential splicing engine for Langur"
 
 [dependencies]
