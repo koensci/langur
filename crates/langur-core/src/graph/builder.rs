@@ -394,7 +394,13 @@ pub fn build_splice_graph(gene: &RefGene, chrom_seq: &[u8]) -> Result<BuiltSplic
             let start = nodes[i].gene_seq_offset as usize;
             let mut end = start + (nodes[i].len as usize);
             let mut cur = i;
-            while end - start < 16 && cur + 1 < nodes.len() && are_nodes_contiguous(&nodes[cur], &nodes[cur + 1], strand) {
+            // Walk across contiguous non-donor sub-nodes (e.g. 3 bp AA extension into exon body),
+            // but NEVER bleed across a spliceable donor boundary into an optional downstream AD/RI node!
+            while end - start < 16
+                && cur + 1 < nodes.len()
+                && !nodes[cur].right_edge.is_donor()
+                && are_nodes_contiguous(&nodes[cur], &nodes[cur + 1], strand)
+            {
                 cur += 1;
                 end += nodes[cur].len as usize;
             }
@@ -407,7 +413,13 @@ pub fn build_splice_graph(gene: &RefGene, chrom_seq: &[u8]) -> Result<BuiltSplic
             let end = (nodes[i].gene_seq_offset + nodes[i].len) as usize;
             let mut start = nodes[i].gene_seq_offset as usize;
             let mut cur = i;
-            while end - start < 16 && cur > 0 && are_nodes_contiguous(&nodes[cur - 1], &nodes[cur], strand) {
+            // Walk across contiguous non-acceptor sub-nodes (e.g. 3 bp AD extension into exon body),
+            // but NEVER bleed across a spliceable acceptor boundary into an optional upstream AA/RI node!
+            while end - start < 16
+                && cur > 0
+                && !nodes[cur].left_edge.is_acceptor()
+                && are_nodes_contiguous(&nodes[cur - 1], &nodes[cur], strand)
+            {
                 cur -= 1;
                 start = nodes[cur].gene_seq_offset as usize;
             }
@@ -706,5 +718,72 @@ mod tests {
         assert_eq!(sgt.nodes[1].left_edge, EdgeType::LR);
         assert_eq!(sgt.nodes[1].right_edge, EdgeType::RS);
         assert_eq!(sgt.nodes[1].len, 1);
+    }
+
+    #[test]
+    fn test_p5_microexon_flank_never_bleeds_across_spliceable_aa_ad_or_ri_boundary() {
+        use crate::annotation::{load_gtf_file, GtfOptions};
+
+        // Gene with:
+        //   E1: 101..300
+        //   Contiguous AA (495..500, 6 bp, LR..RR) + 9 bp microexon CE (501..509, RR..LL)
+        //   + Contiguous AD (510..515, 6 bp, LL..LR)
+        //   E2: 901..1100
+        // Built on BOTH `+` and `-` strands!
+        let dir = tempfile::tempdir().unwrap();
+        let gtf = dir.path().join("p5_me.gtf");
+        std::fs::write(
+            &gtf,
+            "chr1\tt\texon\t101\t300\t.\t+\t.\tgene_id \"G_POS\"; transcript_id \"TP1\";\n\
+             chr1\tt\texon\t501\t509\t.\t+\t.\tgene_id \"G_POS\"; transcript_id \"TP1\";\n\
+             chr1\tt\texon\t901\t1100\t.\t+\t.\tgene_id \"G_POS\"; transcript_id \"TP1\";\n\
+             chr1\tt\texon\t101\t300\t.\t+\t.\tgene_id \"G_POS\"; transcript_id \"TP2\";\n\
+             chr1\tt\texon\t495\t515\t.\t+\t.\tgene_id \"G_POS\"; transcript_id \"TP2\";\n\
+             chr1\tt\texon\t901\t1100\t.\t+\t.\tgene_id \"G_POS\"; transcript_id \"TP2\";\n\
+             chr1\tt\texon\t101\t300\t.\t-\t.\tgene_id \"G_NEG\"; transcript_id \"TN1\";\n\
+             chr1\tt\texon\t501\t509\t.\t-\t.\tgene_id \"G_NEG\"; transcript_id \"TN1\";\n\
+             chr1\tt\texon\t901\t1100\t.\t-\t.\tgene_id \"G_NEG\"; transcript_id \"TN1\";\n\
+             chr1\tt\texon\t101\t300\t.\t-\t.\tgene_id \"G_NEG\"; transcript_id \"TN2\";\n\
+             chr1\tt\texon\t495\t515\t.\t-\t.\tgene_id \"G_NEG\"; transcript_id \"TN2\";\n\
+             chr1\tt\texon\t901\t1100\t.\t-\t.\tgene_id \"G_NEG\"; transcript_id \"TN2\";\n",
+        )
+        .unwrap();
+        let rs = load_gtf_file(&gtf, &GtfOptions::default()).unwrap();
+        let chrom_seq = b"ACGT".repeat(400);
+
+        for gid in ["G_POS", "G_NEG"] {
+            let g = rs.get(gid).unwrap();
+            let sg = build_splice_graph(g, &chrom_seq).unwrap();
+            // Nodes: E_left (200), AA (6 bp, LR..RR), ME (9 bp, RR..LL), AD (6 bp, LL..LR), E_right (200)
+            assert_eq!(sg.nodes.len(), 5, "{gid}: expected 5 nodes");
+            let aa = &sg.nodes[1];
+            let me = &sg.nodes[2];
+            let ad = &sg.nodes[3];
+            assert_eq!(aa.len, 6);
+            assert_eq!(me.len, 9);
+            assert_eq!(ad.len, 6);
+            // P5 invariant: ME (RR..LL) has spliceable acceptor on left AND spliceable donor on right,
+            // so its acceptor_flank and donor_flank MUST NOT bleed into AA or AD (must stay 9 bp, NOT 15-16 bp)!
+            assert_eq!(
+                me.acceptor_flank_len, 9,
+                "{gid}: ME acceptor_flank bled across donor into AD: {}",
+                me.acceptor_flank_len
+            );
+            assert_eq!(
+                me.donor_flank_len, 9,
+                "{gid}: ME donor_flank bled across acceptor into AA: {}",
+                me.donor_flank_len
+            );
+            // Meanwhile AA (LR..RR, non-donor right edge) MUST still walk forward into ME (6+9=15 bp),
+            // and AD (LL..LR, non-acceptor left edge) MUST still walk backward into ME (6+9=15 bp)!
+            assert_eq!(
+                aa.acceptor_flank_len, 15,
+                "{gid}: AA acceptor_flank should walk through non-donor right edge into ME"
+            );
+            assert_eq!(
+                ad.donor_flank_len, 15,
+                "{gid}: AD donor_flank should walk through non-acceptor left edge into ME"
+            );
+        }
     }
 }

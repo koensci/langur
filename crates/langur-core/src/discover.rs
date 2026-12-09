@@ -14,7 +14,7 @@
 //!   `--flank-pad` for cryptic first/last exons), builds an ephemeral sorted `k=10` seed index
 //!   over the active search window, matches each collapsed boundary clip using 2- or 3-seed
 //!   `k=10` pigeonhole seeding (tolerating up to 2 SNPs for clips `>= 32 bp`), checks 2-step
-//!   short cryptic microexon jumps (`6..=36 bp`) when contiguous matching fails, resolves mid-exon
+//!   short cryptic microexon jumps (`3..=36 bp`) when contiguous matching fails, resolves mid-exon
 //!   cryptic donors/acceptors directly against annotated partner splice sites (with `±3 bp`
 //!   microhomology), verifies paired canonical `GT-AG` / `GC-AG` / `AT-AC` splice dinucleotides,
 //!   rejects ambiguous repeat multi-hits and already-annotated junctions, and emits a 1-based
@@ -52,11 +52,65 @@ const SEED_K: usize = 10;
 const SEED_MASK: u32 = (1u32 << (2 * SEED_K)) - 1;
 const MAX_BOUNDARY_SLACK: u32 = 4;
 const AUTO_STRAND_PROBE_LIMIT: usize = 50_000;
-const MICROEXON_MIN_LEN: usize = 6;
+const MICROEXON_MIN_LEN: usize = 3;
 const MICROEXON_MAX_LEN: usize = 36;
-const MICROEXON_MIN_EXON_SUF: usize = 10;
-const MICROEXON_DIRECT_SCAN_MAX_INTRON: usize = 100_000;
+const MICROEXON_MIN_EXON_SUF_LONG: usize = 6;
+/// Minimum clip length `qlen` that can ever satisfy `me_len + min_suf(me_len)`:
+/// `min(3 + 12, 6 + 10, 12 + 6) = 15`.
+const MICROEXON_MIN_QLEN: usize = 15;
 const MID_EXON_MICROHOMOLOGY: i32 = 3;
+
+/// Internal ablation knobs for reproducible synthetic microexon benchmarking
+/// (`v1.5` -> `P3+P4` -> `+P2` -> `+(P1+P2)`). Production runs always use `DEFAULT`.
+#[derive(Clone, Copy, Debug)]
+struct MicroexonAblation {
+    min_len: usize,
+    max_direct_intron: usize,
+    enable_p2: bool,
+    enable_p1: bool,
+}
+
+impl MicroexonAblation {
+    const DEFAULT: Self = Self {
+        min_len: MICROEXON_MIN_LEN,
+        max_direct_intron: usize::MAX,
+        enable_p2: true,
+        enable_p1: true,
+    };
+
+    /// Pre-registered adaptive partner-exon suffix floor by microexon length (Milestone 2 / P2+P3):
+    /// - `3..=5 bp`   -> `12 bp` (`0 mm`, `GT-AG` only, `!me_tied`)
+    /// - `6..=11 bp`  -> `10 bp` (`0 mm`)
+    /// - `12..=36 bp` -> `6 bp` when P2 enabled (`0 mm`, `GT-AG` only whenever `suf_len < 10`)
+    #[inline]
+    const fn min_suf(self, me_len: usize) -> usize {
+        if me_len < 6 {
+            12
+        } else if me_len < 12 || !self.enable_p2 {
+            10
+        } else {
+            MICROEXON_MIN_EXON_SUF_LONG
+        }
+    }
+
+    #[inline]
+    const fn min_suf_floor(self) -> usize {
+        if self.enable_p2 {
+            MICROEXON_MIN_EXON_SUF_LONG
+        } else {
+            10
+        }
+    }
+
+    #[inline]
+    const fn min_qlen(self) -> usize {
+        if self.min_len <= 3 {
+            MICROEXON_MIN_QLEN
+        } else {
+            16
+        }
+    }
+}
 const SEED_CAND_CAP: usize = 256;
 const MIN_POLYA_CLIP: u32 = 6;
 const PAS_CLUSTER_WINDOW: u32 = 15;
@@ -3581,7 +3635,8 @@ fn prefilter_gene_anchors(
 
 /// Resolve all collapsed clips for a single candidate gene against its 5'->3' transcript-oriented
 /// genomic sequence, returning newly discovered canonical junctions `(intron_start, intron_end, motif, reads)`.
-fn discover_gene_junctions(
+#[allow(clippy::too_many_arguments)]
+fn discover_gene_junctions_with_ablation(
     idx: &MmapIndex,
     gene_id: u32,
     chrom_seq: &[u8],
@@ -3589,6 +3644,7 @@ fn discover_gene_junctions(
     anchor_anno: &AnchorAnnoMap,
     cfg: &DiscoverConfig,
     tx_buf: &mut Vec<u8>,
+    ablation: MicroexonAblation,
 ) -> Vec<(u32, u32, &'static str, u32)> {
     let gene = &idx.genes()[gene_id as usize];
     let is_pos = gene.is_pos_strand();
@@ -3612,7 +3668,7 @@ fn discover_gene_junctions(
     } else {
         append_revcomp_normalized(raw_span, tx_buf)
     };
-    discover_gene_junctions_from_tx_seq(
+    discover_gene_junctions_from_tx_seq_with_ablation(
         idx,
         gene_id,
         ext_start,
@@ -3623,11 +3679,12 @@ fn discover_gene_junctions(
         &pf,
         anchor_anno,
         cfg,
+        ablation,
     )
 }
 
 #[allow(clippy::too_many_arguments)]
-fn discover_gene_junctions_from_tx_seq(
+fn discover_gene_junctions_from_tx_seq_with_ablation(
     idx: &MmapIndex,
     gene_id: u32,
     ext_start: u32,
@@ -3638,6 +3695,7 @@ fn discover_gene_junctions_from_tx_seq(
     pf: &GeneAnchorPrefilter,
     anchor_anno: &AnchorAnnoMap,
     cfg: &DiscoverConfig,
+    ablation: MicroexonAblation,
 ) -> Vec<(u32, u32, &'static str, u32)> {
     let gene = &idx.genes()[gene_id as usize];
     let is_pos = gene.is_pos_strand();
@@ -3752,12 +3810,19 @@ fn discover_gene_junctions_from_tx_seq(
         total_reads: u32,
         /// Per-`(anchor_node_id, is_donor_side, sample_idx)` resolved novel read support.
         by_anchor_sample: FxHashMap<(u16, bool, u32), u32>,
+        /// `true` iff rescued by P1 partner completion from an already-passing flanking junction.
+        partner_completed: bool,
     }
     type MicroexonCand = (u8, u32, usize, usize, usize, u16, &'static str, &'static str);
     let mut novel_counts: FxHashMap<(usize, usize), NovelAccum> = FxHashMap::default();
     let mut novel_at_anchor_sample: FxHashMap<(u16, bool, u32), u32> = FxHashMap::default();
+    let mut long_intronic_acceptors: FxHashSet<usize> = FxHashSet::default();
+    let mut long_intronic_donors: FxHashSet<usize> = FxHashSet::default();
     let mut clip_buf = [0u8; MAX_CLIP_PACKED_LEN];
     let mut cand_positions: Vec<usize> = Vec::with_capacity(64);
+    let me_min_len = ablation.min_len;
+    let me_min_qlen = ablation.min_qlen();
+    let me_min_suf_floor = ablation.min_suf_floor();
 
     let record_novel = |td: usize,
                         ta: usize,
@@ -3776,6 +3841,7 @@ fn discover_gene_junctions_from_tx_seq(
             motif: motif_str,
             total_reads: 0,
             by_anchor_sample: FxHashMap::default(),
+            partner_completed: false,
         });
         e.total_reads = e.total_reads.saturating_add(cnt);
         if track_sample {
@@ -3867,7 +3933,7 @@ fn discover_gene_junctions_from_tx_seq(
                             }
                         }
                     }
-                    if has_contiguous || qlen >= MICROEXON_MIN_LEN + MICROEXON_MIN_EXON_SUF {
+                    if has_contiguous || qlen >= me_min_qlen {
                         prepared_clips.push(PreparedBoundaryClip {
                             key: *key,
                             sup,
@@ -3940,7 +4006,7 @@ fn discover_gene_junctions_from_tx_seq(
                             }
                         }
                     }
-                    if has_contiguous || qlen >= MICROEXON_MIN_LEN + MICROEXON_MIN_EXON_SUF {
+                    if has_contiguous || qlen >= me_min_qlen {
                         prepared_clips.push(PreparedBoundaryClip {
                             key: *key,
                             sup,
@@ -4179,8 +4245,11 @@ fn discover_gene_junctions_from_tx_seq(
 
     if !prepared_clips.is_empty() {
         scratch.scan(gene_tx_seq, has_ambig);
+        // Track every `(pc_idx, j_don, j_acc)` recorded across 1-step, 2-step, and P1
+        // so P1 never double-counts a clip already attributed to a junction.
+        let mut recorded_clip_jncs: FxHashSet<(usize, usize, usize)> = FxHashSet::default();
 
-        for pc in &prepared_clips {
+        for (pc_idx, pc) in prepared_clips.iter().enumerate() {
             let cnt = pc.sup.total;
             let clen = unpack_clip_2bit(pc.key.seq_packed, pc.key.seq_len, &mut clip_buf);
             let b_off = pc.key.cut_or_off as usize;
@@ -4258,6 +4327,22 @@ fn discover_gene_junctions_from_tx_seq(
 
                         if !tied {
                             if let Some((_, _, ta, motif_str)) = best_hit {
+                                // P1 guardrail: mark intronic acceptors whose 1-step clips continue
+                                // contiguously >= 6 bp past MICROEXON_MAX_LEN (qlen >= 42, clearing
+                                // splice-site microhomology on genuine 34-36 bp microexons) so P1
+                                // never splits large cryptic exons at an internal GT.
+                                if qlen >= MICROEXON_MAX_LEN + 6
+                                    && ta + qlen <= span_len
+                                    && count_mismatches_limited(
+                                        &q_slice[MICROEXON_MAX_LEN..qlen],
+                                        &gene_tx_seq[ta + MICROEXON_MAX_LEN..ta + qlen],
+                                        1,
+                                    )
+                                    .is_some()
+                                {
+                                    long_intronic_acceptors.insert(ta);
+                                }
+                                recorded_clip_jncs.insert((pc_idx, td, ta));
                                 record_novel(
                                     td,
                                     ta,
@@ -4279,14 +4364,14 @@ fn discover_gene_junctions_from_tx_seq(
                     }
 
                     // 2-step cryptic microexon rescue: `td -> [me_start..=me_end] -> ta_next`
-                    // Triggers only when contiguous matching found no hit and clip suffix matches an
-                    // annotated downstream exon (`>= MICROEXON_MIN_EXON_SUF` bp).
-                    if qlen >= MICROEXON_MIN_LEN + MICROEXON_MIN_EXON_SUF {
+                    // Triggers when contiguous matching found no hit and clip suffix matches an
+                    // annotated downstream exon (`>= ablation.min_suf(me_len)` bp).
+                    if qlen >= me_min_qlen {
                         let mut me_best: Option<MicroexonCand> = None;
                         let mut me_tied = false;
                         let min_in = cfg.min_intron as usize;
-                        for &(ta_next, ta_nid, partner_ex_len) in &anno_acceptors {
-                            if ta_next <= td + 2 * min_in + MICROEXON_MIN_LEN {
+                        'donor_me_outer: for &(ta_next, ta_nid, partner_ex_len) in &anno_acceptors {
+                            if ta_next <= td + 2 * min_in + me_min_len {
                                 continue;
                             }
                             if ta_next - td > cfg.max_intron as usize {
@@ -4295,11 +4380,12 @@ fn discover_gene_junctions_from_tx_seq(
                             if acceptor_motif_code(gene_tx_seq, ta_next).is_none() {
                                 continue;
                             }
-                            let max_me = MICROEXON_MAX_LEN.min(qlen - MICROEXON_MIN_EXON_SUF);
-                            for me_len in MICROEXON_MIN_LEN..=max_me {
+                            let max_me =
+                                MICROEXON_MAX_LEN.min(qlen.saturating_sub(me_min_suf_floor));
+                            for me_len in me_min_len..=max_me {
+                                let min_suf = ablation.min_suf(me_len);
                                 let suf_len = (qlen - me_len).min(partner_ex_len);
-                                if suf_len < MICROEXON_MIN_EXON_SUF || ta_next + suf_len > span_len
-                                {
+                                if suf_len < min_suf || ta_next + suf_len > span_len {
                                     continue;
                                 }
                                 let suf_mm_lim = if suf_len >= 16 { 1u32 } else { 0u32 };
@@ -4312,13 +4398,20 @@ fn discover_gene_junctions_from_tx_seq(
                                 };
                                 let intr_lo = td + 1 + min_in;
                                 let intr_hi = ta_next.saturating_sub(min_in + me_len);
-                                if intr_lo > intr_hi {
+                                if intr_lo > intr_hi || intr_lo < 2 || intr_hi + me_len + 2 > span_len
+                                {
                                     continue;
                                 }
+                                let require_gtag_only = me_len < 6 || suf_len < 10;
                                 let me_seq = &q_slice[..me_len];
-                                let me_mm_lim = if me_len >= 14 { 1u32 } else { 0u32 };
-                                cand_positions.clear();
+                                let me_mm_lim = if me_len >= 14 && suf_len >= 10 {
+                                    1u32
+                                } else {
+                                    0u32
+                                };
+
                                 if me_len >= SEED_K {
+                                    cand_positions.clear();
                                     collect_microexon_seed_hits(
                                         gene_tx_seq,
                                         has_ambig,
@@ -4331,54 +4424,135 @@ fn discover_gene_junctions_from_tx_seq(
                                         intr_hi,
                                         &mut cand_positions,
                                     );
-                                } else if intr_hi - intr_lo <= MICROEXON_DIRECT_SCAN_MAX_INTRON {
-                                    let b0 = me_seq[0];
-                                    let b1 = me_seq[1];
-                                    for ms in intr_lo..=intr_hi {
-                                        if gene_tx_seq[ms] == b0 && gene_tx_seq[ms + 1] == b1 {
-                                            cand_positions.push(ms);
+                                    for &ms in &cand_positions {
+                                        let me_end = ms + me_len - 1;
+                                        let Some((r1, m1)) =
+                                            canonical_motif_rank(gene_tx_seq, td, ms)
+                                        else {
+                                            continue;
+                                        };
+                                        let Some((r2, m2)) =
+                                            canonical_motif_rank(gene_tx_seq, me_end, ta_next)
+                                        else {
+                                            continue;
+                                        };
+                                        if require_gtag_only && (r1 != 0 || r2 != 0) {
+                                            continue;
                                         }
-                                    }
-                                }
-                                for &ms in &cand_positions {
-                                    let me_end = ms + me_len - 1;
-                                    let Some((r1, m1)) = canonical_motif_rank(gene_tx_seq, td, ms)
-                                    else {
-                                        continue;
-                                    };
-                                    let Some((r2, m2)) =
-                                        canonical_motif_rank(gene_tx_seq, me_end, ta_next)
-                                    else {
-                                        continue;
-                                    };
-                                    let Some(me_mm) = count_mismatches_limited(
-                                        me_seq,
-                                        &gene_tx_seq[ms..ms + me_len],
-                                        me_mm_lim,
-                                    ) else {
-                                        continue;
-                                    };
-                                    let tot_mm = suf_mm + me_mm;
-                                    let tot_rank = r1 + r2;
-                                    let cand =
-                                        (tot_rank, tot_mm, ms, me_end, ta_next, ta_nid, m1, m2);
-                                    match me_best {
-                                        None => {
-                                            me_best = Some(cand);
-                                            me_tied = false;
-                                        }
-                                        Some(cur) => {
-                                            let ord = (tot_mm, tot_rank).cmp(&(cur.1, cur.0));
-                                            if ord.is_lt() {
+                                        let Some(me_mm) = count_mismatches_limited(
+                                            me_seq,
+                                            &gene_tx_seq[ms..ms + me_len],
+                                            me_mm_lim,
+                                        ) else {
+                                            continue;
+                                        };
+                                        let tot_mm = suf_mm + me_mm;
+                                        let tot_rank = r1 + r2;
+                                        let cand = (
+                                            tot_rank, tot_mm, ms, me_end, ta_next, ta_nid, m1, m2,
+                                        );
+                                        match me_best {
+                                            None => {
                                                 me_best = Some(cand);
                                                 me_tied = false;
-                                            } else if ord.is_eq()
-                                                && (ms != cur.2
-                                                    || me_end != cur.3
-                                                    || ta_next != cur.4)
-                                            {
-                                                me_tied = true;
                                             }
+                                            Some(cur) => {
+                                                let ord =
+                                                    (tot_mm, tot_rank).cmp(&(cur.1, cur.0));
+                                                if ord.is_lt() {
+                                                    me_best = Some(cand);
+                                                    me_tied = false;
+                                                } else if ord.is_eq()
+                                                    && (ms != cur.2
+                                                        || me_end != cur.3
+                                                        || ta_next != cur.4)
+                                                {
+                                                    me_tied = true;
+                                                }
+                                            }
+                                        }
+                                        if me_tied
+                                            && me_best.is_some_and(|c| c.0 == 0 && c.1 == 0)
+                                        {
+                                            break 'donor_me_outer;
+                                        }
+                                    }
+                                } else if intr_hi - intr_lo <= ablation.max_direct_intron {
+                                    // P4: zero-allocation inline scan for 3..=9 bp microexons up to
+                                    // `cfg.max_intron` with lossless early exit on a 2nd exact
+                                    // `(tot_mm == 0, tot_rank == 0)` hit.
+                                    let b0 = me_seq[0];
+                                    let b1 = me_seq[1];
+                                    let b2 = me_seq[2];
+                                    for ms in intr_lo..=intr_hi {
+                                        if gene_tx_seq[ms] != b0
+                                            || gene_tx_seq[ms + 1] != b1
+                                            || gene_tx_seq[ms + 2] != b2
+                                        {
+                                            continue;
+                                        }
+                                        if require_gtag_only {
+                                            if gene_tx_seq[ms - 2] != b'A'
+                                                || gene_tx_seq[ms - 1] != b'G'
+                                                || gene_tx_seq[ms + me_len] != b'G'
+                                                || gene_tx_seq[ms + me_len + 1] != b'T'
+                                            {
+                                                continue;
+                                            }
+                                        } else if gene_tx_seq[ms - 2] != b'A'
+                                            || (gene_tx_seq[ms - 1] != b'G'
+                                                && gene_tx_seq[ms - 1] != b'C')
+                                        {
+                                            continue;
+                                        }
+                                        if me_len > 3
+                                            && gene_tx_seq[ms + 3..ms + me_len] != me_seq[3..]
+                                        {
+                                            continue;
+                                        }
+                                        let me_end = ms + me_len - 1;
+                                        let Some((r1, m1)) =
+                                            canonical_motif_rank(gene_tx_seq, td, ms)
+                                        else {
+                                            continue;
+                                        };
+                                        let Some((r2, m2)) =
+                                            canonical_motif_rank(gene_tx_seq, me_end, ta_next)
+                                        else {
+                                            continue;
+                                        };
+                                        if require_gtag_only && (r1 != 0 || r2 != 0) {
+                                            continue;
+                                        }
+                                        let tot_mm = suf_mm;
+                                        let tot_rank = r1 + r2;
+                                        let cand = (
+                                            tot_rank, tot_mm, ms, me_end, ta_next, ta_nid, m1, m2,
+                                        );
+                                        match me_best {
+                                            None => {
+                                                me_best = Some(cand);
+                                                me_tied = false;
+                                            }
+                                            Some(cur) => {
+                                                let ord =
+                                                    (tot_mm, tot_rank).cmp(&(cur.1, cur.0));
+                                                if ord.is_lt() {
+                                                    me_best = Some(cand);
+                                                    me_tied = false;
+                                                } else if ord.is_eq()
+                                                    && (ms != cur.2
+                                                        || me_end != cur.3
+                                                        || ta_next != cur.4)
+                                                {
+                                                    me_tied = true;
+                                                }
+                                            }
+                                        }
+                                        if me_tied
+                                            && me_best.is_some_and(|c| c.0 == 0 && c.1 == 0)
+                                        {
+                                            break 'donor_me_outer;
                                         }
                                     }
                                 }
@@ -4386,6 +4560,8 @@ fn discover_gene_junctions_from_tx_seq(
                         }
                         if !me_tied {
                             if let Some((_, _, ms, me_end, ta_next, ta_nid, m1, m2)) = me_best {
+                                recorded_clip_jncs.insert((pc_idx, td, ms));
+                                recorded_clip_jncs.insert((pc_idx, me_end, ta_next));
                                 record_novel(
                                     td,
                                     ms,
@@ -4486,6 +4662,22 @@ fn discover_gene_junctions_from_tx_seq(
 
                         if !tied {
                             if let Some((_, _, td, motif_str)) = best_hit {
+                                // P1 guardrail: mark intronic donors whose 1-step clips continue
+                                // contiguously >= 6 bp past MICROEXON_MAX_LEN upstream into the intron.
+                                if qlen >= MICROEXON_MAX_LEN + 6 && td + 1 >= qlen {
+                                    let ref_start = td + 1 - qlen;
+                                    let head_len = qlen - MICROEXON_MAX_LEN;
+                                    if count_mismatches_limited(
+                                        &q_slice[..head_len],
+                                        &gene_tx_seq[ref_start..ref_start + head_len],
+                                        1,
+                                    )
+                                    .is_some()
+                                    {
+                                        long_intronic_donors.insert(td);
+                                    }
+                                }
+                                recorded_clip_jncs.insert((pc_idx, td, ta));
                                 record_novel(
                                     td,
                                     ta,
@@ -4507,12 +4699,14 @@ fn discover_gene_junctions_from_tx_seq(
                     }
 
                     // 2-step cryptic microexon rescue (acceptor side): `td_prev -> [me_start..=me_end] -> ta`
-                    if qlen >= MICROEXON_MIN_LEN + MICROEXON_MIN_EXON_SUF {
+                    if qlen >= me_min_qlen {
                         let mut me_best: Option<MicroexonCand> = None;
                         let mut me_tied = false;
                         let min_in = cfg.min_intron as usize;
-                        for &(td_prev, td_nid, partner_ex_len) in anno_donors.iter().rev() {
-                            if td_prev + 2 * min_in + MICROEXON_MIN_LEN >= ta {
+                        'acc_me_outer: for &(td_prev, td_nid, partner_ex_len) in
+                            anno_donors.iter().rev()
+                        {
+                            if td_prev + 2 * min_in + me_min_len >= ta {
                                 continue;
                             }
                             if ta - td_prev > cfg.max_intron as usize {
@@ -4521,11 +4715,13 @@ fn discover_gene_junctions_from_tx_seq(
                             if donor_motif_code(gene_tx_seq, td_prev).is_none() {
                                 continue;
                             }
-                            let max_me = MICROEXON_MAX_LEN.min(qlen - MICROEXON_MIN_EXON_SUF);
-                            for me_len in MICROEXON_MIN_LEN..=max_me {
+                            let max_me =
+                                MICROEXON_MAX_LEN.min(qlen.saturating_sub(me_min_suf_floor));
+                            for me_len in me_min_len..=max_me {
+                                let min_pre = ablation.min_suf(me_len);
                                 let raw_pre = qlen - me_len;
                                 let pre_len = raw_pre.min(partner_ex_len);
-                                if pre_len < MICROEXON_MIN_EXON_SUF || td_prev + 1 < pre_len {
+                                if pre_len < min_pre || td_prev + 1 < pre_len {
                                     continue;
                                 }
                                 let pre_mm_lim = if pre_len >= 16 { 1u32 } else { 0u32 };
@@ -4538,13 +4734,20 @@ fn discover_gene_junctions_from_tx_seq(
                                 };
                                 let intr_lo = td_prev + 1 + min_in;
                                 let intr_hi = ta.saturating_sub(min_in + me_len);
-                                if intr_lo > intr_hi {
+                                if intr_lo > intr_hi || intr_lo < 2 || intr_hi + me_len + 2 > span_len
+                                {
                                     continue;
                                 }
+                                let require_gtag_only = me_len < 6 || pre_len < 10;
                                 let me_seq = &q_slice[raw_pre..];
-                                let me_mm_lim = if me_len >= 14 { 1u32 } else { 0u32 };
-                                cand_positions.clear();
+                                let me_mm_lim = if me_len >= 14 && pre_len >= 10 {
+                                    1u32
+                                } else {
+                                    0u32
+                                };
+
                                 if me_len >= SEED_K {
+                                    cand_positions.clear();
                                     collect_microexon_seed_hits(
                                         gene_tx_seq,
                                         has_ambig,
@@ -4557,55 +4760,133 @@ fn discover_gene_junctions_from_tx_seq(
                                         intr_hi,
                                         &mut cand_positions,
                                     );
-                                } else if intr_hi - intr_lo <= MICROEXON_DIRECT_SCAN_MAX_INTRON {
-                                    let b0 = me_seq[0];
-                                    let b1 = me_seq[1];
-                                    for ms in intr_lo..=intr_hi {
-                                        if gene_tx_seq[ms] == b0 && gene_tx_seq[ms + 1] == b1 {
-                                            cand_positions.push(ms);
+                                    for &ms in &cand_positions {
+                                        let me_end = ms + me_len - 1;
+                                        let Some((r1, m1)) =
+                                            canonical_motif_rank(gene_tx_seq, td_prev, ms)
+                                        else {
+                                            continue;
+                                        };
+                                        let Some((r2, m2)) =
+                                            canonical_motif_rank(gene_tx_seq, me_end, ta)
+                                        else {
+                                            continue;
+                                        };
+                                        if require_gtag_only && (r1 != 0 || r2 != 0) {
+                                            continue;
                                         }
-                                    }
-                                }
-                                for &ms in &cand_positions {
-                                    let me_end = ms + me_len - 1;
-                                    let Some((r1, m1)) =
-                                        canonical_motif_rank(gene_tx_seq, td_prev, ms)
-                                    else {
-                                        continue;
-                                    };
-                                    let Some((r2, m2)) =
-                                        canonical_motif_rank(gene_tx_seq, me_end, ta)
-                                    else {
-                                        continue;
-                                    };
-                                    let Some(me_mm) = count_mismatches_limited(
-                                        me_seq,
-                                        &gene_tx_seq[ms..ms + me_len],
-                                        me_mm_lim,
-                                    ) else {
-                                        continue;
-                                    };
-                                    let tot_mm = pre_mm + me_mm;
-                                    let tot_rank = r1 + r2;
-                                    let cand =
-                                        (tot_rank, tot_mm, ms, me_end, td_prev, td_nid, m1, m2);
-                                    match me_best {
-                                        None => {
-                                            me_best = Some(cand);
-                                            me_tied = false;
-                                        }
-                                        Some(cur) => {
-                                            let ord = (tot_mm, tot_rank).cmp(&(cur.1, cur.0));
-                                            if ord.is_lt() {
+                                        let Some(me_mm) = count_mismatches_limited(
+                                            me_seq,
+                                            &gene_tx_seq[ms..ms + me_len],
+                                            me_mm_lim,
+                                        ) else {
+                                            continue;
+                                        };
+                                        let tot_mm = pre_mm + me_mm;
+                                        let tot_rank = r1 + r2;
+                                        let cand = (
+                                            tot_rank, tot_mm, ms, me_end, td_prev, td_nid, m1, m2,
+                                        );
+                                        match me_best {
+                                            None => {
                                                 me_best = Some(cand);
                                                 me_tied = false;
-                                            } else if ord.is_eq()
-                                                && (ms != cur.2
-                                                    || me_end != cur.3
-                                                    || td_prev != cur.4)
-                                            {
-                                                me_tied = true;
                                             }
+                                            Some(cur) => {
+                                                let ord =
+                                                    (tot_mm, tot_rank).cmp(&(cur.1, cur.0));
+                                                if ord.is_lt() {
+                                                    me_best = Some(cand);
+                                                    me_tied = false;
+                                                } else if ord.is_eq()
+                                                    && (ms != cur.2
+                                                        || me_end != cur.3
+                                                        || td_prev != cur.4)
+                                                {
+                                                    me_tied = true;
+                                                }
+                                            }
+                                        }
+                                        if me_tied
+                                            && me_best.is_some_and(|c| c.0 == 0 && c.1 == 0)
+                                        {
+                                            break 'acc_me_outer;
+                                        }
+                                    }
+                                } else if intr_hi - intr_lo <= ablation.max_direct_intron {
+                                    // P4: zero-allocation inline scan for 3..=9 bp microexons
+                                    let b0 = me_seq[0];
+                                    let b1 = me_seq[1];
+                                    let b2 = me_seq[2];
+                                    for ms in intr_lo..=intr_hi {
+                                        if gene_tx_seq[ms] != b0
+                                            || gene_tx_seq[ms + 1] != b1
+                                            || gene_tx_seq[ms + 2] != b2
+                                        {
+                                            continue;
+                                        }
+                                        if require_gtag_only {
+                                            if gene_tx_seq[ms - 2] != b'A'
+                                                || gene_tx_seq[ms - 1] != b'G'
+                                                || gene_tx_seq[ms + me_len] != b'G'
+                                                || gene_tx_seq[ms + me_len + 1] != b'T'
+                                            {
+                                                continue;
+                                            }
+                                        } else if gene_tx_seq[ms - 2] != b'A'
+                                            || (gene_tx_seq[ms - 1] != b'G'
+                                                && gene_tx_seq[ms - 1] != b'C')
+                                        {
+                                            continue;
+                                        }
+                                        if me_len > 3
+                                            && gene_tx_seq[ms + 3..ms + me_len] != me_seq[3..]
+                                        {
+                                            continue;
+                                        }
+                                        let me_end = ms + me_len - 1;
+                                        let Some((r1, m1)) =
+                                            canonical_motif_rank(gene_tx_seq, td_prev, ms)
+                                        else {
+                                            continue;
+                                        };
+                                        let Some((r2, m2)) =
+                                            canonical_motif_rank(gene_tx_seq, me_end, ta)
+                                        else {
+                                            continue;
+                                        };
+                                        if require_gtag_only && (r1 != 0 || r2 != 0) {
+                                            continue;
+                                        }
+                                        let tot_mm = pre_mm;
+                                        let tot_rank = r1 + r2;
+                                        let cand = (
+                                            tot_rank, tot_mm, ms, me_end, td_prev, td_nid, m1, m2,
+                                        );
+                                        match me_best {
+                                            None => {
+                                                me_best = Some(cand);
+                                                me_tied = false;
+                                            }
+                                            Some(cur) => {
+                                                let ord =
+                                                    (tot_mm, tot_rank).cmp(&(cur.1, cur.0));
+                                                if ord.is_lt() {
+                                                    me_best = Some(cand);
+                                                    me_tied = false;
+                                                } else if ord.is_eq()
+                                                    && (ms != cur.2
+                                                        || me_end != cur.3
+                                                        || td_prev != cur.4)
+                                                {
+                                                    me_tied = true;
+                                                }
+                                            }
+                                        }
+                                        if me_tied
+                                            && me_best.is_some_and(|c| c.0 == 0 && c.1 == 0)
+                                        {
+                                            break 'acc_me_outer;
                                         }
                                     }
                                 }
@@ -4613,6 +4894,8 @@ fn discover_gene_junctions_from_tx_seq(
                         }
                         if !me_tied {
                             if let Some((_, _, ms, me_end, td_prev, td_nid, m1, m2)) = me_best {
+                                recorded_clip_jncs.insert((pc_idx, td_prev, ms));
+                                recorded_clip_jncs.insert((pc_idx, me_end, ta));
                                 record_novel(
                                     td_prev,
                                     ms,
@@ -4644,6 +4927,478 @@ fn discover_gene_junctions_from_tx_seq(
                 ClipKind::MidExonDonor | ClipKind::MidExonAcceptor => {}
             }
         }
+
+        // P1: One-Sided -> Two-Sided Microexon Completion Pass.
+        // For any already-passing 1-sided intronic junction `(td, ms)` (or `(me_end, ta)`) whose
+        // intronic anchor does NOT continue contiguously > MICROEXON_MAX_LEN into the intron,
+        // inspect ALL `prepared_clips` on both flanking annotated exons (`td` and `ta_next`) for
+        // exact 0-mm partner-exon suffix >= 6 bp and >= 2 reads across >= min_samples.
+        if ablation.enable_p1 && !novel_counts.is_empty() {
+            let jnc_passes_strict = |acc: &NovelAccum,
+                                     td: usize,
+                                     ta: usize,
+                                     nov_map: &FxHashMap<(u16, bool, u32), u32>|
+             -> bool {
+                if acc.total_reads < cfg.min_reads || ta <= td + 1 {
+                    return false;
+                }
+                if !track_sample {
+                    return true;
+                }
+                let mut per_sample: FxHashMap<u32, (u32, f64)> = FxHashMap::default();
+                for (&(nid, is_don, s_idx), &r_as) in &acc.by_anchor_sample {
+                    let entry = per_sample.entry(s_idx).or_insert((0, 0.0));
+                    entry.0 = entry.0.saturating_add(r_as);
+                    if cfg.min_frac > 0.0 {
+                        let anno_s = anchor_anno
+                            .get(&(gene_id, nid, is_don))
+                            .and_then(|v| {
+                                v.binary_search_by_key(&s_idx, |&(si, _)| si)
+                                    .ok()
+                                    .map(|pos| v[pos].1)
+                            })
+                            .unwrap_or(0);
+                        let nov_s = nov_map.get(&(nid, is_don, s_idx)).copied().unwrap_or(r_as);
+                        let denom = (anno_s as f64) + (nov_s as f64);
+                        if denom > 0.0 {
+                            let frac = (r_as as f64) / denom;
+                            if frac > entry.1 {
+                                entry.1 = frac;
+                            }
+                        }
+                    }
+                }
+                let min_sr = cfg.min_sample_reads.max(1);
+                let passing = per_sample
+                    .values()
+                    .filter(|&&(s_reads, s_frac)| {
+                        s_reads >= min_sr && (cfg.min_frac <= 0.0 || s_frac >= cfg.min_frac)
+                    })
+                    .count();
+                passing >= cfg.min_samples
+            };
+
+            let anno_donor_map: FxHashMap<usize, (u16, usize)> = anno_donors
+                .iter()
+                .map(|&(t, nid, len)| (t, (nid, len)))
+                .collect();
+            let anno_acc_map: FxHashMap<usize, (u16, usize)> = anno_acceptors
+                .iter()
+                .map(|&(t, nid, len)| (t, (nid, len)))
+                .collect();
+
+            let mut clips_by_anchor: FxHashMap<(usize, bool), Vec<usize>> = FxHashMap::default();
+            for (pi, pc) in prepared_clips.iter().enumerate() {
+                match pc.key.kind {
+                    ClipKind::BoundaryDonor => {
+                        clips_by_anchor.entry((pc.anchor_pos, true)).or_default().push(pi);
+                    }
+                    ClipKind::BoundaryAcceptor => {
+                        clips_by_anchor.entry((pc.anchor_pos, false)).or_default().push(pi);
+                    }
+                    _ => {}
+                }
+            }
+
+            let min_in = cfg.min_intron as usize;
+
+            // (a) Left-flank `(td, ms)` passing -> complete right-flank `(me_end, ta_next)`
+            let mut passing_left: Vec<(usize, usize)> = novel_counts
+                .iter()
+                .filter(|&(&(td, ms), acc)| {
+                    anno_donor_map.contains_key(&td)
+                        && !anno_acc_map.contains_key(&ms)
+                        && !long_intronic_acceptors.contains(&ms)
+                        && jnc_passes_strict(acc, td, ms, &novel_at_anchor_sample)
+                })
+                .map(|(&k, _)| k)
+                .collect();
+            passing_left.sort_unstable();
+
+            for (td, ms) in passing_left {
+                let (_, td_ex_len) = anno_donor_map[&td];
+                // Skip if any right-flank partner in `[ms + min_len - 1, ms + max_len - 1]` already passes
+                let already_two_sided = anno_acceptors.iter().any(|&(ta_next, _, _)| {
+                    if ta_next < ms + me_min_len + min_in || ta_next - td > cfg.max_intron as usize
+                    {
+                        return false;
+                    }
+                    (me_min_len..=MICROEXON_MAX_LEN).any(|me_len| {
+                        let me_end = ms + me_len - 1;
+                        me_end + 1 + min_in <= ta_next
+                            && novel_counts.get(&(me_end, ta_next)).is_some_and(|a| {
+                                a.partner_completed
+                                    || jnc_passes_strict(
+                                        a,
+                                        me_end,
+                                        ta_next,
+                                        &novel_at_anchor_sample,
+                                    )
+                            })
+                    })
+                });
+                if already_two_sided {
+                    continue;
+                }
+
+                let don_clips = clips_by_anchor.get(&(td, true)).map(Vec::as_slice).unwrap_or(&[]);
+                let mut best_p1: Option<(u32, usize, usize, u16, Vec<usize>)> = None;
+                let mut p1_tied = false;
+
+                for me_len in me_min_len..=MICROEXON_MAX_LEN {
+                    let me_end = ms + me_len - 1;
+                    if me_end + 2 >= span_len || donor_motif_code(gene_tx_seq, me_end) != Some(0) {
+                        continue;
+                    }
+                    let me_ref = &gene_tx_seq[ms..=me_end];
+                    for &(ta_next, ta_nid, partner_ex_len) in &anno_acceptors {
+                        if ta_next < me_end + 1 + min_in {
+                            continue;
+                        }
+                        if ta_next - td > cfg.max_intron as usize {
+                            break;
+                        }
+                        if acceptor_motif_code(gene_tx_seq, ta_next) != Some(0)
+                            || anno_set.contains(&(me_end, ta_next))
+                        {
+                            continue;
+                        }
+                        let mut p1_reads = 0u32;
+                        let mut p1_samples: FxHashSet<u32> = FxHashSet::default();
+                        let mut matched_clips: Vec<usize> = Vec::new();
+
+                        // Inspect donor-side clips at `td`
+                        for &pi in don_clips {
+                            let pc = &prepared_clips[pi];
+                            let qlen = pc.qlen as usize;
+                            if qlen < me_len + MICROEXON_MIN_EXON_SUF_LONG {
+                                continue;
+                            }
+                            let suf_len = (qlen - me_len).min(partner_ex_len);
+                            if suf_len < MICROEXON_MIN_EXON_SUF_LONG || ta_next + suf_len > span_len
+                            {
+                                continue;
+                            }
+                            let clen =
+                                unpack_clip_2bit(pc.key.seq_packed, pc.key.seq_len, &mut clip_buf);
+                            let b_off = pc.key.cut_or_off as usize;
+                            let q_slice = &clip_buf[b_off..clen];
+                            if &q_slice[..me_len] != me_ref {
+                                continue;
+                            }
+                            let suf = &q_slice[me_len..me_len + suf_len];
+                            if suf != &gene_tx_seq[ta_next..ta_next + suf_len] {
+                                continue;
+                            }
+                            // Guard: do not count clip if intron continuation matches partner suffix verbatim
+                            if me_end + 1 + suf_len <= span_len
+                                && suf == &gene_tx_seq[me_end + 1..me_end + 1 + suf_len]
+                            {
+                                continue;
+                            }
+                            p1_reads = p1_reads.saturating_add(pc.sup.total);
+                            if track_sample {
+                                for &(si, sc) in &pc.sup.per_sample {
+                                    if sc > 0 {
+                                        p1_samples.insert(si);
+                                    }
+                                }
+                            }
+                            matched_clips.push(pi);
+                        }
+
+                        // Inspect partner acceptor-side clips at `ta_next`
+                        let acc_clips = clips_by_anchor
+                            .get(&(ta_next, false))
+                            .map(Vec::as_slice)
+                            .unwrap_or(&[]);
+                        for &pi in acc_clips {
+                            let pc = &prepared_clips[pi];
+                            let qlen = pc.qlen as usize;
+                            if qlen < me_len + MICROEXON_MIN_EXON_SUF_LONG {
+                                continue;
+                            }
+                            let raw_pre = qlen - me_len;
+                            let pre_len = raw_pre.min(td_ex_len);
+                            if pre_len < MICROEXON_MIN_EXON_SUF_LONG || td + 1 < pre_len {
+                                continue;
+                            }
+                            let clen =
+                                unpack_clip_2bit(pc.key.seq_packed, pc.key.seq_len, &mut clip_buf);
+                            let b_off = pc.key.cut_or_off as usize;
+                            let q_slice = &clip_buf[..clen - b_off];
+                            if &q_slice[raw_pre..] != me_ref {
+                                continue;
+                            }
+                            let pre = &q_slice[raw_pre - pre_len..raw_pre];
+                            if pre != &gene_tx_seq[td + 1 - pre_len..td + 1] {
+                                continue;
+                            }
+                            if ms >= pre_len && pre == &gene_tx_seq[ms - pre_len..ms] {
+                                continue;
+                            }
+                            p1_reads = p1_reads.saturating_add(pc.sup.total);
+                            if track_sample {
+                                for &(si, sc) in &pc.sup.per_sample {
+                                    if sc > 0 {
+                                        p1_samples.insert(si);
+                                    }
+                                }
+                            }
+                            matched_clips.push(pi);
+                        }
+
+                        let req_reads = cfg.min_reads.clamp(1, 2);
+                        if p1_reads < req_reads
+                            || (track_sample && p1_samples.len() < cfg.min_samples)
+                        {
+                            continue;
+                        }
+                        match best_p1 {
+                            None => {
+                                best_p1 = Some((p1_reads, me_end, ta_next, ta_nid, matched_clips));
+                                p1_tied = false;
+                            }
+                            Some(ref cur) => {
+                                if p1_reads > cur.0 {
+                                    best_p1 =
+                                        Some((p1_reads, me_end, ta_next, ta_nid, matched_clips));
+                                    p1_tied = false;
+                                } else if p1_reads == cur.0
+                                    && (me_end != cur.1 || ta_next != cur.2)
+                                {
+                                    p1_tied = true;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if !p1_tied {
+                    if let Some((_, me_end, ta_next, ta_nid, matched_clips)) = best_p1 {
+                        for pi in matched_clips {
+                            if recorded_clip_jncs.insert((pi, me_end, ta_next)) {
+                                let pc = &prepared_clips[pi];
+                                record_novel(
+                                    me_end,
+                                    ta_next,
+                                    "GT-AG",
+                                    pc.sup.total,
+                                    ta_nid,
+                                    false,
+                                    pc.sup,
+                                    &anno_set,
+                                    &mut novel_counts,
+                                    &mut novel_at_anchor_sample,
+                                );
+                            }
+                        }
+                        if let Some(acc) = novel_counts.get_mut(&(me_end, ta_next)) {
+                            acc.partner_completed = true;
+                        }
+                    }
+                }
+            }
+
+            // (b) Right-flank `(me_end, ta)` passing -> complete left-flank `(td_prev, ms)`
+            let mut passing_right: Vec<(usize, usize)> = novel_counts
+                .iter()
+                .filter(|&(&(me_end, ta), acc)| {
+                    !acc.partner_completed
+                        && anno_acc_map.contains_key(&ta)
+                        && !anno_donor_map.contains_key(&me_end)
+                        && !long_intronic_donors.contains(&me_end)
+                        && jnc_passes_strict(acc, me_end, ta, &novel_at_anchor_sample)
+                })
+                .map(|(&k, _)| k)
+                .collect();
+            passing_right.sort_unstable();
+
+            for (me_end, ta) in passing_right {
+                let (_, ta_ex_len) = anno_acc_map[&ta];
+                let already_two_sided = anno_donors.iter().any(|&(td_prev, _, _)| {
+                    if td_prev + me_min_len + min_in > me_end
+                        || ta.saturating_sub(td_prev) > cfg.max_intron as usize
+                    {
+                        return false;
+                    }
+                    (me_min_len..=MICROEXON_MAX_LEN).any(|me_len| {
+                        me_end + 1 >= me_len && {
+                            let ms = me_end + 1 - me_len;
+                            td_prev + 1 + min_in <= ms
+                                && novel_counts.get(&(td_prev, ms)).is_some_and(|a| {
+                                    a.partner_completed
+                                        || jnc_passes_strict(
+                                            a,
+                                            td_prev,
+                                            ms,
+                                            &novel_at_anchor_sample,
+                                        )
+                                })
+                        }
+                    })
+                });
+                if already_two_sided {
+                    continue;
+                }
+
+                let acc_clips = clips_by_anchor.get(&(ta, false)).map(Vec::as_slice).unwrap_or(&[]);
+                let mut best_p1: Option<(u32, usize, usize, u16, Vec<usize>)> = None;
+                let mut p1_tied = false;
+
+                for me_len in me_min_len..=MICROEXON_MAX_LEN {
+                    if me_end + 1 < me_len + 2 {
+                        continue;
+                    }
+                    let ms = me_end + 1 - me_len;
+                    if acceptor_motif_code(gene_tx_seq, ms) != Some(0) {
+                        continue;
+                    }
+                    let me_ref = &gene_tx_seq[ms..=me_end];
+                    for &(td_prev, td_nid, partner_ex_len) in anno_donors.iter().rev() {
+                        if td_prev + 1 + min_in > ms {
+                            continue;
+                        }
+                        if ta - td_prev > cfg.max_intron as usize {
+                            break;
+                        }
+                        if donor_motif_code(gene_tx_seq, td_prev) != Some(0)
+                            || anno_set.contains(&(td_prev, ms))
+                        {
+                            continue;
+                        }
+                        let mut p1_reads = 0u32;
+                        let mut p1_samples: FxHashSet<u32> = FxHashSet::default();
+                        let mut matched_clips: Vec<usize> = Vec::new();
+
+                        // Inspect acceptor-side clips at `ta`
+                        for &pi in acc_clips {
+                            let pc = &prepared_clips[pi];
+                            let qlen = pc.qlen as usize;
+                            if qlen < me_len + MICROEXON_MIN_EXON_SUF_LONG {
+                                continue;
+                            }
+                            let raw_pre = qlen - me_len;
+                            let pre_len = raw_pre.min(partner_ex_len);
+                            if pre_len < MICROEXON_MIN_EXON_SUF_LONG || td_prev + 1 < pre_len {
+                                continue;
+                            }
+                            let clen =
+                                unpack_clip_2bit(pc.key.seq_packed, pc.key.seq_len, &mut clip_buf);
+                            let b_off = pc.key.cut_or_off as usize;
+                            let q_slice = &clip_buf[..clen - b_off];
+                            if &q_slice[raw_pre..] != me_ref {
+                                continue;
+                            }
+                            let pre = &q_slice[raw_pre - pre_len..raw_pre];
+                            if pre != &gene_tx_seq[td_prev + 1 - pre_len..td_prev + 1] {
+                                continue;
+                            }
+                            if ms >= pre_len && pre == &gene_tx_seq[ms - pre_len..ms] {
+                                continue;
+                            }
+                            p1_reads = p1_reads.saturating_add(pc.sup.total);
+                            if track_sample {
+                                for &(si, sc) in &pc.sup.per_sample {
+                                    if sc > 0 {
+                                        p1_samples.insert(si);
+                                    }
+                                }
+                            }
+                            matched_clips.push(pi);
+                        }
+
+                        // Inspect partner donor-side clips at `td_prev`
+                        let don_clips = clips_by_anchor
+                            .get(&(td_prev, true))
+                            .map(Vec::as_slice)
+                            .unwrap_or(&[]);
+                        for &pi in don_clips {
+                            let pc = &prepared_clips[pi];
+                            let qlen = pc.qlen as usize;
+                            if qlen < me_len + MICROEXON_MIN_EXON_SUF_LONG {
+                                continue;
+                            }
+                            let suf_len = (qlen - me_len).min(ta_ex_len);
+                            if suf_len < MICROEXON_MIN_EXON_SUF_LONG || ta + suf_len > span_len {
+                                continue;
+                            }
+                            let clen =
+                                unpack_clip_2bit(pc.key.seq_packed, pc.key.seq_len, &mut clip_buf);
+                            let b_off = pc.key.cut_or_off as usize;
+                            let q_slice = &clip_buf[b_off..clen];
+                            if &q_slice[..me_len] != me_ref {
+                                continue;
+                            }
+                            let suf = &q_slice[me_len..me_len + suf_len];
+                            if suf != &gene_tx_seq[ta..ta + suf_len] {
+                                continue;
+                            }
+                            if me_end + 1 + suf_len <= span_len
+                                && suf == &gene_tx_seq[me_end + 1..me_end + 1 + suf_len]
+                            {
+                                continue;
+                            }
+                            p1_reads = p1_reads.saturating_add(pc.sup.total);
+                            if track_sample {
+                                for &(si, sc) in &pc.sup.per_sample {
+                                    if sc > 0 {
+                                        p1_samples.insert(si);
+                                    }
+                                }
+                            }
+                            matched_clips.push(pi);
+                        }
+
+                        let req_reads = cfg.min_reads.clamp(1, 2);
+                        if p1_reads < req_reads
+                            || (track_sample && p1_samples.len() < cfg.min_samples)
+                        {
+                            continue;
+                        }
+                        match best_p1 {
+                            None => {
+                                best_p1 = Some((p1_reads, td_prev, ms, td_nid, matched_clips));
+                                p1_tied = false;
+                            }
+                            Some(ref cur) => {
+                                if p1_reads > cur.0 {
+                                    best_p1 = Some((p1_reads, td_prev, ms, td_nid, matched_clips));
+                                    p1_tied = false;
+                                } else if p1_reads == cur.0 && (td_prev != cur.1 || ms != cur.2) {
+                                    p1_tied = true;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if !p1_tied {
+                    if let Some((_, td_prev, ms, td_nid, matched_clips)) = best_p1 {
+                        for pi in matched_clips {
+                            if recorded_clip_jncs.insert((pi, td_prev, ms)) {
+                                let pc = &prepared_clips[pi];
+                                record_novel(
+                                    td_prev,
+                                    ms,
+                                    "GT-AG",
+                                    pc.sup.total,
+                                    td_nid,
+                                    true,
+                                    pc.sup,
+                                    &anno_set,
+                                    &mut novel_counts,
+                                    &mut novel_at_anchor_sample,
+                                );
+                            }
+                        }
+                        if let Some(acc) = novel_counts.get_mut(&(td_prev, ms)) {
+                            acc.partner_completed = true;
+                        }
+                    }
+                }
+            }
+        }
     }
     });
 
@@ -4651,7 +5406,12 @@ fn discover_gene_junctions_from_tx_seq(
     let mut out = Vec::new();
     for ((td, ta), acc) in novel_counts {
         let reads = acc.total_reads;
-        if reads < cfg.min_reads || ta <= td + 1 {
+        let eff_min_reads = if acc.partner_completed {
+            cfg.min_reads.clamp(1, 2)
+        } else {
+            cfg.min_reads
+        };
+        if reads < eff_min_reads || ta <= td + 1 {
             continue;
         }
         if track_sample {
@@ -4684,7 +5444,11 @@ fn discover_gene_junctions_from_tx_seq(
                     }
                 }
             }
-            let min_sr = cfg.min_sample_reads.max(1);
+            let min_sr = if acc.partner_completed {
+                1
+            } else {
+                cfg.min_sample_reads.max(1)
+            };
             let passing_samples = per_sample
                 .values()
                 .filter(|&&(s_reads, s_frac)| {
@@ -5190,6 +5954,16 @@ pub fn discover_novel_features(
     samples: &[DiscoverSample],
     cfg: &DiscoverConfig,
 ) -> Result<(Vec<DiscoveredJunction>, Vec<DiscoveredPasSite>, DiscoverSummary)> {
+    discover_novel_features_with_ablation(idx, fasta_path, samples, cfg, MicroexonAblation::DEFAULT)
+}
+
+fn discover_novel_features_with_ablation(
+    idx: &MmapIndex,
+    fasta_path: &Path,
+    samples: &[DiscoverSample],
+    cfg: &DiscoverConfig,
+    ablation: MicroexonAblation,
+) -> Result<(Vec<DiscoveredJunction>, Vec<DiscoveredPasSite>, DiscoverSummary)> {
     cfg.validate()?;
     if samples.is_empty() {
         return Err(LangurError::InvalidParam(
@@ -5274,11 +6048,10 @@ pub fn discover_novel_features(
                     match k.kind {
                         ClipKind::BoundaryDonor | ClipKind::BoundaryAcceptor => {
                             touched_anchors.insert((k.node_id, k.kind.is_donor()));
-                            // Microexon-eligible clips can pair with a partner exon anchor on the far side,
-                            // so populate all annotated splice anchors of `gid` once in O(|nodes|).
-                            if (k.seq_len as usize) >= MICROEXON_MIN_LEN + MICROEXON_MIN_EXON_SUF {
-                                need_all_anno = true;
-                            }
+                            // Any boundary clip can participate in 2-step microexon rescue or P1
+                            // partner completion on the opposite annotated exon, so populate all
+                            // annotated splice anchors of `gid` once in O(|nodes|) when `--min-frac > 0`.
+                            need_all_anno = true;
                         }
                         ClipKind::MidExonDonor | ClipKind::MidExonAcceptor => {
                             need_all_anno = true;
@@ -5501,7 +6274,7 @@ pub fn discover_novel_features(
                                             }
                                         };
                                         loaded_tx = Some((ext_start as usize - 1, ext_end as usize));
-                                        let hits = discover_gene_junctions_from_tx_seq(
+                                        let hits = discover_gene_junctions_from_tx_seq_with_ablation(
                                             idx,
                                             gid,
                                             ext_start,
@@ -5512,6 +6285,7 @@ pub fn discover_novel_features(
                                             &pf,
                                             &anchor_anno_map,
                                             cfg,
+                                            ablation,
                                         );
                                         if !hits.is_empty() {
                                             let gstr = idx.get_str(gene.gene_id).to_owned();
@@ -5600,7 +6374,7 @@ pub fn discover_novel_features(
                     .map_init(Vec::new, |tx_buf, &gid| {
                         let jnc_vec = if sj_cand_set.contains(&gid) {
                             let cmap = &global_clips[&gid];
-                            let hits = discover_gene_junctions(
+                            let hits = discover_gene_junctions_with_ablation(
                                 idx,
                                 gid,
                                 &seq,
@@ -5608,6 +6382,7 @@ pub fn discover_novel_features(
                                 &anchor_anno_map,
                                 cfg,
                                 tx_buf,
+                                ablation,
                             );
                             if hits.is_empty() {
                                 Vec::new()
@@ -7603,6 +8378,437 @@ chr1\ttest\texon\t1001\t1100\t.\t+\t.\tgene_id \"G1\"; transcript_id \"T1\";
             extract_boundary_clips(&idx, &aln_sense, &q_sense_cryptic, &cfg_on, &mut out_on),
             1,
             "genuine biological cryptic-exon clip must never be suppressed"
+        );
+    }
+
+    #[test]
+    fn test_milestone2_p1_p2_p3_p4_microexon_discovery_and_guardrails() {
+        use crate::index::{build_index_from_files, DecoyMode, IndexBuildConfig};
+
+        let dir = tempfile::tempdir().unwrap();
+        // Deterministic 230 kb genome without accidental AG..GT microexon collisions:
+        // use LCG and sanitize any stray `GT`/`AG` inside the 200 kb intron around our 3 bp motif.
+        let bases = *b"ACGT";
+        let mut x = 0x1122_3344_5566_7788_u64;
+        let mut seq = vec![b'C'; 235_000];
+        for b in &mut seq {
+            x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            *b = bases[((x >> 32) & 3) as usize];
+        }
+
+        // Helper: install GT donor after 1-based exon end `don`, AG acceptor before 1-based `acc`
+        let set_don = |s: &mut [u8], don_1b: usize| {
+            s[don_1b] = b'G';
+            s[don_1b + 1] = b'T';
+        };
+        let set_acc = |s: &mut [u8], acc_1b: usize| {
+            s[acc_1b - 3] = b'A';
+            s[acc_1b - 2] = b'G';
+        };
+
+        // Gene 1 (P3: 3 bp microexon, unique AG+3bp+GT in 2 kb intron):
+        //   E1: 101..300, E2: 2301..2500; ME3 = 1201..1203 ("CGA")
+        set_don(&mut seq, 300);
+        set_acc(&mut seq, 2301);
+        // Clear any accidental `AGCGA`+`GT` inside 301..2300 before placing unique copy at 1201..1203
+        for p in 305..2290 {
+            if &seq[p - 2..p + 5] == b"AGCGAGT" {
+                seq[p] = b'T';
+            }
+        }
+        set_acc(&mut seq, 1201);
+        seq[1200..1203].copy_from_slice(b"CGA");
+        set_don(&mut seq, 1203);
+
+        // Gene 2 (P3 precision guard: 3 bp microexon with DUPLICATE AG+3bp+GT -> must be rejected by !me_tied!)
+        //   E1: 3101..3300, E2: 5301..5500; two copies of AG+"TGC"+GT at 4101..4103 and 4701..4703
+        set_don(&mut seq, 3300);
+        set_acc(&mut seq, 5301);
+        set_acc(&mut seq, 4101);
+        seq[4100..4103].copy_from_slice(b"TGC");
+        set_don(&mut seq, 4103);
+        set_acc(&mut seq, 4701);
+        seq[4700..4703].copy_from_slice(b"TGC");
+        set_don(&mut seq, 4703);
+
+        // Gene 3 (P2: 25 bp microexon with ONLY 6 bp exact partner suffix, qlen = 31):
+        //   E1: 6101..6300, E2: 8301..8500; ME25 = 7201..7225
+        set_don(&mut seq, 6300);
+        set_acc(&mut seq, 8301);
+        set_acc(&mut seq, 7201);
+        set_don(&mut seq, 7225);
+
+        // Gene 4 (P1: 1-sided -> 2-sided completion at min_reads = 5, min_frac = 0.05):
+        //   E1: 9101..9300, E2: 11301..11500; ME18 = 10201..10218
+        //   6 donor clips match 1-step (18 bp ME + 0 bp partner -> 1-step only if >=12 bp; use 16 bp inside ME),
+        //   and ONLY 2 donor clips extend 7 bp into E2 (qlen=25, < min_reads=5)!
+        set_don(&mut seq, 9300);
+        set_acc(&mut seq, 11301);
+        set_acc(&mut seq, 10201);
+        set_don(&mut seq, 10218);
+
+        // Gene 5 (Negative control: 150 bp TDP-43-style cryptic exon with internal GT at +12, +20, +28 bp):
+        //   E1: 12101..12300, E2: 14301..14500; CE150 = 13101..13250
+        set_don(&mut seq, 12300);
+        set_acc(&mut seq, 14301);
+        set_acc(&mut seq, 13101);
+        set_don(&mut seq, 13250);
+        // Plant internal GT donors at +12, +20, +28 bp inside CE150
+        for off in [12usize, 20, 28] {
+            seq[13100 + off] = b'G';
+            seq[13100 + off + 1] = b'T';
+        }
+
+        // Gene 6 (P4: 6 bp microexon inside a 200,000 bp intron — 2x old 100 kb cap!):
+        //   E1: 20101..20300, E2: 220301..220500; ME6 = 120101..120106 ("CGTAGC")
+        set_don(&mut seq, 20300);
+        set_acc(&mut seq, 220301);
+        for p in 20310..220290 {
+            if &seq[p - 2..p + 8] == b"AGCGTAGCGT" {
+                seq[p] = b'A';
+            }
+        }
+        set_acc(&mut seq, 120101);
+        seq[120100..120106].copy_from_slice(b"CGTAGC");
+        set_don(&mut seq, 120106);
+
+        let fa = dir.path().join("m2.fa");
+        let gtf = dir.path().join("m2.gtf");
+        let lidx = dir.path().join("m2.lidx");
+        std::fs::write(&fa, format!(">chr1\n{}\n", std::str::from_utf8(&seq).unwrap())).unwrap();
+        std::fs::write(
+            &gtf,
+            "chr1\tT\texon\t101\t300\t.\t+\t.\tgene_id \"G_P3\"; transcript_id \"T1\";\n\
+             chr1\tT\texon\t2301\t2500\t.\t+\t.\tgene_id \"G_P3\"; transcript_id \"T1\";\n\
+             chr1\tT\texon\t3101\t3300\t.\t+\t.\tgene_id \"G_P3_TIE\"; transcript_id \"T2\";\n\
+             chr1\tT\texon\t5301\t5500\t.\t+\t.\tgene_id \"G_P3_TIE\"; transcript_id \"T2\";\n\
+             chr1\tT\texon\t6101\t6300\t.\t+\t.\tgene_id \"G_P2\"; transcript_id \"T3\";\n\
+             chr1\tT\texon\t8301\t8500\t.\t+\t.\tgene_id \"G_P2\"; transcript_id \"T3\";\n\
+             chr1\tT\texon\t9101\t9300\t.\t+\t.\tgene_id \"G_P1\"; transcript_id \"T4\";\n\
+             chr1\tT\texon\t11301\t11500\t.\t+\t.\tgene_id \"G_P1\"; transcript_id \"T4\";\n\
+             chr1\tT\texon\t12101\t12300\t.\t+\t.\tgene_id \"G_CE150\"; transcript_id \"T5\";\n\
+             chr1\tT\texon\t14301\t14500\t.\t+\t.\tgene_id \"G_CE150\"; transcript_id \"T5\";\n\
+             chr1\tT\texon\t20101\t20300\t.\t+\t.\tgene_id \"G_P4\"; transcript_id \"T6\";\n\
+             chr1\tT\texon\t220301\t220500\t.\t+\t.\tgene_id \"G_P4\"; transcript_id \"T6\";\n",
+        )
+        .unwrap();
+        let bcfg = IndexBuildConfig {
+            minimizer_k: 13,
+            minimizer_w: 5,
+            decoy_mode: DecoyMode::None,
+            ..Default::default()
+        };
+        build_index_from_files(&fa, &gtf, &lidx, &bcfg).unwrap();
+        let idx = MmapIndex::open(&lidx).unwrap();
+
+        let s = std::str::from_utf8(&seq).unwrap();
+        let mut fq = String::new();
+        let mut push_r = |name: &str, rseq: &str| {
+            fq.push_str(&format!("@{name}\n{rseq}\n+\n{}\n", "I".repeat(rseq.len())));
+        };
+
+        // G_P3: 6 reads with 65 bp E1 + 3 bp ME3 + 12 bp E2 (qlen = 15 = MICROEXON_MIN_QLEN!)
+        for i in 0..6 {
+            let r = format!("{}{}{}", &s[235..300], &s[1200..1203], &s[2300..2312]);
+            push_r(&format!("p3_{i}"), &r);
+        }
+        // G_P3_TIE: 6 reads with 65 bp E1 + 3 bp ME3_TIE + 12 bp E2 (2 exact intron copies -> must NOT emit!)
+        for i in 0..6 {
+            let r = format!("{}{}{}", &s[3235..3300], &s[4100..4103], &s[5300..5312]);
+            push_r(&format!("p3tie_{i}"), &r);
+        }
+        // G_P2: 6 reads with 69 bp E1 + 25 bp ME25 + 6 bp E2 (suf_len = 6 < old 10!)
+        for i in 0..6 {
+            let r = format!("{}{}{}", &s[6231..6300], &s[7200..7225], &s[8300..8306]);
+            push_r(&format!("p2_{i}"), &r);
+        }
+        // G_P1: 6 reads with 70 bp E1 + 16 bp inside ME18 (1-step left flank only -> 6 reads >= min_reads=5)
+        //       + ONLY 2 reads spanning 70 bp E1 + 18 bp ME18 + 7 bp E2 (2 < min_reads=5 -> P1 completes!)
+        //       + 10 annotated E1->E2 reads (2/12 = 0.167 >= min_frac=0.05!)
+        for i in 0..6 {
+            let r = format!("{}{}", &s[9230..9300], &s[10200..10216]);
+            push_r(&format!("p1_1s_{i}"), &r);
+        }
+        for i in 0..2 {
+            let r = format!("{}{}{}", &s[9230..9300], &s[10200..10218], &s[11300..11307]);
+            push_r(&format!("p1_2s_{i}"), &r);
+        }
+        for i in 0..10 {
+            let r = format!("{}{}", &s[9250..9300], &s[11300..11350]);
+            push_r(&format!("p1_anno_{i}"), &r);
+        }
+        // G_CE150: 8 reads with 58 bp E1 + 42 bp inside CE150 (triggers long_intronic_acceptors!)
+        //          + 2 adversarial reads spanning E1 + 12 bp CE150 + 6 bp E2 (must be BLOCKED by guardrail!)
+        for i in 0..8 {
+            let r = format!("{}{}", &s[12242..12300], &s[13100..13142]);
+            push_r(&format!("ce150_long_{i}"), &r);
+        }
+        for i in 0..2 {
+            let r = format!("{}{}{}", &s[12250..12300], &s[13100..13112], &s[14300..14306]);
+            push_r(&format!("ce150_adv_{i}"), &r);
+        }
+        // G_P4: 6 reads with 70 bp E1 + 6 bp ME6 + 12 bp E2 inside 200 kb intron!
+        for i in 0..6 {
+            let r = format!("{}{}{}", &s[20230..20300], &s[120100..120106], &s[220300..220312]);
+            push_r(&format!("p4_{i}"), &r);
+        }
+
+        let fq_path = dir.path().join("m2.fq");
+        std::fs::write(&fq_path, fq).unwrap();
+        let samples = vec![DiscoverSample {
+            r1: fq_path,
+            r2: None,
+        }];
+
+        let cfg = DiscoverConfig {
+            min_reads: 5,
+            min_frac: 0.05,
+            min_samples: 1,
+            flank_pad: 0,
+            ..Default::default()
+        };
+
+        // Run all 4 ablation stages on the exact same synthetic cohort:
+        let run_arm = |ab: MicroexonAblation| -> FxHashSet<(u32, u32)> {
+            let (jncs, _, _) =
+                discover_novel_features_with_ablation(&idx, &fa, &samples, &cfg, ab).unwrap();
+            jncs.into_iter().map(|j| (j.intron_start, j.intron_end)).collect()
+        };
+
+        let arm_v15 = run_arm(MicroexonAblation {
+            min_len: 6,
+            max_direct_intron: 100_000,
+            enable_p2: false,
+            enable_p1: false,
+        });
+        let arm_p3p4 = run_arm(MicroexonAblation {
+            min_len: 3,
+            max_direct_intron: usize::MAX,
+            enable_p2: false,
+            enable_p1: false,
+        });
+        let arm_p2 = run_arm(MicroexonAblation {
+            min_len: 3,
+            max_direct_intron: usize::MAX,
+            enable_p2: true,
+            enable_p1: false,
+        });
+        let arm_full = run_arm(MicroexonAblation::DEFAULT);
+
+        let truth_microexons = [
+            ("G_P3 (3bp)", (301, 1200), (1204, 2300)),
+            ("G_P4 (6bp/200kb)", (20301, 120100), (120107, 220300)),
+            ("G_P2 (25bp/6bp-suf)", (6301, 7200), (7226, 8300)),
+            ("G_P1 (18bp/2-read-partner)", (9301, 10200), (10219, 11300)),
+        ];
+        let count_both = |set: &FxHashSet<(u32, u32)>| -> usize {
+            truth_microexons
+                .iter()
+                .filter(|(_, l, r)| set.contains(l) && set.contains(r))
+                .count()
+        };
+
+        // Strictly monotonic synthetic ablation progression: 0 (v1.5) -> 2 (P3+P4) -> 3 (+P2) -> 4 (+P1+P2)!
+        assert_eq!(count_both(&arm_v15), 0, "v1.5 should miss all 4 synthetic microexons: {arm_v15:?}");
+        assert_eq!(count_both(&arm_p3p4), 2, "P3+P4 should recover G_P3 and G_P4: {arm_p3p4:?}");
+        assert_eq!(count_both(&arm_p2), 3, "+P2 should also recover G_P2: {arm_p2:?}");
+        assert_eq!(count_both(&arm_full), 4, "+P1+P2 should recover all 4 synthetic microexons: {arm_full:?}");
+
+        // Precision guardrails:
+        // (1) Duplicate 3 bp microexon (G_P3_TIE) MUST NOT be emitted
+        assert!(!arm_full.contains(&(3301, 4100)) && !arm_full.contains(&(3301, 4700)));
+        // (2) Large 150 bp cryptic exon (G_CE150) emits ONLY its real left flank (12301, 13100),
+        //     NEVER a fake internal GT microexon donor at (13113, 14300)!
+        assert!(arm_full.contains(&(12301, 13100)));
+        assert!(
+            !arm_full.contains(&(13113, 14300)),
+            "long_intronic_acceptors guardrail failed: fake internal GT emitted inside 150 bp CE: {arm_full:?}"
+        );
+        // Total junctions in full arm = 4*2 (microexons) + 1 (CE150 left flank) = 9 (100% precision!)
+        assert_eq!(arm_full.len(), 9, "unexpected false-positive junction in arm_full: {arm_full:?}");
+
+        // Verify H6 min_frac still rejects P1 completion when partner fraction falls below min_frac!
+        let cfg_strict_frac = DiscoverConfig {
+            min_reads: 5,
+            min_frac: 0.30, // G_P1 partner has 2/(10+2) = 0.167 < 0.30 -> MUST be rejected!
+            min_samples: 1,
+            flank_pad: 0,
+            ..Default::default()
+        };
+        let (jncs_sf, _, _) = discover_novel_features(&idx, &fa, &samples, &cfg_strict_frac).unwrap();
+        let set_sf: FxHashSet<(u32, u32)> =
+            jncs_sf.into_iter().map(|j| (j.intron_start, j.intron_end)).collect();
+        assert!(
+            !set_sf.contains(&(10219, 11300)),
+            "P1 completion bypassed min_frac=0.30 (2/12=0.167): {set_sf:?}"
+        );
+    }
+
+    #[test]
+    fn test_milestone2_audit_p1_no_double_count_36bp_g_boundary_minus_strand_and_multisample() {
+        use crate::index::{build_index_from_files, DecoyMode, IndexBuildConfig};
+        use crate::seq::revcomp;
+
+        let dir = tempfile::tempdir().unwrap();
+        let bases = *b"ACGT";
+        let mut x = 0x5A5A_1234_9876_FEDC_u64;
+        let mut seq = vec![b'C'; 18_000];
+        for b in &mut seq {
+            x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            *b = bases[((x >> 32) & 3) as usize];
+        }
+        let set_don = |s: &mut [u8], don_1b: usize| {
+            s[don_1b] = b'G';
+            s[don_1b + 1] = b'T';
+        };
+        let set_acc = |s: &mut [u8], acc_1b: usize| {
+            s[acc_1b - 3] = b'A';
+            s[acc_1b - 2] = b'G';
+        };
+
+        // Gene 1 (+): G_ME36_1STEP — 36 bp microexon (1201..1236) between E1 (101..300) and E2 (2301..2500).
+        //   - E2 starts with 'G' (canonical G|GT boundary) so a qlen=37 clip (36bp ME + 1bp 'G')
+        //     matches 1-step 0mm — Bug #2 regression: MUST NOT trigger long_intronic_acceptors!
+        //   - Also craft E1's last 6 bp to differ by ONLY 1 bp from intron[1195..1200], so 2 acceptor clips
+        //     at E2 (6bp E1 + 14bp ME, qlen=20 -> max_mm=1) ALREADY match 1-step (1236->2301)!
+        //     Bug #1 regression: P1 MUST NOT double-count those 2 clips (reported reads MUST stay 2, NOT 4)!
+        set_don(&mut seq, 300);
+        set_acc(&mut seq, 2301);
+        set_acc(&mut seq, 1201);
+        set_don(&mut seq, 1236);
+        seq[2300] = b'G'; // E2 starts with 'G' (matches GT donor base 0!)
+        // Make E1[294..300] differ by exactly 1 bp from intron[1194..1200] (which ends in AG)
+        let intr_pre6 = seq[1194..1200].to_vec();
+        seq[294..300].copy_from_slice(&intr_pre6);
+        seq[294] = if intr_pre6[0] == b'A' { b'C' } else { b'A' };
+
+        // Gene 2 (-): G_NEG_P1B — minus-strand gene (genomic E2_down=5101..5300, E1_up=7301..7500),
+        //   15 bp microexon at genomic 6201..6215!
+        //   On `-` strand, transcript runs right->left: upstream donor is genomic 7301 (intron end 7300),
+        //   downstream acceptor is genomic 5300 (intron start 5301);
+        //   genomic revcomp of GT..AG means genomic CT at 6199..6200 (after ME on -) and AC at 6216..6217 (before ME on -),
+        //   genomic CT at 7299..7300 (after E1_up on -) and AC at 5301..5302 (before E2_down on -).
+        seq[7298..7300].copy_from_slice(b"AC"); // revcomp("GT") = AC at genomic 7299..7300 (5'SS of E1_up on `-`)
+        seq[6215..6217].copy_from_slice(b"CT"); // revcomp("AG") = CT at genomic 6216..6217 (3'SS of ME on `-`)
+        seq[6198..6200].copy_from_slice(b"AC"); // revcomp("GT") = AC at genomic 6199..6200 (5'SS of ME on `-`)
+        seq[5300..5302].copy_from_slice(b"CT"); // revcomp("AG") = CT at genomic 5301..5302 (3'SS of E2_down on `-`)
+
+        let fa = dir.path().join("m2_aud.fa");
+        let gtf = dir.path().join("m2_aud.gtf");
+        let lidx = dir.path().join("m2_aud.lidx");
+        std::fs::write(&fa, format!(">chr1\n{}\n", std::str::from_utf8(&seq).unwrap())).unwrap();
+        std::fs::write(
+            &gtf,
+            "chr1\tT\texon\t101\t300\t.\t+\t.\tgene_id \"G_ME36\"; transcript_id \"T1\";\n\
+             chr1\tT\texon\t2301\t2500\t.\t+\t.\tgene_id \"G_ME36\"; transcript_id \"T1\";\n\
+             chr1\tT\texon\t5101\t5300\t.\t-\t.\tgene_id \"G_NEG\"; transcript_id \"T2\";\n\
+             chr1\tT\texon\t7301\t7500\t.\t-\t.\tgene_id \"G_NEG\"; transcript_id \"T2\";\n",
+        )
+        .unwrap();
+        let bcfg = IndexBuildConfig {
+            minimizer_k: 13,
+            minimizer_w: 5,
+            decoy_mode: DecoyMode::None,
+            ..Default::default()
+        };
+        build_index_from_files(&fa, &gtf, &lidx, &bcfg).unwrap();
+        let idx = MmapIndex::open(&lidx).unwrap();
+
+        let s = std::str::from_utf8(&seq).unwrap();
+        let mut fq1 = String::new();
+        let mut fq2 = String::new();
+        let push_to = |buf: &mut String, name: &str, rseq: &str| {
+            buf.push_str(&format!("@{name}\n{rseq}\n+\n{}\n", "I".repeat(rseq.len())));
+        };
+
+        // G_ME36 (+):
+        //   - 6 donor clips of length 37 (36bp ME + 1bp 'G' of E2) -> 1-step left flank (6 reads >= 5)
+        //     AND tests Bug #2 (must NOT mark long_intronic_acceptors!)
+        //   - 2 acceptor clips at E2 with 6bp E1 + 36bp ME (qlen=42 -> matches 1-step via 1mm in intron_pre6!)
+        //     -> Bug #1 regression: P1 completes (1237..2300) with EXACTLY 2 reads (NEVER 4!)
+        for i in 0..3 {
+            let r37 = format!("{}{}{}", &s[237..300], &s[1200..1236], &s[2300..2301]);
+            push_to(&mut fq1, &format!("s1_d37_{i}"), &r37);
+            push_to(&mut fq2, &format!("s2_d37_{i}"), &r37);
+        }
+        let r_acc_42 = format!("{}{}{}", &s[294..300], &s[1200..1236], &s[2300..2358]);
+        push_to(&mut fq1, "s1_a42_0", &r_acc_42);
+        push_to(&mut fq2, "s2_a42_0", &r_acc_42);
+
+        // G_NEG (-): test P1 (b) (right-flank passing on `-` strand -> completes left-flank!)
+        //   Transcript 5'->3' = revcomp(E1_up=7301..7500) + revcomp(ME=6201..6215) + revcomp(E2_down=5101..5300)
+        let neg_e1 = String::from_utf8(revcomp(&seq[7300..7500])).unwrap();
+        let neg_me = String::from_utf8(revcomp(&seq[6200..6215])).unwrap();
+        let neg_e2 = String::from_utf8(revcomp(&seq[5100..5300])).unwrap();
+        //   6 acceptor clips at E2_down (14 bp inside ME + 66 bp E2_down -> 1-step right flank passes >= 5!)
+        for i in 0..3 {
+            let r_r1s = format!("{}{}", &neg_me[1..15], &neg_e2[..66]);
+            push_to(&mut fq1, &format!("s1_neg_r_{i}"), &r_r1s);
+            push_to(&mut fq2, &format!("s2_neg_r_{i}"), &r_r1s);
+        }
+        //   2 acceptor clips at E2_down spanning 7 bp of E1_up + 15 bp ME + 66 bp E2_down -> P1 (b) completes left flank!
+        let r_neg_p1b = format!("{}{}{}", &neg_e1[193..200], neg_me, &neg_e2[..66]);
+        push_to(&mut fq1, "s1_neg_p1b_0", &r_neg_p1b);
+        push_to(&mut fq2, "s2_neg_p1b_0", &r_neg_p1b);
+
+        // Add 200 annotated E1->E2 reads to Sample 1 ONLY on G_ME36 so Sample 1 fails min_frac=0.05 (1/201=0.005)
+        // while Sample 2 passes (1/1=1.0) -> testing multi-sample min_samples=2 + min_frac=0.05 rejection!
+        let r_anno = format!("{}{}", &s[250..300], &s[2300..2350]);
+        for i in 0..200 {
+            push_to(&mut fq1, &format!("s1_anno_{i}"), &r_anno);
+        }
+
+        let p1 = dir.path().join("s1.fq");
+        let p2 = dir.path().join("s2.fq");
+        std::fs::write(&p1, fq1).unwrap();
+        std::fs::write(&p2, fq2).unwrap();
+        let samples = vec![
+            DiscoverSample { r1: p1, r2: None },
+            DiscoverSample { r1: p2, r2: None },
+        ];
+
+        // 1. With min_frac = 0.0, min_samples = 2, min_reads = 5:
+        //    - G_ME36 right flank (1237..2300) rescued by P1 with EXACTLY 2 reads (not 4!)
+        //    - G_NEG left flank (6216..7300) rescued by P1 (b) on `-` strand!
+        let cfg = DiscoverConfig {
+            min_reads: 5,
+            min_samples: 2,
+            min_frac: 0.0,
+            flank_pad: 0,
+            ..Default::default()
+        };
+        let (jncs, _, _) = discover_novel_features(&idx, &fa, &samples, &cfg).unwrap();
+        let me36_right = jncs
+            .iter()
+            .find(|j| j.intron_start == 1237 && j.intron_end == 2300)
+            .unwrap_or_else(|| panic!("G_ME36 P1 right flank missing (Bug #2 regression?): {jncs:?}"));
+        assert_eq!(
+            me36_right.reads, 2,
+            "Bug #1 regression: P1 double-counted 1-step-matched acceptor clips (expected 2, got {})",
+            me36_right.reads
+        );
+        assert!(
+            jncs.iter().any(|j| j.intron_start == 5301 && j.intron_end == 6200 && !j.is_pos_strand),
+            "G_NEG right flank missing: {jncs:?}"
+        );
+        assert!(
+            jncs.iter().any(|j| j.intron_start == 6216 && j.intron_end == 7300 && !j.is_pos_strand),
+            "G_NEG P1 (b) left flank missing on minus strand: {jncs:?}"
+        );
+
+        // 2. With min_frac = 0.05, min_samples = 2: Sample 1 fails min_frac on G_ME36 (1/201 < 0.05)
+        //    while Sample 2 passes -> G_ME36 right flank MUST be rejected (only 1/2 samples pass)!
+        let cfg_mf = DiscoverConfig {
+            min_reads: 5,
+            min_samples: 2,
+            min_frac: 0.05,
+            flank_pad: 0,
+            ..Default::default()
+        };
+        let (jncs_mf, _, _) = discover_novel_features(&idx, &fa, &samples, &cfg_mf).unwrap();
+        assert!(
+            !jncs_mf.iter().any(|j| j.intron_start == 1237 && j.intron_end == 2300),
+            "partial-sample min_frac=0.05 + min_samples=2 must reject G_ME36 right flank: {jncs_mf:?}"
         );
     }
 }

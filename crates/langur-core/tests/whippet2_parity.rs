@@ -140,16 +140,22 @@ fn test_whippet2_csg_topology_and_sequence_parity() {
         EdgeMotif::TE
     );
 
-    // Refinement 1 check: short 3 bp AA/AD nodes extend flanks across contiguous exonic sequence!
-    // Node 3 (exon3alt3, 3 bp "CCT") + Node 4 (exon3def, 9 bp "CTATGCTAG") + Node 5 (exon3alt5, 3 bp "TTC")
-    // are genomically contiguous (51..53, 54..62, 63..65) -> full 15 bp flank "CCTCTATGCTAGTTC"!
-    assert_eq!(sg_one.nodes[3].acceptor_flank_len, 15);
-    let (exp_acc, exp_acc_len) = encode_flank_msb(b"CCTCTATGCTAGTTC");
+    // Refinement 1 + P5 check: short 3 bp AA/AD nodes extend flanks across contiguous exonic
+    // sequence ONLY up to a spliceable donor/acceptor boundary (never bleeding across Node 4's
+    // donor into AD for `int1_alt3` [51..62], nor across Node 4's acceptor into AA for `apa_alt5` [54..65]):
+    // - Node 3 (exon3alt3, 3 bp "CCT") + Node 4 (exon3def, 9 bp "CTATGCTAG") -> 12 bp "CCTCTATGCTAG"
+    // - Node 4 (exon3def, 9 bp "CTATGCTAG", RR..LL) -> 9 bp on both acceptor and donor flanks
+    // - Node 4 (exon3def, 9 bp "CTATGCTAG") + Node 5 (exon3alt5, 3 bp "TTC") -> 12 bp "CTATGCTAGTTC"
+    assert_eq!(sg_one.nodes[3].acceptor_flank_len, 12);
+    let (exp_acc, exp_acc_len) = encode_flank_msb(b"CCTCTATGCTAG");
     assert_eq!(sg_one.nodes[3].acceptor_flank_2bit, exp_acc);
     assert_eq!(sg_one.nodes[3].acceptor_flank_len, exp_acc_len);
 
-    assert_eq!(sg_one.nodes[5].donor_flank_len, 15);
-    let (exp_don, exp_don_len) = encode_flank_lsb_from_end(b"CCTCTATGCTAGTTC");
+    assert_eq!(sg_one.nodes[4].acceptor_flank_len, 9);
+    assert_eq!(sg_one.nodes[4].donor_flank_len, 9);
+
+    assert_eq!(sg_one.nodes[5].donor_flank_len, 12);
+    let (exp_don, exp_don_len) = encode_flank_lsb_from_end(b"CTATGCTAGTTC");
     assert_eq!(sg_one.nodes[5].donor_flank_2bit, exp_don);
     assert_eq!(sg_one.nodes[5].donor_flank_len, exp_don_len);
 }
