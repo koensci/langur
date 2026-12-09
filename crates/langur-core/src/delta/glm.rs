@@ -11,7 +11,7 @@ use crate::delta::eb_posterior::{compute_eb_posteriors, EbPosteriorResult};
 use crate::delta::gene_summary::{compute_gene_summaries, write_gene_summary_gz_full};
 use crate::delta::math::{
     bb_loglik, bb_saturated_loglik, bh_fdr, cholesky_decompose, cholesky_solve,
-    estimate_raw_theta, fit_bb_beta, fit_binomial_beta, fit_depth_dispersion_trend,
+    estimate_raw_theta, fit_bb_beta, fit_binomial_beta, fit_depth_dispersion_trend_from_phi,
     fit_eb_dispersion_prior, fit_ql_dispersion_prior, logistic, matrix_rank_pivoted_qr,
     DispersionTrendPrior, Matrix, QlDispersionPrior, THETA_MAX, THETA_MIN,
 };
@@ -30,9 +30,9 @@ pub struct GlmOptions {
     pub cohort: CohortReadOptions,
     /// Enable genome-wide Empirical Bayes dispersion shrinkage (default `true`).
     pub shrink_dispersion: bool,
-    /// Stratify Empirical Bayes dispersion prior into Spliced (`CE/AA/AD/RI/AF/AL/BS`) vs.
-    /// Tandem UTR (`TS/TE`) events, falling back to combined polymorphic prior if a stratum
-    /// has `< 20` interior polymorphic events (default `true`).
+    /// Stratify Empirical Bayes dispersion prior into Spliced vs. Tandem UTR (`TS`/`TE`) strata
+    /// and apply per-event-type BH adjustment (pooling sparse `< 20`-event classes within canonical
+    /// or UTR strata; default `true`).
     pub stratify_eb: bool,
     /// If `Some(phi)` with `0 < phi < 1`, use fixed Beta-Binomial overdispersion `phi` (ChiSquared LRT).
     pub fixed_phi: Option<f64>,
@@ -158,14 +158,17 @@ fn is_utr_event(ev: &GlmEventData) -> bool {
 
 /// Compute Benjamini-Hochberg FDR using condition-blind independent filtering of
 /// non-polymorphic (constitutive) nodes (`is_poly[i] == false` receives `FDR = 1.0`)
-/// and, when `stratify_class` is `true`, separate BH families for canonical Spliced
-/// (`CE/AA/AD/RI/AF/AL/BS`) vs. Tandem UTR (`TS/TE`) events.
+/// and, when `stratify_class` is `true`, generic per-event-type BH families keyed by
+/// `ev.etype` (e.g. `CE`, `AA`, `AD`, `RI`, `AF`, `AL`, `BS`, `TS`, `TE`, `APA`), pooling
+/// sparse event classes (`< 20` polymorphic events) into a shared canonical or UTR fallback
+/// family so tiny classes never lose multiplicity control while keeping `TS`/`TE` strictly
+/// isolated from canonical events.
 ///
 /// Because `is_polymorphic_event` depends solely on pooled read-weighted PSI and
 /// sample-label-blind range across all samples, excluding constitutive nodes from the
 /// BH denominator is mathematically independent of group labels under the null
-/// (Bourgon et al., PNAS 2010), preserving Type I error control while eliminating the
-/// multiple-testing penalty from ~63-75% invariant constitutive nodes.
+/// (Bourgon et al., PNAS 2010), and per-event-type BH controls within-class FDR and
+/// asymptotic mFDR without diluting high-signal event classes.
 fn compute_filtered_bh(
     events: &[GlmEventData],
     results: &[GlmResult],
@@ -174,33 +177,61 @@ fn compute_filtered_bh(
 ) -> Vec<f64> {
     let nev = events.len();
     let mut fdr = vec![1.0f64; nev];
-    let mut sp_idx = Vec::new();
-    let mut utr_idx = Vec::new();
-
-    for i in 0..nev {
-        if !results[i].tested || !results[i].pvalue.is_finite() {
-            fdr[i] = f64::NAN;
-            continue;
+    if stratify_class {
+        let mut groups: std::collections::BTreeMap<&str, Vec<usize>> =
+            std::collections::BTreeMap::new();
+        for i in 0..nev {
+            if !results[i].tested || !results[i].pvalue.is_finite() {
+                fdr[i] = f64::NAN;
+                continue;
+            }
+            if !is_poly[i] {
+                fdr[i] = 1.0;
+                continue;
+            }
+            groups.entry(events[i].etype.as_str()).or_default().push(i);
         }
-        if !is_poly[i] {
-            fdr[i] = 1.0;
-            continue;
+        let mut small_canon: Vec<usize> = Vec::new();
+        let mut small_utr: Vec<usize> = Vec::new();
+        let mut big_groups: Vec<Vec<usize>> = Vec::new();
+        for (etype, idxs) in groups {
+            if idxs.len() >= 20 {
+                big_groups.push(idxs);
+            } else if matches!(etype, "TS" | "TE") {
+                small_utr.extend_from_slice(&idxs);
+            } else {
+                small_canon.extend_from_slice(&idxs);
+            }
         }
-        if stratify_class && is_utr_event(&events[i]) {
-            utr_idx.push(i);
-        } else {
-            sp_idx.push(i);
+        for group in big_groups.iter().chain([&small_canon, &small_utr]) {
+            if group.is_empty() {
+                continue;
+            }
+            let pvals: Vec<f64> = group.iter().map(|&i| results[i].pvalue).collect();
+            let adj = bh_fdr(&pvals);
+            for (&i, a) in group.iter().zip(adj) {
+                fdr[i] = a;
+            }
         }
-    }
-
-    for group in [&sp_idx, &utr_idx] {
-        if group.is_empty() {
-            continue;
+    } else {
+        let mut all_idx = Vec::new();
+        for i in 0..nev {
+            if !results[i].tested || !results[i].pvalue.is_finite() {
+                fdr[i] = f64::NAN;
+                continue;
+            }
+            if !is_poly[i] {
+                fdr[i] = 1.0;
+                continue;
+            }
+            all_idx.push(i);
         }
-        let pvals: Vec<f64> = group.iter().map(|&i| results[i].pvalue).collect();
-        let adj = bh_fdr(&pvals);
-        for (&i, a) in group.iter().zip(adj) {
-            fdr[i] = a;
+        if !all_idx.is_empty() {
+            let pvals: Vec<f64> = all_idx.iter().map(|&i| results[i].pvalue).collect();
+            let adj = bh_fdr(&pvals);
+            for (&i, a) in all_idx.iter().zip(adj) {
+                fdr[i] = a;
+            }
         }
     }
     fdr
@@ -791,45 +822,52 @@ pub fn fit_glm_cohort(
             if d_eff == 0 {
                 return (true, ln_n, f64::NAN);
             }
-            let s2_bin = chi2_bin / (d_eff as f64);
-            if s2_bin > 1.05 {
-                let phi_mom = ((s2_bin - 1.0) / (mean_n - 1.0)).clamp(1e-5, 0.95);
-                let th_mom = ((1.0 - phi_mom) / phi_mom).ln();
-                (true, ln_n, th_mom)
+            let mean_n_act = if active_rows.len() == m {
+                mean_n
             } else {
-                (true, ln_n, f64::NAN)
+                active_rows.iter().map(|&j| n[j]).sum::<f64>() / (active_rows.len() as f64)
+            };
+            if mean_n_act <= 2.0 {
+                return (true, ln_n, f64::NAN);
             }
+            let s2_bin = chi2_bin / (d_eff as f64);
+            // Left-unclamped MOM overdispersion (`E[phi_mom] == phi` on the lower tail): avoids
+            // both left-truncation inflation (`s2_bin > 1.05`) and finite-df median zero-collapse
+            // when aggregated per depth bin via a 5% winsorized mean, while capping extreme upper
+            // Pearson-chi2 explosions (e.g. `mu = MU_EPS` under quasi-separation) at `5.0`.
+            let phi_mom = ((s2_bin - 1.0) / (mean_n_act - 1.0)).min(5.0);
+            (true, ln_n, phi_mom)
         })
         .collect();
 
     let is_poly: Vec<bool> = pass1.iter().map(|x| x.0).collect();
     let ln_ns: Vec<f64> = pass1.iter().map(|x| x.1).collect();
-    let mom_thetas: Vec<f64> = pass1.iter().map(|x| x.2).collect();
+    let mom_phis: Vec<f64> = pass1.iter().map(|x| x.2).collect();
 
-    let combined_trend = fit_depth_dispersion_trend(&ln_ns, &mom_thetas);
+    let combined_trend = fit_depth_dispersion_trend_from_phi(&ln_ns, &mom_phis);
     let (spliced_trend, utr_trend_opt): (DispersionTrendPrior, Option<DispersionTrendPrior>) =
         if opts.stratify_eb {
             let (mut sp_x, mut sp_y) = (Vec::new(), Vec::new());
             let (mut u_x, mut u_y) = (Vec::new(), Vec::new());
             for (i, ev) in events.iter().enumerate() {
-                if !is_poly[i] || !mom_thetas[i].is_finite() {
+                if !is_poly[i] || !mom_phis[i].is_finite() {
                     continue;
                 }
                 if is_utr_event(ev) {
                     u_x.push(ln_ns[i]);
-                    u_y.push(mom_thetas[i]);
+                    u_y.push(mom_phis[i]);
                 } else {
                     sp_x.push(ln_ns[i]);
-                    sp_y.push(mom_thetas[i]);
+                    sp_y.push(mom_phis[i]);
                 }
             }
             let sp = if sp_y.len() >= 20 {
-                fit_depth_dispersion_trend(&sp_x, &sp_y)
+                fit_depth_dispersion_trend_from_phi(&sp_x, &sp_y)
             } else {
                 combined_trend
             };
             let utr = if u_y.len() >= 20 {
-                Some(fit_depth_dispersion_trend(&u_x, &u_y))
+                Some(fit_depth_dispersion_trend_from_phi(&u_x, &u_y))
             } else {
                 None
             };
@@ -942,7 +980,10 @@ pub fn fit_glm_cohort(
                         }
                     }
                 }
-                let post = ((d0_cur * s0_sq + d_res_f * s2) / (d0_cur + d_res_f)).max(s0_sq);
+                // Standard edgeR::glmQLFTest two-sided EB shrinkage (preserving Phipson-Smyth
+                // upper-tail outlier protection when `s2 > s0_sq` without one-sided `.max(s0_sq)`
+                // truncation that makes null F-test p-values 21-32% conservative).
+                let post = (d0_cur * s0_sq + d_res_f * s2) / (d0_cur + d_res_f);
                 (post, d0_cur)
             } else {
                 (s0_sq, d0)

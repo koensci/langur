@@ -153,7 +153,8 @@ pub fn compute_gene_summaries(
             .filter(|&i| is_poly[i])
             .collect();
 
-        // Pick top event: smallest p-value among polymorphic events (falling back to all active if constitutive-only)
+        // Pick top event: smallest FDR first (so under per-event-type stratified BH, `Top_FDR <= 0.05`
+        // iff `Num_Sig_Events > 0`), tie-broken by smallest p-value, largest |DeltaPsi|, and index.
         let pool = if !poly_idx.is_empty() {
             &poly_idx
         } else {
@@ -162,9 +163,10 @@ pub fn compute_gene_summaries(
         let top_i = *pool
             .iter()
             .min_by(|&&a, &&b| {
-                results[a]
-                    .pvalue
-                    .total_cmp(&results[b].pvalue)
+                let fa = if fdr[a].is_finite() { fdr[a] } else { f64::INFINITY };
+                let fb = if fdr[b].is_finite() { fdr[b] } else { f64::INFINITY };
+                fa.total_cmp(&fb)
+                    .then_with(|| results[a].pvalue.total_cmp(&results[b].pvalue))
                     .then_with(|| {
                         let da = if results[a].delta_psi.is_finite() {
                             results[a].delta_psi.abs()
@@ -533,5 +535,69 @@ mod tests {
         assert!(omni_sum[0].min_lfsr.is_nan());
         assert!(omni_sum[0].min_svalue.is_nan());
         assert!(omni_sum[0].max_prob_dpsi.is_nan());
+    }
+
+    #[test]
+    fn test_milestone4_stratified_bh_top_node_prioritizes_fdr_over_raw_pvalue() {
+        // Under per-event-type stratified BH, an RI event can have a slightly smaller raw p-value
+        // (p=0.0015, FDR=0.12) than a CE event in the same gene (p=0.0020, FDR=0.03).
+        // `Top_Node` MUST pick the FDR-significant CE event so `Top_FDR <= 0.05` never contradicts
+        // `Num_Sig_Events == 1`!
+        let mk_ev = |gene: &str, node: &str, etype: &str| GlmEventData {
+            gene: gene.into(),
+            node: node.into(),
+            coord: "chr1:100-200".into(),
+            strand: "+".into(),
+            etype: etype.into(),
+            complexity: 1,
+            entropy: 0.5,
+            valid_idx: vec![0, 1, 2, 3],
+            psi: vec![0.2, 0.2, 0.7, 0.7],
+            eff_reads: vec![50.0; 4],
+            samp_a: 2,
+            samp_b: 2,
+            mean_reads_a: 50.0,
+            mean_reads_b: 50.0,
+        };
+        let mk_res = |pv: f64, dpsi: f64| GlmResult {
+            tested: true,
+            psi_a: 0.2,
+            psi_b: 0.2 + dpsi,
+            delta_psi: dpsi,
+            log_odds: 1.0,
+            se: 0.3,
+            dispersion: 0.02,
+            lrt: 10.0,
+            df: 1,
+            pvalue: pv,
+        };
+
+        let events = vec![
+            mk_ev("G_MIX", "1", "RI"),
+            mk_ev("G_MIX", "2", "CE"),
+            // Second gene: both events have FDR = 1.0 -> must tie-break by smallest p-value!
+            mk_ev("G_TIE", "1", "RI"),
+            mk_ev("G_TIE", "2", "CE"),
+        ];
+        let results = vec![
+            mk_res(0.0015, 0.25),
+            mk_res(0.0020, 0.30),
+            mk_res(0.40, 0.05),
+            mk_res(0.04, 0.15),
+        ];
+        let fdr = vec![0.12, 0.03, 1.0, 1.0];
+        let is_poly = vec![true; 4];
+
+        let summary = compute_gene_summaries(&events, &results, &fdr, &is_poly, true, None);
+        let g_mix = summary.iter().find(|r| r.gene == "G_MIX").unwrap();
+        assert_eq!(g_mix.num_sig_events, 1);
+        assert_eq!(g_mix.top_node, "2");
+        assert_eq!(g_mix.top_type, "CE");
+        assert!((g_mix.top_fdr - 0.03).abs() < 1e-12);
+
+        let g_tie = summary.iter().find(|r| r.gene == "G_TIE").unwrap();
+        assert_eq!(g_tie.num_sig_events, 0);
+        assert_eq!(g_tie.top_node, "2", "tied FDR=1.0 must still pick smaller raw p-value");
+        assert!((g_tie.top_pvalue - 0.04).abs() < 1e-12);
     }
 }

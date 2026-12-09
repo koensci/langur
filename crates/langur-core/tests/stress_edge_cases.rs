@@ -1556,6 +1556,189 @@ fn test_delta_replicate_scaling_power_and_fdr_n2_3_5_10() {
     assert!(prev_tprs[1] >= 0.85, "N=10 TPR(|dPsi|=0.20) = {:.3} < 0.85", prev_tprs[1]);
 }
 
+#[test]
+fn test_milestone4_synthetic_calibration_suite() {
+    use langur_core::delta::eb_posterior::compute_eb_posteriors;
+    use langur_core::delta::gene_summary::compute_gene_summaries;
+    use langur_core::delta::glm::is_polymorphic_event;
+
+    // 4 synthetic regimes across N in {2, 3, 5, 10}:
+    //  A) Homogeneous phi=0.03, depth 50..150, 1700 null + 3x100 DS
+    //  B) Heterogeneous phi_g ~ LogNormal(med=0.03, sd_log=0.8), depth 15..250, 1700 null + 3x100 DS
+    //  C) Low-dispersion shallow phi=0.005, depth 15..40, 2000 pure nulls (median zero-collapse & left-truncation check!)
+    //  D) Pure-null APA-like cohort (stratify_eb=false, heterogeneous phi_g ~ LogNormal(0.02, 0.7), depth 10..80, 1500 pure nulls)
+    struct Regime {
+        name: &'static str,
+        med_phi: f64,
+        sd_log_phi: f64,
+        d_lo: u32,
+        d_hi: u32,
+        n_null: usize,
+        n_per_eff: usize,
+        etype: &'static str,
+        stratify: bool,
+    }
+    let regimes = [
+        Regime { name: "A_HOMO_003", med_phi: 0.03, sd_log_phi: 0.0, d_lo: 50, d_hi: 150, n_null: 1700, n_per_eff: 100, etype: "CE", stratify: true },
+        Regime { name: "B_HET_003",  med_phi: 0.03, sd_log_phi: 0.8, d_lo: 15, d_hi: 250, n_null: 1700, n_per_eff: 100, etype: "CE", stratify: true },
+        Regime { name: "C_SHAL_005", med_phi: 0.005, sd_log_phi: 0.0, d_lo: 15, d_hi: 40, n_null: 2000, n_per_eff: 0, etype: "CE", stratify: true },
+        Regime { name: "D_APA_NULL", med_phi: 0.02, sd_log_phi: 0.7, d_lo: 10, d_hi: 80, n_null: 1500, n_per_eff: 0, etype: "APA", stratify: false },
+    ];
+    let effects = [0.10f64, 0.20, 0.40];
+
+    for reg in &regimes {
+        for &n_rep in &[2usize, 3, 5, 10] {
+            let mut rng = PowerSweepRng(0xCAFE_BABE_0000_0000 ^ (n_rep as u64 * 0x9E37_79B9) ^ (reg.d_lo as u64 * 131));
+            let design = two_group_spec(n_rep, n_rep);
+            let n_tot = 2 * n_rep;
+            let mut events = Vec::with_capacity(reg.n_null + effects.len() * reg.n_per_eff);
+
+            let draw_phi = |r: &mut PowerSweepRng| -> f64 {
+                if reg.sd_log_phi == 0.0 {
+                    reg.med_phi
+                } else {
+                    (reg.med_phi.ln() + reg.sd_log_phi * r.normal()).exp().clamp(1e-4, 0.5)
+                }
+            };
+
+            for i in 0..reg.n_null {
+                let mu = 0.15 + 0.70 * rng.uniform();
+                let phi = draw_phi(&mut rng);
+                let m_prec = (1.0 - phi) / phi;
+                let mut psi = Vec::with_capacity(n_tot);
+                let mut eff = Vec::with_capacity(n_tot);
+                for _ in 0..n_tot {
+                    let d = reg.d_lo + (rng.next_u64() % (reg.d_hi - reg.d_lo + 1) as u64) as u32;
+                    psi.push(rng.beta_binomial_psi(d, mu, m_prec));
+                    eff.push(d as f64);
+                }
+                events.push(mk_event(&format!("N_{i}"), i + 1, reg.etype, (0..n_tot).collect(), psi, eff, n_rep, n_rep));
+            }
+            for (ei, &dpsi) in effects.iter().enumerate() {
+                for j in 0..reg.n_per_eff {
+                    let lo = 0.15 + (0.70 - dpsi) * rng.uniform();
+                    let hi = (lo + dpsi).min(0.95);
+                    let (mu_a, mu_b) = if j % 2 == 0 { (hi, lo) } else { (lo, hi) };
+                    let phi = draw_phi(&mut rng);
+                    let m_prec = (1.0 - phi) / phi;
+                    let mut psi = Vec::with_capacity(n_tot);
+                    let mut eff = Vec::with_capacity(n_tot);
+                    for s in 0..n_tot {
+                        let d = reg.d_lo + (rng.next_u64() % (reg.d_hi - reg.d_lo + 1) as u64) as u32;
+                        let mu = if s < n_rep { mu_a } else { mu_b };
+                        psi.push(rng.beta_binomial_psi(d, mu, m_prec));
+                        eff.push(d as f64);
+                    }
+                    events.push(mk_event(&format!("D_{ei}_{j}"), reg.n_null + ei * reg.n_per_eff + j + 1, reg.etype, (0..n_tot).collect(), psi, eff, n_rep, n_rep));
+                }
+            }
+
+            let opts = GlmOptions { stratify_eb: reg.stratify, ..Default::default() };
+            let (results, fdr, prior) = fit_glm_cohort(&events, &design, &opts);
+            assert_valid_delta_results(&format!("{}_N{n_rep}", reg.name), &results, &fdr, true);
+
+            let is_poly: Vec<bool> = events.iter().map(is_polymorphic_event).collect();
+            let (posts, eb_prior, _) = compute_eb_posteriors(&events, &results, &is_poly, true, reg.stratify, 0.10);
+
+            let eb_phi = 1.0 / (1.0 + prior.prior_mu.exp());
+            let n_poly_null = (0..reg.n_null).filter(|&i| results[i].tested && is_poly[i]).count().max(1);
+            let fpr05 = (0..reg.n_null).filter(|&i| results[i].tested && is_poly[i] && results[i].pvalue < 0.05).count() as f64 / n_poly_null as f64;
+            let fpr01 = (0..reg.n_null).filter(|&i| results[i].tested && is_poly[i] && results[i].pvalue < 0.01).count() as f64 / n_poly_null as f64;
+            let fp_bh = (0..reg.n_null).filter(|&i| results[i].tested && fdr[i] <= 0.05).count();
+            let tot_tp = (reg.n_null..events.len()).filter(|&i| results[i].tested && fdr[i] <= 0.05).count();
+            let emp_fdr = if tot_tp + fp_bh > 0 { fp_bh as f64 / (tot_tp + fp_bh) as f64 } else { 0.0 };
+            let lfsr_fp = (0..reg.n_null).filter(|&i| posts[i].lfsr.is_finite() && posts[i].lfsr <= 0.05).count();
+            let lfsr_tp = (reg.n_null..events.len()).filter(|&i| posts[i].lfsr.is_finite() && posts[i].lfsr <= 0.05).count();
+            let lfsr_fdr = if lfsr_tp + lfsr_fp > 0 { lfsr_fp as f64 / (lfsr_tp + lfsr_fp) as f64 } else { 0.0 };
+
+            // Global calibration invariants across ALL 4 regimes & N in {2, 3, 5, 10}:
+            assert!(
+                fpr05 <= 0.065 && fpr01 <= 0.018,
+                "{} N={n_rep}: anti-conservative null FPR(0.05)={fpr05:.4}, FPR(0.01)={fpr01:.4} (d0={:.2}, eb_phi={eb_phi:.4})",
+                reg.name, prior.df_prior
+            );
+            assert!(
+                emp_fdr <= 0.06 && lfsr_fdr <= 0.05,
+                "{} N={n_rep}: FDR inflated (BH emp_fdr={emp_fdr:.4}, LFSR fdr={lfsr_fdr:.4})",
+                reg.name
+            );
+
+            if reg.n_per_eff == 0 {
+                // Pure-null cohorts (shallow splicing & heterogeneous APA): zero BH FPs and pi0 >= 0.95
+                assert_eq!(fp_bh, 0, "{} N={n_rep}: unexpected BH false positives on pure null", reg.name);
+                assert!(
+                    eb_prior.pi0() >= 0.95,
+                    "{} N={n_rep}: pure null pi0={:.3} < 0.95",
+                    reg.name, eb_prior.pi0()
+                );
+                if reg.name == "C_SHAL_005" && n_rep >= 3 {
+                    // Unclamped Pass-1 trend must recover ~0.005 (not old left-truncated ~0.016!)
+                    assert!(
+                        (0.002..=0.008).contains(&eb_phi),
+                        "C_SHAL_005 N={n_rep}: EB_phi={eb_phi:.4} drifted from true 0.005"
+                    );
+                }
+            } else if reg.name == "B_HET_003" {
+                // Heterogeneous 2v2 must NOT slam d0 to >10 (fixing the old 15.5% FDR blowup!)
+                if n_rep == 2 {
+                    assert!(
+                        prior.df_prior <= 7.0,
+                        "B_HET_003 N=2: d0={:.2} over-estimated (>7.0) on heterogeneous cohort",
+                        prior.df_prior
+                    );
+                }
+            }
+        }
+    }
+
+    // Per-event-type stratified BH power & gene_summary Top_Node consistency check:
+    // 1,200 pure-null RI events + 200 CE events (150 null + 50 moderate DS at |dPsi|=0.25, N=3v3).
+    // Stratified BH must recover strictly more CE discoveries than pooled BH with 0 RI false positives,
+    // and every gene summary must satisfy (top_fdr <= 0.05) == (num_sig_events > 0)!
+    let mut rng = PowerSweepRng(0xFACE_FEED_1234_5678);
+    let design = two_group_spec(3, 3);
+    let m_true = (1.0 - 0.03) / 0.03;
+    let mut mixed_events = Vec::new();
+    for i in 0..1200usize {
+        let mu = 0.20 + 0.60 * rng.uniform();
+        let psi: Vec<f64> = (0..6).map(|_| rng.beta_binomial_psi(80, mu, m_true)).collect();
+        mixed_events.push(mk_event(&format!("G_{}", i % 200), i + 1, "RI", (0..6).collect(), psi, vec![80.0; 6], 3, 3));
+    }
+    for i in 0..150usize {
+        let mu = 0.20 + 0.60 * rng.uniform();
+        let psi: Vec<f64> = (0..6).map(|_| rng.beta_binomial_psi(80, mu, m_true)).collect();
+        mixed_events.push(mk_event(&format!("G_{i}"), 2000 + i, "CE", (0..6).collect(), psi, vec![80.0; 6], 3, 3));
+    }
+    for i in 0..50usize {
+        let lo = 0.25 + 0.30 * rng.uniform();
+        let hi = lo + 0.25;
+        let psi: Vec<f64> = (0..6).map(|s| rng.beta_binomial_psi(80, if s < 3 { hi } else { lo }, m_true)).collect();
+        mixed_events.push(mk_event(&format!("G_{}", 150 + i), 3000 + i, "CE", (0..6).collect(), psi, vec![80.0; 6], 3, 3));
+    }
+
+    let (res_strat, fdr_strat, _) = fit_glm_cohort(&mixed_events, &design, &GlmOptions { stratify_eb: true, ..Default::default() });
+    let (_, fdr_pool, _) = fit_glm_cohort(&mixed_events, &design, &GlmOptions { stratify_eb: false, ..Default::default() });
+    let ce_tp_strat = (1350..1400).filter(|&i| fdr_strat[i] <= 0.05).count();
+    let ce_tp_pool = (1350..1400).filter(|&i| fdr_pool[i] <= 0.05).count();
+    let ri_fp_strat = (0..1200).filter(|&i| fdr_strat[i] <= 0.05).count();
+    assert!(
+        ce_tp_strat > ce_tp_pool,
+        "per-event-type BH should recover more CE hits ({ce_tp_strat}) than pooled BH ({ce_tp_pool}) under null RI dilution"
+    );
+    assert!(ri_fp_strat <= 2, "RI false positives under stratified BH = {ri_fp_strat} > 2");
+
+    let is_poly: Vec<bool> = mixed_events.iter().map(is_polymorphic_event).collect();
+    let gsum = compute_gene_summaries(&mixed_events, &res_strat, &fdr_strat, &is_poly, true, None);
+    for g in &gsum {
+        assert_eq!(
+            g.num_sig_events > 0,
+            g.top_fdr.is_finite() && g.top_fdr <= 0.05,
+            "gene {} Top_FDR ({}) contradicted Num_Sig_Events ({})",
+            g.gene, g.top_fdr, g.num_sig_events
+        );
+    }
+}
+
 // ===========================================================================
 // 6. CONCATENATED MULTI-MEMBER .GZ AND BGZIP STREAMS (index, quant, delta)
 // ===========================================================================

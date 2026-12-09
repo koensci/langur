@@ -1064,6 +1064,201 @@ impl DispersionTrendPrior {
     }
 }
 
+/// Compute a symmetric winsorized mean (clamping the lowest and highest `frac` fraction of
+/// sorted values to the boundary order statistics) for robust unbiased-tail aggregation.
+/// Returns `NaN` if `vals` is empty or contains any `NaN`.
+pub fn winsorized_mean_in_place(vals: &mut [f64], frac: f64) -> f64 {
+    let n = vals.len();
+    if n == 0 || vals.iter().any(|v| v.is_nan()) {
+        return f64::NAN;
+    }
+    vals.sort_by(|a, b| a.total_cmp(b));
+    let k = (((n as f64) * frac.clamp(0.0, 0.45)).floor() as usize).min((n - 1) / 2);
+    let mut sum = if k > 0 {
+        let lo = vals[k];
+        let hi = vals[n - 1 - k];
+        (k as f64) * (lo + hi)
+    } else {
+        0.0
+    };
+    for &v in &vals[k..(n - k)] {
+        sum += v;
+    }
+    sum / (n as f64)
+}
+
+/// Exact analytical MAD of `log(F(d1, d2))` via bisection on
+/// `F_{d1,d2}(exp(m + h)) - F_{d1,d2}(exp(m - h)) = 0.5`, where `m = ln(median(F(d1, d2)))`.
+#[inline]
+pub fn exact_log_f_mad(d1: f64, d2: f64) -> f64 {
+    if !d1.is_finite() || !d2.is_finite() || d1 <= 0.0 || d2 <= 0.0 {
+        return f64::NAN;
+    }
+    let d1_c = d1.max(1.0);
+    let d2_c = d2.max(1.0);
+    let Ok(fdist) = FisherSnedecor::new(d1_c, d2_c) else {
+        return f64::NAN;
+    };
+    // Use bounded-bisection `f_dist_median` (immune to `statrs::inv_beta_reg` hangs at extreme df)
+    let med = f_dist_median(d1_c, d2_c);
+    if !med.is_finite() || med <= 0.0 {
+        return f64::NAN;
+    }
+    let log_med = med.ln();
+    let sd_est = (trigamma(0.5 * d1_c) + trigamma(0.5 * d2_c)).sqrt();
+    let mut lo = 0.0f64;
+    let mut hi = (2.5 * sd_est).max(1.0);
+    while fdist.cdf((log_med + hi).exp()) - fdist.cdf((log_med - hi).exp()) < 0.5 && hi < 30.0 {
+        hi *= 2.0;
+    }
+    for _ in 0..32 {
+        let mid = 0.5 * (lo + hi);
+        let mass = fdist.cdf((log_med + mid).exp()) - fdist.cdf((log_med - mid).exp());
+        if mass < 0.5 {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    0.5 * (lo + hi)
+}
+
+/// Invert `exact_log_f_mad(d_res, d0) == raw_mad` over `d0 in [1.0, 20.0]`.
+///
+/// Because `MAD(log F(d_res, d0))` is strictly decreasing in `d0`, exact bisection matches the
+/// true skewed finite-df distribution of `log(s_g^2)` at EVERY `(d_res, d0)` without relying on
+/// the Normal `1.4826 * MAD` conversion factor (which underestimates `SD(log chi2_2/2)` by 21.5%
+/// and overestimates `d0` on heterogeneous `2v2` cohorts).
+#[inline]
+pub fn invert_log_f_mad_d0(d_res: f64, raw_mad: f64) -> (f64, f64) {
+    if !d_res.is_finite() || d_res <= 0.0 || !raw_mad.is_finite() {
+        return (10.0, trigamma(5.0).max(1e-4));
+    }
+    let d1 = d_res.max(1.0);
+    let mad_hi_d0 = exact_log_f_mad(d1, 20.0);
+    let mad_lo_d0 = exact_log_f_mad(d1, 1.0);
+    let d0 = if !mad_hi_d0.is_finite() || !mad_lo_d0.is_finite() {
+        10.0
+    } else if raw_mad <= mad_hi_d0 {
+        20.0
+    } else if raw_mad >= mad_lo_d0 {
+        1.0
+    } else {
+        // Bisect in `log(d0)` for uniform relative precision across `[1.0, 20.0]`
+        let mut lo = (1.0f64).ln();
+        let mut hi = (20.0f64).ln();
+        for _ in 0..24 {
+            let mid = 0.5 * (lo + hi);
+            let m = exact_log_f_mad(d1, mid.exp());
+            if m > raw_mad {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        (0.5 * (lo + hi)).exp().clamp(1.0, 20.0)
+    };
+    let excess = trigamma(0.5 * d0).max(1e-4);
+    (d0, excess)
+}
+
+/// Fit robust depth-dependent Beta-Binomial precision trend `theta(ln_n) = a + b * ln_n`
+/// from Pass-1 **unclamped** within-design Binomial MOM overdispersions `phi_mom = (s2_bin - 1) / (mean_n - 1)`.
+///
+/// Aggregating unclamped `phi_mom` per depth bin via a 5% winsorized mean avoids BOTH:
+/// - left-truncation inflation (dropping `s2_bin <= 1.05` events), and
+/// - finite-df median zero-collapse whenever `(n - 1) * phi < 0.19`.
+pub fn fit_depth_dispersion_trend_from_phi(
+    ln_ns: &[f64],
+    phi_moms: &[f64],
+) -> DispersionTrendPrior {
+    let mut pairs: Vec<(f64, f64)> = ln_ns
+        .iter()
+        .zip(phi_moms.iter())
+        .filter_map(|(&x, &p)| {
+            if x.is_finite() && p.is_finite() {
+                Some((x, p))
+            } else {
+                None
+            }
+        })
+        .collect();
+    let n = pairs.len();
+    if n < 5 {
+        return DispersionTrendPrior {
+            intercept: 3.0,
+            slope: 0.0,
+            med_ln_n: (50.0f64).ln(),
+            n_used: n,
+        };
+    }
+    // Stable sort strictly by `ln_n` (NEVER tie-break by `phi_mom`, which would sort equal-depth
+    // events into quantiles and turn binned means back into medians!).
+    pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let med_x = if n % 2 == 1 {
+        pairs[n / 2].0
+    } else {
+        0.5 * (pairs[n / 2 - 1].0 + pairs[n / 2].0)
+    };
+
+    if n >= 60 && (pairs[n - 1].0 - pairs[0].0) > 1e-4 {
+        let n_bins = (n / 120).clamp(3, 12);
+        let mut bin_xs = Vec::with_capacity(n_bins);
+        let mut bin_thetas = Vec::with_capacity(n_bins);
+        for b in 0..n_bins {
+            let start = (b * n) / n_bins;
+            let end = ((b + 1) * n) / n_bins;
+            if start >= end {
+                continue;
+            }
+            let slice = &pairs[start..end];
+            let m = slice.len();
+            let bx = if m % 2 == 1 {
+                slice[m / 2].0
+            } else {
+                0.5 * (slice[m / 2 - 1].0 + slice[m / 2].0)
+            };
+            let mut phis: Vec<f64> = slice.iter().map(|&(_, p)| p).collect();
+            let b_phi = winsorized_mean_in_place(&mut phis, 0.05).clamp(1e-5, 0.95);
+            let b_theta = ((1.0 - b_phi) / b_phi).ln().clamp(THETA_MIN, THETA_MAX);
+            bin_xs.push(bx);
+            bin_thetas.push(b_theta);
+        }
+        if bin_xs.len() >= 3 {
+            let (a_raw, b_raw) = robust_huber_linreg(&bin_xs, &bin_thetas);
+            let slope = b_raw.clamp(0.0, 1.2);
+            let mut res: Vec<f64> = bin_xs
+                .iter()
+                .zip(bin_thetas.iter())
+                .map(|(&x, &y)| y - slope * x)
+                .collect();
+            let intercept = if (slope - b_raw).abs() < 1e-9 {
+                a_raw
+            } else {
+                median_in_place(&mut res)
+            };
+            return DispersionTrendPrior {
+                intercept,
+                slope,
+                med_ln_n: med_x,
+                n_used: n,
+            };
+        }
+    }
+
+    let mut phis: Vec<f64> = pairs.iter().map(|&(_, p)| p).collect();
+    let phi_pool = winsorized_mean_in_place(&mut phis, 0.05).clamp(1e-5, 0.95);
+    let theta_pool = ((1.0 - phi_pool) / phi_pool)
+        .ln()
+        .clamp(THETA_MIN, THETA_MAX);
+    DispersionTrendPrior {
+        intercept: theta_pool,
+        slope: 0.0,
+        med_ln_n: med_x,
+        n_used: n,
+    }
+}
+
 /// Fit robust depth-dependent Beta-Binomial precision trend `theta(ln_n) = a + b * ln_n`
 /// from Pass 1 within-design MOM precision estimates.
 pub fn fit_depth_dispersion_trend(ln_ns: &[f64], thetas: &[f64]) -> DispersionTrendPrior {
@@ -1214,10 +1409,8 @@ pub fn fit_ql_dispersion_prior(
             .collect();
         let med_r = median_in_place(&mut resid);
         let mut abs_dev: Vec<f64> = resid.iter().map(|&r| (r - med_r).abs()).collect();
-        let mad_r = 1.4826 * median_in_place(&mut abs_dev);
-        let tg_dres = trigamma(0.5 * med_df);
-        let excess = (mad_r * mad_r - tg_dres).max(1e-4);
-        let d0 = (2.0 * trigamma_inverse(excess)).clamp(1.0, 20.0);
+        let raw_mad = median_in_place(&mut abs_dev);
+        let (d0, excess) = invert_log_f_mad_d0(med_df, raw_mad);
         let log_f_med = f_dist_median(med_df, d0).max(1e-12).ln();
         QlDispersionPrior {
             log_s0_intercept: qa_raw + med_r - log_f_med,
@@ -1325,5 +1518,104 @@ mod tests {
         // Known F(4, 10) median ≈ 0.8965
         let m410 = f_dist_median(4.0, 10.0);
         assert!(m410 > 0.85 && m410 < 0.95, "F(4,10) median = {m410}");
+    }
+
+    #[test]
+    fn test_milestone4_exact_log_f_mad_d0_inversion_and_winsorized_phi_trend() {
+        // 1. Exact MAD of log(F(d_res, d0)) is strictly decreasing in d0 and matches exact
+        //    log(chi2_d/d) limits at large d0 (e.g. MAD(log(chi2_2/2)) ≈ 0.76645).
+        let mad_2_inf = exact_log_f_mad(2.0, 1e6);
+        assert!(
+            (mad_2_inf - 0.76645).abs() < 2e-3,
+            "expected MAD(log chi2_2/2) ≈ 0.76645, got {mad_2_inf:.5}"
+        );
+        let mad_4_inf = exact_log_f_mad(4.0, 1e6);
+        assert!(
+            (mad_4_inf - 0.50865).abs() < 2e-3,
+            "expected MAD(log chi2_4/4) ≈ 0.50865, got {mad_4_inf:.5}"
+        );
+
+        // 2. Roundtrip inversion of `invert_log_f_mad_d0` across finite df and d0 in (1, 20)
+        for &d_res in &[2.0, 4.0, 8.0, 18.0] {
+            let mut prev = f64::INFINITY;
+            for &true_d0 in &[1.5, 3.0, 6.0, 12.0, 18.0] {
+                let m = exact_log_f_mad(d_res, true_d0);
+                assert!(m < prev, "MAD(log F({d_res}, d0)) must strictly decrease in d0");
+                prev = m;
+                let (d0_hat, excess) = invert_log_f_mad_d0(d_res, m);
+                assert!(
+                    (d0_hat - true_d0).abs() < 1e-2,
+                    "d_res={d_res}, true_d0={true_d0}: inverted d0_hat={d0_hat:.4}"
+                );
+                assert!((excess - trigamma(0.5 * d0_hat)).abs() < 1e-12);
+            }
+            // Boundary clamping: small MAD -> 20.0, huge MAD -> 1.0
+            assert_eq!(invert_log_f_mad_d0(d_res, 1e-6).0, 20.0);
+            assert_eq!(invert_log_f_mad_d0(d_res, 10.0).0, 1.0);
+        }
+
+        // 3. Unclamped 5% winsorized binned phi trend recovers shallow low-phi = 0.005
+        //    without median zero-collapse or left-truncation inflation, even with 3% outliers.
+        let mut s = 0x1234_5678_9ABC_DEF0u64;
+        let mut next_u = || -> f64 {
+            s ^= s >> 12;
+            s ^= s << 25;
+            s ^= s >> 27;
+            let v = s.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 11;
+            ((v as f64) + 0.5) / ((1u64 << 53) as f64)
+        };
+        let mut next_norm = || -> f64 {
+            let u1 = next_u().max(1e-12);
+            let u2 = next_u();
+            (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos()
+        };
+        let n_ev = 1200usize;
+        let mut xs = Vec::with_capacity(n_ev);
+        let mut phis = Vec::with_capacity(n_ev);
+        for i in 0..n_ev {
+            let depth = 15.0 + 35.0 * (i as f64) / (n_ev as f64); // 15..50
+            let chi2_4 = (0..4).map(|_| { let z = next_norm(); z * z }).sum::<f64>() / 4.0;
+            let s2_bin = (1.0 + (depth - 1.0) * 0.005) * chi2_4;
+            let phi_mom = if i % 40 == 0 {
+                0.80 // 2.5% extreme technical outliers
+            } else {
+                (s2_bin - 1.0) / (depth - 1.0)
+            };
+            xs.push(depth.ln());
+            phis.push(phi_mom);
+        }
+        let trend = fit_depth_dispersion_trend_from_phi(&xs, &phis);
+        let th_med = trend.eval_theta(trend.med_ln_n);
+        let phi_hat = 1.0 / (1.0 + th_med.exp());
+        assert!(
+            phi_hat > 0.002 && phi_hat < 0.012,
+            "winsorized unclamped trend should recover ~0.005 without zero-collapse or outlier blowup, got {phi_hat:.5}"
+        );
+
+        // 4. Audit Finding 1: constant-depth low-phi cohort (depth = 20, phi = 0.005) must NOT
+        //    collapse to the median (~1e-4) due to tie-sorting by phi_mom!
+        let const_xs = vec![(20.0f64).ln(); n_ev];
+        let const_phis: Vec<f64> = (0..n_ev)
+            .map(|_| {
+                let chi2_4 = (0..4).map(|_| { let z = next_norm(); z * z }).sum::<f64>() / 4.0;
+                let s2_bin = (1.0 + 19.0 * 0.005) * chi2_4;
+                (s2_bin - 1.0) / 19.0
+            })
+            .collect();
+        let const_trend = fit_depth_dispersion_trend_from_phi(&const_xs, &const_phis);
+        let const_phi_hat = 1.0 / (1.0 + const_trend.eval_theta(const_trend.med_ln_n).exp());
+        assert!(
+            const_phi_hat > 0.002 && const_phi_hat < 0.012,
+            "constant-depth low-phi cohort must not median-collapse, got {const_phi_hat:.5}"
+        );
+
+        // 5. Audit Findings 4 & 5: NaN/inf/extreme-df guards
+        assert!(exact_log_f_mad(f64::NAN, 10.0).is_nan());
+        assert!(exact_log_f_mad(2.0, f64::NAN).is_nan());
+        assert_eq!(invert_log_f_mad_d0(f64::NAN, 0.5).0, 10.0);
+        // Extreme df=1e8 must terminate cleanly via bounded f_dist_median (no statrs hang!)
+        assert!(exact_log_f_mad(2.0, 1e8).is_finite());
+        assert!(winsorized_mean_in_place(&mut [1.0, f64::NAN, 2.0, 3.0], 0.25).is_nan());
+        assert_eq!(winsorized_mean_in_place(&mut [f64::INFINITY], 0.05), f64::INFINITY);
     }
 }
