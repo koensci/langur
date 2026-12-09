@@ -50,7 +50,7 @@ pub struct QuantConfig {
     pub events: EventConfig,
     /// Optional PAS-anchored Alternative Polyadenylation (APA) quantification config.
     pub apa: ApaConfig,
-    /// Number of reads (or read pairs) per sub-chunk processed in parallel (default `4096`).
+    /// Number of reads (or read pairs) per sub-chunk processed in parallel (default `16384`).
     pub chunk_size: usize,
     /// Number of parallel chunks per deterministic merge wave (default `32`).
     pub chunks_per_wave: usize,

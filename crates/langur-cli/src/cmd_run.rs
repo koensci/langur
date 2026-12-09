@@ -63,6 +63,10 @@ pub struct RunArgs {
     #[arg(long = "discover-min-samples", default_value_t = 2, help_heading = "Discovery & Modalities")]
     pub discover_min_samples: usize,
 
+    /// Minimum depth-invariant anchor junction fraction in --discover (default: 0.0 = disabled)
+    #[arg(long = "discover-min-frac", default_value_t = 0.0, help_heading = "Discovery & Modalities")]
+    pub discover_min_frac: f64,
+
     /// Curated PAS cleavage-site BED file (PolyASite 2.0 / PolyA_DB; plain or .gz)
     #[arg(long = "pas", conflicts_with = "no_apa", help_heading = "Discovery & Modalities")]
     pub pas: Option<PathBuf>,
@@ -136,6 +140,15 @@ pub fn run(args: RunArgs) -> Result<()> {
         ))
     })?;
 
+    if !args.discover_min_frac.is_finite()
+        || args.discover_min_frac < 0.0
+        || args.discover_min_frac >= 1.0
+    {
+        return Err(LangurError::InvalidParam(format!(
+            "--discover-min-frac must be finite and in [0.0, 1.0), got {}",
+            args.discover_min_frac
+        )));
+    }
     if !args.pas_min_score.is_finite() || args.pas_min_score < 0.0 {
         return Err(LangurError::InvalidParam(format!(
             "--pas-min-score must be finite and >= 0, got {}",
@@ -271,6 +284,7 @@ pub fn run(args: RunArgs) -> Result<()> {
         let want_pas = args.pas.is_none() && !args.no_apa;
         let dcfg = DiscoverConfig {
             min_reads: args.discover_min_reads,
+            min_frac: args.discover_min_frac,
             min_samples: eff_min_samples,
             discover_pas: want_pas,
             strand_mode,
@@ -418,13 +432,13 @@ pub fn run(args: RunArgs) -> Result<()> {
         index: Some(active_idx_path),
         qc: None,
         out: delta_prefix,
-        all: true,
-        dge: false,
+        all: false,
+        dge: true,
         dge_only: false,
-        apa: false,
+        apa: !args.no_apa,
         apa_only: false,
-        gene_summary: false,
-        eb_posterior: false,
+        gene_summary: true,
+        eb_posterior: true,
         include_circ: args.circ,
         include_utr: false,
         min_reads: 5,
@@ -480,7 +494,7 @@ pub fn run(args: RunArgs) -> Result<()> {
     }
     if !args.no_report {
         eprintln!(
-            "  report    : {}  (open with: uvx marimo edit {})",
+            "  report    : {}  (open with: uvx marimo edit --sandbox {})",
             report_path.display(),
             report_path.display()
         );

@@ -359,11 +359,16 @@ fn test_sign_parity_batch_confounding_interactions_continuous_na_and_collinearit
         events[4].eff_reads[0]
     );
 
-    // High-Inf_Var event (5x nominal variance) must scale eff_reads down to 100 * 0.2 = 20 and yield larger p-value than --ignore-inf-var!
+    // High-Inf_Var event (5x nominal variance) must invert `beta_posterior_var(psi, n_eff) == 5 * v_nom`
+    // accurately (accounting for Beta(1, 1) prior pseudocounts) and yield larger p-value than --ignore-inf-var!
+    let target_v = beta_posterior_var(events[5].psi[0], 100.0) * 5.0;
+    let achieved_v = beta_posterior_var(events[5].psi[0], events[5].eff_reads[0]);
     assert!(
-        (events[5].eff_reads[0] - 20.0).abs() < 1e-3,
-        "expected n_eff=20.0 for 5x Inf_Var, got {}",
-        events[5].eff_reads[0]
+        (achieved_v - target_v).abs() / target_v < 1e-4 && events[5].eff_reads[0] < 25.0,
+        "expected exact beta_posterior_var inversion for 5x Inf_Var (n_eff={}, achieved_v={}, target_v={})",
+        events[5].eff_reads[0],
+        achieved_v,
+        target_v
     );
     let mut opts_ign = opts.clone();
     opts_ign.cohort.ignore_inf_var = true;

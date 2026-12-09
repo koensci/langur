@@ -786,8 +786,8 @@ pub fn build_minimizer_table_from_sorted_csg(
         "CSG posting count {total_postings} exceeds 36-bit slot offset capacity"
     );
     assert!(
-        total_decoy_postings < (1usize << 48),
-        "decoy posting count {total_decoy_postings} exceeds 48-bit slot offset capacity"
+        total_decoy_postings < (1usize << 36),
+        "decoy posting count {total_decoy_postings} exceeds 36-bit slot offset capacity"
     );
 
     parts

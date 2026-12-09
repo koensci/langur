@@ -581,17 +581,63 @@ fn build_sam_pos_and_cigar(
     (leftmost_pos.max(1), cigar)
 }
 
-/// Emit CIGAR operations for one aligned node segment preserving exact `read_len` and `ref_len`
-/// consumption (emitting `I` when `read_len > ref_len`, `D` when `ref_len > read_len`).
+/// Emit CIGAR operations for one aligned node segment preserving exact `read_len`, `ref_len`,
+/// and `indels` accounting (including balanced `I`+`D` pairs when `read_len == ref_len && indels > 0`),
+/// bracketing `I`/`D` inside `M` ops whenever `m_len >= 2` so neither `+` nor `-` strand emits
+/// leading/trailing `D` adjacent to `N` or read ends.
 #[inline]
 fn emit_seg_cigar(ops: &mut Vec<(u32, char)>, s: crate::align::AlignedNodeSeg) {
-    if s.read_len == s.ref_len {
-        push_cigar_op(ops, s.read_len, 'M');
-    } else if s.read_len > s.ref_len {
-        push_cigar_op(ops, s.ref_len, 'M');
-        push_cigar_op(ops, s.read_len - s.ref_len, 'I');
+    let diff = s.read_len.abs_diff(s.ref_len);
+    let min_len = s.read_len.min(s.ref_len);
+    let paired_id = (s.indels.saturating_sub(diff) / 2).min(min_len);
+    let m_len = min_len - paired_id;
+    let ins_len = s.read_len.saturating_sub(s.ref_len) + paired_id;
+    let del_len = s.ref_len.saturating_sub(s.read_len) + paired_id;
+    if (ins_len > 0 || del_len > 0) && m_len >= 2 {
+        let left_m = m_len / 2;
+        let right_m = m_len - left_m;
+        push_cigar_op(ops, left_m, 'M');
+        if ins_len > 0 {
+            push_cigar_op(ops, ins_len, 'I');
+        }
+        if del_len > 0 {
+            push_cigar_op(ops, del_len, 'D');
+        }
+        push_cigar_op(ops, right_m, 'M');
     } else {
-        push_cigar_op(ops, s.read_len, 'M');
-        push_cigar_op(ops, s.ref_len - s.read_len, 'D');
+        if m_len > 0 {
+            push_cigar_op(ops, m_len, 'M');
+        }
+        if ins_len > 0 {
+            push_cigar_op(ops, ins_len, 'I');
+        }
+        if del_len > 0 {
+            push_cigar_op(ops, del_len, 'D');
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::align::AlignedNodeSeg;
+
+    #[test]
+    fn test_emit_seg_cigar_balanced_ins_del_pair() {
+        let seg = AlignedNodeSeg {
+            node_id: 0,
+            node_offset: 0,
+            ref_len: 50,
+            read_len: 50,
+            matches: 48,
+            mismatches: 0,
+            indels: 2, // 1 bp insertion + 1 bp deletion => read_len == ref_len
+        };
+        let mut ops = Vec::new();
+        emit_seg_cigar(&mut ops, seg);
+        assert_eq!(ops, vec![(24, 'M'), (1, 'I'), (1, 'D'), (25, 'M')]);
+        // Reversing for `-` strand must still bracket `D`/`I` inside `M` ops (never leading `D`)
+        ops.reverse();
+        assert_eq!(ops, vec![(25, 'M'), (1, 'D'), (1, 'I'), (24, 'M')]);
     }
 }

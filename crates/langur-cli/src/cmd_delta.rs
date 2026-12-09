@@ -211,12 +211,20 @@ pub fn run(args: DeltaArgs) -> Result<()> {
 
     // Optional `< 1 ms` mmap load of `.lidx` for real `Gene_Name` symbols
     let gene_names = if let Some(ref idx_p) = args.index {
-        let idx = MmapIndex::open_no_decoys(idx_p)?;
+        let resolved_idx = {
+            let s = idx_p.to_string_lossy();
+            if s.ends_with(".lidx") || s.ends_with(".w3idx") || idx_p.exists() {
+                idx_p.clone()
+            } else {
+                PathBuf::from(format!("{s}.lidx"))
+            }
+        };
+        let idx = MmapIndex::open_no_decoys(&resolved_idx)?;
         let map = idx.gene_name_map();
         eprintln!(
             "langur delta: loaded {} gene symbols from '{}'",
             map.len(),
-            idx_p.display()
+            resolved_idx.display()
         );
         Some(map)
     } else {

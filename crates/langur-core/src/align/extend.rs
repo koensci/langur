@@ -921,7 +921,7 @@ fn extend_from_node_anchor(
         segs.push(s);
     }
 
-    if segs.is_empty() {
+    if segs.is_empty() || !check_stitched_splice_overhangs(is_pos_strand, nodes, anno_jncs, &segs, cfg) {
         return None;
     }
 
@@ -1035,6 +1035,10 @@ fn extend_from_jnc_anchor(
         segs.push(s);
     }
 
+    if !check_stitched_splice_overhangs(is_pos_strand, nodes, anno_jncs, &segs, cfg) {
+        return None;
+    }
+
     Some(ReadAlignment {
         gene_id,
         read_is_sense,
@@ -1045,6 +1049,49 @@ fn extend_from_jnc_anchor(
         has_circ: rev.has_circ || fwd.has_circ || dst_node <= src_node,
         adapter_rescued: false,
     })
+}
+
+/// Verify minimum aligned overhang on BOTH sides of every spliced (non-contiguous) junction in a
+/// stitched alignment, preventing anchor-side soft-clips or secondary novel/circular splices from
+/// bypassing `min_anno_overhang`, `min_novel_overhang`, or `min_circ_overhang`.
+#[inline]
+fn check_stitched_splice_overhangs(
+    is_pos_strand: bool,
+    nodes: &[NodeRecord],
+    anno_jncs: &[crate::index::AnnoJunctionRecord],
+    segs: &[AlignedNodeSeg],
+    cfg: &AlignConfig,
+) -> bool {
+    if segs.len() < 2 {
+        return true;
+    }
+    let total_aligned: u32 = segs.iter().map(|s| s.read_len).sum();
+    let mut left_aligned: u32 = 0;
+    for w in segs.windows(2) {
+        left_aligned += w[0].read_len;
+        let u = w[0].node_id;
+        let v = w[1].node_id;
+        let is_contiguous = v == u.saturating_add(1)
+            && nodes_contiguous_rec(&nodes[u as usize], &nodes[v as usize], is_pos_strand);
+        if is_contiguous {
+            continue;
+        }
+        let req_ov = if v <= u {
+            cfg.min_circ_overhang
+        } else if anno_jncs
+            .binary_search_by_key(&(u, v), |j| (j.src_node, j.dst_node))
+            .is_ok()
+        {
+            cfg.min_anno_overhang
+        } else {
+            cfg.min_novel_overhang
+        };
+        let right_aligned = total_aligned.saturating_sub(left_aligned);
+        if left_aligned < req_ov || right_aligned < req_ov {
+            return false;
+        }
+    }
+    true
 }
 
 const MAX_SPLICE_DEPTH: usize = 6;
@@ -1994,7 +2041,9 @@ fn banded_gapped_traceback(
             if h_src == 0 {
                 let qb = q_slice[ci - 1];
                 let rb = r_slice[cj - 1];
-                if qb == rb && qb != b'N' {
+                if qb == b'N' || rb == b'N' {
+                    // Ambiguous 'N' bases are neither matches nor mismatches (matching ungapped scans)
+                } else if qb == rb {
                     matches += 1;
                 } else {
                     mismatches += 1;
@@ -5375,5 +5424,78 @@ mod tests {
             None,
             "exact_spliced_rev must match extend_backward's flank_matches_donor rejection on <16 bp RR node"
         );
+    }
+
+    #[test]
+    fn test_milestone0_anchor_side_overhang_and_gapped_ambig_n_counts() {
+        // 1. Anchor-side minimum splice overhang:
+        //    Node 0 (len 40) --anno jnc--> Node 1 (len 40).
+        //    Read matches only 3 bp of Node 0 (at anchor) + 37 bp of Node 1!
+        //    With min_anno_overhang = 8, extend_from_node_anchor must reject the 3 bp anchor-side overhang!
+        let n0_seq = b"ACGTACGTACGTACGTACGTACGTACGTACGTACGTTTTT"; // 40
+        let n1_seq = b"GGGGCCCCAAAATTTTGGGGCCCCAAAATTTTGGGGCCCC"; // 40
+        let mut gene_seq = Vec::new();
+        gene_seq.extend_from_slice(n0_seq);
+        gene_seq.extend_from_slice(n1_seq);
+
+        let (acc1_2bit, acc1_len) = encode_flank_msb(n1_seq);
+        let (don0_2bit, don0_len) = encode_flank_lsb_from_end(n0_seq);
+        let mut n0 = make_node(0, 100, 40, EdgeType::SL, EdgeType::LR);
+        n0.donor_flank_2bit = don0_2bit;
+        n0.donor_flank_len = don0_len;
+        let mut n1 = make_node(40, 500, 40, EdgeType::LR, EdgeType::RS);
+        n1.acceptor_flank_2bit = acc1_2bit;
+        n1.acceptor_flank_len = acc1_len;
+        let nodes = [n0, n1];
+        let jncs = [AnnoJunctionRecord {
+            src_node: 0,
+            dst_node: 1,
+            flags: 0,
+            tx_support: 1,
+        }];
+
+        // Query has 3 bp of n0 ("TTT") at start + 37 bp of n1
+        let mut q = Vec::new();
+        q.extend_from_slice(&n0_seq[37..40]);
+        q.extend_from_slice(&n1_seq[..37]);
+
+        let cfg = AlignConfig {
+            min_anno_overhang: 8,
+            ..Default::default()
+        };
+        let mut work = AlignWorkBuf::default();
+        // Anchored at node 0 offset 38 (rpos=1): backward aligns 1 bp, forward aligns 2 bp on node 0 (= 3 bp total < 8)
+        let aln_short = extend_from_node_anchor(
+            0, true, true, &nodes, &gene_seq, &jncs, &jncs, 0, 38, 1, &q, false, -1, &cfg, &mut work,
+        );
+        assert!(
+            aln_short.is_none(),
+            "anchor-side 3 bp overhang must be rejected when min_anno_overhang=8, got {aln_short:?}"
+        );
+
+        // Whereas a read with 10 bp on n0 + 30 bp on n1 must succeed cleanly!
+        let mut q_ok = Vec::new();
+        q_ok.extend_from_slice(&n0_seq[30..40]);
+        q_ok.extend_from_slice(&n1_seq[..30]);
+        let aln_ok = extend_from_node_anchor(
+            0, true, true, &nodes, &gene_seq, &jncs, &jncs, 0, 32, 2, &q_ok, false, -1, &cfg, &mut work,
+        )
+        .expect("10 bp anchor-side overhang must succeed");
+        assert_eq!(aln_ok.segs.len(), 2);
+
+        // 2. banded_gapped_traceback must NOT count 'N' bases as mismatches (matching ungapped scan)
+        let r_ref = b"ACGTACGTACGTGGGGCCCCAAAATTTTGGGGCCCCAAAATTTT"; // 44 bp
+        // Insert 1 bp 'A' at pos 12 + replace pos 20 with 'N' in query -> 1 indel, 0 mismatches!
+        let mut q_gap = Vec::new();
+        q_gap.extend_from_slice(&r_ref[..12]);
+        q_gap.push(b'A');
+        q_gap.extend_from_slice(&r_ref[12..]);
+        q_gap[21] = b'N';
+        let mut dp_trace = Vec::new();
+        let seg = banded_gapped_prefix::<true>(&q_gap, r_ref, &cfg, 0, 0, &mut dp_trace)
+            .expect("gapped alignment with 1-bp ins and 1 'N' must succeed");
+        assert_eq!(seg.indels, 1);
+        assert_eq!(seg.mismatches, 0, "'N' base must not be counted as mismatch in gapped traceback");
+        assert_eq!(seg.matches, (r_ref.len() as u32) - 1);
     }
 }

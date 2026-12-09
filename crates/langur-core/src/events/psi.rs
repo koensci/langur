@@ -350,15 +350,23 @@ fn quantify_gene_events(
     if cfg.allow_circ && !circ_edges.is_empty() {
         for (u, v, bs_cnt) in circ_edges {
             // Linear reads flanking the two circularized exon boundaries (`upstream -> v` and
-            // `u -> downstream`): each linear transcript contributes 2 flanking splice junctions
-            // per 1 circular back-splice junction, so scale the summed linear junction count by 0.5
-            // so 50:50 circular:linear expression yields exact Psi = 0.50.
+            // `u -> downstream`): internal circularized spans have 2 linear flanking splice sites
+            // per linear transcript (scale by 0.5), whereas terminal exons with only one spliceable
+            // flank (`v == 0` / non-acceptor or `u == n_nodes - 1` / non-donor) have only 1 flank.
             let lin_raw: f64 = linear_edges
                 .iter()
                 .filter(|e| (e.src == u && e.dst > u) || (e.dst == v && e.src < v))
                 .map(|e| e.count)
                 .sum();
-            let lin_cnt = 0.5 * lin_raw;
+            let has_left_flank = v > 0 && nodes[v as usize].left_edge().is_acceptor();
+            let has_right_flank =
+                ((u as usize) + 1 < n_nodes) && nodes[u as usize].right_edge().is_donor();
+            let lin_scale = if has_left_flank && has_right_flank {
+                0.5
+            } else {
+                1.0
+            };
+            let lin_cnt = lin_scale * lin_raw;
             let total = bs_cnt + lin_cnt;
             let (coord_s, coord_e) = if gene.is_pos_strand() {
                 (
@@ -935,7 +943,6 @@ fn quantify_tandem_utr(
 
     for e in linear_edges {
         if (e.src as usize) >= start_n && (e.dst as usize) <= end_n {
-            total_cnt += e.count;
             let mut compat = Vec::new();
             for (pi, p) in paths.iter().enumerate() {
                 if let Ok(pos) = p.binary_search(&e.src) {
@@ -943,6 +950,9 @@ fn quantify_tandem_utr(
                         compat.push(pi);
                     }
                 }
+            }
+            if !compat.is_empty() {
+                total_cnt += e.count;
             }
             if compat.len() == 1 {
                 uniq_cnt[compat[0]] += e.count;
@@ -1351,5 +1361,108 @@ mod tests {
         assert_eq!(te_evts[0].node_1based, 2);
         assert_eq!(te_evts[1].node_1based, 3);
         assert_eq!(next_after_te, 3);
+    }
+
+    #[test]
+    fn test_milestone0_tandem_utr_skips_incompat_edges_and_terminal_bs_flank_scaling() {
+        use crate::graph::EdgeType;
+        use crate::index::{GeneRecord, StrRef};
+
+        let mk_node = |coord: u32, len: u32, l: EdgeType, r: EdgeType| NodeRecord {
+            gene_seq_offset: 0,
+            genomic_coord: coord,
+            len,
+            acceptor_flank_2bit: 0,
+            donor_flank_2bit: 0,
+            edges_packed: l.as_u8() | (r.as_u8() << 4),
+            splice_meta: 0,
+            acceptor_flank_len: 0,
+            donor_flank_len: 0,
+        };
+
+        // 1. Tandem TE UTR: [NA (SL,RS), TE (RS,RS), TE (RS,RS)] with a huge incompatible skipping
+        //    edge (0 -> 2, count=500.0) that is NOT compatible with any contiguous prefix path!
+        //    total_cnt must sum ONLY compatible node counts (10 + 20 + 0 = 30), NOT 530!
+        let nodes = vec![
+            mk_node(101, 200, EdgeType::SL, EdgeType::RS),
+            mk_node(301, 200, EdgeType::RS, EdgeType::RS),
+            mk_node(501, 200, EdgeType::RS, EdgeType::RS),
+        ];
+        let gene = GeneRecord {
+            gene_id: StrRef { offset: 0, len: 0 },
+            gene_name: StrRef { offset: 0, len: 0 },
+            seq_offset: 0,
+            chrom_id: 0,
+            genomic_start: 101,
+            genomic_end: 700,
+            seq_len: 600,
+            node_offset: 0,
+            num_nodes: 3,
+            tx_offset: 0,
+            num_tx: 0,
+            anno_jnc_offset: 0,
+            num_anno_jnc: 0,
+            mean_tx_len: 400.0,
+            flags: GeneRecord::FLAG_POS_STRAND,
+        };
+        let cfg = EventConfig::default();
+        let node_cnts = [10.0, 20.0, 0.0];
+        let edges = vec![PathEdge {
+            src: 0,
+            dst: 2,
+            count: 500.0,
+            eff_len: 100.0,
+        }];
+        let (te_evts, _) =
+            quantify_tandem_utr(0, &gene, &nodes, &node_cnts, &edges, 1, EdgeMotif::TE, &cfg);
+        assert_eq!(te_evts.len(), 3);
+        assert!(
+            (te_evts[0].total_reads - 30.0).abs() < 1e-6,
+            "incompatible skipping edge leaked into tandem UTR total_reads: {}",
+            te_evts[0].total_reads
+        );
+
+        // 2. Terminal-exon BS scaling via full MmapIndex: 2-exon gene (E0 -> E1), back-splice E0 -> E0 (u=0, v=0).
+        //    E0 has only ONE spliceable flank (right donor -> E1; no left acceptor since v == 0).
+        //    With bs_cnt = 20 and linear edge (0->1) = 20, terminal BS uses lin_scale = 1.0 -> Psi = 20/(20+20) = 0.50
+        //    (NOT 20/(20+10) = 0.667 from halving a single flank!).
+        let tmp = tempfile::tempdir().unwrap();
+        let seq = "ACGT".repeat(400);
+        let fa = tmp.path().join("bs.fa");
+        let gtf = tmp.path().join("bs.gtf");
+        let lidx = tmp.path().join("bs.lidx");
+        std::fs::write(&fa, format!(">chr1\n{seq}\n")).unwrap();
+        std::fs::write(
+            &gtf,
+            "chr1\tT\texon\t101\t300\t.\t+\t.\tgene_id \"GBS\"; transcript_id \"T1\";\n\
+             chr1\tT\texon\t601\t800\t.\t+\t.\tgene_id \"GBS\"; transcript_id \"T1\";\n",
+        )
+        .unwrap();
+        let bcfg = crate::index::IndexBuildConfig {
+            minimizer_k: 13,
+            minimizer_w: 5,
+            decoy_mode: crate::index::DecoyMode::None,
+            ..Default::default()
+        };
+        crate::index::build_index_from_files(&fa, &gtf, &lidx, &bcfg).unwrap();
+        let idx = crate::index::MmapIndex::open(&lidx).unwrap();
+        let ecfg = EventConfig {
+            allow_circ: true,
+            ..Default::default()
+        };
+        let evts = quantify_gene_events(
+            &idx,
+            0,
+            &[(0, 20.0), (1, 20.0)],
+            &[(0, 1, 20.0, 10, 2), (0, 0, 20.0, 10, 2)],
+            &ecfg,
+        );
+        let bs = evts.iter().find(|e| e.event_type == "BS").expect("missing BS event");
+        assert!(
+            (bs.psi.unwrap() - 0.50).abs() < 1e-6 && (bs.total_reads - 40.0).abs() < 1e-6,
+            "terminal-exon BS must use lin_scale=1.0 (psi=0.50, total=40.0), got psi={:?}, total={}",
+            bs.psi,
+            bs.total_reads
+        );
     }
 }

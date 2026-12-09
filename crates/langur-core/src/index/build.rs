@@ -332,6 +332,13 @@ pub fn build_index_from_files(
                         );
                     } else {
                         // Unannotated chromosome/contig (e.g. decoy/alt/unplaced contig) -> scan fully!
+                        if u32::try_from(seq.len()).is_err() {
+                            return Err(LangurError::Fasta(format!(
+                                "unannotated contig '{chrom_name}' length {} exceeds 32-bit coordinate limit ({})",
+                                seq.len(),
+                                u32::MAX
+                            )));
+                        }
                         extract_chrom_decoys(
                             seq.as_ref(),
                             &[],
@@ -424,9 +431,16 @@ pub fn build_index_from_memory(
                 .then_with(|| a.gene_id.cmp(&b.gene_id))
         });
 
+        let chrom_len_u32 = u32::try_from(cseq.len()).map_err(|_| {
+            LangurError::Fasta(format!(
+                "chromosome '{cname}' length {} exceeds 32-bit coordinate limit ({})",
+                cseq.len(),
+                u32::MAX
+            ))
+        })?;
         let fg = all_graphs.len() as u32;
         let ng = built.len() as u32;
-        chrom_list.push((cname.to_owned(), cseq.len() as u32));
+        chrom_list.push((cname.to_owned(), chrom_len_u32));
         chrom_gene_ranges.push((fg, ng));
         all_graphs.extend(built);
     }
@@ -455,57 +469,90 @@ pub fn build_index_from_memory(
     let mut decoy_seq_2bit: Vec<u8> = Vec::new();
     let mut decoy_postings = PostingVec::empty(bijective);
 
-    if cfg.decoy_mode == DecoyMode::SelectiveGenome {
-        let csg_filter = SelectiveCsgFilter::build_from_sorted(
-            &csg_postings,
-            bucket_bits,
-            key_lo_u16,
-            cfg.decoy_max_csg_occ,
-        );
-        let decoy_cfg = DecoyExtractConfig {
-            decoy_window_pad: cfg.decoy_window_pad,
-            min_decoy_len: cfg.minimizer_k,
-            min_cluster_hits: cfg.decoy_min_cluster_hits,
-            cluster_span_bp: cfg.decoy_cluster_span_bp,
-        };
-        let chrom_to_idx: FxHashMap<&str, usize> = chrom_list
-            .iter()
-            .enumerate()
-            .map(|(i, (name, _))| (name.as_str(), i))
-            .collect();
+    match &cfg.decoy_mode {
+        DecoyMode::SelectiveGenome => {
+            let csg_filter = SelectiveCsgFilter::build_from_sorted(
+                &csg_postings,
+                bucket_bits,
+                key_lo_u16,
+                cfg.decoy_max_csg_occ,
+            );
+            let decoy_cfg = DecoyExtractConfig {
+                decoy_window_pad: cfg.decoy_window_pad,
+                min_decoy_len: cfg.minimizer_k,
+                min_cluster_hits: cfg.decoy_min_cluster_hits,
+                cluster_span_bp: cfg.decoy_cluster_span_bp,
+            };
+            let chrom_to_idx: FxHashMap<&str, usize> = chrom_list
+                .iter()
+                .enumerate()
+                .map(|(i, (name, _))| (name.as_str(), i))
+                .collect();
 
-        for &(cname, cseq) in chroms {
-            if let Some(&cidx) = chrom_to_idx.get(cname) {
-                let (fg, ng) = chrom_gene_ranges[cidx];
-                let graphs_ref: Vec<&BuiltSpliceGraph> =
-                    all_graphs[fg as usize..(fg + ng) as usize].iter().collect();
-                extract_chrom_decoys(
-                    cseq,
-                    &graphs_ref,
+            for &(cname, cseq) in chroms {
+                if u32::try_from(cseq.len()).is_err() {
+                    return Err(LangurError::Fasta(format!(
+                        "contig '{cname}' length {} exceeds 32-bit coordinate limit ({})",
+                        cseq.len(),
+                        u32::MAX
+                    )));
+                }
+                if let Some(&cidx) = chrom_to_idx.get(cname) {
+                    let (fg, ng) = chrom_gene_ranges[cidx];
+                    let graphs_ref: Vec<&BuiltSpliceGraph> =
+                        all_graphs[fg as usize..(fg + ng) as usize].iter().collect();
+                    extract_chrom_decoys(
+                        cseq,
+                        &graphs_ref,
+                        &csg_filter,
+                        cfg.minimizer_k,
+                        cfg.minimizer_w,
+                        hash_bits,
+                        &decoy_cfg,
+                        &mut decoys,
+                        &mut decoy_seq_2bit,
+                        &mut decoy_postings,
+                    );
+                } else {
+                    extract_chrom_decoys(
+                        cseq,
+                        &[],
+                        &csg_filter,
+                        cfg.minimizer_k,
+                        cfg.minimizer_w,
+                        hash_bits,
+                        &decoy_cfg,
+                        &mut decoys,
+                        &mut decoy_seq_2bit,
+                        &mut decoy_postings,
+                    );
+                }
+            }
+        }
+        DecoyMode::ExternalFasta(decoy_fa) => {
+            let csg_filter = SelectiveCsgFilter::build_from_sorted(
+                &csg_postings,
+                bucket_bits,
+                key_lo_u16,
+                cfg.decoy_max_csg_occ,
+            );
+            let mut d_reader = open_fasta_reader(decoy_fa)?;
+            while let Some(rec_res) = d_reader.next() {
+                let rec = rec_res
+                    .map_err(|e| LangurError::Fasta(format!("decoy FASTA record error: {e}")))?;
+                extract_external_decoy_seq(
+                    rec.seq().as_ref(),
                     &csg_filter,
                     cfg.minimizer_k,
                     cfg.minimizer_w,
                     hash_bits,
-                    &decoy_cfg,
-                    &mut decoys,
-                    &mut decoy_seq_2bit,
-                    &mut decoy_postings,
-                );
-            } else {
-                extract_chrom_decoys(
-                    cseq,
-                    &[],
-                    &csg_filter,
-                    cfg.minimizer_k,
-                    cfg.minimizer_w,
-                    hash_bits,
-                    &decoy_cfg,
                     &mut decoys,
                     &mut decoy_seq_2bit,
                     &mut decoy_postings,
                 );
             }
         }
+        DecoyMode::None => {}
     }
 
     finalize_and_write_index(

@@ -1408,39 +1408,6 @@ pub fn is_mate_compatible_with_tx(aln: &ReadAlignment, tx_nodes: &[u16]) -> bool
     true
 }
 
-/// Compute exact transcriptomic fragment length of `(mate_5p, mate_3p)` on transcript `tx_idx`
-/// in O(log deg) using precomputed `tx_node_prefix_len[]`.
-#[inline]
-pub fn exact_tx_fragment_length(
-    idx: &MmapIndex,
-    tx_idx: usize,
-    mate_5p: &ReadAlignment,
-    mate_3p: &ReadAlignment,
-    max_frag_len: u32,
-) -> Option<u32> {
-    let tnodes = idx.transcript_nodes(tx_idx);
-    if !is_mate_compatible_with_tx(mate_5p, tnodes) || !is_mate_compatible_with_tx(mate_3p, tnodes) {
-        return None;
-    }
-    let prefix = idx.transcript_prefix_lens(tx_idx);
-    let idx_5p = tnodes.binary_search(&mate_5p.first_node()).ok()?;
-    let idx_3p = tnodes.binary_search(&mate_3p.last_node()).ok()?;
-    if idx_3p < idx_5p {
-        return None;
-    }
-    let pos_5p = prefix[idx_5p] + mate_5p.start_offset_in_first_node();
-    let pos_3p = prefix[idx_3p] + mate_3p.end_offset_in_last_node();
-    if pos_3p <= pos_5p {
-        return None;
-    }
-    let flen = pos_3p - pos_5p;
-    if flen <= max_frag_len {
-        Some(flen)
-    } else {
-        None
-    }
-}
-
 /// Return `(first_idx, last_idx)` in `tx_nodes` iff `aln` is strictly compatible with `tx_nodes`
 /// (single binary search per mate per transcript).
 #[inline]

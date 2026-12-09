@@ -172,8 +172,8 @@ pub fn load_gtf_file(path: &Path, opts: &GtfOptions) -> Result<RefSet> {
 
 /// Parse GTF2.2 exon records from any buffered reader.
 pub fn load_gtf_reader<R: BufRead>(mut reader: R, opts: &GtfOptions) -> Result<RefSet> {
-    let mut tx_order: Vec<String> = Vec::new();
-    let mut tx_map: FxHashMap<String, TxAccum> = FxHashMap::default();
+    let mut tx_order: Vec<(String, String)> = Vec::new();
+    let mut tx_map: FxHashMap<(String, String), TxAccum> = FxHashMap::default();
     let mut gene_order: Vec<String> = Vec::new();
     let mut gene_seen: FxHashSet<String> = FxHashSet::default();
 
@@ -187,7 +187,12 @@ pub fn load_gtf_reader<R: BufRead>(mut reader: R, opts: &GtfOptions) -> Result<R
             break;
         }
         line_no += 1;
-        let line = line_buf.trim_end_matches(['\r', '\n']);
+        let raw_line = if line_no == 1 {
+            line_buf.strip_prefix('\u{FEFF}').unwrap_or(&line_buf)
+        } else {
+            &line_buf
+        };
+        let line = raw_line.trim_end_matches(['\r', '\n']);
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
@@ -286,7 +291,8 @@ pub fn load_gtf_reader<R: BufRead>(mut reader: R, opts: &GtfOptions) -> Result<R
             gene_order.push(gene_id.to_owned());
         }
 
-        if let Some(acc) = tx_map.get_mut(tx_id) {
+        let tx_key = (chrom.to_owned(), tx_id.to_owned());
+        if let Some(acc) = tx_map.get_mut(&tx_key) {
             if attrs.is_basic {
                 acc.is_basic = true;
             }
@@ -297,9 +303,9 @@ pub fn load_gtf_reader<R: BufRead>(mut reader: R, opts: &GtfOptions) -> Result<R
             }
             acc.exons.push((start, end));
         } else {
-            tx_order.push(tx_id.to_owned());
+            tx_order.push(tx_key.clone());
             tx_map.insert(
-                tx_id.to_owned(),
+                tx_key,
                 TxAccum {
                     tx_id: tx_id.to_owned(),
                     gene_id: gene_id.to_owned(),
@@ -314,10 +320,17 @@ pub fn load_gtf_reader<R: BufRead>(mut reader: R, opts: &GtfOptions) -> Result<R
         }
     }
 
-    // Aggregate transcripts into genes
+    // Aggregate transcripts into genes (isolating ss_only splice sites per chromosome until primary chrom locks)
+    struct PendingSs {
+        chrom: String,
+        exons: Vec<(u32, u32)>,
+        don: Vec<u32>,
+        acc: Vec<u32>,
+    }
     let mut gene_map: FxHashMap<String, GeneAccum> = FxHashMap::default();
-    for tx_id in &tx_order {
-        let mut tx = tx_map.remove(tx_id).expect("tx_id present");
+    let mut pending_ss: FxHashMap<String, Vec<PendingSs>> = FxHashMap::default();
+    for tx_key in &tx_order {
+        let mut tx = tx_map.remove(tx_key).expect("tx_key present");
         if tx.exons.is_empty() {
             continue;
         }
@@ -368,7 +381,17 @@ pub fn load_gtf_reader<R: BufRead>(mut reader: R, opts: &GtfOptions) -> Result<R
             g.gene_name = tx.gene_name.clone();
         }
 
-        // Exons are tracked for all transcripts of the gene (matches Whippet2 gnexons)
+        if ss_only && !g.has_primary_tx {
+            pending_ss.entry(tx.gene_id.clone()).or_default().push(PendingSs {
+                chrom: tx.chrom,
+                exons: tx.exons,
+                don: don_internal.to_vec(),
+                acc: acc_internal.to_vec(),
+            });
+            continue;
+        }
+
+        // Exons are tracked for all transcripts of the gene on its locked chromosome
         g.exons.extend_from_slice(&tx.exons);
         g.don.extend_from_slice(don_internal);
         g.acc.extend_from_slice(acc_internal);
@@ -377,7 +400,19 @@ pub fn load_gtf_reader<R: BufRead>(mut reader: R, opts: &GtfOptions) -> Result<R
             if !g.has_primary_tx {
                 g.chrom = tx.chrom;
                 g.strand = tx.strand;
+                if tx.gene_name != "_" {
+                    g.gene_name = tx.gene_name.clone();
+                }
                 g.has_primary_tx = true;
+                if let Some(buffered) = pending_ss.remove(&g.gene_id) {
+                    for p in buffered {
+                        if p.chrom == g.chrom {
+                            g.exons.extend_from_slice(&p.exons);
+                            g.don.extend_from_slice(&p.don);
+                            g.acc.extend_from_slice(&p.acc);
+                        }
+                    }
+                }
             }
             g.txst.push(tx_s);
             g.txen.push(tx_e);
@@ -425,9 +460,10 @@ pub fn load_gtf_reader<R: BufRead>(mut reader: R, opts: &GtfOptions) -> Result<R
         g.txst.retain(|x| !acc_set.contains(x));
         g.txen.retain(|x| !don_set.contains(x));
 
-        // Filter splice sites to gene range [min_s, max_e]
+        // Filter splice sites and exons to gene range [min_s, max_e]
         g.don.retain(|&x| x >= min_s && x <= max_e);
         g.acc.retain(|&x| x >= min_s && x <= max_e);
+        g.exons.retain(|&(s, e)| e >= min_s && s <= max_e);
 
         let mean_tx_len = if g.reftx.is_empty() {
             0.0
@@ -493,7 +529,7 @@ fn parse_gtf_attributes(s: &str) -> ParsedAttrs<'_> {
             "transcript_id" => out.transcript_id = Some(val),
             "gene_name" => out.gene_name = Some(val),
             "transcript_support_level" => out.tsl = Some(val),
-            "tag" if val == "basic" => out.is_basic = true,
+            "tag" if val.split(',').any(|t| t.trim() == "basic") => out.is_basic = true,
             _ => {}
         }
     }
@@ -512,5 +548,56 @@ fn parse_tsl_u8(raw: Option<&str>) -> u8 {
         "4" => 4,
         "5" => 5,
         _ => 0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_gtf_bom_par_y_comma_tags_and_basic_ss_chrom_isolation() {
+        // Line 1 starts with UTF-8 BOM (\u{FEFF}); G_PAR has same transcript_id "T_PAR" on chrX and chrY;
+        // G_TAG uses comma-separated `tag "MANE_Select,basic"`;
+        // G_ISO has a non-basic transcript on chrY appearing BEFORE a basic transcript on chrX, plus an
+        // out-of-span exon from a non-basic chrX transcript.
+        let body = "\u{FEFF}chrX\tT\texon\t101\t200\t.\t+\t.\tgene_id \"G_PAR_X\"; transcript_id \"T_PAR\"; tag \"basic\";\n\
+chrX\tT\texon\t401\t500\t.\t+\t.\tgene_id \"G_PAR_X\"; transcript_id \"T_PAR\"; tag \"basic\";\n\
+chrY\tT\texon\t1101\t1200\t.\t+\t.\tgene_id \"G_PAR_Y\"; transcript_id \"T_PAR\"; tag \"basic\";\n\
+chrY\tT\texon\t1401\t1500\t.\t+\t.\tgene_id \"G_PAR_Y\"; transcript_id \"T_PAR\"; tag \"basic\";\n\
+chr1\tT\texon\t101\t200\t.\t+\t.\tgene_id \"G_TAG\"; transcript_id \"T_COMMA\"; tag \"MANE_Select,basic\";\n\
+chrY\tT\texon\t9001\t9100\t.\t+\t.\tgene_id \"G_ISO\"; gene_name \"WRONG_Y\"; transcript_id \"T_ISO_Y\";\n\
+chrY\tT\texon\t9301\t9400\t.\t+\t.\tgene_id \"G_ISO\"; gene_name \"WRONG_Y\"; transcript_id \"T_ISO_Y\";\n\
+chrX\tT\texon\t10\t50\t.\t+\t.\tgene_id \"G_ISO\"; transcript_id \"T_ISO_X_NONBASIC\";\n\
+chrX\tT\texon\t251\t300\t.\t+\t.\tgene_id \"G_ISO\"; transcript_id \"T_ISO_X_NONBASIC\";\n\
+chrX\tT\texon\t101\t200\t.\t+\t.\tgene_id \"G_ISO\"; gene_name \"REAL_X\"; transcript_id \"T_ISO_X_BASIC\"; tag \"basic\";\n\
+chrX\tT\texon\t401\t500\t.\t+\t.\tgene_id \"G_ISO\"; gene_name \"REAL_X\"; transcript_id \"T_ISO_X_BASIC\"; tag \"basic\";\n";
+
+        let opts = GtfOptions {
+            basic_or_ss_only: true,
+            suppress_low_tsl: false,
+        };
+        let rs = load_gtf_reader(std::io::Cursor::new(body.as_bytes()), &opts).unwrap();
+
+        let gx = &rs.genes[rs.gene_index["G_PAR_X"]];
+        let gy = &rs.genes[rs.gene_index["G_PAR_Y"]];
+        assert_eq!(gx.chrom, "chrX", "UTF-8 BOM must be stripped from first chrom");
+        assert_eq!(gx.exons, vec![(101, 200), (401, 500)]);
+        assert_eq!(gy.chrom, "chrY");
+        assert_eq!(gy.exons, vec![(1101, 1200), (1401, 1500)]);
+
+        let gtag = &rs.genes[rs.gene_index["G_TAG"]];
+        assert_eq!(gtag.reftx.len(), 1);
+        assert!(gtag.reftx[0].is_basic, "comma-separated tag \"MANE_Select,basic\" must set is_basic");
+
+        let giso = &rs.genes[rs.gene_index["G_ISO"]];
+        assert_eq!(giso.chrom, "chrX");
+        assert_eq!(giso.gene_name, "REAL_X");
+        // chrY splice sites (9100, 9301) and out-of-span chrX exon (10, 50) must be excluded,
+        // while in-span non-basic chrX acceptor (251) and exon (251, 300) are preserved!
+        assert!(!giso.don.contains(&9100) && !giso.acc.contains(&9301));
+        assert!(!giso.exons.contains(&(10, 50)));
+        assert!(giso.acc.contains(&251));
+        assert!(giso.exons.contains(&(251, 300)));
     }
 }

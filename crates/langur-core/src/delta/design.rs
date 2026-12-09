@@ -17,6 +17,9 @@ pub struct DesignSpec {
     pub sample_names: Vec<String>,
     pub x: Matrix,
     pub col_names: Vec<String>,
+    /// Exact constituent `(var_idx, subcol_idx)` factor provenance for each column in `x`
+    /// (empty for intercept or manually constructed designs without interactions).
+    pub col_factors: Vec<Vec<(usize, usize)>>,
     /// 0-based column indices in `x` being tested (dropped in the null model).
     pub test_cols: Vec<usize>,
     /// `true` when comparing two explicit levels (A vs B) so `Psi_A`, `Psi_B`, `DeltaPsi = Psi_A - Psi_B` are reported.
@@ -79,6 +82,7 @@ pub fn build_two_group_design(
         sample_names,
         x,
         col_names: vec!["(Intercept)".into(), tlabel.clone()],
+        col_factors: vec![Vec::new(), vec![(0, 0)]],
         test_cols: vec![1],
         is_two_group: true,
         group_a_mask: mask_a,
@@ -152,6 +156,7 @@ pub fn resolve_glob_or_list_with_suffix(
             continue;
         };
         let matched_ext = match suffix_marker {
+            ".psi" => fname.ends_with(".psi.gz") || fname.ends_with(".psi"),
             ".gene.tpm" => fname.ends_with(".gene.tpm.gz") || fname.ends_with(".gene.tpm"),
             ".apa" => fname.ends_with(".apa.gz") || fname.ends_with(".apa"),
             _ => fname.contains(suffix_marker),
@@ -490,7 +495,7 @@ pub fn build_design_from_table_with_exts(
         // Check for missing values in file column or any formula variable
         let mut missing_var: Option<&str> = None;
         if is_missing_token(&fields[file_cidx]) {
-            missing_var = Some(file_col);
+            missing_var = Some(headers[file_cidx].as_str());
         } else {
             for v in &all_vars {
                 let ci = col_idx_map[v];
@@ -549,7 +554,7 @@ pub fn build_design_from_table_with_exts(
         };
         if !resolved.is_file() {
             return Err(LangurError::InvalidParam(format!(
-                "PSI file not found: '{}' (from design table entry '{}')",
+                "input file not found: '{}' (from design table entry '{}')",
                 resolved.display(),
                 raw_f
             )));
@@ -672,42 +677,67 @@ pub fn build_design_from_table_with_exts(
         }
     }
 
+    // Assign deterministic variable indices for exact interaction-column provenance
+    let var_id_map: FxHashMap<String, usize> = all_vars
+        .iter()
+        .enumerate()
+        .map(|(idx, name)| (name.clone(), idx))
+        .collect();
+
     // Assemble full design matrix X with intercept column 0
     let mut all_cols: Vec<Vec<f64>> = vec![vec![1.0; ns]];
     let mut col_names: Vec<String> = vec!["(Intercept)".into()];
+    let mut col_factors: Vec<Vec<(usize, usize)>> = vec![Vec::new()];
     let mut term_col_map: FxHashMap<String, Vec<usize>> = FxHashMap::default();
     let mut canon_term_map: FxHashMap<String, (String, Vec<usize>)> = FxHashMap::default();
 
     for term in &terms {
         let tname = term.join(":");
-        let (term_cols, term_cnames) = if term.len() == 1 {
-            let ev = &var_enc[&term[0]];
-            (ev.cols.clone(), ev.col_names.clone())
+        let (term_cols, term_cnames, term_factors) = if term.len() == 1 {
+            let v0 = &term[0];
+            let vid = var_id_map[v0];
+            let ev = &var_enc[v0];
+            let facs: Vec<Vec<(usize, usize)>> =
+                (0..ev.cols.len()).map(|si| vec![(vid, si)]).collect();
+            (ev.cols.clone(), ev.col_names.clone(), facs)
         } else {
-            let mut cur_cols = var_enc[&term[0]].cols.clone();
-            let mut cur_names = var_enc[&term[0]].col_names.clone();
+            let v0 = &term[0];
+            let vid0 = var_id_map[v0];
+            let ev0 = &var_enc[v0];
+            let mut cur_cols = ev0.cols.clone();
+            let mut cur_names = ev0.col_names.clone();
+            let mut cur_factors: Vec<Vec<(usize, usize)>> =
+                (0..ev0.cols.len()).map(|si| vec![(vid0, si)]).collect();
             for v in &term[1..] {
+                let vid2 = var_id_map[v];
                 let ev2 = &var_enc[v];
-                let mut next_cols = Vec::with_capacity(cur_cols.len() * ev2.cols.len());
-                let mut next_names = Vec::with_capacity(cur_cols.len() * ev2.cols.len());
-                for (c1, n1) in cur_cols.iter().zip(cur_names.iter()) {
-                    for (c2, n2) in ev2.cols.iter().zip(ev2.col_names.iter()) {
+                let cap = cur_cols.len() * ev2.cols.len();
+                let mut next_cols = Vec::with_capacity(cap);
+                let mut next_names = Vec::with_capacity(cap);
+                let mut next_factors = Vec::with_capacity(cap);
+                for ((c1, n1), f1) in cur_cols.iter().zip(cur_names.iter()).zip(cur_factors.iter()) {
+                    for (si2, (c2, n2)) in ev2.cols.iter().zip(ev2.col_names.iter()).enumerate() {
                         let prod: Vec<f64> =
                             c1.iter().zip(c2.iter()).map(|(&a, &b)| a * b).collect();
                         next_cols.push(prod);
                         next_names.push(format!("{n1}:{n2}"));
+                        let mut f = f1.clone();
+                        f.push((vid2, si2));
+                        next_factors.push(f);
                     }
                 }
                 cur_cols = next_cols;
                 cur_names = next_names;
+                cur_factors = next_factors;
             }
-            (cur_cols, cur_names)
+            (cur_cols, cur_names, cur_factors)
         };
 
         let start_col = all_cols.len();
         let ncols = term_cols.len();
         all_cols.extend(term_cols);
         col_names.extend(term_cnames);
+        col_factors.extend(term_factors);
         let col_range: Vec<usize> = (start_col..(start_col + ncols)).collect();
         if let Some(canon) = canonicalize_term(&tname) {
             canon_term_map.insert(canon, (tname.clone(), col_range.clone()));
@@ -789,6 +819,7 @@ pub fn build_design_from_table_with_exts(
         sample_names,
         x,
         col_names,
+        col_factors,
         test_cols,
         is_two_group,
         group_a_mask: mask_a,
@@ -805,17 +836,18 @@ pub fn build_design_from_table_with_exts(
 /// heavily offset relative to its spread (e.g. `[1e9, 1e9+1, ...]`, `[0, 1, ..., 1e9]`, or `[1e-8, ...]`).
 ///
 /// Uses shifted two-pass arithmetic around `col[0]` to avoid catastrophic cancellation on
-/// huge-offset covariates. Returns `(conditioned_col, scale_factor)` where `x = mean + scale * z`,
-/// preserving `span(1, x) == span(1, z)` identically while leaving `{0, 1}` dummy columns untouched
-/// (`scale_factor == 1.0`).
-fn condition_non_intercept_col(col: Vec<f64>) -> (Vec<f64>, f64) {
+/// huge-offset covariates. Returns `(conditioned_col, scale_factor, zero_val)` where
+/// `x = mean + scale * z` and `zero_val` is the conditioned coordinate corresponding to raw `x = 0.0`
+/// (`-mean / sd` when centered, `0.0` when uncentered), preserving `span(1, x) == span(1, z)`
+/// identically while leaving `{0, 1}` dummy columns untouched (`scale_factor == 1.0`, `zero_val == 0.0`).
+fn condition_non_intercept_col(col: Vec<f64>) -> (Vec<f64>, f64, f64) {
     let m = col.len();
     if m == 0 {
-        return (col, 1.0);
+        return (col, 1.0, 0.0);
     }
     let is_binary_01 = col.iter().all(|&v| v == 0.0 || v == 1.0);
     if is_binary_01 {
-        return (col, 1.0);
+        return (col, 1.0, 0.0);
     }
     // Two-pass shifted mean & variance around col[0] (exact even at 1e9 + {0..5}!)
     let x0 = col[0];
@@ -838,14 +870,15 @@ fn condition_non_intercept_col(col: Vec<f64>) -> (Vec<f64>, f64) {
     let sd = (ss / (m as f64)).sqrt();
     if !sd.is_finite() || sd == 0.0 {
         // Constant non-binary column -> linearly dependent on intercept; zero it cleanly
-        return (vec![0.0; m], 1.0);
+        return (vec![0.0; m], 1.0, 0.0);
     }
     if max_abs > 10.0 || max_abs < 0.1 || mean.abs() > 10.0 * sd {
         let inv_sd = 1.0 / sd;
         let z: Vec<f64> = col.iter().map(|&v| ((v - x0) - mean_d) * inv_sd).collect();
-        (z, sd)
+        let zero_val = (-x0 - mean_d) * inv_sd;
+        (z, sd, zero_val)
     } else {
-        (col, 1.0)
+        (col, 1.0, 0.0)
     }
 }
 
@@ -853,15 +886,26 @@ fn condition_non_intercept_col(col: Vec<f64>) -> (Vec<f64>, f64) {
 /// [`build_event_matrices_scaled`].
 pub type ScaledEventMatrices = (Matrix, Matrix, usize, Vec<usize>, Vec<f64>);
 
-/// Full-rank event sub-matrices `(x_full, x_null, p0, keep_test, col_scales)` after subsetting
-/// `design.x` to `valid_idx`, conditioning ill-scaled continuous columns, and dropping collinear
-/// nuisance columns via column-pivoted Householder QR.
-/// Always keeps `(Intercept)` (column 0) first; returns `None` if the tested contrast becomes unidentifiable.
-pub fn build_event_matrices_scaled(
+/// Detailed full-rank event sub-matrices including kept original nuisance column indices
+/// and conditioned zero-reference coordinates (`col_zeros[c]` = conditioned value of raw `0.0`).
+pub struct EventMatrices {
+    pub x_full: Matrix,
+    pub x_null: Matrix,
+    pub p0: usize,
+    pub keep_nuis: Vec<usize>,
+    pub keep_test: Vec<usize>,
+    pub col_scales: Vec<f64>,
+    pub col_zeros: Vec<f64>,
+}
+
+/// Full-rank event sub-matrices including kept original nuisance column indices `keep_nuis`
+/// (aligned with columns `0..p0` of `x_full` / `x_null`) and `col_zeros` for exact counterfactual
+/// evaluation of centered interaction columns.
+pub fn build_event_matrices_detailed(
     x: &Matrix,
     valid_idx: &[usize],
     test_cols: &[usize],
-) -> Option<ScaledEventMatrices> {
+) -> Option<EventMatrices> {
     let m = valid_idx.len();
     let p_all = x.cols;
     if m == 0 || p_all == 0 {
@@ -883,19 +927,23 @@ pub fn build_event_matrices_scaled(
 
     // 1. Linearly independent nuisance columns (intercept first; condition non-intercept continuous cols)
     let mut x0_cols: Vec<Vec<f64>> = Vec::new();
+    let mut keep_nuis: Vec<usize> = Vec::new();
     let mut col_scales: Vec<f64> = Vec::new();
+    let mut col_zeros: Vec<f64> = Vec::new();
     let has_intercept = nuis_cols.first().copied() == Some(0)
         && valid_idx.iter().all(|&r| (x.get(r, 0) - 1.0).abs() < 1e-12);
     for nc in nuis_cols {
         let raw_col = extract_col(nc);
-        let (col, sc) = if has_intercept && nc > 0 {
+        let (col, sc, z0) = if has_intercept && nc > 0 {
             condition_non_intercept_col(raw_col)
         } else {
-            (raw_col, 1.0)
+            (raw_col, 1.0, 0.0)
         };
         if adds_rank(&x0_cols, &col) {
+            keep_nuis.push(nc);
             x0_cols.push(col);
             col_scales.push(sc);
+            col_zeros.push(z0);
         }
     }
     let p0 = x0_cols.len();
@@ -905,15 +953,16 @@ pub fn build_event_matrices_scaled(
     let mut keep_test = Vec::new();
     for &tc in test_cols {
         let raw_col = extract_col(tc);
-        let (col, sc) = if has_intercept && tc > 0 {
+        let (col, sc, z0) = if has_intercept && tc > 0 {
             condition_non_intercept_col(raw_col)
         } else {
-            (raw_col, 1.0)
+            (raw_col, 1.0, 0.0)
         };
         if adds_rank(&cur_cols, &col) {
             keep_test.push(tc);
             cur_cols.push(col);
             col_scales.push(sc);
+            col_zeros.push(z0);
         }
     }
 
@@ -923,7 +972,28 @@ pub fn build_event_matrices_scaled(
 
     let x_null = Matrix::from_cols(m, &x0_cols);
     let x_full = Matrix::from_cols(m, &cur_cols);
-    Some((x_full, x_null, p0, keep_test, col_scales))
+    Some(EventMatrices {
+        x_full,
+        x_null,
+        p0,
+        keep_nuis,
+        keep_test,
+        col_scales,
+        col_zeros,
+    })
+}
+
+/// Full-rank event sub-matrices `(x_full, x_null, p0, keep_test, col_scales)` after subsetting
+/// `design.x` to `valid_idx`, conditioning ill-scaled continuous columns, and dropping collinear
+/// nuisance columns via column-pivoted Householder QR.
+/// Always keeps `(Intercept)` (column 0) first; returns `None` if the tested contrast becomes unidentifiable.
+pub fn build_event_matrices_scaled(
+    x: &Matrix,
+    valid_idx: &[usize],
+    test_cols: &[usize],
+) -> Option<ScaledEventMatrices> {
+    let em = build_event_matrices_detailed(x, valid_idx, test_cols)?;
+    Some((em.x_full, em.x_null, em.p0, em.keep_test, em.col_scales))
 }
 
 /// Full-rank event sub-matrices `(x_full, x_null, p0, keep_test)` after subsetting `design.x`
@@ -936,4 +1006,31 @@ pub fn build_event_matrices(
 ) -> Option<(Matrix, Matrix, usize, Vec<usize>)> {
     let (xf, xn, p0, kt, _) = build_event_matrices_scaled(x, valid_idx, test_cols)?;
     Some((xf, xn, p0, kt))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_resolve_glob_strict_psi_suffix_matching() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in [
+            "s1.psi.gz",
+            "s2.psi",
+            "s3.psi.gz.tmp",
+            "s4.psi.bak",
+            "s5.psi.diff.gz",
+            "s6.apa.gz",
+            "s7.gene.tpm.gz",
+        ] {
+            std::fs::write(dir.path().join(name), "").unwrap();
+        }
+        let got = resolve_glob_or_list("s", dir.path()).unwrap();
+        let names: Vec<String> = got
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec!["s1.psi.gz", "s2.psi"]);
+    }
 }

@@ -403,9 +403,9 @@ pub fn read_apa_cohort(
             };
             match by_gene.get_mut(&r.meta.gene) {
                 Some(entry) => {
-                    if (entry.1.is_none() && row_valid) || entry.1 == Some(j) {
+                    if row_valid && (entry.1.is_none() || entry.1 == Some(j)) {
                         entry.0 = r.meta;
-                        entry.1 = row_valid.then_some(j);
+                        entry.1 = Some(j);
                     }
                     entry.2[j] = Some(val);
                 }
@@ -761,7 +761,13 @@ pub fn write_apa_diff_gz(
         source,
     })?;
     let mut gz = GzEncoder::new(BufWriter::with_capacity(256 * 1024, f), Compression::fast());
-    let is_omnibus = design.test_cols.len() > 1;
+    let max_df = results
+        .iter()
+        .filter(|r| r.tested)
+        .map(|r| r.df)
+        .max()
+        .unwrap_or(design.test_cols.len());
+    let is_omnibus = max_df > 1;
     let emit_eb = posteriors.is_some() && !is_omnibus;
 
     if design.is_two_group {
@@ -784,10 +790,13 @@ pub fn write_apa_diff_gz(
 
     let mut buf = String::with_capacity(256);
     for i in 0..events.len() {
+        let r = &results[i];
+        if !r.tested {
+            continue;
+        }
         buf.clear();
         let ev = &events[i];
         let m = &metas[i];
-        let r = &results[i];
         let q = fdr[i];
         let gname = gene_names
             .and_then(|map| map.get(&m.gene))
@@ -940,7 +949,13 @@ pub fn process_apa_files_glm(
 
     let (results, fdr, prior) = fit_glm_cohort(&events, design, &glm_opts);
 
-    let eb_bundle = if opts.eb_posterior && design.test_cols.len() == 1 {
+    let max_df = results
+        .iter()
+        .filter(|r| r.tested)
+        .map(|r| r.df)
+        .max()
+        .unwrap_or(design.test_cols.len());
+    let eb_bundle = if opts.eb_posterior && max_df == 1 {
         let is_poly: Vec<bool> = events.iter().map(is_polymorphic_event).collect();
         let (posts, eff_prior, _) = compute_eb_posteriors(
             &events,
@@ -1421,5 +1436,86 @@ mod tests {
             assert_eq!(row.split('\t').count(), h_cols_o, "omnibus column mismatch:\n{row}");
         }
         assert!(lines_o.iter().any(|l| l.starts_with("G_ALE\t") && l.ends_with("\tALE")));
+    }
+
+    #[test]
+    fn test_apa_untested_rows_omitted_and_dup_invalid_row_preserves_valid_meta() {
+        use crate::delta::design::build_design_from_table_with_exts;
+
+        let dir = tempfile::tempdir().unwrap();
+        let hdr = "Gene\tGene_Name\tCoord\tStrand\tNum_PAS\tProximal_PAS\tDistal_PAS\tUTR_Span_bp\tPsi_Distal\tPAU_Proximal\tPAU_Distal\tTotal_Reads\tSeg_Reads\tInf_Var\tPAS_Coords\tPAS_PAUs\tAPA_Type\n";
+
+        // 2x2 factorial design `~ batch + condition` with 8 samples:
+        //   B1+Ctrl (0,1), B1+KD (2,3), B2+Ctrl (4,5), B2+KD (6,7).
+        // - G_TESTED is valid in all 8 samples (with trailing invalid duplicate in sample 0).
+        // - G_CONFOUNDED is valid ONLY in B1+Ctrl (0,1) and B2+KD (6,7), so `condition` is
+        //   collinear with `batch` -> `build_event_matrices_detailed` returns None -> `!r.tested`!
+        let specs = [
+            ("s0", "B1", "Ctrl", 0.20, true),
+            ("s1", "B1", "Ctrl", 0.20, true),
+            ("s2", "B1", "KD", 0.80, false),
+            ("s3", "B1", "KD", 0.80, false),
+            ("s4", "B2", "Ctrl", 0.20, false),
+            ("s5", "B2", "Ctrl", 0.20, false),
+            ("s6", "B2", "KD", 0.80, true),
+            ("s7", "B2", "KD", 0.80, true),
+        ];
+        let mut table = String::from("sample\tfile\tbatch\tcondition\n");
+        for (rep, &(sname, batch, cond, psi, has_conf)) in specs.iter().enumerate() {
+            let mut body = String::from(hdr);
+            body.push_str(&format!(
+                "G_TESTED\tREAL_GENE\tchr1:1001-2000\t+\t2\t1500\t2000\t500\t{psi:.5}\t{:.5}\t{psi:.5}\t200.0\t100.0,100.0\t0.001\t1500,2000\t{:.5},{psi:.5}\tTUTR\n",
+                1.0 - psi,
+                1.0 - psi
+            ));
+            if rep == 0 {
+                body.push_str(
+                    "G_TESTED\tBOGUS_DUP\tchr1:1001-2000\t+\t2\t1500\t2000\t500\tNA\tNA\tNA\t0.0\t0.0,0.0\t0.25\t1500,2000\t0.0,0.0\tComposite\n",
+                );
+            }
+            if has_conf {
+                body.push_str(&format!(
+                    "G_CONFOUNDED\tConfG\tchr1:3001-4000\t+\t2\t3500\t4000\t500\t{psi:.5}\t{:.5}\t{psi:.5}\t200.0\t100.0,100.0\t0.001\t3500,4000\t{:.5},{psi:.5}\tTUTR\n",
+                    1.0 - psi,
+                    1.0 - psi
+                ));
+            }
+            let p = dir.path().join(format!("{sname}.apa.gz"));
+            write_gz(&p, &body);
+            table.push_str(&format!("{sname}\t{}\t{batch}\t{cond}\n", p.display()));
+        }
+        let design_tsv = dir.path().join("design.tsv");
+        std::fs::write(&design_tsv, table).unwrap();
+
+        let design = build_design_from_table_with_exts(
+            &design_tsv,
+            "~ batch + condition",
+            "condition:KD_vs_Ctrl",
+            dir.path(),
+            "file",
+            &[".apa.gz"],
+        )
+        .unwrap();
+        let out_p = dir.path().join("m0.apa.diff.gz");
+        let (metas, results, _, _, _) =
+            process_apa_files_glm(&out_p, &design, &ApaDeltaOptions::default(), None).unwrap();
+
+        assert_eq!(metas.len(), 2, "expected both G_TESTED and G_CONFOUNDED read into cohort");
+        let tested_cnt = results.iter().filter(|r| r.tested).count();
+        assert_eq!(tested_cnt, 1, "G_CONFOUNDED must have tested == false");
+        let g_meta = metas.iter().find(|m| m.gene == "G_TESTED").unwrap();
+        assert_eq!(g_meta.gene_name, "REAL_GENE", "trailing invalid duplicate overwrote valid meta");
+
+        let lines: Vec<String> = BufReader::new(MultiGzDecoder::new(File::open(&out_p).unwrap()))
+            .lines()
+            .map(|l| l.unwrap())
+            .collect();
+        assert_eq!(
+            lines.len(),
+            1 + tested_cnt,
+            "untested rows leaked into .apa.diff.gz:\n{}",
+            lines.join("\n")
+        );
+        assert!(lines[1].starts_with("G_TESTED\tREAL_GENE\t"));
     }
 }

@@ -126,12 +126,41 @@ impl PsiStream {
     }
 }
 
+/// Invert `beta_posterior_var(p, n_eff) == iv` monotonically on `[raw_reads * 0.10, raw_reads]`.
+/// Exact across `[0, 1]`, including near `0`/`1` where `beta_posterior_var` scales as `1 / n^2`
+/// (avoiding quadratic over-down-weighting at boundaries).
+#[inline]
+fn invert_beta_posterior_n_eff(p_clamped: f64, raw_reads: f64, iv: f64) -> f64 {
+    let hi = raw_reads;
+    let lo = raw_reads * 0.10;
+    let v_hi = beta_posterior_var(p_clamped, hi);
+    if !v_hi.is_finite() || iv <= v_hi {
+        return hi;
+    }
+    let v_lo = beta_posterior_var(p_clamped, lo);
+    if !v_lo.is_finite() || iv >= v_lo {
+        return lo;
+    }
+    let mut a = lo;
+    let mut b = hi;
+    for _ in 0..24 {
+        let mid = 0.5 * (a + b);
+        if beta_posterior_var(p_clamped, mid) > iv {
+            a = mid;
+        } else {
+            b = mid;
+        }
+    }
+    0.5 * (a + b)
+}
+
 /// Compute `Inf_Var`-adjusted effective depth from raw `Total_Reads` and observed `Inf_Var`.
 ///
 /// - Only shrinks depth when inferential variance `v_j` exceeds the nominal Beta variance `v_nom`
-///   (e.g. complex `K_n >= 2` multi-path events or future Gibbs/bootstrap variance).
-/// - Guards against `0.0` / underflowed `v_j` (`v_j > 1e-15 && v_nom > 1e-15`), clamps ratio to `[0.1, 1.0]`,
-///   and floors `n_eff >= 1.0`.
+///   (e.g. complex `K_n >= 2` multi-path events or Gibbs/bootstrap variance).
+/// - Uses exact monotone inversion of `beta_posterior_var(psi, n_eff) == v_j` (avoiding quadratic
+///   boundary over-down-weighting near `0`/`1`), clamps effective depth to `[0.10 * raw_reads, raw_reads]`,
+///   and floors `n_eff >= raw_reads.min(1.0)`.
 #[inline]
 pub fn scale_effective_reads(
     psi: f64,
@@ -145,13 +174,12 @@ pub fn scale_effective_reads(
     let Some(v_j) = inf_var else {
         return raw_reads;
     };
-    let v_nom = beta_posterior_var(psi, raw_reads);
+    let psi_c = psi.clamp(0.0, 1.0);
     // Any probability distribution on [0, 1] has variance <= 0.25 (Popoviciu's inequality);
     // Bessel-corrected sample variance over b=100 Gibbs draws can reach 0.25 * 100/99 ≈ 0.2525,
     // so accept finite Inf_Var up to 0.26 while ignoring corrupt/malformed values.
-    if v_j.is_finite() && v_j > 1e-15 && v_j <= 0.26 && v_nom.is_finite() && v_nom > 1e-15 {
-        let ratio = (v_nom / v_j).clamp(0.1, 1.0);
-        (raw_reads * ratio).max(raw_reads.min(1.0))
+    if v_j.is_finite() && v_j > 1e-15 && v_j <= 0.26 {
+        invert_beta_posterior_n_eff(psi_c, raw_reads, v_j).max(raw_reads.min(1.0))
     } else {
         raw_reads
     }
@@ -161,9 +189,23 @@ pub fn scale_effective_reads(
 struct ParsedSampleRow {
     psi: f64,
     raw_reads: f64,
-    eff_reads: f64,
+    /// `Some(scale)` for valid finite `Inf_Var` or unscaled fallback, `None` when a boundary
+    /// replicate (`psi <= 1e-4 || psi >= 1 - 1e-4`) has `Inf_Var in [0, 1e-12]` and should
+    /// inherit the median scale of valid peers.
+    scale_opt: Option<f64>,
+    /// `true` iff `Inf_Var` was finite and in `(1e-12, 0.26]` (contributing to peer scale).
+    is_valid_peer: bool,
     complexity: usize,
     entropy: f64,
+}
+
+#[derive(Clone, Copy)]
+struct SampleObs {
+    sample_idx: usize,
+    psi: f64,
+    raw_reads: f64,
+    scale_opt: Option<f64>,
+    is_valid_peer: bool,
 }
 
 #[inline]
@@ -180,8 +222,14 @@ fn parse_psi_row(
     }
     let psi_v = psi_str.parse::<f64>().ok()?;
     let num_v = num_str.parse::<f64>().ok()?;
-    // Apply --min-reads strictly on RAW Total_Reads before Inf_Var scaling (and reject zero-read rows).
-    if !psi_v.is_finite() || !num_v.is_finite() || psi_v < 0.0 || num_v <= 0.0 || num_v < min_r {
+    // Apply --min-reads strictly on RAW Total_Reads before Inf_Var scaling (and reject out-of-range PSI / zero reads).
+    if !psi_v.is_finite()
+        || !num_v.is_finite()
+        || psi_v < -1e-6
+        || psi_v > 1.0 + 1e-6
+        || num_v <= 0.0
+        || num_v < min_r
+    {
         return None;
     }
     let psi_c = psi_v.clamp(0.0, 1.0);
@@ -189,7 +237,24 @@ fn parse_psi_row(
         .and_then(|ci| fields.get(ci).copied())
         .filter(|&v| v != "NA")
         .and_then(|v| v.parse::<f64>().ok());
-    let n_eff = scale_effective_reads(psi_c, num_v, inf_var, ignore_inf_var);
+    let (scale_opt, is_valid_peer) = if ignore_inf_var {
+        (Some(1.0), false)
+    } else if let Some(v_j) = inf_var {
+        if v_j.is_finite() && v_j > 1e-12 && v_j <= 0.26 {
+            let n_inv = invert_beta_posterior_n_eff(psi_c, num_v, v_j);
+            let s = (n_inv / num_v).clamp(0.10, 1.0);
+            (Some(s), true)
+        } else if (psi_c <= 1e-4 || psi_c >= 1.0 - 1e-4)
+            && v_j.is_finite()
+            && (0.0..=1e-12).contains(&v_j)
+        {
+            (None, false)
+        } else {
+            (Some(1.0), false)
+        }
+    } else {
+        (Some(1.0), false)
+    };
 
     let complexity = fields[9]
         .strip_prefix('K')
@@ -208,7 +273,8 @@ fn parse_psi_row(
     Some(ParsedSampleRow {
         psi: psi_c,
         raw_reads: num_v,
-        eff_reads: n_eff,
+        scale_opt,
+        is_valid_peer,
         complexity,
         entropy,
     })
@@ -218,8 +284,8 @@ fn parse_psi_row(
 struct CircEventAccum {
     max_comp: usize,
     max_ent: f64,
-    /// `(sample_idx, psi, raw_reads, eff_reads)` for valid samples passing `--min-reads`.
-    samples: Vec<(usize, f64, f64, f64)>,
+    /// Valid samples passing `--min-reads`.
+    samples: Vec<SampleObs>,
 }
 
 type CircKey = (String, String, String, String);
@@ -252,12 +318,38 @@ fn siphon_bs_row(
     if obs.entropy > entry.max_ent {
         entry.max_ent = obs.entropy;
     }
-    if let Some(existing) = entry.samples.iter_mut().find(|x| x.0 == sample_idx) {
-        *existing = (sample_idx, obs.psi, obs.raw_reads, obs.eff_reads);
+    let rec = SampleObs {
+        sample_idx,
+        psi: obs.psi,
+        raw_reads: obs.raw_reads,
+        scale_opt: obs.scale_opt,
+        is_valid_peer: obs.is_valid_peer,
+    };
+    if let Some(existing) = entry.samples.iter_mut().find(|x| x.sample_idx == sample_idx) {
+        *existing = rec;
     } else {
-        entry
-            .samples
-            .push((sample_idx, obs.psi, obs.raw_reads, obs.eff_reads));
+        entry.samples.push(rec);
+    }
+}
+
+#[inline]
+fn median_peer_scale(samples: &[SampleObs], ignore_inf_var: bool) -> f64 {
+    if ignore_inf_var {
+        return 1.0;
+    }
+    let mut scales: Vec<f64> = samples
+        .iter()
+        .filter_map(|o| if o.is_valid_peer { o.scale_opt } else { None })
+        .collect();
+    if scales.is_empty() {
+        return 1.0;
+    }
+    scales.sort_by(f64::total_cmp);
+    let mid = scales.len() / 2;
+    if scales.len() % 2 == 1 {
+        scales[mid]
+    } else {
+        0.5 * (scales[mid - 1] + scales[mid])
     }
 }
 
@@ -272,33 +364,35 @@ fn finalize_event_from_samples(
     etype: String,
     max_comp: usize,
     max_ent: f64,
-    samples: &[(usize, f64, f64, f64)],
+    samples: &[SampleObs],
 ) -> Option<GlmEventData> {
     if design.is_two_group {
         let mut na = 0usize;
         let mut nb = 0usize;
         let mut sum_ra = 0.0f64;
         let mut sum_rb = 0.0f64;
-        for &(s, _, raw_r, _) in samples {
-            if design.group_a_mask[s] {
+        for o in samples {
+            if design.group_a_mask[o.sample_idx] {
                 na += 1;
-                sum_ra += raw_r;
-            } else if design.group_b_mask[s] {
+                sum_ra += o.raw_reads;
+            } else if design.group_b_mask[o.sample_idx] {
                 nb += 1;
-                sum_rb += raw_r;
+                sum_rb += o.raw_reads;
             }
         }
         let min_s = opts.min_samples.max(1);
         if na < min_s || nb < min_s {
             return None;
         }
+        let peer_s = median_peer_scale(samples, opts.ignore_inf_var);
         let mut vidx = Vec::with_capacity(samples.len());
         let mut vpsi = Vec::with_capacity(samples.len());
         let mut veff = Vec::with_capacity(samples.len());
-        for &(s, psi, _, eff_r) in samples {
-            vidx.push(s);
-            vpsi.push(psi);
-            veff.push(eff_r);
+        for o in samples {
+            vidx.push(o.sample_idx);
+            vpsi.push(o.psi);
+            let scale = o.scale_opt.unwrap_or(peer_s);
+            veff.push((o.raw_reads * scale).max(o.raw_reads.min(1.0)));
         }
         Some(GlmEventData {
             gene,
@@ -321,15 +415,17 @@ fn finalize_event_from_samples(
         if nv < opts.min_samples.max(2) {
             return None;
         }
+        let peer_s = median_peer_scale(samples, opts.ignore_inf_var);
         let mut sum_r = 0.0f64;
         let mut vidx = Vec::with_capacity(nv);
         let mut vpsi = Vec::with_capacity(nv);
         let mut veff = Vec::with_capacity(nv);
-        for &(s, psi, raw_r, eff_r) in samples {
-            sum_r += raw_r;
-            vidx.push(s);
-            vpsi.push(psi);
-            veff.push(eff_r);
+        for o in samples {
+            sum_r += o.raw_reads;
+            vidx.push(o.sample_idx);
+            vpsi.push(o.psi);
+            let scale = o.scale_opt.unwrap_or(peer_s);
+            veff.push((o.raw_reads * scale).max(o.raw_reads.min(1.0)));
         }
         Some(GlmEventData {
             gene,
@@ -378,7 +474,7 @@ pub fn read_psi_cohort(design: &DesignSpec, opts: &CohortReadOptions) -> Result<
     let min_r = opts.min_reads as f64;
     let mut events = Vec::new();
     let mut circ_map: FxHashMap<CircKey, CircEventAccum> = FxHashMap::default();
-    let mut row_samples: Vec<(usize, f64, f64, f64)> = Vec::with_capacity(ns);
+    let mut row_samples: Vec<SampleObs> = Vec::with_capacity(ns);
 
     loop {
         let mut ref_gene = String::new();
@@ -446,7 +542,13 @@ pub fn read_psi_cohort(design: &DesignSpec, opts: &CohortReadOptions) -> Result<
                 }
 
                 if let Some(obs) = parse_psi_row(&fields, inf_var_col, min_r, opts.ignore_inf_var) {
-                    row_samples.push((s, obs.psi, obs.raw_reads, obs.eff_reads));
+                    row_samples.push(SampleObs {
+                        sample_idx: s,
+                        psi: obs.psi,
+                        raw_reads: obs.raw_reads,
+                        scale_opt: obs.scale_opt,
+                        is_valid_peer: obs.is_valid_peer,
+                    });
                     if obs.complexity > max_comp {
                         max_comp = obs.complexity;
                     }
@@ -521,7 +623,7 @@ pub fn read_psi_cohort(design: &DesignSpec, opts: &CohortReadOptions) -> Result<
         let mut circ_entries: Vec<(CircKey, CircEventAccum)> = circ_map.into_iter().collect();
         circ_entries.sort_by(|a, b| a.0.cmp(&b.0));
         for ((gene, node, coord, strand), mut acc) in circ_entries {
-            acc.samples.sort_by_key(|x| x.0);
+            acc.samples.sort_by_key(|x| x.sample_idx);
             if let Some(ev) = finalize_event_from_samples(
                 design,
                 opts,
@@ -555,6 +657,102 @@ mod tests {
         assert!(
             (10.0..100.0).contains(&scaled),
             "expected Bessel Inf_Var=0.2525 to down-weight 100 reads, got {scaled}"
+        );
+    }
+
+    #[test]
+    fn test_boundary_inf_var_inversion_peer_scale_and_psi_range_guard() {
+        use crate::delta::design::build_two_group_design;
+        use std::path::PathBuf;
+
+        // 1. Exact beta_posterior_var inversion at boundary psi = 0.01 (no quadratic over-down-weighting)
+        let target_n = 40.0;
+        let iv = beta_posterior_var(0.01, target_n);
+        let got_n = scale_effective_reads(0.01, 100.0, Some(iv), false);
+        assert!(
+            (got_n - target_n).abs() < 0.05,
+            "exact boundary inversion failed: expected {target_n}, got {got_n}"
+        );
+
+        // 2. parse_psi_row rejects out-of-range Psi (> 1.0 or < 0.0)
+        let row_gt1 = ["G1", "1", "chr1:1-10", "+", "CE", "1.05", "0.0", "0-1", "100", "K0", "0.0", "0.001"];
+        let row_lt0 = ["G1", "1", "chr1:1-10", "+", "CE", "-0.05", "0.0", "0-1", "100", "K0", "0.0", "0.001"];
+        assert!(parse_psi_row(&row_gt1, Some(11), 10.0, false).is_none());
+        assert!(parse_psi_row(&row_lt0, Some(11), 10.0, false).is_none());
+
+        // 3. Peer-scale inheritance on boundary Inf_Var == 0 replicate in finalize_event_from_samples
+        //    (and negative Inf_Var must NOT inherit peer scale!)
+        let design = build_two_group_design(
+            vec![PathBuf::from("a0.psi"), PathBuf::from("a1.psi")],
+            vec![PathBuf::from("b0.psi"), PathBuf::from("b1.psi")],
+            "A",
+            "B",
+        )
+        .unwrap();
+        let opts = CohortReadOptions {
+            min_samples: 1,
+            min_reads: 10,
+            ..Default::default()
+        };
+        let r0 = parse_psi_row(
+            &["G1", "1", "chr1:1-10", "+", "CE", "0.0", "0.0", "0-0", "100", "K0", "0.0", "0.0"],
+            Some(11),
+            10.0,
+            false,
+        )
+        .unwrap();
+        let r1 = parse_psi_row(
+            &["G1", "1", "chr1:1-10", "+", "CE", "0.0", "0.0", "0-0", "100", "K0", "0.0", "-0.001"],
+            Some(11),
+            10.0,
+            false,
+        )
+        .unwrap();
+        let iv_25 = format!("{:.8}", beta_posterior_var(0.5, 25.0));
+        let r2 = parse_psi_row(
+            &["G1", "1", "chr1:1-10", "+", "CE", "0.5", "0.0", "0-1", "100", "K0", "0.0", &iv_25],
+            Some(11),
+            10.0,
+            false,
+        )
+        .unwrap();
+        let r3 = parse_psi_row(
+            &["G1", "1", "chr1:1-10", "+", "CE", "0.5", "0.0", "0-1", "100", "K0", "0.0", &iv_25],
+            Some(11),
+            10.0,
+            false,
+        )
+        .unwrap();
+        let mk_obs = |i: usize, r: ParsedSampleRow| SampleObs {
+            sample_idx: i,
+            psi: r.psi,
+            raw_reads: r.raw_reads,
+            scale_opt: r.scale_opt,
+            is_valid_peer: r.is_valid_peer,
+        };
+        let samples = vec![mk_obs(0, r0), mk_obs(1, r1), mk_obs(2, r2), mk_obs(3, r3)];
+        let ev = finalize_event_from_samples(
+            &design,
+            &opts,
+            "G1".into(),
+            "1".into(),
+            "chr1:1-100".into(),
+            "+".into(),
+            "CE".into(),
+            0,
+            0.5,
+            &samples,
+        )
+        .unwrap();
+        assert!(
+            (ev.eff_reads[0] - 25.0).abs() < 0.05,
+            "boundary Inf_Var=0 sample must inherit median peer scale (~25.0), got {}",
+            ev.eff_reads[0]
+        );
+        assert!(
+            (ev.eff_reads[1] - 100.0).abs() < 1e-6,
+            "negative Inf_Var sample must NOT inherit peer scale (expected 100.0), got {}",
+            ev.eff_reads[1]
         );
     }
 }

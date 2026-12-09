@@ -16,7 +16,15 @@ pub struct InspectArgs {
 
 pub fn run(args: InspectArgs) -> Result<()> {
     let t0 = Instant::now();
-    let idx = MmapIndex::open(&args.index)?;
+    let idx_path = {
+        let s = args.index.to_string_lossy();
+        if s.ends_with(".lidx") || s.ends_with(".w3idx") || args.index.exists() {
+            args.index.clone()
+        } else {
+            PathBuf::from(format!("{s}.lidx"))
+        }
+    };
+    let idx = MmapIndex::open(&idx_path)?;
     let load_us = t0.elapsed().as_micros();
     let h = idx.header();
     let magic_str = std::str::from_utf8(&h.magic).unwrap_or("????????");
@@ -26,7 +34,7 @@ pub fn run(args: InspectArgs) -> Result<()> {
         ""
     };
 
-    println!("Langur Index: {}", args.index.display());
+    println!("Langur Index: {}", idx_path.display());
     println!("  Load time (mmap + CRC32): {:.3} ms", (load_us as f64) / 1000.0);
     println!(
         "  File size:                {:.2} MB ({} bytes)",

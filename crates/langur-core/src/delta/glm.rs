@@ -3,7 +3,9 @@
 //! Benjamini-Hochberg FDR, and parallel RFC 1952 `.diff.gz` writer.
 
 use crate::delta::cohort::{read_psi_cohort, CohortReadOptions, GlmEventData};
-use crate::delta::design::{build_event_matrices_scaled, DesignSpec};
+use crate::delta::design::{
+    build_event_matrices_detailed, build_event_matrices_scaled, DesignSpec,
+};
 use crate::delta::dge::DgeResult;
 use crate::delta::eb_posterior::{compute_eb_posteriors, EbPosteriorResult};
 use crate::delta::gene_summary::{compute_gene_summaries, write_gene_summary_gz_full};
@@ -204,6 +206,54 @@ fn compute_filtered_bh(
     fdr
 }
 
+/// Returns `true` iff original nuisance column `nuis_orig_col` is an interaction term
+/// involving the tested contrast column `test_orig_col` (e.g. `batch:B2:condition:KD` when
+/// testing `condition:KD`), so marginal `Psi_A`/`Psi_B` never leak group-A interaction effects
+/// into group B.
+///
+/// Uses exact `(var_idx, subcol_idx)` factor provenance recorded in `DesignSpec::col_factors`
+/// whenever available (immune to lexical collisions and multi-byte UTF-8 names), falling back
+/// to UTF-8-safe `match_indices` only for manually constructed `DesignSpec`s.
+#[inline]
+fn is_interaction_with_tested_col(
+    design: &DesignSpec,
+    nuis_orig_col: usize,
+    test_orig_col: usize,
+) -> bool {
+    if !design.col_factors.is_empty() {
+        let Some(tfacs) = design.col_factors.get(test_orig_col) else {
+            return false;
+        };
+        let Some(nfacs) = design.col_factors.get(nuis_orig_col) else {
+            return false;
+        };
+        if tfacs.is_empty() || nfacs.len() <= tfacs.len() {
+            return false;
+        }
+        return tfacs.iter().all(|f| nfacs.contains(f));
+    }
+    let Some(tname) = design.col_names.get(test_orig_col) else {
+        return false;
+    };
+    let Some(nname) = design.col_names.get(nuis_orig_col) else {
+        return false;
+    };
+    if tname.is_empty() || nname.len() <= tname.len() {
+        return false;
+    }
+    let bytes = nname.as_bytes();
+    let tlen = tname.len();
+    for (abs, _) in nname.match_indices(tname.as_str()) {
+        let left_ok = abs == 0 || bytes[abs - 1] == b':';
+        let right_idx = abs + tlen;
+        let right_ok = right_idx == bytes.len() || bytes[right_idx] == b':';
+        if left_ok && right_ok {
+            return true;
+        }
+    }
+    false
+}
+
 #[allow(clippy::too_many_arguments)]
 fn test_single_event_with_matrices(
     ev: &GlmEventData,
@@ -211,6 +261,9 @@ fn test_single_event_with_matrices(
     x_full: &Matrix,
     x_null: &Matrix,
     p0: usize,
+    keep_nuis: &[usize],
+    keep_test: &[usize],
+    col_zeros: &[f64],
     test_scale: f64,
     theta_use: f64,
     df_denom: f64,
@@ -387,6 +440,17 @@ fn test_single_event_with_matrices(
 
     if design.is_two_group && df == 1 {
         let t_pos = p_full - 1;
+        let test_orig_col = keep_test.last().copied();
+        let skip_nuis: Vec<bool> = (0..p0)
+            .map(|c| {
+                test_orig_col.is_some_and(|tc| {
+                    keep_nuis
+                        .get(c)
+                        .copied()
+                        .is_some_and(|nc| is_interaction_with_tested_col(design, nc, tc))
+                })
+            })
+            .collect();
         let mut sum_mu_a = 0.0;
         let mut sum_mu_b = 0.0;
         let mut n_ab = 0usize;
@@ -396,7 +460,14 @@ fn test_single_event_with_matrices(
             }
             let mut eta_base = 0.0;
             for (c, &beta_c) in fit_full.beta.iter().enumerate().take(p0) {
-                eta_base += x_full.get(j, c) * beta_c;
+                if skip_nuis[c] {
+                    // Evaluate interaction column at raw x = 0.0 (which equals `-mean / sd`
+                    // when `condition_non_intercept_col` centered a continuous×categorical product)
+                    let z0 = col_zeros.get(c).copied().unwrap_or(0.0);
+                    eta_base += z0 * beta_c;
+                } else {
+                    eta_base += x_full.get(j, c) * beta_c;
+                }
             }
             sum_mu_b += logistic(eta_base);
             sum_mu_a += logistic(eta_base + fit_full.beta[t_pos]);
@@ -451,18 +522,19 @@ fn test_single_event(
     df_denom: f64,
     ridge: f64,
 ) -> GlmResult {
-    let Some((x_full, x_null, p0, _keep_test, col_scales)) =
-        build_event_matrices_scaled(&design.x, &ev.valid_idx, &design.test_cols)
-    else {
+    let Some(em) = build_event_matrices_detailed(&design.x, &ev.valid_idx, &design.test_cols) else {
         return GlmResult::empty();
     };
-    let test_scale = col_scales.last().copied().unwrap_or(1.0);
+    let test_scale = em.col_scales.last().copied().unwrap_or(1.0);
     test_single_event_with_matrices(
         ev,
         design,
-        &x_full,
-        &x_null,
-        p0,
+        &em.x_full,
+        &em.x_null,
+        em.p0,
+        &em.keep_nuis,
+        &em.keep_test,
+        &em.col_zeros,
         test_scale,
         theta_use,
         df_denom,
@@ -602,13 +674,13 @@ pub fn fit_glm_cohort(
             .par_iter()
             .enumerate()
             .map(|(i, ev)| {
-                let Some((x_full, x_null, p0, _keep_test, col_scales)) =
-                    build_event_matrices_scaled(&design.x, &ev.valid_idx, &design.test_cols)
+                let Some(em) =
+                    build_event_matrices_detailed(&design.x, &ev.valid_idx, &design.test_cols)
                 else {
                     return GlmResult::empty();
                 };
                 let m = ev.valid_idx.len();
-                let d_res = m.saturating_sub(x_full.cols);
+                let d_res = m.saturating_sub(em.x_full.cols);
                 let th_use = if is_poly[i] && d_res > 0 && raw_thetas[i].is_finite() {
                     raw_thetas[i]
                 } else {
@@ -619,9 +691,20 @@ pub fn fit_glm_cohort(
                 } else {
                     f64::INFINITY
                 };
-                let test_scale = col_scales.last().copied().unwrap_or(1.0);
+                let test_scale = em.col_scales.last().copied().unwrap_or(1.0);
                 test_single_event_with_matrices(
-                    ev, design, &x_full, &x_null, p0, test_scale, th_use, df_denom, opts.ridge,
+                    ev,
+                    design,
+                    &em.x_full,
+                    &em.x_null,
+                    em.p0,
+                    &em.keep_nuis,
+                    &em.keep_test,
+                    &em.col_zeros,
+                    test_scale,
+                    th_use,
+                    df_denom,
+                    opts.ridge,
                 )
                 .0
             })
@@ -667,7 +750,7 @@ pub fn fit_glm_cohort(
             if m <= x_full.cols {
                 return (true, ln_n, f64::NAN);
             }
-            let d_res = (m - x_full.cols) as f64;
+            let p_full = x_full.cols;
             let n = &ev.eff_reads;
             let mut k = Vec::with_capacity(m);
             let mut r = Vec::with_capacity(m);
@@ -677,13 +760,38 @@ pub fn fit_glm_cohort(
                 r.push(n[j] - kj);
             }
             let mus = fit_binomial_beta(&k, &r, n, &x_full, opts.ridge);
+            let mut active_rows: Vec<usize> = Vec::with_capacity(m);
             let mut chi2_bin = 0.0;
             for j in 0..m {
-                let var_j = (n[j] * mus[j] * (1.0 - mus[j])).max(1e-12);
-                let diff = k[j] - n[j] * mus[j];
-                chi2_bin += (diff * diff) / var_j;
+                let mu = mus[j];
+                let is_zero_bnd =
+                    (k[j] < 0.5 && n[j] * mu < 0.5) || (r[j] < 0.5 && n[j] * (1.0 - mu) < 0.5);
+                if !is_zero_bnd {
+                    active_rows.push(j);
+                    let var_j = (n[j] * mu * (1.0 - mu)).max(1e-12);
+                    let diff = k[j] - n[j] * mu;
+                    chi2_bin += (diff * diff) / var_j;
+                }
             }
-            let s2_bin = chi2_bin / d_res;
+            let d_eff = if active_rows.len() == m {
+                m - p_full
+            } else if active_rows.is_empty() {
+                0
+            } else {
+                let mut x_act = Matrix::zeros(active_rows.len(), p_full);
+                for (ai, &j) in active_rows.iter().enumerate() {
+                    let src_off = j * p_full;
+                    let dst_off = ai * p_full;
+                    x_act.data[dst_off..dst_off + p_full]
+                        .copy_from_slice(&x_full.data[src_off..src_off + p_full]);
+                }
+                let rank_active = matrix_rank_pivoted_qr(&x_act);
+                active_rows.len().saturating_sub(rank_active)
+            };
+            if d_eff == 0 {
+                return (true, ln_n, f64::NAN);
+            }
+            let s2_bin = chi2_bin / (d_eff as f64);
             if s2_bin > 1.05 {
                 let phi_mom = ((s2_bin - 1.0) / (mean_n - 1.0)).clamp(1e-5, 0.95);
                 let th_mom = ((1.0 - phi_mom) / phi_mom).ln();
@@ -736,8 +844,8 @@ pub fn fit_glm_cohort(
         .par_iter()
         .enumerate()
         .map(|(i, ev)| {
-            let Some((x_full, x_null, p0, _keep_test, col_scales)) =
-                build_event_matrices_scaled(&design.x, &ev.valid_idx, &design.test_cols)
+            let Some(em) =
+                build_event_matrices_detailed(&design.x, &ev.valid_idx, &design.test_cols)
             else {
                 return (GlmResult::empty(), f64::NAN, 0);
             };
@@ -747,13 +855,16 @@ pub fn fit_glm_cohort(
                 spliced_trend
             };
             let th_use = trend.eval_theta(ln_ns[i]);
-            let test_scale = col_scales.last().copied().unwrap_or(1.0);
+            let test_scale = em.col_scales.last().copied().unwrap_or(1.0);
             let (res, s2, d_eff) = test_single_event_with_matrices(
                 ev,
                 design,
-                &x_full,
-                &x_null,
-                p0,
+                &em.x_full,
+                &em.x_null,
+                em.p0,
+                &em.keep_nuis,
+                &em.keep_test,
+                &em.col_zeros,
                 test_scale,
                 th_use,
                 f64::INFINITY,
@@ -1210,15 +1321,17 @@ mod tests {
         // Exact Lun-Smyth d_eff = n_active - rank(X_active) = 3 - 1 = 2 (NOT d_res - 3 = 1!).
         let d3 = mk_design(3, 3);
         let ev3 = mk_ev(&[0.20, 0.30, 0.40, 0.0, 0.0, 0.0], &[50.0; 6], 3, 3);
-        let (x_full3, x_null3, p0_3, _, scale3) =
-            build_event_matrices_scaled(&d3.x, &ev3.valid_idx, &d3.test_cols).unwrap();
+        let em3 = build_event_matrices_detailed(&d3.x, &ev3.valid_idx, &d3.test_cols).unwrap();
         let (_, ql_s2_3v3, d_eff_3v3) = test_single_event_with_matrices(
             &ev3,
             &d3,
-            &x_full3,
-            &x_null3,
-            p0_3,
-            scale3.last().copied().unwrap_or(1.0),
+            &em3.x_full,
+            &em3.x_null,
+            em3.p0,
+            &em3.keep_nuis,
+            &em3.keep_test,
+            &em3.col_zeros,
+            em3.col_scales.last().copied().unwrap_or(1.0),
             50.0_f64.ln(),
             f64::INFINITY,
             1e-4,
@@ -1229,20 +1342,218 @@ mod tests {
         // 2v2 cryptic exon (m=4, p=2): exact d_eff = 2 - 1 = 1 with finite ql_s2 (NOT 0 / NaN!)
         let d2 = mk_design(2, 2);
         let ev2 = mk_ev(&[0.20, 0.40, 0.0, 0.0], &[50.0; 4], 2, 2);
-        let (x_full2, x_null2, p0_2, _, scale2) =
-            build_event_matrices_scaled(&d2.x, &ev2.valid_idx, &d2.test_cols).unwrap();
+        let em2 = build_event_matrices_detailed(&d2.x, &ev2.valid_idx, &d2.test_cols).unwrap();
         let (_, ql_s2_2v2, d_eff_2v2) = test_single_event_with_matrices(
             &ev2,
             &d2,
-            &x_full2,
-            &x_null2,
-            p0_2,
-            scale2.last().copied().unwrap_or(1.0),
+            &em2.x_full,
+            &em2.x_null,
+            em2.p0,
+            &em2.keep_nuis,
+            &em2.keep_test,
+            &em2.col_zeros,
+            em2.col_scales.last().copied().unwrap_or(1.0),
             50.0_f64.ln(),
             f64::INFINITY,
             1e-4,
         );
         assert_eq!(d_eff_2v2, 1, "2v2 cryptic exon must have d_eff = 1, got {d_eff_2v2}");
         assert!(ql_s2_2v2.is_finite() && ql_s2_2v2 > 0.0);
+    }
+
+    #[test]
+    fn test_interaction_model_marginal_psi_excludes_interaction_terms() {
+        use crate::delta::design::build_design_from_table_with_exts;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut tsv = String::from("sample\tfile\tbatch\tcondition\n");
+        let rows = [
+            ("s0", "B1", "Ctrl"),
+            ("s1", "B1", "Ctrl"),
+            ("s2", "B1", "KD"),
+            ("s3", "B1", "KD"),
+            ("s4", "B2", "Ctrl"),
+            ("s5", "B2", "Ctrl"),
+            ("s6", "B2", "KD"),
+            ("s7", "B2", "KD"),
+        ];
+        for (s, b, c) in rows {
+            let p = dir.path().join(format!("{s}.psi.gz"));
+            std::fs::write(&p, "").unwrap();
+            tsv.push_str(&format!("{s}\t{}\t{b}\t{c}\n", p.display()));
+        }
+        let design_p = dir.path().join("design.tsv");
+        std::fs::write(&design_p, tsv).unwrap();
+
+        let design = build_design_from_table_with_exts(
+            &design_p,
+            "~ batch * condition",
+            "condition:KD_vs_Ctrl",
+            dir.path(),
+            "file",
+            &[".psi.gz"],
+        )
+        .unwrap();
+
+        // Strong positive main effect in reference batch B1 (Ctrl=0.20 -> KD=0.80, log_odds > 0),
+        // with strong negative crossover interaction in B2 (Ctrl=0.20 -> KD=0.05).
+        // Main effect of `condition:KD_vs_Ctrl` (at reference batch B1) is strongly positive:
+        // Psi_B (Ctrl) ~ 0.20, Psi_A (KD) ~ 0.80, DeltaPsi > 0, sign(DeltaPsi) == sign(log_odds)!
+        let ev = GlmEventData {
+            gene: "G_INT".into(),
+            node: "1".into(),
+            coord: "chr1:1-100".into(),
+            strand: "+".into(),
+            etype: "CE".into(),
+            complexity: 0,
+            entropy: 0.5,
+            valid_idx: (0..8).collect(),
+            psi: vec![0.20, 0.20, 0.80, 0.80, 0.20, 0.20, 0.05, 0.05],
+            eff_reads: vec![100.0; 8],
+            samp_a: 4,
+            samp_b: 4,
+            mean_reads_a: 100.0,
+            mean_reads_b: 100.0,
+        };
+        let opts = GlmOptions {
+            fixed_phi: Some(0.01),
+            ..Default::default()
+        };
+        let (res, _, _) = fit_glm_cohort(&[ev], &design, &opts);
+        let r = &res[0];
+        assert!(r.tested);
+        assert!(
+            r.log_odds > 2.0,
+            "expected strong positive main effect log_odds, got {}",
+            r.log_odds
+        );
+        assert!(
+            r.delta_psi > 0.4 && r.delta_psi.signum() == r.log_odds.signum(),
+            "interaction term polluted marginal Psi_A/Psi_B: psi_a={}, psi_b={}, dpsi={}, lo={}",
+            r.psi_a,
+            r.psi_b,
+            r.delta_psi,
+            r.log_odds
+        );
+        assert!(
+            (r.psi_b - 0.20).abs() < 0.05,
+            "expected counterfactual Psi_B ~ 0.20, got {}",
+            r.psi_b
+        );
+
+        // 2. Conditioned continuous×categorical interaction (`~ age * condition` with age in {50, 60}
+        //    so `age:condition:KD` is centered by `condition_non_intercept_col`!):
+        //    Counterfactual Group B (Ctrl) must stay at ~0.20 (NOT drift to ~0.92 from dropping -mean/sd!).
+        let mut tsv_age = String::from("sample\tfile\tage\tcondition\n");
+        let age_rows = [
+            ("a0", 50.0, "Ctrl"),
+            ("a1", 60.0, "Ctrl"),
+            ("a2", 50.0, "KD"),
+            ("a3", 60.0, "KD"),
+            ("a4", 50.0, "Ctrl"),
+            ("a5", 60.0, "Ctrl"),
+            ("a6", 50.0, "KD"),
+            ("a7", 60.0, "KD"),
+        ];
+        for (s, age, c) in age_rows {
+            let p = dir.path().join(format!("{s}.psi.gz"));
+            std::fs::write(&p, "").unwrap();
+            tsv_age.push_str(&format!("{s}\t{}\t{age}\t{c}\n", p.display()));
+        }
+        let design_age_p = dir.path().join("design_age.tsv");
+        std::fs::write(&design_age_p, tsv_age).unwrap();
+        let design_age = build_design_from_table_with_exts(
+            &design_age_p,
+            "~ age * condition",
+            "condition:KD_vs_Ctrl",
+            dir.path(),
+            "file",
+            &[".psi.gz"],
+        )
+        .unwrap();
+        let ev_age = GlmEventData {
+            gene: "G_AGE_INT".into(),
+            node: "1".into(),
+            coord: "chr1:1-100".into(),
+            strand: "+".into(),
+            etype: "CE".into(),
+            complexity: 0,
+            entropy: 0.5,
+            valid_idx: (0..8).collect(),
+            psi: vec![0.20, 0.20, 0.50, 0.80, 0.20, 0.20, 0.50, 0.80],
+            eff_reads: vec![100.0; 8],
+            samp_a: 4,
+            samp_b: 4,
+            mean_reads_a: 100.0,
+            mean_reads_b: 100.0,
+        };
+        let (res_age, _, _) = fit_glm_cohort(&[ev_age], &design_age, &opts);
+        let ra = &res_age[0];
+        assert!(ra.tested);
+        assert!(
+            (ra.psi_b - 0.20).abs() < 0.03,
+            "centered continuous×categorical interaction corrupted Psi_B: expected ~0.20, got {} (psi_a={}, lo={})",
+            ra.psi_b,
+            ra.psi_a,
+            ra.log_odds
+        );
+        assert_eq!(ra.delta_psi.signum(), ra.log_odds.signum());
+
+        // 3. UTF-8 safety & zero lexical false positive in `is_interaction_with_tested_col`
+        let mut tsv_utf8 = String::from("sample\tfile\ta\tKD\tcondition\n");
+        for (i, (av, kd, cond)) in [
+            ("ref", 1.0, "Ctrl"),
+            ("condition", 2.0, "Ctrl"),
+            ("ref", 3.0, "µKD"),
+            ("condition", 4.0, "µKD"),
+            ("ref", 5.0, "Ctrl"),
+            ("condition", 6.0, "µKD"),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let p = dir.path().join(format!("u{i}.psi.gz"));
+            std::fs::write(&p, "").unwrap();
+            tsv_utf8.push_str(&format!("u{i}\t{}\t{av}\t{kd}\t{cond}\n", p.display()));
+        }
+        let design_u_p = dir.path().join("design_utf8.tsv");
+        std::fs::write(&design_u_p, tsv_utf8).unwrap();
+        let design_u = build_design_from_table_with_exts(
+            &design_u_p,
+            "~ a * KD + condition",
+            "condition:µKD_vs_Ctrl",
+            dir.path(),
+            "file",
+            &[".psi.gz"],
+        )
+        .unwrap();
+        let tc = design_u.test_cols[0];
+        for nc in 0..design_u.col_names.len() {
+            if nc != tc {
+                assert!(
+                    !is_interaction_with_tested_col(&design_u, nc, tc),
+                    "unrelated column '{}' falsely flagged as interaction with '{}'",
+                    design_u.col_names[nc],
+                    design_u.col_names[tc]
+                );
+            }
+        }
+        // Fallback path (empty col_factors) with multi-byte UTF-8 substring must never panic
+        let manual_utf8 = DesignSpec {
+            files: vec![],
+            sample_names: vec![],
+            x: Matrix::zeros(2, 3),
+            col_names: vec!["(Intercept)".into(), "xµM:KD".into(), "µM:KD".into()],
+            col_factors: vec![],
+            test_cols: vec![2],
+            is_two_group: true,
+            group_a_mask: vec![true, false],
+            group_b_mask: vec![false, true],
+            group_a_label: "A".into(),
+            group_b_label: "B".into(),
+            test_label: "t".into(),
+            is_continuous_test: false,
+        };
+        assert!(!is_interaction_with_tested_col(&manual_utf8, 1, 2));
     }
 }

@@ -105,7 +105,7 @@ pub fn run(args: IndexArgs) -> Result<()> {
         bam_opts: BamSupplementOptions {
             min_reads: args.bam_min_reads,
             allow_both_novel: args.bam_both_novel,
-            unstranded_fallback: false,
+            unstranded_fallback: true,
         },
         sj_paths: args.sj.clone(),
         sj_opts: SjSupplementOptions {

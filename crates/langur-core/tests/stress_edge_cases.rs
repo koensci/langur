@@ -1092,6 +1092,7 @@ fn two_group_spec(na: usize, nb: usize) -> DesignSpec {
         sample_names: (0..ns).map(|i| format!("s{i}")).collect(),
         x,
         col_names: vec!["(Intercept)".into(), "A_vs_B".into()],
+        col_factors: Vec::new(),
         test_cols: vec![1],
         is_two_group: true,
         group_a_mask: mask_a,
@@ -2167,6 +2168,54 @@ chr1\ttest\texon\t1201\t1500\t.\t-\t.\tgene_id \"G_NEG\"; transcript_id \"TN1\";
     assert_eq!(st_cx.bam_novel_ss, 8, "expected 8 strand-specific novel splice sites");
     let cx_idx = MmapIndex::open(&cx_idx_path).expect("open BAM-supplemented index");
     assert_eq!(cx_idx.genes().len(), 2);
+
+    // 8e. Milestone 0 regression:
+    //   (i) Cross-role anchor rejection: with `allow_both_novel: false`, a novel donor at 1201
+    //       (which is an annotated ACCEPTOR, not donor!) -> novel acceptor 1401 MUST be rejected!
+    //   (ii) Paired-end no-XS read (`0x1 | 0x10`, reverse-strand mate on `+` gene with `XS` absent)
+    //       spanning known donor 400 -> novel acceptor 701 MUST be accepted even when `unstranded_fallback: false`!
+    let m0_records = vec![
+        // Cross-role: start=1172, 30M -> refpos=1202 -> donor=1201 (annotated ACCEPTOR!), 199N -> acc=1401 (novel)
+        make_bam_rec(
+            "cross_role_anchor",
+            Some(0),
+            Some(1172),
+            0x0,
+            &[(Kind::Match, 30), (Kind::Skip, 199), (Kind::Match, 30)],
+            Some('+'),
+        ),
+        // Paired-end reverse mate (`0x1 | 0x10`) with NO `XS` tag, known donor 400 -> novel acceptor 701
+        make_bam_rec(
+            "pe_no_xs_rev_mate",
+            Some(0),
+            Some(371),
+            0x1 | 0x10,
+            &[(Kind::Match, 30), (Kind::Skip, 300), (Kind::Match, 30)],
+            None,
+        ),
+    ];
+    let bam_m0 = tmp.path().join("m0_bam.bam");
+    build_indexed_bam(&bam_m0, true, &refs, &m0_records);
+    let cfg_m0 = IndexBuildConfig {
+        minimizer_k: 13,
+        minimizer_w: 5,
+        bam_path: Some(bam_m0),
+        bam_opts: BamSupplementOptions {
+            min_reads: 1,
+            allow_both_novel: false,
+            unstranded_fallback: false,
+        },
+        ..Default::default()
+    };
+    let st_m0 = build_index_from_files(&fa_path, &gtf_path, &tmp.path().join("m0.lidx"), &cfg_m0)
+        .expect("Milestone 0 BAM regression build must succeed");
+    // Only `pe_no_xs_rev_mate` adds novel acceptor 701 to BOTH G_POS and G_NEG (since XS is absent
+    // and both share known donor 400) => 2 novel SS; `cross_role_anchor` adds 0!
+    assert_eq!(
+        st_m0.bam_novel_ss, 2,
+        "cross-role anchor must be rejected and PE no-XS mate must be accepted (expected 2, got {})",
+        st_m0.bam_novel_ss
+    );
 }
 
 // ===========================================================================
@@ -2582,6 +2631,7 @@ proptest! {
             sample_names: (0..n_samples).map(|i| format!("s{i}")).collect(),
             x,
             col_names: vec!["(Intercept)".into(), "batch".into(), "cov".into(), "cond_B_vs_A".into()],
+            col_factors: Vec::new(),
             test_cols: vec![3],
             is_two_group: false,
             group_a_mask: mask_a,
@@ -2791,6 +2841,7 @@ fn test_delta_multicovariate_near_boundary_newton_and_smyth_eb() {
             "p3".into(),
             "grp:A".into(),
         ],
+        col_factors: Vec::new(),
         test_cols: vec![9],
         is_two_group: true,
         group_a_mask: mask_a,

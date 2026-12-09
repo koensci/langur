@@ -764,57 +764,6 @@ pub fn compatible_txs_for_single(idx: &MmapIndex, aln: &ReadAlignment) -> SmallV
     out
 }
 
-/// Find sorted global `tx_idx` values of all annotated transcripts compatible with a paired alignment.
-pub fn compatible_txs_for_pair(idx: &MmapIndex, pa: &PairedAlignment) -> SmallVec<[u32; 4]> {
-    let g = &idx.genes()[pa.gene_id as usize];
-    let tx_off = g.tx_offset as usize;
-    let num_tx = g.num_tx as usize;
-    let mut out = SmallVec::new();
-    if num_tx == 0 || pa.mate_5p.segs.is_empty() || pa.mate_3p.segs.is_empty() {
-        return out;
-    }
-    if num_tx <= 64 {
-        let node_masks = idx.gene_node_tx_masks(pa.gene_id);
-        let mut mask = u64::MAX;
-        for seg in &pa.mate_5p.segs {
-            mask &= node_masks[seg.node_id as usize];
-        }
-        for seg in &pa.mate_3p.segs {
-            mask &= node_masks[seg.node_id as usize];
-        }
-        if pa.mate_5p.segs.len() == 1 && pa.mate_3p.segs.len() == 1 {
-            while mask != 0 {
-                let rel = mask.trailing_zeros() as usize;
-                mask &= mask - 1;
-                out.push((tx_off + rel) as u32);
-            }
-        } else {
-            while mask != 0 {
-                let rel = mask.trailing_zeros() as usize;
-                mask &= mask - 1;
-                let tid = tx_off + rel;
-                let tnodes = idx.transcript_nodes(tid);
-                if is_mate_compatible_with_tx(&pa.mate_5p, tnodes)
-                    && is_mate_compatible_with_tx(&pa.mate_3p, tnodes)
-                {
-                    out.push(tid as u32);
-                }
-            }
-        }
-        return out;
-    }
-    for rel in 0..num_tx {
-        let tid = tx_off + rel;
-        let tnodes = idx.transcript_nodes(tid);
-        if is_mate_compatible_with_tx(&pa.mate_5p, tnodes)
-            && is_mate_compatible_with_tx(&pa.mate_3p, tnodes)
-        {
-            out.push(tid as u32);
-        }
-    }
-    out
-}
-
 /// Find global `tx_idx` values compatible with a `MultiAlignCandidate` (used during Stage 1 -> Stage 2 routing).
 pub fn compatible_txs_for_candidate(idx: &MmapIndex, cand: &MultiAlignCandidate) -> SmallVec<[u32; 4]> {
     let g = &idx.genes()[cand.gene_id as usize];

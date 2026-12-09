@@ -187,7 +187,7 @@ pub fn run(mut args: QuantArgs) -> Result<()> {
         )));
     }
     if let Some(ref pas_path) = args.pas {
-        if !pas_path.exists() {
+        if !pas_path.is_file() {
             return Err(LangurError::InvalidParam(format!(
                 "--pas BED file not found: '{}'",
                 pas_path.display()
@@ -292,12 +292,6 @@ pub fn run(mut args: QuantArgs) -> Result<()> {
             );
         }
         return Ok(());
-    }
-
-    if args.r1.is_none() {
-        return Err(LangurError::InvalidParam(
-            "must provide input FASTQ (<R1> [R2]) or --batch <manifest.csv>".into(),
-        ));
     }
 
     let t0 = Instant::now();

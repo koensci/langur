@@ -82,7 +82,7 @@ langur index \
   --fasta genome.fa.gz \
   --gtf annotations.gtf.gz \
   --sj results/discovered.sj.tsv \
-  --sj-min-reads 5 --sj-min-frac 0.01 \
+  --sj-min-reads 5 \
   -x index/my_index_sj \
   -t 16
 

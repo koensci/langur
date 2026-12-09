@@ -1912,3 +1912,172 @@ chr1\ttest\texon\t601\t800\t.\t+\t.\tgene_id \"G1\"; transcript_id \"T1\";
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_cli_milestone0_no_apa_stale_files_lidx_auto_append_and_discover_min_frac() {
+    let dir = std::env::temp_dir().join(format!("langur_cli_m0_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    let mut seq = String::with_capacity(2000);
+    let bases = ['A', 'C', 'G', 'T'];
+    let mut x = 0xCAFE_BABE_1234_5678_u64;
+    for _ in 0..2000 {
+        x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        seq.push(bases[((x >> 32) & 3) as usize]);
+    }
+    let fa = dir.join("g.fa");
+    let gtf = dir.join("g.gtf");
+    fs::write(&fa, format!(">chr1\n{seq}\n")).unwrap();
+    fs::write(
+        &gtf,
+        "chr1\tt\texon\t101\t300\t.\t+\t.\tgene_id \"G1\"; gene_name \"M0_GENE\"; transcript_id \"T1\";\n\
+         chr1\tt\texon\t501\t600\t.\t+\t.\tgene_id \"G1\"; gene_name \"M0_GENE\"; transcript_id \"T1\";\n\
+         chr1\tt\texon\t801\t1200\t.\t+\t.\tgene_id \"G1\"; gene_name \"M0_GENE\"; transcript_id \"T1\";\n\
+         chr1\tt\texon\t101\t300\t.\t+\t.\tgene_id \"G1\"; gene_name \"M0_GENE\"; transcript_id \"T2\";\n\
+         chr1\tt\texon\t801\t1600\t.\t+\t.\tgene_id \"G1\"; gene_name \"M0_GENE\"; transcript_id \"T2\";\n",
+    )
+    .unwrap();
+
+    // 1. Build index with bare prefix (creates g.lidx), then test `langur inspect -x <prefix>` auto-append
+    let idx_prefix = dir.join("g");
+    let st_i = Command::new(langur_bin())
+        .args(["index", "--fasta"])
+        .arg(&fa)
+        .args(["--gtf"])
+        .arg(&gtf)
+        .args(["-x"])
+        .arg(&idx_prefix)
+        .args(["-k", "13", "-w", "5", "--no-decoys"])
+        .output()
+        .expect("run langur index");
+    assert!(st_i.status.success(), "index failed: {}", String::from_utf8_lossy(&st_i.stderr));
+
+    let st_insp = Command::new(langur_bin())
+        .args(["inspect", "-x"])
+        .arg(&idx_prefix)
+        .output()
+        .expect("run langur inspect with bare prefix");
+    assert!(
+        st_insp.status.success(),
+        "inspect -x <prefix> failed: {}",
+        String::from_utf8_lossy(&st_insp.stderr)
+    );
+
+    // 2. Prepare 2v2 FASTQs + manifest and pre-seed STALE `.apa.gz` files in `out_dir/quant/`
+    let q100 = "I".repeat(100);
+    let r_inc = format!("{}{}", &seq[250..300], &seq[500..550]);
+    let r_exc = format!("{}{}", &seq[250..300], &seq[800..850]);
+    let mut fq_a_txt = String::new();
+    let mut fq_b_txt = String::new();
+    for i in 0..12 {
+        fq_a_txt.push_str(&format!("@a{i}\n{r_inc}\n+\n{q100}\n"));
+        fq_b_txt.push_str(&format!("@b{i}\n{r_exc}\n+\n{q100}\n"));
+    }
+    let fq_a = dir.join("a.fq");
+    let fq_b = dir.join("b.fq");
+    fs::write(&fq_a, fq_a_txt).unwrap();
+    fs::write(&fq_b, fq_b_txt).unwrap();
+
+    let manifest = dir.join("samples.tsv");
+    fs::write(
+        &manifest,
+        format!(
+            "sample\tr1\tcondition\n\
+             A1\t{}\ttrt\n\
+             A2\t{}\ttrt\n\
+             B1\t{}\tctrl\n\
+             B2\t{}\tctrl\n",
+            fq_a.display(),
+            fq_a.display(),
+            fq_b.display(),
+            fq_b.display()
+        ),
+    )
+    .unwrap();
+
+    let run_out = dir.join("run_out");
+    fs::create_dir_all(run_out.join("quant")).unwrap();
+    // Plant stale `.apa.gz` files from an earlier run in `run_out/quant/`
+    let stale_hdr = "Gene\tGene_Name\tCoord\tStrand\tNum_PAS\tProximal_PAS\tDistal_PAS\tUTR_Span_bp\tPsi_Distal\tPAU_Proximal\tPAU_Distal\tTotal_Reads\tSeg_Reads\tInf_Var\tPAS_Coords\tPAS_PAUs\tAPA_Type\n\
+                     G1\tM0_GENE\tchr1:801-1600\t+\t2\t1200\t1600\t400\t0.5\t0.5\t0.5\t100.0\t50.0,50.0\t0.001\t1200,1600\t0.5,0.5\tTUTR\n";
+    for s in ["A1", "A2", "B1", "B2"] {
+        use flate2::write::GzEncoder;
+        use flate2::Compression;
+        use std::io::Write;
+        let mut enc = GzEncoder::new(
+            fs::File::create(run_out.join(format!("quant/{s}.apa.gz"))).unwrap(),
+            Compression::fast(),
+        );
+        enc.write_all(stale_hdr.as_bytes()).unwrap();
+        enc.finish().unwrap();
+    }
+
+    // 3. `langur run --no-apa` (without `--discover`) must NOT ingest stale `.apa.gz` files!
+    let st_run = Command::new(langur_bin())
+        .args(["run", "-x"])
+        .arg(&idx_prefix)
+        .args(["--fasta"])
+        .arg(&fa)
+        .args(["--gtf"])
+        .arg(&gtf)
+        .args(["--samples"])
+        .arg(&manifest)
+        .args(["--formula", "~ condition", "--no-apa", "--no-report", "-o"])
+        .arg(&run_out)
+        .output()
+        .expect("run langur run --no-apa");
+    assert!(
+        st_run.status.success(),
+        "langur run --no-apa failed:\n{}",
+        String::from_utf8_lossy(&st_run.stderr)
+    );
+    assert!(
+        !run_out.join("delta/langur.apa.diff.gz").exists(),
+        "--no-apa must NOT emit langur.apa.diff.gz from stale .apa.gz files"
+    );
+    let man_txt = fs::read_to_string(run_out.join("delta/langur.manifest.json")).unwrap();
+    assert!(man_txt.contains("\"apa\": false"), "expected modalities.apa=false:\n{man_txt}");
+    assert!(man_txt.contains("\"apa\": null"), "expected files.apa=null:\n{man_txt}");
+
+    // 4. `langur delta -x <prefix>` auto-appends `.lidx` cleanly
+    let st_d = Command::new(langur_bin())
+        .args(["delta", "--design"])
+        .arg(run_out.join("quant/cohort_qc.tsv"))
+        .args(["--file-col", "Out_Prefix", "--formula", "~ condition", "--gene-summary", "-x"])
+        .arg(&idx_prefix)
+        .args(["-s", "1", "-o"])
+        .arg(dir.join("d_prefix"))
+        .output()
+        .expect("run langur delta -x <prefix>");
+    assert!(
+        st_d.status.success(),
+        "delta -x <prefix> failed:\n{}",
+        String::from_utf8_lossy(&st_d.stderr)
+    );
+
+    // 5. `langur run --discover-min-frac` rejects invalid values upfront
+    for bad in ["1.0", "-0.1"] {
+        let st_bad = Command::new(langur_bin())
+            .args(["run", "--fasta"])
+            .arg(&fa)
+            .args(["--gtf"])
+            .arg(&gtf)
+            .args(["--samples"])
+            .arg(&manifest)
+            .args(["--formula", "~ condition"])
+            .arg(format!("--discover-min-frac={bad}"))
+            .args(["-o"])
+            .arg(dir.join("bad_run"))
+            .output()
+            .expect("run langur run with invalid --discover-min-frac");
+        assert!(!st_bad.status.success(), "expected --discover-min-frac={bad} to fail");
+        let stderr = String::from_utf8_lossy(&st_bad.stderr);
+        assert!(
+            stderr.contains("--discover-min-frac"),
+            "expected --discover-min-frac error for {bad}, got:\n{stderr}"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}

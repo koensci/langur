@@ -1071,15 +1071,26 @@ fn annotate_single_event(
         };
     }
 
-    let inc_len: u64 = inc_exons
-        .iter()
-        .map(|&(s, e)| (e as u64) - (s as u64) + 1)
-        .sum();
-    let exc_len: u64 = exc_exons
-        .iter()
-        .map(|&(s, e)| (e as u64) - (s as u64) + 1)
-        .sum();
+    // Compute CDS-only length difference (excluding UTR bases so events overlapping a stop codon
+    // plus a non-mod-3 3'UTR tail are not mislabeled as internal frameshifts).
+    let cds_overlap_len = |exons: &[(u32, u32)]| -> u64 {
+        exons
+            .iter()
+            .filter_map(|&(s, e)| {
+                let lo = s.max(tx.cds_min);
+                let hi = e.min(tx.cds_max);
+                (lo <= hi).then(|| (hi as u64) - (lo as u64) + 1)
+            })
+            .sum()
+    };
+    let inc_len = cds_overlap_len(&inc_exons);
+    let exc_len = cds_overlap_len(&exc_exons);
     let is_mod3 = inc_len.abs_diff(exc_len).is_multiple_of(3);
+    let overlaps_native_stop = if tx.is_pos {
+        ev_start <= tx.cds_max && ev_end >= tx.cds_max.saturating_sub(2)
+    } else {
+        ev_start <= tx.cds_min.saturating_add(2) && ev_end >= tx.cds_min
+    };
 
     // 2. Differential NMD-PTC (50-nt EJC rule)
     if inc.is_ptc && !exc.is_ptc {
@@ -1150,8 +1161,8 @@ fn annotate_single_event(
         };
     }
 
-    // 4. Event downstream of an identical upstream in-frame stop (zero ORF change despite non-mod-3 length)
-    if !is_mod3 && inc.aa_len == exc.aa_len && inc.stop_genomic == exc.stop_genomic {
+    // 4. Event downstream of an identical upstream in-frame stop (zero ORF change)
+    if inc.aa_len == exc.aa_len && inc.stop_genomic == exc.stop_genomic {
         return EventAnnotation {
             ref_tx: tx.tx_id.clone(),
             region: "CDS",
@@ -1165,7 +1176,18 @@ fn annotate_single_event(
     }
 
     // 5. Non-NMD frameshift vs. in-frame CDS vs. stop-codon alteration
-    if !is_mod3 {
+    if overlaps_native_stop && inc.stop_genomic != exc.stop_genomic {
+        EventAnnotation {
+            ref_tx: tx.tx_id.clone(),
+            region: "CDS",
+            event_len_bp: Some(ev_len),
+            frame_effect: "Start_or_Stop_Altered",
+            delta_aa,
+            ptc_inc: Some(inc.is_ptc),
+            ptc_exc: Some(exc.is_ptc),
+            consequence: "Start_or_Stop_Altered",
+        }
+    } else if !is_mod3 {
         EventAnnotation {
             ref_tx: tx.tx_id.clone(),
             region: "CDS",
@@ -2016,5 +2038,42 @@ GPAR\t1\tchr2:150-158\t+\tCE\t0.5\t0.1\t0.4\t1e-3\t1e-2
         assert_eq!(txs[0].biotype_rank, 1);
         assert_eq!(txs[1].tx_id, "T_NMD_LONG");
         assert_eq!(txs[1].biotype_rank, 2);
+
+        // Regression test for Milestone 0 Low #5:
+        // (a) Event overlapping native stop codon + non-mod-3 3'UTR tail (with both isoforms having
+        //     non-PTC stop codons) -> Start_or_Stop_Altered (NOT Frameshift_NoNMD)
+        // (b) Mod-3 exon strictly downstream of native stop codon -> UTR_Only (NOT In-frame_CDS)
+        let dir2 = tempfile::tempdir().unwrap();
+        let mut seq2 = "GCCGCTGCA".repeat(200).into_bytes();
+        seq2[100..103].copy_from_slice(b"ATG"); // CDS starts at 101
+        seq2[247..250].copy_from_slice(b"TAA"); // Native stop at 248..250 (within 50 nt of EEJ at 280 -> not PTC)
+        seq2[261..264].copy_from_slice(b"TGA"); // Downstream backup stop at 262..264 for exc (within 50 nt of 280 -> not PTC)
+        let fa2 = dir2.path().join("m0.fa");
+        std::fs::write(&fa2, format!(">chr1\n{}\n", String::from_utf8(seq2).unwrap())).unwrap();
+        let gtf2 = dir2.path().join("m0.gtf");
+        std::fs::write(
+            &gtf2,
+            "chr1\tT\texon\t101\t280\t.\t+\t.\tgene_id \"GSTOP\"; transcript_id \"TS1\";\n\
+             chr1\tT\tCDS\t101\t247\t.\t+\t0\tgene_id \"GSTOP\"; transcript_id \"TS1\";\n\
+             chr1\tT\tstop_codon\t248\t250\t.\t+\t0\tgene_id \"GSTOP\"; transcript_id \"TS1\";\n\
+             chr1\tT\texon\t601\t660\t.\t+\t.\tgene_id \"GSTOP\"; transcript_id \"TS1\";\n",
+        )
+        .unwrap();
+        let diff2 = dir2.path().join("m0.diff");
+        std::fs::write(
+            &diff2,
+            "Gene\tNode\tCoord\tStrand\tType\tPsi_A\tPsi_B\tDeltaPsi\tPvalue\tFDR\n\
+             GSTOP\t1\tchr1:248-255\t+\tAD\t0.8\t0.1\t0.7\t1e-6\t1e-5\n\
+             GSTOP\t2\tchr1:601-660\t+\tCE\t0.8\t0.1\t0.7\t1e-6\t1e-5\n",
+        )
+        .unwrap();
+        let out_m0 = dir2.path().join("m0.annot.diff.gz");
+        annotate_diff_file(&gtf2, &fa2, &diff2, &out_m0, &AnnotateConfig::default()).unwrap();
+        let txt_m0 = read_gz_or_plain(&out_m0);
+        let rows_m0: Vec<Vec<&str>> = txt_m0.lines().skip(1).map(|l| l.split('\t').collect()).collect();
+        // Row 0: 8-bp non-mod-3 AD overlapping native stop (248..250) + 5 bp of 3'UTR -> Start_or_Stop_Altered
+        assert_eq!(rows_m0[0][17], "Start_or_Stop_Altered");
+        // Row 1: 60-bp mod-3 CE in 3'UTR downstream of stop -> UTR_Only
+        assert_eq!(rows_m0[1][17], "UTR_Only");
     }
 }

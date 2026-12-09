@@ -30,7 +30,7 @@ impl Default for BamSupplementOptions {
         Self {
             min_reads: 1,
             allow_both_novel: false,
-            unstranded_fallback: false,
+            unstranded_fallback: true,
         }
     }
 }
@@ -98,9 +98,10 @@ pub fn supplement_refset_from_bam(
         };
         let region = Region::new(gene.chrom.as_str(), start_pos..=end_pos);
 
-        // Keep `known` strictly immutable during read accumulation so single-read noise
-        // cannot bootstrap other unannotated splice sites before `min_reads` filtering.
-        let known: FxHashSet<u32> = gene.acc.iter().chain(gene.don.iter()).copied().collect();
+        // Keep annotated donor and acceptor sets separate and immutable during read accumulation
+        // so single-read noise cannot chain and a novel donor cannot anchor on an annotated acceptor.
+        let anno_don_set: FxHashSet<u32> = gene.don.iter().copied().collect();
+        let anno_acc_set: FxHashSet<u32> = gene.acc.iter().copied().collect();
         let mut novel_don_counts: FxHashMap<u32, usize> = FxHashMap::default();
         let mut novel_acc_counts: FxHashMap<u32, usize> = FxHashMap::default();
 
@@ -122,12 +123,16 @@ pub fn supplement_refset_from_bam(
                 continue;
             }
 
-            // Honor STAR/HISAT2 `XS` junction strand tag when present; fall back to read
-            // strand only when `XS` is absent (or accept either if `unstranded_fallback`).
+            // Honor STAR/HISAT2 `XS` junction strand tag strictly when present.
+            // When `XS` is absent, paired-end reads have opposite-strand mates (and unknown FR/RF
+            // protocol), so accept them (or any read when `unstranded_fallback`) and rely on
+            // role-matched annotated splice-site anchoring.
             let strand_ok = match extract_xs_strand(&rec) {
                 Some(xs_pos) => xs_pos == gene.strand,
                 None => {
-                    opts.unstranded_fallback || (!flags.is_reverse_complemented() == gene.strand)
+                    opts.unstranded_fallback
+                        || flags.is_segmented()
+                        || (!flags.is_reverse_complemented() == gene.strand)
                 }
             };
             if !strand_ok {
@@ -155,7 +160,10 @@ pub fn supplement_refset_from_bam(
                         let donor = refpos - 1;
                         refpos = refpos.saturating_add(len);
                         let accep = refpos;
-                        if one_known_required && !known.contains(&donor) && !known.contains(&accep) {
+                        if one_known_required
+                            && !anno_don_set.contains(&donor)
+                            && !anno_acc_set.contains(&accep)
+                        {
                             continue;
                         }
                         *novel_don_counts.entry(donor).or_insert(0) += 1;
@@ -165,9 +173,6 @@ pub fn supplement_refset_from_bam(
                 }
             }
         }
-
-        let anno_don_set: FxHashSet<u32> = gene.don.iter().copied().collect();
-        let anno_acc_set: FxHashSet<u32> = gene.acc.iter().copied().collect();
 
         let mut new_don: Vec<u32> = novel_don_counts
             .into_iter()

@@ -1,8 +1,7 @@
 //! Deterministic, zero-dependency `<out>.manifest.json` (`schema_version: 1`)
 //! read/write and atomic update helpers uniting all Langur differential modalities
-//! (`.diff.gz`, `.gene.diff.gz`, `.dge.diff.gz`, `.annotated.diff.gz`, `cohort_qc.tsv`,
-//! and reserved `v1.5.0` `apa` slot) for downstream consumers such as `langur annotate`
-//! and `langur report`.
+//! (`.diff.gz`, `.gene.diff.gz`, `.dge.diff.gz`, `.apa.diff.gz`, `.annotated.diff.gz`,
+//! `cohort_qc.tsv`) for downstream consumers such as `langur annotate` and `langur report`.
 
 use crate::error::{LangurError, Result};
 use std::collections::BTreeMap;
@@ -38,7 +37,7 @@ pub struct ManifestFiles {
     pub dge: Option<String>,
     pub annotated: Option<String>,
     pub qc: Option<String>,
-    /// Reserved for v1.5.0 PAS-anchored APA table.
+    /// PAS-anchored differential APA table (`.apa.diff.gz`).
     pub apa: Option<String>,
 }
 
@@ -50,7 +49,7 @@ pub struct ManifestModalities {
     pub dge: bool,
     pub annotated: bool,
     pub qc: bool,
-    /// Reserved for v1.5.0 PAS-anchored APA modality.
+    /// PAS-anchored differential APA modality.
     pub apa: bool,
 }
 

@@ -112,8 +112,7 @@ pub fn reduce_graph(edges: &[PathEdge], max_it: usize, max_iso: usize) -> Vec<Re
             // Deterministic truncation by descending count, then lexicographic node path
             paths.sort_by(|a, b| {
                 b.count
-                    .partial_cmp(&a.count)
-                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .total_cmp(&a.count)
                     .then_with(|| a.nodes.cmp(&b.nodes))
             });
             paths.truncate(cap);
