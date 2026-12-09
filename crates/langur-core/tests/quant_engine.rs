@@ -1836,3 +1836,648 @@ chr1\ttest\texon\t1501\t1800\t.\t+\t.\tgene_id \"G_CE\"; transcript_id \"T_EXC\"
     assert_eq!(psi_pe1, psi_pe4, "rescued PE .psi.gz must be bit-identical between -t 1 and -t 4");
     assert_eq!(map_pe1, map_pe4, "rescued PE .map.gz must be bit-identical between -t 1 and -t 4");
 }
+
+#[test]
+fn test_milestone3_microexon_psi_calibration_3_to_21bp_anno_novel_se_pe_bias_1mm_minus_strand() {
+    use langur_core::annotation::{supplement_refset_from_sj, SjSupplementOptions};
+
+    let dir = tempdir().unwrap();
+    let rlen = 101usize;
+    let lengths = [3usize, 6, 9, 12, 15, 21];
+
+    // 24 synthetic microexon genes: 6 lengths x {annotated, --sj novel} x {'+', '-' strand}.
+    // Each gene: E1 (250 bp), intron (300 bp), ME (L bp), intron (300 bp), E3 (250 bp).
+    let stride = 2000usize;
+    let total_len = (lengths.len() * 4 + 2) * stride;
+    let mut chr = pseudo_dna(90210, total_len);
+    let mut gtf = String::new();
+    let mut sj_lines = String::new();
+
+    struct GeneCase {
+        name: String,
+        l: usize,
+        is_novel: bool,
+        is_pos: bool,
+        t_inc: Vec<u8>, // 5'->3' transcript sequence
+        t_exc: Vec<u8>,
+    }
+    let mut cases = Vec::new();
+
+    for (idx_i, &l) in lengths.iter().enumerate() {
+        for &is_novel in &[false, true] {
+            for &is_pos in &[true, false] {
+                let slot = idx_i * 4 + usize::from(is_novel) * 2 + usize::from(!is_pos);
+                let base = (slot + 1) * stride; // 0-based
+                let e1_s = base + 100;
+                let e1_e = e1_s + 250; // 0-based half-open
+                let me_s = e1_e + 300;
+                let me_e = me_s + l;
+                let e3_s = me_e + 300;
+                let e3_e = e3_s + 250;
+
+                if is_pos {
+                    chr[e1_e..e1_e + 2].copy_from_slice(b"GT");
+                    chr[me_s - 2..me_s].copy_from_slice(b"AG");
+                    chr[me_e..me_e + 2].copy_from_slice(b"GT");
+                    chr[e3_s - 2..e3_s].copy_from_slice(b"AG");
+                } else {
+                    // Minus-strand canonical GT-AG appears on forward genome as CT..AC
+                    chr[e1_e..e1_e + 2].copy_from_slice(b"CT");
+                    chr[me_s - 2..me_s].copy_from_slice(b"AC");
+                    chr[me_e..me_e + 2].copy_from_slice(b"CT");
+                    chr[e3_s - 2..e3_s].copy_from_slice(b"AC");
+                }
+
+                let strand_ch = if is_pos { '+' } else { '-' };
+                let strand_tag = if is_pos { "P" } else { "M" };
+                let gname = if is_novel {
+                    format!("G_NOV_{l}_{strand_tag}")
+                } else {
+                    format!("G_ANNO_{l}_{strand_tag}")
+                };
+
+                gtf.push_str(&format!(
+                    "chr1\tT\texon\t{}\t{}\t.\t{strand_ch}\t.\tgene_id \"{gname}\"; transcript_id \"{gname}_EXC\";\n\
+                     chr1\tT\texon\t{}\t{}\t.\t{strand_ch}\t.\tgene_id \"{gname}\"; transcript_id \"{gname}_EXC\";\n",
+                    e1_s + 1, e1_e, e3_s + 1, e3_e
+                ));
+                if !is_novel {
+                    gtf.push_str(&format!(
+                        "chr1\tT\texon\t{}\t{}\t.\t{strand_ch}\t.\tgene_id \"{gname}\"; transcript_id \"{gname}_INC\";\n\
+                         chr1\tT\texon\t{}\t{}\t.\t{strand_ch}\t.\tgene_id \"{gname}\"; transcript_id \"{gname}_INC\";\n\
+                         chr1\tT\texon\t{}\t{}\t.\t{strand_ch}\t.\tgene_id \"{gname}\"; transcript_id \"{gname}_INC\";\n",
+                        e1_s + 1, e1_e, me_s + 1, me_e, e3_s + 1, e3_e
+                    ));
+                } else {
+                    let sj_strand = if is_pos { 1 } else { 2 };
+                    sj_lines.push_str(&format!(
+                        "chr1\t{}\t{}\t{sj_strand}\t1\t0\t50\t0\t30\n\
+                         chr1\t{}\t{}\t{sj_strand}\t1\t0\t50\t0\t30\n",
+                        e1_e + 1, me_s, me_e + 1, e3_s
+                    ));
+                }
+
+                let (t_inc, t_exc) = if is_pos {
+                    let mut ti = Vec::new();
+                    ti.extend_from_slice(&chr[e1_s..e1_e]);
+                    ti.extend_from_slice(&chr[me_s..me_e]);
+                    ti.extend_from_slice(&chr[e3_s..e3_e]);
+                    let mut te = Vec::new();
+                    te.extend_from_slice(&chr[e1_s..e1_e]);
+                    te.extend_from_slice(&chr[e3_s..e3_e]);
+                    (ti, te)
+                } else {
+                    let mut ti = Vec::new();
+                    ti.extend_from_slice(&revcomp(&chr[e3_s..e3_e]));
+                    ti.extend_from_slice(&revcomp(&chr[me_s..me_e]));
+                    ti.extend_from_slice(&revcomp(&chr[e1_s..e1_e]));
+                    let mut te = Vec::new();
+                    te.extend_from_slice(&revcomp(&chr[e3_s..e3_e]));
+                    te.extend_from_slice(&revcomp(&chr[e1_s..e1_e]));
+                    (ti, te)
+                };
+
+                cases.push(GeneCase {
+                    name: gname,
+                    l,
+                    is_novel,
+                    is_pos,
+                    t_inc,
+                    t_exc,
+                });
+            }
+        }
+    }
+
+    let mut refset =
+        load_gtf_reader(BufReader::new(Cursor::new(&gtf)), &GtfOptions::default()).unwrap();
+    let sj_path = dir.path().join("micro.SJ.out.tab");
+    std::fs::write(&sj_path, &sj_lines).unwrap();
+    supplement_refset_from_sj(&mut refset, &[sj_path], &SjSupplementOptions::default()).unwrap();
+
+    let idx_path = dir.path().join("micro_cal.lidx");
+    let icfg = IndexBuildConfig {
+        minimizer_k: 13,
+        minimizer_w: 5,
+        decoy_mode: DecoyMode::None,
+        ..Default::default()
+    };
+    build_index_from_memory(&[("chr1", &chr)], &refset, &idx_path, &icfg).unwrap();
+    let idx = MmapIndex::open(&idx_path).unwrap();
+
+    for &mode in &[
+        "SE_CLEAN_50",
+        "SE_CLEAN_80",
+        "SE_1MM_IN_ME_50",
+        "PE_CLEAN_50",
+        "SE_BIAS_50",
+    ] {
+        let mut fq1 = String::new();
+        let mut fq2 = String::new();
+        let mut rid = 0usize;
+        let is_pe = mode == "PE_CLEAN_50";
+        let bias = mode == "SE_BIAS_50";
+        let (inc_mult, exc_mult) = if mode == "SE_CLEAN_80" {
+            (4usize, 1usize)
+        } else {
+            (1, 1)
+        };
+
+        for c in &cases {
+            if is_pe {
+                let frag = 220usize;
+                for off in 0..=(c.t_inc.len() - frag) {
+                    let r1 = &c.t_inc[off..off + rlen];
+                    let r2 = revcomp(&c.t_inc[off + frag - rlen..off + frag]);
+                    fq1.push_str(&format!(
+                        "@i{rid}/1\n{}\n+\n{}\n",
+                        std::str::from_utf8(r1).unwrap(),
+                        "I".repeat(rlen)
+                    ));
+                    fq2.push_str(&format!(
+                        "@i{rid}/2\n{}\n+\n{}\n",
+                        std::str::from_utf8(&r2).unwrap(),
+                        "I".repeat(rlen)
+                    ));
+                    rid += 1;
+                }
+                for off in 0..=(c.t_exc.len() - frag) {
+                    let r1 = &c.t_exc[off..off + rlen];
+                    let r2 = revcomp(&c.t_exc[off + frag - rlen..off + frag]);
+                    fq1.push_str(&format!(
+                        "@e{rid}/1\n{}\n+\n{}\n",
+                        std::str::from_utf8(r1).unwrap(),
+                        "I".repeat(rlen)
+                    ));
+                    fq2.push_str(&format!(
+                        "@e{rid}/2\n{}\n+\n{}\n",
+                        std::str::from_utf8(&r2).unwrap(),
+                        "I".repeat(rlen)
+                    ));
+                    rid += 1;
+                }
+            } else {
+                for off in 0..=(c.t_inc.len() - rlen) {
+                    let mut read = c.t_inc[off..off + rlen].to_vec();
+                    if mode == "SE_1MM_IN_ME_50" {
+                        let me_mid = 250 + c.l / 2;
+                        if off <= me_mid && me_mid < off + rlen {
+                            let p = me_mid - off;
+                            read[p] = if read[p] == b'A' { b'C' } else { b'A' };
+                        }
+                    }
+                    let rs = std::str::from_utf8(&read).unwrap();
+                    for _ in 0..inc_mult {
+                        fq1.push_str(&format!("@i{rid}\n{rs}\n+\n{}\n", "I".repeat(rlen)));
+                        rid += 1;
+                    }
+                }
+                for off in 0..=(c.t_exc.len() - rlen) {
+                    let mut read = c.t_exc[off..off + rlen].to_vec();
+                    if mode == "SE_1MM_IN_ME_50" {
+                        let jpos = 250 + 1;
+                        if off <= jpos && jpos < off + rlen {
+                            let p = jpos - off;
+                            read[p] = if read[p] == b'A' { b'C' } else { b'A' };
+                        }
+                    }
+                    let rs = std::str::from_utf8(&read).unwrap();
+                    for _ in 0..exc_mult {
+                        fq1.push_str(&format!("@e{rid}\n{rs}\n+\n{}\n", "I".repeat(rlen)));
+                        rid += 1;
+                    }
+                }
+            }
+        }
+
+        let p1 = dir.path().join(format!("{mode}_R1.fq"));
+        std::fs::write(&p1, &fq1).unwrap();
+        let p2 = if is_pe {
+            let p = dir.path().join(format!("{mode}_R2.fq"));
+            std::fs::write(&p, &fq2).unwrap();
+            Some(p)
+        } else {
+            None
+        };
+
+        let run_once = |threads: usize, suffix: &str| {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .unwrap();
+            let out = dir.path().join(format!("{mode}_{suffix}"));
+            let mut qcfg = QuantConfig {
+                r1: p1.clone(),
+                r2: p2.clone(),
+                out_prefix: out,
+                bias_correct: bias,
+                chunk_size: 256,
+                ..Default::default()
+            };
+            qcfg.align.strand_mode = StrandMode::ForwardFR;
+            pool.install(|| quantify_sample(&idx, &qcfg).unwrap());
+            read_gz_string(&dir.path().join(format!("{mode}_{suffix}.psi.gz")))
+        };
+
+        let psi_txt = run_once(1, "t1");
+        if mode == "SE_1MM_IN_ME_50" || mode == "PE_CLEAN_50" {
+            let psi_t4 = run_once(4, "t4");
+            assert_eq!(
+                psi_txt, psi_t4,
+                "{mode}: .psi.gz must be bit-identical between -t 1 and -t 4"
+            );
+        }
+
+        let true_psi = if mode == "SE_CLEAN_80" { 0.80 } else { 0.50 };
+        let tol = match mode {
+            "SE_CLEAN_50" | "SE_CLEAN_80" | "PE_CLEAN_50" => 1e-3,
+            "SE_BIAS_50" => 0.035,
+            "SE_1MM_IN_ME_50" => 0.025,
+            _ => unreachable!(),
+        };
+
+        let mut seen = 0usize;
+        let mut bias_sum = 0.0f64;
+        let mut short_bias_sum = 0.0f64;
+        let mut short_cnt = 0usize;
+        for c in &cases {
+            let line = psi_txt
+                .lines()
+                .skip(1)
+                .find(|l| {
+                    let cols: Vec<&str> = l.split('\t').collect();
+                    cols.first() == Some(&c.name.as_str()) && cols.get(4) == Some(&"CE")
+                })
+                .unwrap_or_else(|| panic!("{mode}: missing CE row for {}", c.name));
+            let cols: Vec<&str> = line.split('\t').collect();
+            let psi: f64 = cols[5].parse().unwrap();
+            let tot: f64 = cols[8].parse().unwrap();
+            let iv: f64 = cols[14].parse().unwrap();
+            let edges = cols[13];
+            assert!(
+                (psi - true_psi).abs() < tol,
+                "{mode} {} (L={}, novel={}, pos={}): expected Psi={true_psi:.4} ± {tol}, got {psi:.4} (tot={tot}, edges={edges})",
+                c.name, c.l, c.is_novel, c.is_pos
+            );
+            bias_sum += psi - true_psi;
+            if c.l <= 6 {
+                short_bias_sum += psi - true_psi;
+                short_cnt += 1;
+            }
+
+            // Verify exact physical Total_Reads (zero double-counting) and unscaled column-14 Edges
+            if mode == "SE_CLEAN_50" {
+                let m = if c.is_novel { 8usize } else { 4usize };
+                let exp_edge = if c.l < m {
+                    rlen - c.l - 2 * m + 1
+                } else {
+                    rlen - 2 * m + 1
+                };
+                let exp_double = rlen - c.l - 2 * m + 1;
+                let exp_phys = (2 * exp_edge - exp_double + 94) as f64;
+                assert!(
+                    (tot - exp_phys).abs() < 1e-6,
+                    "{mode} {}: expected exact physical Total_Reads={exp_phys}, got {tot} (edges={edges})",
+                    c.name
+                );
+                assert!(
+                    edges.contains(&format!("1-2:{exp_edge}.0"))
+                        && edges.contains(&format!("2-3:{exp_edge}.0"))
+                        && edges.contains("1-3:94.0"),
+                    "{mode} {}: column-14 Edges must remain unscaled raw counts (expected {exp_edge}, got {edges})",
+                    c.name
+                );
+                // Inf_Var must reflect Kish/physical variance (strictly >= Beta(psi, tot) and never halved)
+                let min_expected_iv = 0.25 / (exp_phys + 4.0);
+                assert!(
+                    iv >= min_expected_iv,
+                    "{mode} {}: Inf_Var={iv:.6} too small (< {min_expected_iv:.6}) for physical depth {exp_phys}",
+                    c.name
+                );
+            }
+            seen += 1;
+        }
+        assert_eq!(seen, cases.len());
+        if mode == "SE_BIAS_50" {
+            let mean_bias = bias_sum / (seen as f64);
+            let short_mean_bias = short_bias_sum / (short_cnt as f64);
+            assert!(
+                mean_bias.abs() < 0.008 && short_mean_bias.abs() < 0.012,
+                "SE_BIAS_50 systematic bias detected: mean_bias={mean_bias:+.4}, short_3_6bp_mean_bias={short_mean_bias:+.4}"
+            );
+        }
+    }
+}
+
+#[test]
+fn test_milestone3_microexon_short_flank_complex_kn2_gibbs_and_inf_var_coverage() {
+    use langur_core::annotation::{supplement_refset_from_sj, SjSupplementOptions};
+    use langur_core::events::quantify_all_events_with_double_jnc;
+    use rustc_hash::FxHashMap;
+
+    let dir = tempdir().unwrap();
+    let rlen = 101usize;
+
+    // --- Part A: Short terminal flanking exon (E1 = 50 bp + ME = 6 bp novel --sj + E3 = 200 bp) ---
+    let mut chr = pseudo_dna(51515, 6000);
+    // Gene 1: short terminal E1 (50 bp), ME (6 bp novel), E3 (200 bp)
+    let (e1_s, e1_e) = (100usize, 150usize);
+    let (me_s, me_e) = (450usize, 456usize);
+    let (e3_s, e3_e) = (756usize, 956usize);
+    chr[e1_e..e1_e + 2].copy_from_slice(b"GT");
+    chr[me_s - 2..me_s].copy_from_slice(b"AG");
+    chr[me_e..me_e + 2].copy_from_slice(b"GT");
+    chr[e3_s - 2..e3_s].copy_from_slice(b"AG");
+
+    // Gene 2: complex K_n >= 2 microexon with downstream AA (4 isoforms at 25% each -> Psi_ME = 0.50)
+    // E1 (200 bp) -> [ME (6 bp)] -> [E2a (15 bp AA)] -> E2b (200 bp)
+    let (c_e1_s, c_e1_e) = (2100usize, 2300usize);
+    let (c_me_s, c_me_e) = (2600usize, 2606usize);
+    let (c_aa_s, c_e2_e) = (2906usize, 3121usize); // 15 bp AA [2906..2921) + 200 bp E2b [2921..3121)
+    let c_e2_s = 2921usize;
+    chr[c_e1_e..c_e1_e + 2].copy_from_slice(b"GT");
+    chr[c_me_s - 2..c_me_s].copy_from_slice(b"AG");
+    chr[c_me_e..c_me_e + 2].copy_from_slice(b"GT");
+    chr[c_aa_s - 2..c_aa_s].copy_from_slice(b"AG");
+    chr[c_e2_s - 2..c_e2_s].copy_from_slice(b"AG");
+
+    let gtf = format!(
+        "chr1\tT\texon\t{}\t{}\t.\t+\t.\tgene_id \"G_SHORT\"; transcript_id \"S_EXC\";\n\
+         chr1\tT\texon\t{}\t{}\t.\t+\t.\tgene_id \"G_SHORT\"; transcript_id \"S_EXC\";\n\
+         chr1\tT\texon\t{}\t{}\t.\t+\t.\tgene_id \"G_CPLX\"; transcript_id \"C_I1\";\n\
+         chr1\tT\texon\t{}\t{}\t.\t+\t.\tgene_id \"G_CPLX\"; transcript_id \"C_I1\";\n\
+         chr1\tT\texon\t{}\t{}\t.\t+\t.\tgene_id \"G_CPLX\"; transcript_id \"C_I1\";\n\
+         chr1\tT\texon\t{}\t{}\t.\t+\t.\tgene_id \"G_CPLX\"; transcript_id \"C_I2\";\n\
+         chr1\tT\texon\t{}\t{}\t.\t+\t.\tgene_id \"G_CPLX\"; transcript_id \"C_I2\";\n\
+         chr1\tT\texon\t{}\t{}\t.\t+\t.\tgene_id \"G_CPLX\"; transcript_id \"C_I2\";\n\
+         chr1\tT\texon\t{}\t{}\t.\t+\t.\tgene_id \"G_CPLX\"; transcript_id \"C_E1\";\n\
+         chr1\tT\texon\t{}\t{}\t.\t+\t.\tgene_id \"G_CPLX\"; transcript_id \"C_E1\";\n\
+         chr1\tT\texon\t{}\t{}\t.\t+\t.\tgene_id \"G_CPLX\"; transcript_id \"C_E2\";\n\
+         chr1\tT\texon\t{}\t{}\t.\t+\t.\tgene_id \"G_CPLX\"; transcript_id \"C_E2\";\n",
+        e1_s + 1, e1_e, e3_s + 1, e3_e,
+        c_e1_s + 1, c_e1_e, c_me_s + 1, c_me_e, c_aa_s + 1, c_e2_e,
+        c_e1_s + 1, c_e1_e, c_me_s + 1, c_me_e, c_e2_s + 1, c_e2_e,
+        c_e1_s + 1, c_e1_e, c_aa_s + 1, c_e2_e,
+        c_e1_s + 1, c_e1_e, c_e2_s + 1, c_e2_e,
+    );
+    let mut refset =
+        load_gtf_reader(BufReader::new(Cursor::new(&gtf)), &GtfOptions::default()).unwrap();
+    let sj_path = dir.path().join("short.SJ.out.tab");
+    std::fs::write(
+        &sj_path,
+        format!(
+            "chr1\t{}\t{}\t1\t1\t0\t50\t0\t30\n\
+             chr1\t{}\t{}\t1\t1\t0\t50\t0\t30\n",
+            e1_e + 1, me_s, me_e + 1, e3_s
+        ),
+    )
+    .unwrap();
+    supplement_refset_from_sj(&mut refset, &[sj_path], &SjSupplementOptions::default()).unwrap();
+
+    let idx_path = dir.path().join("short_cplx.lidx");
+    let icfg = IndexBuildConfig {
+        minimizer_k: 13,
+        minimizer_w: 5,
+        decoy_mode: DecoyMode::None,
+        ..Default::default()
+    };
+    build_index_from_memory(&[("chr1", &chr)], &refset, &idx_path, &icfg).unwrap();
+    let idx = MmapIndex::open(&idx_path).unwrap();
+
+    let mut fq = String::new();
+    let mut rid = 0usize;
+    let mut emit_tx = |seq: &[u8]| {
+        for off in 0..=(seq.len() - rlen) {
+            let s = std::str::from_utf8(&seq[off..off + rlen]).unwrap();
+            fq.push_str(&format!("@r{rid}\n{s}\n+\n{}\n", "I".repeat(rlen)));
+            rid += 1;
+        }
+    };
+
+    // G_SHORT transcripts (50% inc, 50% exc)
+    let mut s_inc = Vec::new();
+    s_inc.extend_from_slice(&chr[e1_s..e1_e]);
+    s_inc.extend_from_slice(&chr[me_s..me_e]);
+    s_inc.extend_from_slice(&chr[e3_s..e3_e]);
+    let mut s_exc = Vec::new();
+    s_exc.extend_from_slice(&chr[e1_s..e1_e]);
+    s_exc.extend_from_slice(&chr[e3_s..e3_e]);
+    emit_tx(&s_inc);
+    emit_tx(&s_exc);
+
+    // G_CPLX 4 transcripts (25% each -> Psi_ME = 0.50)
+    let mut c_i1 = Vec::new();
+    c_i1.extend_from_slice(&chr[c_e1_s..c_e1_e]);
+    c_i1.extend_from_slice(&chr[c_me_s..c_me_e]);
+    c_i1.extend_from_slice(&chr[c_aa_s..c_e2_e]);
+    let mut c_i2 = Vec::new();
+    c_i2.extend_from_slice(&chr[c_e1_s..c_e1_e]);
+    c_i2.extend_from_slice(&chr[c_me_s..c_me_e]);
+    c_i2.extend_from_slice(&chr[c_e2_s..c_e2_e]);
+    let mut c_e1 = Vec::new();
+    c_e1.extend_from_slice(&chr[c_e1_s..c_e1_e]);
+    c_e1.extend_from_slice(&chr[c_aa_s..c_e2_e]);
+    let mut c_e2 = Vec::new();
+    c_e2.extend_from_slice(&chr[c_e1_s..c_e1_e]);
+    c_e2.extend_from_slice(&chr[c_e2_s..c_e2_e]);
+    for tx in [&c_i1, &c_i2, &c_e1, &c_e2] {
+        emit_tx(tx);
+    }
+
+    let fq_path = dir.path().join("short_cplx.fq");
+    std::fs::write(&fq_path, &fq).unwrap();
+    let out = dir.path().join("short_cplx_out");
+    let mut qcfg = QuantConfig {
+        r1: fq_path,
+        out_prefix: out,
+        bias_correct: false,
+        ..Default::default()
+    };
+    qcfg.align.strand_mode = StrandMode::ForwardFR;
+    quantify_sample(&idx, &qcfg).unwrap();
+
+    let psi_txt = read_gz_string(&dir.path().join("short_cplx_out.psi.gz"));
+    // Verify G_SHORT: exact Psi = 0.5000 (43 inc reads + 47 exc reads = 90 physical reads)
+    let short_line = psi_txt
+        .lines()
+        .skip(1)
+        .find(|l| {
+            let c: Vec<&str> = l.split('\t').collect();
+            c.first() == Some(&"G_SHORT") && c.get(4) == Some(&"CE")
+        })
+        .expect("missing G_SHORT CE");
+    let sc: Vec<&str> = short_line.split('\t').collect();
+    let s_psi: f64 = sc[5].parse().unwrap();
+    let s_tot: f64 = sc[8].parse().unwrap();
+    assert!(
+        (s_psi - 0.50).abs() < 1e-3,
+        "short-flank 6 bp novel microexon must be unbiased (got psi={s_psi:.4}, line={short_line})"
+    );
+    assert!(
+        (s_tot - 90.0).abs() < 1e-6,
+        "short-flank 6 bp novel microexon physical Total_Reads must be 43+47=90 (got {s_tot}, line={short_line})"
+    );
+
+    // Verify G_CPLX: K_n >= 2 Gibbs path is unbiased and physical Total_Reads is deduplicated
+    let cplx_line = psi_txt
+        .lines()
+        .skip(1)
+        .find(|l| {
+            let c: Vec<&str> = l.split('\t').collect();
+            c.first() == Some(&"G_CPLX") && c.get(4) == Some(&"CE")
+        })
+        .expect("missing G_CPLX CE");
+    let cc: Vec<&str> = cplx_line.split('\t').collect();
+    let c_psi: f64 = cc[5].parse().unwrap();
+    let c_tot: f64 = cc[8].parse().unwrap();
+    let c_kn: &str = cc[9];
+    let c_iv: f64 = cc[14].parse().unwrap();
+    assert!(
+        c_kn == "K2" || c_kn == "K3",
+        "expected complex K2/K3 microexon, got {c_kn} (line={cplx_line})"
+    );
+    assert!(
+        (c_psi - 0.50).abs() < 0.01,
+        "complex K_n>=2 microexon must be unbiased (got psi={c_psi:.4}, line={cplx_line})"
+    );
+    // 2x94=188 inc edge hits on each side with 2x88=176 double-junction reads -> 200 physical inc + 188 exc = 388 physical reads
+    assert!(
+        (c_tot - 388.0).abs() < 2.0,
+        "complex K_n>=2 microexon physical Total_Reads must be ~388 (not ~564), got {c_tot} (line={cplx_line})"
+    );
+    // Gibbs Inf_Var must stay in the physical variance regime (not halved by double-counting!)
+    assert!(
+        c_iv >= 0.00055,
+        "complex K_n>=2 Gibbs Inf_Var={c_iv:.6} appears artificially deflated (line={cplx_line})"
+    );
+
+    // --- Part B: Monte Carlo 90% CI coverage & Inf_Var calibration on a 6 bp novel microexon ---
+    // Simulate 400 independent Poisson draws of (D ~ Poisson(N * psi * 80/94), Y ~ Poisson(N * (1-psi)))
+    // with 100% double-junction overlap on G_SHORT's 6 bp novel microexon geometry (long flanks via EventConfig).
+    let mut rng_s = 0xDEAD_BEEF_CAFE_1234u64;
+    let mut next_u01 = || -> f64 {
+        rng_s ^= rng_s >> 12;
+        rng_s ^= rng_s << 25;
+        rng_s ^= rng_s >> 27;
+        let v = rng_s.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 11;
+        ((v as f64) + 0.5) / ((1u64 << 53) as f64)
+    };
+    let mut sample_poisson = |lambda: f64| -> f64 {
+        // Exact Knuth algorithm (lambda <= 60; split into chunks of <= 15 for stability)
+        let mut rem = lambda;
+        let mut total = 0u64;
+        while rem > 0.0 {
+            let chunk = rem.min(15.0);
+            let l = (-chunk).exp();
+            let mut k = 0u64;
+            let mut p = 1.0;
+            loop {
+                k += 1;
+                p *= next_u01();
+                if p <= l {
+                    break;
+                }
+            }
+            total += k - 1;
+            rem -= chunk;
+        }
+        total as f64
+    };
+
+    // Build a clean 3-exon novel 6 bp microexon index for fast Stage-2 Monte Carlo evaluation
+    let mut mc_chr = pseudo_dna(77777, 2000);
+    mc_chr[350..352].copy_from_slice(b"GT");
+    mc_chr[648..650].copy_from_slice(b"AG");
+    mc_chr[656..658].copy_from_slice(b"GT");
+    mc_chr[954..956].copy_from_slice(b"AG");
+    let mc_gtf = "\
+chr1\tT\texon\t101\t350\t.\t+\t.\tgene_id \"G_MC\"; transcript_id \"MC_EXC\";
+chr1\tT\texon\t957\t1206\t.\t+\t.\tgene_id \"G_MC\"; transcript_id \"MC_EXC\";
+";
+    let mut mc_ref =
+        load_gtf_reader(BufReader::new(Cursor::new(mc_gtf)), &GtfOptions::default()).unwrap();
+    let mc_sj = dir.path().join("mc.SJ.out.tab");
+    std::fs::write(
+        &mc_sj,
+        "chr1\t351\t650\t1\t1\t0\t50\t0\t30\nchr1\t657\t956\t1\t1\t0\t50\t0\t30\n",
+    )
+    .unwrap();
+    supplement_refset_from_sj(&mut mc_ref, &[mc_sj], &SjSupplementOptions::default()).unwrap();
+    let mc_idx_path = dir.path().join("mc.lidx");
+    build_index_from_memory(&[("chr1", &mc_chr)], &mc_ref, &mc_idx_path, &icfg).unwrap();
+    let mc_idx = MmapIndex::open(&mc_idx_path).unwrap();
+
+    let ev_cfg = EventConfig {
+        mean_read_len: 101.0,
+        min_anno_overhang: 4,
+        min_overhang: 8,
+        ..Default::default()
+    };
+
+    for &true_psi in &[0.50f64, 0.80f64] {
+        let n_reps = 400usize;
+        let rate_scale = 60.0f64; // ~60 physical reads per replicate
+        let mut psis = Vec::with_capacity(n_reps);
+        let mut ivs = Vec::with_capacity(n_reps);
+        let mut covered = 0usize;
+
+        for _ in 0..n_reps {
+            let d = sample_poisson(rate_scale * true_psi * (80.0 / 94.0));
+            let y = sample_poisson(rate_scale * (1.0 - true_psi));
+            if d + y < 1.0 {
+                continue;
+            }
+            let final_nodes: FxHashMap<(u32, u16), f64> = FxHashMap::default();
+            let mut final_edges: FxHashMap<(u32, u16, u16), (f64, u32, u32)> = FxHashMap::default();
+            let mut final_dj: FxHashMap<(u32, u16), f64> = FxHashMap::default();
+            if d > 0.0 {
+                final_edges.insert((0, 0, 1), (d, 20, 2));
+                final_edges.insert((0, 1, 2), (d, 20, 2));
+                final_dj.insert((0, 1), d);
+            }
+            if y > 0.0 {
+                final_edges.insert((0, 0, 2), (y, 20, 2));
+            }
+            let evts = quantify_all_events_with_double_jnc(
+                &mc_idx,
+                &final_nodes,
+                &final_edges,
+                &final_dj,
+                &ev_cfg,
+            );
+            let ce = evts.iter().find(|e| e.event_type == "CE").unwrap();
+            let p = ce.psi.unwrap();
+            let lo = ce.ci_lo.unwrap();
+            let hi = ce.ci_hi.unwrap();
+            let iv = ce.inf_var.unwrap();
+            psis.push(p);
+            ivs.push(iv);
+            if lo <= true_psi && true_psi <= hi {
+                covered += 1;
+            }
+        }
+
+        let mean_psi = psis.iter().sum::<f64>() / (psis.len() as f64);
+        let emp_var = psis
+            .iter()
+            .map(|&p| (p - mean_psi) * (p - mean_psi))
+            .sum::<f64>()
+            / ((psis.len() - 1) as f64);
+        let mean_iv = ivs.iter().sum::<f64>() / (ivs.len() as f64);
+        let cov = (covered as f64) / (psis.len() as f64);
+        let var_ratio = mean_iv / emp_var;
+
+        assert!(
+            (mean_psi - true_psi).abs() < 0.015,
+            "MC true_psi={true_psi}: mean_psi={mean_psi:.4} biased"
+        );
+        assert!(
+            (0.85..=0.95).contains(&cov),
+            "MC true_psi={true_psi}: 90% CI coverage={cov:.3} out of [0.85, 0.95] (mean_iv={mean_iv:.6}, emp_var={emp_var:.6})"
+        );
+        assert!(
+            (0.80..=1.25).contains(&var_ratio),
+            "MC true_psi={true_psi}: mean_iv/emp_var={var_ratio:.3} out of [0.80, 1.25] (mean_iv={mean_iv:.6}, emp_var={emp_var:.6})"
+        );
+    }
+}

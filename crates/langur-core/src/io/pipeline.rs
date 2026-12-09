@@ -10,7 +10,7 @@ use crate::align::{
     SingleAlignOutcome, StrandMode,
 };
 use crate::error::{Result, LangurError};
-use crate::events::{quantify_all_events, EventConfig};
+use crate::events::{quantify_all_events_with_double_jnc, EventConfig};
 use crate::index::MmapIndex;
 use crate::io::fastq::{FastqBatchReader, FastqChunk};
 use crate::io::writers::{
@@ -1550,8 +1550,8 @@ pub fn quantify_sample_with_apa(
         (vbem_pass1, 0)
     };
 
-    // 6. Stage 1 -> Stage 2 routing (converged transcript/gene posteriors -> per-gene nodes/edges)
-    let (final_nodes, final_edges) = route_multimappers_to_stage2(
+    // 6. Stage 1 -> Stage 2 routing (converged transcript/gene posteriors -> per-gene nodes/edges/double-jnc)
+    let (final_nodes, final_edges, final_double_jnc) = route_multimappers_to_stage2(
         idx,
         &sample_counts,
         &vbem_final,
@@ -1568,7 +1568,13 @@ pub fn quantify_sample_with_apa(
     ev_cfg.min_anno_overhang = cfg.align.min_anno_overhang;
     ev_cfg.min_overhang = cfg.align.min_novel_overhang;
 
-    let events = quantify_all_events(idx, &final_nodes, &final_edges, &ev_cfg);
+    let events = quantify_all_events_with_double_jnc(
+        idx,
+        &final_nodes,
+        &final_edges,
+        &final_double_jnc,
+        &ev_cfg,
+    );
     let events_secs = t_ev0.elapsed().as_secs_f64();
 
     // 7b. Compute deterministic per-sample library QC metrics

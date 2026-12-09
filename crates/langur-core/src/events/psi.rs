@@ -91,9 +91,22 @@ pub fn quantify_all_events(
     final_edges: &FxHashMap<(u32, u16, u16), (f64, u32, u32)>,
     cfg: &EventConfig,
 ) -> Vec<EventRecord> {
+    let empty_dj: FxHashMap<(u32, u16), f64> = FxHashMap::default();
+    quantify_all_events_with_double_jnc(idx, final_nodes, final_edges, &empty_dj, cfg)
+}
+
+/// Quantify all splice-graph events with per-node double-junction overlap counts so reads spanning
+/// both flanking junctions of a short microexon do not inflate `Total_Reads` or halve `Inf_Var`.
+pub fn quantify_all_events_with_double_jnc(
+    idx: &MmapIndex,
+    final_nodes: &FxHashMap<(u32, u16), f64>,
+    final_edges: &FxHashMap<(u32, u16, u16), (f64, u32, u32)>,
+    final_double_jnc: &FxHashMap<(u32, u16), f64>,
+    cfg: &EventConfig,
+) -> Vec<EventRecord> {
     let n_genes = idx.genes().len();
 
-    // Group sparse node & edge counts per gene once in O(nnz)
+    // Group sparse node, edge, and double-junction counts per gene once in O(nnz)
     let mut gene_nodes_map: FxHashMap<u32, Vec<(u16, f64)>> = FxHashMap::default();
     for (&(gid, nid), &cnt) in final_nodes {
         if cnt > 0.0 {
@@ -112,13 +125,21 @@ pub fn quantify_all_events(
         }
     }
 
+    let mut gene_dj_map: FxHashMap<u32, Vec<(u16, f64)>> = FxHashMap::default();
+    for (&(gid, nid), &cnt) in final_double_jnc {
+        if cnt > 0.0 {
+            gene_dj_map.entry(gid).or_default().push((nid, cnt));
+        }
+    }
+
     let per_gene: Vec<Vec<EventRecord>> = (0..n_genes)
         .into_par_iter()
         .map(|gidx| {
             let gid = gidx as u32;
             let n_cnts = gene_nodes_map.get(&gid).map(Vec::as_slice).unwrap_or(&[]);
             let e_cnts = gene_edges_map.get(&gid).map(Vec::as_slice).unwrap_or(&[]);
-            quantify_gene_events(idx, gid, n_cnts, e_cnts, cfg)
+            let dj_cnts = gene_dj_map.get(&gid).map(Vec::as_slice).unwrap_or(&[]);
+            quantify_gene_events(idx, gid, n_cnts, e_cnts, dj_cnts, cfg)
         })
         .collect();
 
@@ -164,20 +185,63 @@ fn nodes_contiguous_psi(prev: &NodeRecord, next: &NodeRecord, is_pos_strand: boo
     }
 }
 
+#[inline]
+fn has_anno_outgoing(anno_jncs: &[crate::index::AnnoJunctionRecord], node: u16) -> bool {
+    let p = anno_jncs.partition_point(|j| j.src_node < node);
+    for j in &anno_jncs[p..] {
+        if j.src_node != node {
+            break;
+        }
+        if j.dst_node > node {
+            return true;
+        }
+    }
+    false
+}
+
+#[inline]
+fn has_anno_incoming(anno_jncs_by_dst: &[crate::index::AnnoJunctionRecord], node: u16) -> bool {
+    let p = anno_jncs_by_dst.partition_point(|j| j.dst_node < node);
+    for j in &anno_jncs_by_dst[p..] {
+        if j.dst_node != node {
+            break;
+        }
+        if j.src_node < node {
+            return true;
+        }
+    }
+    false
+}
+
 /// Compute true junction-overhang effective length for an edge `(u, v)`.
 ///
-/// Walks contiguous upstream exonic nodes from `u` (stopping at `max_side` or an upstream splice
-/// acceptor) and contiguous downstream exonic nodes from `v` (stopping at `max_side` or a
-/// downstream splice donor). This ensures:
-/// - Internal microexons (e.g. 15 bp `CE`) retain full mappable overhang space.
-/// - Tandem `TS`/`TE` nodes inside multi-node exons (e.g. a 2 bp `TS` sub-node contiguous with
-///   adjacent exonic nodes) never collapse `eff_len` to `~0.01`, which would otherwise amplify
-///   1-read skipping paths by ~90x!
-/// - True short terminal exons are floored at `0.15` relative effective length to guard against
-///   extreme variance inflation from noisy terminal reads.
+/// Walks contiguous upstream exonic nodes from `u` (stopping at `rlen` or an upstream splice
+/// acceptor) and contiguous downstream exonic nodes from `v` (stopping at `rlen` or a
+/// downstream splice donor), and models exact double-junction overhang shrinkage whenever a
+/// spliced microexon's contiguous exonic extent is strictly shorter than `min_ov` (so no
+/// single-junction read can terminate inside the microexon and every read must clear both
+/// flanking splice overhangs simultaneously).
 #[inline]
 pub fn edge_effective_length(
     nodes: &[NodeRecord],
+    is_pos_strand: bool,
+    u: u16,
+    v: u16,
+    is_annotated: bool,
+    cfg: &EventConfig,
+) -> f64 {
+    edge_effective_length_with_jncs(nodes, None, None, is_pos_strand, u, v, is_annotated, cfg)
+}
+
+/// Exact junction-overhang effective length using optional per-gene annotated junction slices
+/// (`anno_jncs` sorted by `(src, dst)` and `anno_jncs_by_dst` sorted by `(dst, src)`) to resolve
+/// annotated vs novel partner overhangs on ultra-short (`len < min_ov`) microexons.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub fn edge_effective_length_with_jncs(
+    nodes: &[NodeRecord],
+    anno_jncs: Option<&[crate::index::AnnoJunctionRecord]>,
+    anno_jncs_by_dst: Option<&[crate::index::AnnoJunctionRecord]>,
     is_pos_strand: bool,
     u: u16,
     v: u16,
@@ -195,41 +259,131 @@ pub fn edge_effective_length(
         cfg.min_overhang as f64
     };
     let ref_span = (rlen - 2.0 * (cfg.min_anno_overhang as f64) + 1.0).max(1.0);
-    let max_span = (rlen - 2.0 * min_ov + 1.0).max(1.0);
-    let max_side = (rlen - min_ov).max(1.0);
 
     // Walk contiguous upstream exonic extent ending at u's 3' boundary
-    let mut lu = 0.0f64;
-    let mut cur = u as usize;
+    let mut cu = 0.0f64;
+    let mut cur_u = u as usize;
+    let mut hit_acceptor = false;
     loop {
-        lu += nodes[cur].len as f64;
-        if lu >= max_side || nodes[cur].left_edge().is_acceptor() {
-            lu = max_side;
+        cu += nodes[cur_u].len as f64;
+        if nodes[cur_u].left_edge().is_acceptor() {
+            hit_acceptor = true;
             break;
         }
-        if cur > 0 && nodes_contiguous_psi(&nodes[cur - 1], &nodes[cur], is_pos_strand) {
-            cur -= 1;
+        if cu >= rlen {
+            break;
+        }
+        if cur_u > 0 && nodes_contiguous_psi(&nodes[cur_u - 1], &nodes[cur_u], is_pos_strand) {
+            cur_u -= 1;
         } else {
             break;
         }
     }
 
     // Walk contiguous downstream exonic extent starting at v's 5' boundary
-    let mut lv = 0.0f64;
-    let mut cur = v as usize;
+    let mut cv = 0.0f64;
+    let mut cur_v = v as usize;
+    let mut hit_donor = false;
     loop {
-        lv += nodes[cur].len as f64;
-        if lv >= max_side || nodes[cur].right_edge().is_donor() {
-            lv = max_side;
+        cv += nodes[cur_v].len as f64;
+        if nodes[cur_v].right_edge().is_donor() {
+            hit_donor = true;
             break;
         }
-        if cur + 1 < nodes.len() && nodes_contiguous_psi(&nodes[cur], &nodes[cur + 1], is_pos_strand)
+        if cv >= rlen {
+            break;
+        }
+        if cur_v + 1 < nodes.len()
+            && nodes_contiguous_psi(&nodes[cur_v], &nodes[cur_v + 1], is_pos_strand)
         {
-            cur += 1;
+            cur_v += 1;
         } else {
             break;
         }
     }
+
+    // Exact double-junction overhang shrinkage for ultra-short microexons (extent < min_ov):
+    // single-junction reads ending inside the microexon cannot satisfy `min_ov`, so every read
+    // crossing `(u, v)` must also traverse the opposite HARD (non-contiguous) splice boundary
+    // with its partner overhang. Guarding on `hard_left` / `hard_right` avoids falsely shrinking
+    // soft contiguous AA/AD/RI sub-nodes where reads can walk contiguously across the boundary.
+    let hard_left =
+        cur_u == 0 || !nodes_contiguous_psi(&nodes[cur_u - 1], &nodes[cur_u], is_pos_strand);
+    let hard_right = cur_v + 1 >= nodes.len()
+        || !nodes_contiguous_psi(&nodes[cur_v], &nodes[cur_v + 1], is_pos_strand);
+    let mut l_min = min_ov;
+    let mut r_min = min_ov;
+    if !is_contiguous && hit_acceptor && hard_left && cu < min_ov {
+        let m_in = match anno_jncs_by_dst {
+            Some(jncs_dst) => {
+                if has_anno_incoming(jncs_dst, cur_u as u16) {
+                    cfg.min_anno_overhang as f64
+                } else {
+                    cfg.min_overhang as f64
+                }
+            }
+            None => min_ov,
+        };
+        l_min = l_min.max(cu + m_in);
+        r_min = r_min.max(m_in - cu);
+    }
+    if !is_contiguous && hit_donor && hard_right && cv < min_ov {
+        let m_out = match anno_jncs {
+            Some(jncs_src) => {
+                if has_anno_outgoing(jncs_src, cur_v as u16) {
+                    cfg.min_anno_overhang as f64
+                } else {
+                    cfg.min_overhang as f64
+                }
+            }
+            None => min_ov,
+        };
+        r_min = r_min.max(cv + m_out);
+        l_min = l_min.max(m_out - cv);
+    }
+
+    let max_span = (rlen - l_min - r_min + 1.0).max(1.0);
+    let max_side_u = (rlen - r_min).max(1.0);
+    let max_side_v = (rlen - l_min).max(1.0);
+
+    // If `u` is an internal microexon preceded only by a short terminal exon (total upstream
+    // exonic span < max_side_u - cu), cap `lu` by the true available upstream exonic extent
+    // (early-exiting as soon as `tot >= max_side_u` for O(1) cost on large multi-exon genes),
+    // and symmetrically cap `lv` for short downstream terminal flanks.
+    let lu = if hit_acceptor {
+        if cur_u > 0 && cu < max_side_u {
+            let mut tot = cu;
+            for n in nodes[..cur_u].iter().rev() {
+                tot += n.len as f64;
+                if tot >= max_side_u {
+                    tot = max_side_u;
+                    break;
+                }
+            }
+            tot
+        } else {
+            max_side_u
+        }
+    } else {
+        cu.min(max_side_u)
+    };
+    let lv = if hit_donor {
+        if cur_v + 1 < nodes.len() && cv < max_side_v {
+            let mut tot = cv;
+            for n in &nodes[cur_v + 1..] {
+                tot += n.len as f64;
+                if tot >= max_side_v {
+                    tot = max_side_v;
+                    break;
+                }
+            }
+            tot
+        } else {
+            max_side_v
+        }
+    } else {
+        cv.min(max_side_v)
+    };
 
     let avail = (lu + lv - rlen + 1.0).clamp(1.0, max_span);
     (avail / ref_span).max(0.15)
@@ -240,6 +394,7 @@ fn quantify_gene_events(
     gene_id: u32,
     node_counts_raw: &[(u16, f64)],
     edge_counts_raw: &[(u16, u16, f64, u32, u32)],
+    node_double_jnc_raw: &[(u16, f64)],
     cfg: &EventConfig,
 ) -> Vec<EventRecord> {
     let gene = &idx.genes()[gene_id as usize];
@@ -249,12 +404,19 @@ fn quantify_gene_events(
         return Vec::new();
     }
     let anno_jncs = idx.gene_anno_junctions(gene_id);
+    let anno_jncs_by_dst = idx.gene_anno_junctions_by_dst(gene_id);
 
-    // Build local node count slice for O(1) lookup
+    // Build local node count & double-junction overlap slices for O(1) lookup
     let mut local_node_cnt = vec![0.0f64; n_nodes];
     for &(nid, c) in node_counts_raw {
         if (nid as usize) < n_nodes {
             local_node_cnt[nid as usize] += c;
+        }
+    }
+    let mut local_double_jnc = vec![0.0f64; n_nodes];
+    for &(nid, c) in node_double_jnc_raw {
+        if (nid as usize) < n_nodes {
+            local_double_jnc[nid as usize] += c;
         }
     }
 
@@ -280,7 +442,16 @@ fn quantify_gene_events(
             let touches_ri =
                 nodes[u as usize].motif() == EdgeMotif::RI || nodes[v as usize].motif() == EdgeMotif::RI;
             let adj_cnt = apply_pcr_stack_cap(raw_cnt, dpos, is_anno, touches_ri, cfg);
-            let eff_len = edge_effective_length(nodes, gene.is_pos_strand(), u, v, is_anno, cfg);
+            let eff_len = edge_effective_length_with_jncs(
+                nodes,
+                Some(anno_jncs),
+                Some(anno_jncs_by_dst),
+                gene.is_pos_strand(),
+                u,
+                v,
+                is_anno,
+                cfg,
+            );
             linear_edges.push(PathEdge {
                 src: u,
                 dst: v,
@@ -338,6 +509,7 @@ fn quantify_gene_events(
                     max_edge_val,
                     i as u16,
                     motif,
+                    local_double_jnc[i],
                     cfg,
                 );
                 out.push(evt);
@@ -421,6 +593,7 @@ fn quantify_spliced_node(
     max_edge_val: f64,
     node: u16,
     motif: EdgeMotif,
+    double_jnc_cnt: f64,
     cfg: &EventConfig,
 ) -> EventRecord {
     if all_edges.is_empty() || max_edge_val <= 0.0 {
@@ -431,6 +604,8 @@ fn quantify_spliced_node(
     let mut exc_edges: Vec<PathEdge> = Vec::new();
     let mut local_edges: Vec<PathEdge> = Vec::new();
     let mut connecting_val = 0.0f64;
+    let mut inc_in_val = 0.0f64;
+    let mut inc_out_val = 0.0f64;
     let mut spanning_val = 0.0f64;
 
     for &e in all_edges {
@@ -441,6 +616,11 @@ fn quantify_spliced_node(
             inc_edges.push(e);
             local_edges.push(e);
             connecting_val += e.count;
+            if e.dst == node {
+                inc_in_val += e.count;
+            } else {
+                inc_out_val += e.count;
+            }
         } else if e.src < node && node < e.dst {
             exc_edges.push(e);
             local_edges.push(e);
@@ -448,7 +628,25 @@ fn quantify_spliced_node(
         }
     }
 
-    let total_reads = connecting_val + spanning_val;
+    // Deduplicate physical reads/fragments that simultaneously traversed BOTH an incoming edge
+    // `(u, node)` and an outgoing edge `(node, w)` (e.g. double-junction microexon reads):
+    // - `total_reads` reports physical distinct reads (`S1 + S2 + D + Y`) instead of `S1 + S2 + 2D + Y`.
+    // - `n_inc_eff = X^2 / (X + 2D)` gives the exact Poisson-sum variance-equivalent inclusion count
+    //   (`Var(S1 + S2 + 2D) = S1 + S2 + 4D = X + 2D`), matching `D` at 100% overlap and `X` at 0% overlap.
+    let d_eff = double_jnc_cnt.max(0.0).min(inc_in_val.min(inc_out_val));
+    let physical_connecting = (connecting_val - d_eff).max(0.0);
+    let total_reads = physical_connecting + spanning_val;
+    let n_inc_eff = if connecting_val > 0.0 && d_eff > 0.0 {
+        (connecting_val * connecting_val) / (connecting_val + 2.0 * d_eff)
+    } else {
+        connecting_val
+    };
+    let n_eff_var = n_inc_eff + spanning_val;
+    let inc_var_scale = if connecting_val > 0.0 && d_eff > 0.0 {
+        (n_inc_eff / connecting_val).clamp(0.5, 1.0)
+    } else {
+        1.0
+    };
     let is_alt_ss = matches!(motif, EdgeMotif::AA | EdgeMotif::AD);
 
     // Pure inclusion (no skipping edges)
@@ -460,8 +658,8 @@ fn quantify_spliced_node(
         }
         let mut inc_paths = reduce_graph(&inc_edges, 64, 1024);
         normalize_single_side_path_psi(&mut inc_paths);
-        let (ci_lo, ci_hi) = beta_posterior_ci_90(1.0, total_reads);
-        let inf_var = beta_posterior_var(1.0, total_reads);
+        let (ci_lo, ci_hi) = beta_posterior_ci_90(1.0, n_eff_var);
+        let inf_var = beta_posterior_var(1.0, n_eff_var);
         return build_event_record(
             gene_id,
             gene,
@@ -610,32 +808,42 @@ fn quantify_spliced_node(
     let mut ambig_read_sum = 0.0f64;
 
     for e in &local_edges {
+        // Scale both `count` and `eff_len` on edges touching `node` by `inc_var_scale` so
+        // `count / eff_len` (and hence mean PSI) is invariant while path counts enter EM/Gibbs
+        // on the independent-read scale (preserving unscaled `local_edges` for column 14 `Edges`).
+        let edge_scale = if e.src == node || e.dst == node {
+            inc_var_scale
+        } else {
+            1.0
+        };
+        let eff_c = e.count * edge_scale;
+        let eff_l = e.eff_len * edge_scale;
         let mut compat: Vec<usize> = Vec::new();
         for (pi, p) in inc_paths.iter_mut().enumerate() {
             if p.contains_edge(e.src, e.dst) {
                 compat.push(pi);
-                p.eff_len += e.eff_len;
+                p.eff_len += eff_l;
             }
         }
         for (pi, p) in exc_paths.iter_mut().enumerate() {
             if p.contains_edge(e.src, e.dst) {
                 compat.push(n_inc + pi);
-                p.eff_len += e.eff_len;
+                p.eff_len += eff_l;
             }
         }
         if compat.len() == 1 {
             let pid = compat[0];
             if pid < n_inc {
-                inc_paths[pid].count += e.count;
+                inc_paths[pid].count += eff_c;
             } else {
-                exc_paths[pid - n_inc].count += e.count;
+                exc_paths[pid - n_inc].count += eff_c;
             }
-        } else if compat.len() > 1 && e.count > 0.0 {
-            ambig_read_sum += e.count;
+        } else if compat.len() > 1 && eff_c > 0.0 {
+            ambig_read_sum += eff_c;
             if let Some(ag) = ambig_groups.iter_mut().find(|g| g.0 == compat) {
-                ag.1 += e.count;
+                ag.1 += eff_c;
             } else {
-                ambig_groups.push((compat, e.count));
+                ambig_groups.push((compat, eff_c));
             }
         }
     }
@@ -684,10 +892,10 @@ fn quantify_spliced_node(
         ) {
             (gs.ci_lo, gs.ci_hi, gs.inf_var)
         } else {
-            let (lo, hi) = beta_posterior_ci_90(psi, total_reads);
+            let (lo, hi) = beta_posterior_ci_90(psi, n_eff_var);
             let iv = compute_inferential_var(
                 psi,
-                total_reads,
+                n_eff_var,
                 &converged_counts[..n_inc],
                 &converged_counts[n_inc..],
                 ambig_read_sum,
@@ -697,10 +905,10 @@ fn quantify_spliced_node(
         }
     } else {
         // Binary K_1 events (or unambiguous events, or --gibbs-samples 0): exact closed-form O(1)
-        let (lo, hi) = beta_posterior_ci_90(psi, total_reads);
+        let (lo, hi) = beta_posterior_ci_90(psi, n_eff_var);
         let iv = compute_inferential_var(
             psi,
-            total_reads,
+            n_eff_var,
             &converged_counts[..n_inc],
             &converged_counts[n_inc..],
             ambig_read_sum,
@@ -1214,7 +1422,7 @@ mod tests {
         });
         edges.sort_unstable_by_key(|e| (e.src, e.dst));
 
-        let ev = quantify_spliced_node(0, &gene, &nodes, &edges, 650.0, 17, EdgeMotif::CE, &cfg);
+        let ev = quantify_spliced_node(0, &gene, &nodes, &edges, 650.0, 17, EdgeMotif::CE, 0.0, &cfg);
         let psi = ev.psi.expect("valid PSI");
         assert!(
             psi > 0.99,
@@ -1246,7 +1454,7 @@ mod tests {
         });
         edges_tss.sort_unstable_by_key(|e| (e.src, e.dst));
 
-        let ev2 = quantify_spliced_node(0, &gene, &nodes, &edges_tss, 650.0, 17, EdgeMotif::CE, &cfg);
+        let ev2 = quantify_spliced_node(0, &gene, &nodes, &edges_tss, 650.0, 17, EdgeMotif::CE, 0.0, &cfg);
         let psi2 = ev2.psi.expect("valid PSI with alt-TSS");
         assert!(
             psi2 > 0.99,
@@ -1455,6 +1663,7 @@ mod tests {
             0,
             &[(0, 20.0), (1, 20.0)],
             &[(0, 1, 20.0, 10, 2), (0, 0, 20.0, 10, 2)],
+            &[],
             &ecfg,
         );
         let bs = evts.iter().find(|e| e.event_type == "BS").expect("missing BS event");
@@ -1464,5 +1673,146 @@ mod tests {
             bs.psi,
             bs.total_reads
         );
+    }
+
+    #[test]
+    fn test_milestone3_edge_effective_length_microexon_asymmetric_tandem_and_double_jnc() {
+        use crate::graph::EdgeType;
+        use crate::index::AnnoJunctionRecord;
+
+        let mk_node = |coord: u32, len: u32, l: EdgeType, r: EdgeType| NodeRecord {
+            gene_seq_offset: 0,
+            genomic_coord: coord,
+            len,
+            acceptor_flank_2bit: 0,
+            donor_flank_2bit: 0,
+            edges_packed: l.as_u8() | (r.as_u8() << 4),
+            splice_meta: 0,
+            acceptor_flank_len: 0,
+            donor_flank_len: 0,
+        };
+        let cfg = EventConfig {
+            mean_read_len: 101.0,
+            min_anno_overhang: 4,
+            min_overhang: 8,
+            ..Default::default()
+        };
+
+        // 1. Half-annotated 3 bp microexon: E1 (250) -> ME (3, anno) -> E2 (250, novel)
+        //    Check exact algebraic count = 101 - 5 - 11 + 1 = 86 on BOTH edges!
+        let nodes_asym = [
+            mk_node(101, 250, EdgeType::SL, EdgeType::LR),
+            mk_node(601, 3, EdgeType::LR, EdgeType::LR),
+            mk_node(901, 250, EdgeType::LR, EdgeType::RS),
+        ];
+        let jnc_src = [AnnoJunctionRecord {
+            src_node: 0,
+            dst_node: 1,
+            flags: 0,
+            tx_support: 1,
+        }];
+        let jnc_dst = jnc_src;
+        let e01 = edge_effective_length_with_jncs(
+            &nodes_asym,
+            Some(&jnc_src),
+            Some(&jnc_dst),
+            true,
+            0,
+            1,
+            true,
+            &cfg,
+        );
+        let e12 = edge_effective_length_with_jncs(
+            &nodes_asym,
+            Some(&jnc_src),
+            Some(&jnc_dst),
+            true,
+            1,
+            2,
+            false,
+            &cfg,
+        );
+        assert!((e01 - 86.0 / 94.0).abs() < 1e-6, "expected 86/94, got {e01}");
+        assert!((e12 - 86.0 / 94.0).abs() < 1e-6, "expected 86/94, got {e12}");
+
+        // 2. Tandem 3 bp + 3 bp novel microexons: E1 -> ME1(3) -> ME2(3) -> E2 => avail = 101 - 11 - 11 + 1 = 80
+        let nodes_tandem = [
+            mk_node(101, 250, EdgeType::SL, EdgeType::LR),
+            mk_node(601, 3, EdgeType::LR, EdgeType::LR),
+            mk_node(901, 3, EdgeType::LR, EdgeType::LR),
+            mk_node(1201, 250, EdgeType::LR, EdgeType::RS),
+        ];
+        let e_mid = edge_effective_length_with_jncs(
+            &nodes_tandem,
+            Some(&[]),
+            Some(&[]),
+            true,
+            1,
+            2,
+            false,
+            &cfg,
+        );
+        assert!(
+            (e_mid - 80.0 / 94.0).abs() < 1e-6,
+            "tandem 3+3 bp novel microexons must give 80/94, got {e_mid}"
+        );
+
+        // 3. Short terminal E1 (50 bp) + 6 bp novel ME + E2 (200 bp): both (0,1) and (1,2) have avail = 43
+        let nodes_short = [
+            mk_node(101, 50, EdgeType::SL, EdgeType::LR),
+            mk_node(451, 6, EdgeType::LR, EdgeType::LR),
+            mk_node(757, 200, EdgeType::LR, EdgeType::RS),
+        ];
+        let s01 = edge_effective_length_with_jncs(
+            &nodes_short,
+            Some(&[]),
+            Some(&[]),
+            true,
+            0,
+            1,
+            false,
+            &cfg,
+        );
+        let s12 = edge_effective_length_with_jncs(
+            &nodes_short,
+            Some(&[]),
+            Some(&[]),
+            true,
+            1,
+            2,
+            false,
+            &cfg,
+        );
+        assert!((s01 - 43.0 / 94.0).abs() < 1e-6, "got {s01}");
+        assert!((s12 - 43.0 / 94.0).abs() < 1e-6, "got {s12}");
+
+        // 4. Audit Finding 3: 12 bp novel microexon split by a contiguous 6 bp AA sub-node
+        //    (Node 1: LR..RR len=6, Node 2: RR..LR len=6, contiguous). Both outer edges (0,1) and
+        //    (2,3) must stay symmetric at 86/94 (hard_left=false on Node 2 prevents false shrinkage!).
+        let nodes_aa = [
+            mk_node(101, 250, EdgeType::SL, EdgeType::LR),
+            mk_node(601, 6, EdgeType::LR, EdgeType::RR),
+            mk_node(607, 6, EdgeType::RR, EdgeType::LR),
+            mk_node(901, 250, EdgeType::LR, EdgeType::RS),
+        ];
+        let aa_01 = edge_effective_length_with_jncs(&nodes_aa, Some(&[]), Some(&[]), true, 0, 1, false, &cfg);
+        let aa_23 = edge_effective_length_with_jncs(&nodes_aa, Some(&[]), Some(&[]), true, 2, 3, false, &cfg);
+        assert!(
+            (aa_01 - 86.0 / 94.0).abs() < 1e-6 && (aa_23 - 86.0 / 94.0).abs() < 1e-6,
+            "contiguous AA-split 12 bp microexon must keep symmetric 86/94 eff_len (got {aa_01}, {aa_23})"
+        );
+
+        // 5. Double-junction deduplication in quantify_spliced_node:
+        //    80 double-junction inc reads + 94 exc reads -> physical total = 174, Inf_Var = Beta(0.5, 174)
+        let (gene, nodes_dummy) = make_dummy_gene_and_nodes(3);
+        let edges = [
+            PathEdge { src: 0, dst: 1, count: 80.0, eff_len: 80.0 / 94.0 },
+            PathEdge { src: 0, dst: 2, count: 94.0, eff_len: 1.0 },
+            PathEdge { src: 1, dst: 2, count: 80.0, eff_len: 80.0 / 94.0 },
+        ];
+        let ev = quantify_spliced_node(0, &gene, &nodes_dummy, &edges, 94.0, 1, EdgeMotif::CE, 80.0, &cfg);
+        assert!((ev.psi.unwrap() - 0.50).abs() < 1e-6);
+        assert!((ev.total_reads - 174.0).abs() < 1e-6);
+        assert!((ev.inf_var.unwrap() - beta_posterior_var(0.50, 174.0)).abs() < 1e-9);
     }
 }

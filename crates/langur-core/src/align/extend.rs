@@ -661,9 +661,13 @@ where
             // Register every ungapped segment diagonal and traversed splice junction from `aln`
             // so downstream anchors on the exact same spliced alignment path are skipped in O(1)
             // (eliminating 4-12x redundant re-extensions on 150 bp spliced reads with >= 1 SNP!).
+            // IMPORTANT: Do NOT populate `seen_diags` from a constrained `AnnoJunction` anchor —
+            // `extend_from_jnc_anchor` forces `(src_node -> dst_node)` and never explores alternative
+            // splice paths (such as a microexon whose flank shares a k-mer with the skipping junction).
+            let allow_diag_cache = matches!(anchor, GeneAnchor::CsgNode { .. });
             let mut rpos = aln.soft_left;
             for (si, seg) in aln.segs.iter().enumerate() {
-                if seg.indels == 0 && seg.read_len > 0 {
+                if allow_diag_cache && seg.indels == 0 && seg.read_len > 0 {
                     let d = (seg.node_offset as i32) - (rpos as i32);
                     if !seen_diags.contains(&(seg.node_id, d)) {
                         seen_diags.push((seg.node_id, d));
@@ -2796,6 +2800,7 @@ fn extend_forward(
                 q_msb_len,
                 true,
                 rem_after,
+                cfg.min_anno_overhang,
             ) {
                 continue;
             }
@@ -2873,7 +2878,7 @@ fn extend_forward(
                 if v_idx == next_idx && nodes_contiguous_rec(nd, v_nd, is_pos_strand) {
                     continue;
                 }
-                if !flank_matches_acceptor(v_nd, rem_slice, q_msb, q_msb_len, false, rem_after) {
+                if !flank_matches_acceptor(v_nd, rem_slice, q_msb, q_msb_len, false, rem_after, req_ov) {
                     continue;
                 }
                 let is_canon = is_canonical_pair(nd.don_dinuc(), v_nd.acc_dinuc());
@@ -3477,6 +3482,7 @@ fn extend_backward(
                 q_lsb_len,
                 true,
                 rem_left,
+                cfg.min_anno_overhang,
             ) {
                 continue;
             }
@@ -3556,7 +3562,7 @@ fn extend_backward(
                 if u + 1 == node_id && nodes_contiguous_rec(u_nd, nd, is_pos_strand) {
                     continue;
                 }
-                if !flank_matches_donor(u_nd, rem_slice, q_lsb, q_lsb_len, false, rem_left) {
+                if !flank_matches_donor(u_nd, rem_slice, q_lsb, q_lsb_len, false, rem_left, req_ov) {
                     continue;
                 }
                 let is_canon = is_canonical_pair(u_nd.don_dinuc(), nd.acc_dinuc());
@@ -3616,6 +3622,7 @@ fn is_canonical_pair(don_dinuc: u8, acc_dinuc: u8) -> bool {
 }
 
 #[inline]
+#[allow(clippy::too_many_arguments)]
 fn flank_matches_acceptor(
     nd: &NodeRecord,
     rem_slice: &[u8],
@@ -3623,6 +3630,7 @@ fn flank_matches_acceptor(
     q_msb_len: u8,
     is_anno: bool,
     rem_len: u32,
+    min_post_ov: u32,
 ) -> bool {
     let cmp_req = (rem_len.min(16) as u8).min(q_msb_len);
     if cmp_req == 0 {
@@ -3634,9 +3642,17 @@ fn flank_matches_acceptor(
     let Some((compared, mm)) = nd.acceptor_flank_mismatches(q_msb, cmp_req) else {
         return true;
     };
+    // Allow 1 mismatch when passing *through* an ultra-short spliceable microexon (3..=7 bp)
+    // provided enough read remains past the microexon to clear `min_post_ov` in the downstream exon.
+    // Gating on `(3..=7).contains(&nd.len) && (compared as u32) == nd.len` prevents long exons
+    // whose flank was truncated at offset 3..=7 by a reference 'N' from loosening their flank gate.
+    let microexon_passthrough = nd.right_edge().is_donor()
+        && (3..=7).contains(&nd.len)
+        && (compared as u32) == nd.len
+        && rem_len >= nd.len.saturating_add(min_post_ov);
     let max_mm = if is_anno {
-        if compared >= 7 { 1 } else { 0 }
-    } else if compared >= 8 {
+        if compared >= 7 || microexon_passthrough { 1 } else { 0 }
+    } else if compared >= 8 || microexon_passthrough {
         1
     } else {
         0
@@ -3645,6 +3661,7 @@ fn flank_matches_acceptor(
 }
 
 #[inline]
+#[allow(clippy::too_many_arguments)]
 fn flank_matches_donor(
     nd: &NodeRecord,
     rem_slice: &[u8],
@@ -3652,6 +3669,7 @@ fn flank_matches_donor(
     q_lsb_len: u8,
     is_anno: bool,
     rem_len: u32,
+    min_post_ov: u32,
 ) -> bool {
     let cmp_req = (rem_len.min(16) as u8).min(q_lsb_len);
     if cmp_req == 0 {
@@ -3663,9 +3681,15 @@ fn flank_matches_donor(
     let Some((compared, mm)) = nd.donor_flank_mismatches(q_lsb, cmp_req) else {
         return true;
     };
+    // Mirror of `flank_matches_acceptor`: allow 1 mismatch when passing *through* an ultra-short
+    // spliceable microexon (3..=7 bp) with >= `min_post_ov` bases remaining upstream.
+    let microexon_passthrough = nd.left_edge().is_acceptor()
+        && (3..=7).contains(&nd.len)
+        && (compared as u32) == nd.len
+        && rem_len >= nd.len.saturating_add(min_post_ov);
     let max_mm = if is_anno {
-        if compared >= 7 { 1 } else { 0 }
-    } else if compared >= 8 {
+        if compared >= 7 || microexon_passthrough { 1 } else { 0 }
+    } else if compared >= 8 || microexon_passthrough {
         1
     } else {
         0
@@ -4461,7 +4485,7 @@ fn exact_spliced_fwd(
                 let (q_msb, q_msb_len) = encode_flank_msb(rem_slice);
                 if rem_after.saturating_sub(clip) >= min_anno_overhang
                     && (clip == 0 || rem_after >= 7)
-                    && flank_matches_acceptor(dnd, rem_slice, q_msb, q_msb_len, true, rem_after)
+                    && flank_matches_acceptor(dnd, rem_slice, q_msb, q_msb_len, true, rem_after, min_anno_overhang)
                 {
                     return Some(clip);
                 }
@@ -4570,7 +4594,7 @@ fn exact_spliced_rev(
                 let (q_lsb, q_lsb_len) = encode_flank_lsb_from_end(rem_slice);
                 if rem_before.saturating_sub(clip) >= min_anno_overhang
                     && (clip == 0 || rem_before >= 7)
-                    && flank_matches_donor(snd, rem_slice, q_lsb, q_lsb_len, true, rem_before)
+                    && flank_matches_donor(snd, rem_slice, q_lsb, q_lsb_len, true, rem_before, min_anno_overhang)
                 {
                     return Some(clip);
                 }
@@ -5497,5 +5521,154 @@ mod tests {
         assert_eq!(seg.indels, 1);
         assert_eq!(seg.mismatches, 0, "'N' base must not be counted as mismatch in gapped traceback");
         assert_eq!(seg.matches, (r_ref.len() as u32) - 1);
+    }
+
+    #[test]
+    fn test_milestone3_microexon_passthrough_1mm_specificity_and_exact_spliced_parity() {
+        // 6 bp spliceable microexon (LL..RR) with 1 mismatch inside ME:
+        //  1) Passthrough with rem_len = 20 (>= 6 + 8): ACCEPTED for both anno & novel (fwd & rev).
+        //  2) Terminating inside ME (rem_len = 6 < 6 + 4): REJECTED (preserves 0-mm short-overhang gate!).
+        //  3) Short terminal exon (LL..RS, NOT a donor) with rem_len = 20: REJECTED!
+        //  4) 2 bp node (below 3 bp microexon minimum): REJECTED!
+        let me_seq = b"ACGTAC";
+        let (acc_2bit, acc_len) = encode_flank_msb(me_seq);
+        let (don_2bit, don_len) = encode_flank_lsb_from_end(me_seq);
+
+        let mut me_node = make_node(0, 1000, 6, EdgeType::LR, EdgeType::LR);
+        me_node.acceptor_flank_2bit = acc_2bit;
+        me_node.acceptor_flank_len = acc_len;
+        me_node.donor_flank_2bit = don_2bit;
+        me_node.donor_flank_len = don_len;
+
+        let mut term_node = make_node(0, 1000, 6, EdgeType::LR, EdgeType::RS);
+        term_node.acceptor_flank_2bit = acc_2bit;
+        term_node.acceptor_flank_len = acc_len;
+
+        let mut tiny2_node = make_node(0, 1000, 2, EdgeType::LR, EdgeType::LR);
+        let (t2_a, t2_al) = encode_flank_msb(b"AC");
+        tiny2_node.acceptor_flank_2bit = t2_a;
+        tiny2_node.acceptor_flank_len = t2_al;
+
+        // Forward query: 1 mm in ME ("ACTTAC") + 14 bp downstream E2
+        let q_pass_fwd = b"ACTTACGGGGGGGGGGGGGG";
+        let (q_msb, q_msb_len) = encode_flank_msb(q_pass_fwd);
+        assert!(flank_matches_acceptor(&me_node, q_pass_fwd, q_msb, q_msb_len, true, 20, 4));
+        assert!(flank_matches_acceptor(&me_node, q_pass_fwd, q_msb, q_msb_len, false, 20, 8));
+        // Custom min_post_ov = 10 (e.g. discover): rem_len = 15 (< 6 + 10) must reject, 16 must pass!
+        assert!(!flank_matches_acceptor(&me_node, q_pass_fwd, q_msb, q_msb_len, false, 15, 10));
+        assert!(flank_matches_acceptor(&me_node, q_pass_fwd, q_msb, q_msb_len, false, 16, 10));
+        // Terminating inside ME (rem_len = 6): MUST reject 1 mm
+        let q_end_fwd = b"ACTTAC";
+        let (qe_msb, qe_len) = encode_flank_msb(q_end_fwd);
+        assert!(!flank_matches_acceptor(&me_node, q_end_fwd, qe_msb, qe_len, true, 6, 4));
+        assert!(!flank_matches_acceptor(&me_node, q_end_fwd, qe_msb, qe_len, false, 6, 8));
+        // Short terminal exon (not donor): MUST reject 1 mm even with rem_len = 20
+        assert!(!flank_matches_acceptor(&term_node, q_pass_fwd, q_msb, q_msb_len, true, 20, 4));
+        // 2 bp node: MUST reject 1 mm
+        let q_t2 = b"ATGGGGGGGGGGGGGGGGGG";
+        let (qt2_msb, qt2_len) = encode_flank_msb(q_t2);
+        assert!(!flank_matches_acceptor(&tiny2_node, q_t2, qt2_msb, qt2_len, true, 20, 4));
+        // Audit Finding 1: 100 bp exon whose flank was truncated to 4 bp by an 'N' at offset 4 MUST reject 1 mm!
+        let mut long_n_node = make_node(0, 1000, 100, EdgeType::LR, EdgeType::LR);
+        let (ln_a, ln_al) = encode_flank_msb(b"ACGTNGGGGGGGGGGG");
+        assert_eq!(ln_al, 4);
+        long_n_node.acceptor_flank_2bit = ln_a;
+        long_n_node.acceptor_flank_len = ln_al;
+        assert!(!flank_matches_acceptor(&long_n_node, q_pass_fwd, q_msb, q_msb_len, true, 20, 4));
+        assert!(!flank_matches_acceptor(&long_n_node, q_pass_fwd, q_msb, q_msb_len, false, 20, 8));
+
+        // Reverse mirror: 14 bp upstream E1 + 1 mm in ME ("ACTTAC")
+        let q_pass_rev = b"GGGGGGGGGGGGGGACTTAC";
+        let (q_lsb, q_lsb_len) = encode_flank_lsb_from_end(q_pass_rev);
+        assert!(flank_matches_donor(&me_node, q_pass_rev, q_lsb, q_lsb_len, true, 20, 4));
+        assert!(flank_matches_donor(&me_node, q_pass_rev, q_lsb, q_lsb_len, false, 20, 8));
+        assert!(!flank_matches_donor(&me_node, q_pass_rev, q_lsb, q_lsb_len, false, 15, 10));
+        let q_end_rev = b"ACTTAC";
+        let (qer_lsb, qer_len) = encode_flank_lsb_from_end(q_end_rev);
+        assert!(!flank_matches_donor(&me_node, q_end_rev, qer_lsb, qer_len, true, 6, 4));
+        assert!(!flank_matches_donor(&me_node, q_end_rev, qer_lsb, qer_len, false, 6, 8));
+
+        // Regression: an AnnoJunction anchor for the skipping junction (0->2) that runs BEFORE a
+        // CsgNode anchor on node 2 must NEVER poison `seen_diags` and hide the true microexon
+        // path (0->1->2) when ME's 3' end shares bases with E1's 3' end!
+        let tmp = tempfile::tempdir().unwrap();
+        let mut chr = vec![b'T'; 1600];
+        let e1_seq = b"ACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGAGCAC"; // 52 bp, ends in GCAC
+        let me_s = b"ATGCAC"; // 6 bp, also ends in GCAC!
+        let e3_seq = b"ACCTTGGAACTTCAAGTCGATGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCT"; // 52 bp
+        chr[100..100 + e1_seq.len()].copy_from_slice(e1_seq);
+        chr[100 + e1_seq.len()..100 + e1_seq.len() + 2].copy_from_slice(b"GT");
+        chr[498..500].copy_from_slice(b"AG");
+        chr[500..500 + me_s.len()].copy_from_slice(me_s);
+        chr[500 + me_s.len()..500 + me_s.len() + 2].copy_from_slice(b"GT");
+        chr[898..900].copy_from_slice(b"AG");
+        chr[900..900 + e3_seq.len()].copy_from_slice(e3_seq);
+
+        let gtf = format!(
+            "chr1\tT\texon\t101\t{}\t.\t+\t.\tgene_id \"G_POISON\"; transcript_id \"T_EXC\";\n\
+             chr1\tT\texon\t901\t{}\t.\t+\t.\tgene_id \"G_POISON\"; transcript_id \"T_EXC\";\n",
+            100 + e1_seq.len(),
+            900 + e3_seq.len()
+        );
+        let mut refset = crate::annotation::load_gtf_reader(
+            std::io::BufReader::new(std::io::Cursor::new(&gtf)),
+            &crate::annotation::GtfOptions::default(),
+        )
+        .unwrap();
+        let sj_p = tmp.path().join("p.SJ.out.tab");
+        std::fs::write(
+            &sj_p,
+            format!(
+                "chr1\t{}\t500\t1\t1\t0\t50\t0\t30\nchr1\t{}\t900\t1\t1\t0\t50\t0\t30\n",
+                100 + e1_seq.len() + 1,
+                500 + me_s.len() + 1
+            ),
+        )
+        .unwrap();
+        crate::annotation::supplement_refset_from_sj(
+            &mut refset,
+            &[sj_p],
+            &crate::annotation::SjSupplementOptions::default(),
+        )
+        .unwrap();
+        let lidx = tmp.path().join("p.lidx");
+        let bcfg = crate::index::IndexBuildConfig {
+            minimizer_k: 13,
+            minimizer_w: 4,
+            decoy_mode: crate::index::DecoyMode::None,
+            ..Default::default()
+        };
+        crate::index::build_index_from_memory(&[("chr1", &chr)], &refset, &lidx, &bcfg).unwrap();
+        let idx = crate::index::MmapIndex::open(&lidx).unwrap();
+
+        // Read: last 10 bp of E1 + 6 bp ME ("ATGCAC") + 52 bp E3 = 68 bp.
+        // Anchor 0 is AnnoJunction(0->2) at pos 16 ("GCAC" + E3), Anchor 1 is CsgNode(2) at pos 20.
+        let mut read = Vec::new();
+        read.extend_from_slice(&e1_seq[e1_seq.len() - 10..]);
+        read.extend_from_slice(me_s);
+        read.extend_from_slice(e3_seq);
+        let anchors = [
+            GeneAnchor::AnnoJunction {
+                local_jnc_idx: 0,
+                oriented_jnc_pos: 16,
+            },
+            GeneAnchor::CsgNode {
+                node_id: 2,
+                node_offset: 4,
+                oriented_read_pos: 20,
+            },
+        ];
+        let mut work = AlignWorkBuf::default();
+        let cfg = AlignConfig::default();
+        let aln = extend_gene_candidate_min_score(
+            &idx, 0, true, anchors, &read, false, 0, &cfg, &mut work,
+        )
+        .expect("microexon alignment must succeed");
+        let path: Vec<u16> = aln.segs.iter().map(|s| s.node_id).collect();
+        assert_eq!(
+            path,
+            vec![0, 1, 2],
+            "AnnoJunction(0->2) must not poison seen_diags and suppress microexon path [0,1,2], got {path:?}"
+        );
     }
 }

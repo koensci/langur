@@ -1786,10 +1786,12 @@ fn max_rel_diff(a: &[f64], b: &[f64]) -> f64 {
     md
 }
 
-/// Stage 2 routed `(node_counts, edge_counts)` maps returned by [`route_multimappers_to_stage2`].
+/// Stage 2 routed `(node_counts, edge_counts, node_double_jnc)` maps returned by
+/// [`route_multimappers_to_stage2`].
 pub type Stage2RoutedCounts = (
     FxHashMap<(u32, u16), f64>,
     FxHashMap<(u32, u16, u16), (f64, u32, u32)>,
+    FxHashMap<(u32, u16), f64>,
 );
 
 #[inline]
@@ -1902,6 +1904,22 @@ fn build_initial_edges(
     final_edges
 }
 
+fn build_initial_double_jnc(
+    counts: &SampleCounts,
+    bias_model: &BiasModel,
+    bias_correct: bool,
+) -> FxHashMap<(u32, u16), f64> {
+    let mut final_dj: FxHashMap<(u32, u16), f64> =
+        FxHashMap::with_capacity_and_hasher(counts.node_double_jnc.len(), Default::default());
+    for (&k, fc) in &counts.node_double_jnc {
+        let v = fc.joint_adjusted(bias_model, bias_correct);
+        if v > 0.0 {
+            final_dj.insert(k, v);
+        }
+    }
+    final_dj
+}
+
 fn scatter_routed_nodes(
     routed_groups: &[(&MultiGroupKey, SmallVec<[f64; 3]>)],
     final_nodes: &mut FxHashMap<(u32, u16), f64>,
@@ -1929,8 +1947,10 @@ fn scatter_routed_nodes(
 fn scatter_routed_edges(
     routed_groups: &[(&MultiGroupKey, SmallVec<[f64; 3]>)],
     final_edges: &mut FxHashMap<(u32, u16, u16), (f64, u32, u32)>,
+    final_double_jnc: &mut FxHashMap<(u32, u16), f64>,
 ) {
     let mut seen_edges: SmallVec<[(u16, u16); 4]> = SmallVec::new();
+    let mut seen_double: SmallVec<[u16; 2]> = SmallVec::new();
     for (group, shares) in routed_groups {
         for (cand, &share) in group.candidates.iter().zip(shares.iter()) {
             if share <= 1e-9 {
@@ -1951,10 +1971,23 @@ fn scatter_routed_edges(
                 for win in cand.path_3p.windows(2) {
                     let ek = (win[0], win[1]);
                     if !seen_edges.contains(&ek) {
+                        seen_edges.push(ek);
                         let entry = final_edges
                             .entry((cand.gene_id, ek.0, ek.1))
                             .or_insert((0.0, 0, 0));
                         entry.0 += share;
+                    }
+                }
+            }
+            if seen_edges.len() >= 2 {
+                seen_double.clear();
+                for &(u, mid) in &seen_edges {
+                    if u < mid
+                        && !seen_double.contains(&mid)
+                        && seen_edges.iter().any(|&(s, w)| s == mid && mid < w)
+                    {
+                        seen_double.push(mid);
+                        *final_double_jnc.entry((cand.gene_id, mid)).or_insert(0.0) += share;
                     }
                 }
             }
@@ -1963,8 +1996,8 @@ fn scatter_routed_edges(
 }
 
 /// Deterministic Stage 1 -> Stage 2 routing:
-/// Returns finalized per-gene `(node_counts, edge_counts)` maps containing BOTH uniquely-mapped
-/// counts (bias-adjusted if enabled) AND VBEM-resolved multi-mapper assignments!
+/// Returns finalized per-gene `(node_counts, edge_counts, node_double_jnc)` maps containing BOTH
+/// uniquely-mapped counts (bias-adjusted if enabled) AND VBEM-resolved multi-mapper assignments!
 pub fn route_multimappers_to_stage2(
     idx: &MmapIndex,
     counts: &SampleCounts,
@@ -1974,12 +2007,17 @@ pub fn route_multimappers_to_stage2(
 ) -> Stage2RoutedCounts {
     let multi_thread = rayon::current_num_threads() > 1;
 
-    let ((mut final_nodes, mut final_edges), routed_groups) = if multi_thread {
+    let (((mut final_nodes, mut final_edges), mut final_double_jnc), routed_groups) = if multi_thread {
         rayon::join(
             || {
                 rayon::join(
-                    || build_initial_nodes(counts, bias_model, bias_correct),
-                    || build_initial_edges(counts, bias_model, bias_correct),
+                    || {
+                        rayon::join(
+                            || build_initial_nodes(counts, bias_model, bias_correct),
+                            || build_initial_edges(counts, bias_model, bias_correct),
+                        )
+                    },
+                    || build_initial_double_jnc(counts, bias_model, bias_correct),
                 )
             },
             || {
@@ -2002,6 +2040,7 @@ pub fn route_multimappers_to_stage2(
     } else {
         let nodes = build_initial_nodes(counts, bias_model, bias_correct);
         let edges = build_initial_edges(counts, bias_model, bias_correct);
+        let dj = build_initial_double_jnc(counts, bias_model, bias_correct);
         let mut routed: Vec<(&MultiGroupKey, SmallVec<[f64; 3]>)> = counts
             .multi_groups
             .iter()
@@ -2015,18 +2054,18 @@ pub fn route_multimappers_to_stage2(
             })
             .collect();
         routed.sort_unstable_by(|a, b| a.0.candidates.cmp(&b.0.candidates));
-        ((nodes, edges), routed)
+        (((nodes, edges), dj), routed)
     };
 
     if multi_thread && routed_groups.len() >= 256 {
         rayon::join(
             || scatter_routed_nodes(&routed_groups, &mut final_nodes),
-            || scatter_routed_edges(&routed_groups, &mut final_edges),
+            || scatter_routed_edges(&routed_groups, &mut final_edges, &mut final_double_jnc),
         );
     } else {
         scatter_routed_nodes(&routed_groups, &mut final_nodes);
-        scatter_routed_edges(&routed_groups, &mut final_edges);
+        scatter_routed_edges(&routed_groups, &mut final_edges, &mut final_double_jnc);
     }
 
-    (final_nodes, final_edges)
+    (final_nodes, final_edges, final_double_jnc)
 }

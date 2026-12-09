@@ -7,5 +7,5 @@ pub mod psi;
 pub mod reduce;
 
 pub use gibbs::{sample_complex_event_gibbs, GibbsPosteriorSummary};
-pub use psi::{quantify_all_events, EventConfig, EventRecord};
+pub use psi::{quantify_all_events, quantify_all_events_with_double_jnc, EventConfig, EventRecord};
 pub use reduce::{complexity, reduce_graph, shannon_entropy, PathEdge, ReducedPath};

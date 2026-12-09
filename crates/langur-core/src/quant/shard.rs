@@ -230,6 +230,11 @@ pub struct QuantShard {
     pub node_counts: FxHashMap<(u32, u16), FeatureCount>,
     /// Uniquely-mapped edge / splice-junction counts: `(gene_id, src_node, dst_node)` -> stats.
     pub edge_counts: FxHashMap<(u32, u16, u16), JunctionStats>,
+    /// Per-node double-junction overlap counts: `(gene_id, node_id)` -> bias-tracked weight of
+    /// single reads/fragments that simultaneously traversed BOTH an incoming linear edge `(u, node)`
+    /// and an outgoing linear edge `(node, w)`, so `Total_Reads` and `Inf_Var` are not inflated
+    /// 2x on ultra-short microexons.
+    pub node_double_jnc: FxHashMap<(u32, u16), FeatureCount>,
     /// Transcript-level equivalence classes (sorted global `tx_idx`s) -> count.
     pub ec_counts: FxHashMap<SmallVec<[u32; 4]>, FeatureCount>,
     /// Multi-mapping read groups (resolved after Stage 1 VBEM and routed into Stage 2).
@@ -265,6 +270,7 @@ impl QuantShard {
             },
             node_counts: FxHashMap::with_capacity_and_hasher(est, Default::default()),
             edge_counts: FxHashMap::with_capacity_and_hasher(est, Default::default()),
+            node_double_jnc: FxHashMap::with_capacity_and_hasher((est / 8).clamp(16, 2048), Default::default()),
             ec_counts: FxHashMap::with_capacity_and_hasher(est, Default::default()),
             multi_groups: FxHashMap::with_capacity_and_hasher(est / 8, Default::default()),
             decay_quartiles: FxHashMap::with_capacity_and_hasher((est / 4).clamp(32, 4096), Default::default()),
@@ -279,6 +285,7 @@ impl QuantShard {
         self.bias = BiasAccum::default();
         self.node_counts.clear();
         self.edge_counts.clear();
+        self.node_double_jnc.clear();
         self.ec_counts.clear();
         self.multi_groups.clear();
         self.decay_quartiles.clear();
@@ -294,6 +301,9 @@ impl QuantShard {
         }
         for jst in self.edge_counts.values_mut() {
             jst.count.bias.collapse_wave0(primer_weight);
+        }
+        for fc in self.node_double_jnc.values_mut() {
+            fc.bias.collapse_wave0(primer_weight);
         }
         for fc in self.ec_counts.values_mut() {
             fc.bias.collapse_wave0(primer_weight);
@@ -317,6 +327,7 @@ impl QuantShard {
             bias_obs,
             &mut self.node_counts,
             &mut self.edge_counts,
+            &mut self.node_double_jnc,
         );
 
         let compat = compatible_txs_for_single(idx, aln);
@@ -349,6 +360,7 @@ impl QuantShard {
             bias_obs,
             &mut self.node_counts,
             &mut self.edge_counts,
+            &mut self.node_double_jnc,
         );
 
         if !pa.compat_txs.is_empty() {
@@ -469,6 +481,15 @@ impl QuantShard {
                 }
             }
         }
+        for (k, v) in other.node_double_jnc {
+            use std::collections::hash_map::Entry;
+            match self.node_double_jnc.entry(k) {
+                Entry::Occupied(mut e) => e.get_mut().merge_owned(v),
+                Entry::Vacant(e) => {
+                    e.insert(v);
+                }
+            }
+        }
         for (k, v) in other.ec_counts {
             use std::collections::hash_map::Entry;
             match self.ec_counts.entry(k) {
@@ -507,6 +528,7 @@ pub struct SampleCounts {
     pub bias: BiasAccum,
     pub node_counts: FxHashMap<(u32, u16), FeatureCount>,
     pub edge_counts: FxHashMap<(u32, u16, u16), JunctionStats>,
+    pub node_double_jnc: FxHashMap<(u32, u16), FeatureCount>,
     pub ec_counts: FxHashMap<SmallVec<[u32; 4]>, FeatureCount>,
     pub multi_groups: FxHashMap<MultiGroupKey, FeatureCount>,
     pub decay_quartiles: FxHashMap<u32, (u32, u32)>,
@@ -527,6 +549,10 @@ impl SampleCounts {
             bias: BiasAccum::default(),
             node_counts: FxHashMap::with_capacity_and_hasher(n_nodes, Default::default()),
             edge_counts: FxHashMap::with_capacity_and_hasher(n_edges, Default::default()),
+            node_double_jnc: FxHashMap::with_capacity_and_hasher(
+                (n_nodes / 8).clamp(64, 65_536),
+                Default::default(),
+            ),
             ec_counts: FxHashMap::with_capacity_and_hasher(n_ecs, Default::default()),
             multi_groups: FxHashMap::with_capacity_and_hasher(
                 (n_nodes / 8).clamp(64, 65_536),
@@ -557,6 +583,15 @@ impl SampleCounts {
         for (k, v) in shard.edge_counts {
             use std::collections::hash_map::Entry;
             match self.edge_counts.entry(k) {
+                Entry::Occupied(mut e) => e.get_mut().merge_owned(v),
+                Entry::Vacant(e) => {
+                    e.insert(v);
+                }
+            }
+        }
+        for (k, v) in shard.node_double_jnc {
+            use std::collections::hash_map::Entry;
+            match self.node_double_jnc.entry(k) {
                 Entry::Occupied(mut e) => e.get_mut().merge_owned(v),
                 Entry::Vacant(e) => {
                     e.insert(v);
@@ -627,13 +662,15 @@ fn record_decay_quartile(
     }
 }
 
-/// Record a single mate's node/edge counts + exact junction left-overhang diversity.
+/// Record a single mate's node/edge counts + exact junction left-overhang diversity
+/// + per-node double-junction overlap counts for multi-junction reads (`segs.len() >= 3`).
 fn record_single_path_into_nodes_edges(
     aln: &ReadAlignment,
     weight: f64,
     bias_obs: ReadBiasObs<'_>,
     node_counts: &mut FxHashMap<(u32, u16), FeatureCount>,
     edge_counts: &mut FxHashMap<(u32, u16, u16), JunctionStats>,
+    node_double_jnc: &mut FxHashMap<(u32, u16), FeatureCount>,
 ) {
     if aln.segs.is_empty() {
         return;
@@ -653,11 +690,26 @@ fn record_single_path_into_nodes_edges(
             jst.count.add(weight, bias_obs);
             jst.record_overhang(cum_read_pos);
         }
+        if aln.segs.len() >= 3 {
+            for tri in aln.segs.windows(3) {
+                let u = tri[0].node_id;
+                let mid = tri[1].node_id;
+                let w = tri[2].node_id;
+                if u < mid && mid < w {
+                    node_double_jnc
+                        .entry((aln.gene_id, mid))
+                        .or_default()
+                        .add(weight, bias_obs);
+                }
+            }
+        }
     }
 }
 
 /// Record paired mates into node/edge counts cleanly (matching Whippet 2's subset check so
-/// overlapping mates don't double-count the same node or junction).
+/// overlapping mates don't double-count the same node or junction), plus per-node double-junction
+/// overlap counts whenever a single fragment spans both an incoming and outgoing linear edge of a node.
+#[allow(clippy::too_many_arguments)]
 fn record_paired_paths_into_nodes_edges(
     m5: &ReadAlignment,
     m3: &ReadAlignment,
@@ -665,6 +717,7 @@ fn record_paired_paths_into_nodes_edges(
     bias_obs: ReadBiasObs<'_>,
     node_counts: &mut FxHashMap<(u32, u16), FeatureCount>,
     edge_counts: &mut FxHashMap<(u32, u16, u16), JunctionStats>,
+    node_double_jnc: &mut FxHashMap<(u32, u16), FeatureCount>,
 ) {
     // If both mates map to the exact same single node, count the pair once (like Whippet2)
     if m5.segs.len() == 1 && m3.segs.len() == 1 && m5.segs[0].node_id == m3.segs[0].node_id {
@@ -714,9 +767,26 @@ fn record_paired_paths_into_nodes_edges(
             cum += win[0].read_len;
             let key = (win[0].node_id, win[1].node_id);
             if !seen_edges.contains(&key) {
+                seen_edges.push(key);
                 let jst = edge_counts.entry((m3.gene_id, key.0, key.1)).or_default();
                 jst.count.add(weight, bias_obs);
                 jst.record_overhang(cum);
+            }
+        }
+    }
+
+    if seen_edges.len() >= 2 {
+        let mut seen_double: SmallVec<[u16; 2]> = SmallVec::new();
+        for &(u, mid) in &seen_edges {
+            if u < mid
+                && !seen_double.contains(&mid)
+                && seen_edges.iter().any(|&(s, w)| s == mid && mid < w)
+            {
+                seen_double.push(mid);
+                node_double_jnc
+                    .entry((m5.gene_id, mid))
+                    .or_default()
+                    .add(weight, bias_obs);
             }
         }
     }
