@@ -333,7 +333,7 @@ impl PostingVec {
 /// (replaces the ~1.3 GB `FxHashMap` + `FxHashSet` with ~90 MiB built directly from sorted CSG postings).
 pub struct SelectiveCsgFilter {
     bloom: Vec<u64>,
-    bloom_bit_mask: usize,
+    bloom_word_mask: usize,
     bucket_offsets: Vec<u32>,
     keys_u16: Vec<u16>,
     keys_u32: Vec<u32>,
@@ -445,12 +445,13 @@ impl SelectiveCsgFilter {
             bucket_offsets[i] += bucket_offsets[i - 1];
         }
 
-        // Size Bloom bitset to ~16 bits/key clamped to [8 KiB .. 32 MiB] (power-of-two bits).
+        // Size Bloom bitset to ~16 bits/key clamped to [8 KiB .. 32 MiB] (power-of-two words).
         let target_bits = (total_keys.saturating_mul(16))
             .next_power_of_two()
             .clamp(1 << 16, 1 << 28); // 8 KiB .. 32 MiB
-        let bloom_bit_mask = target_bits - 1;
-        let mut bloom = vec![0u64; target_bits / 64];
+        let num_words = target_bits / 64;
+        let bloom_word_mask = num_words - 1;
+        let mut bloom = vec![0u64; num_words];
 
         let mut keys_u16 = if key_lo_u16 {
             Vec::with_capacity(total_keys)
@@ -469,15 +470,14 @@ impl SelectiveCsgFilter {
                 keys_u32.extend_from_slice(&part.k32);
             }
             for h in part.hashes {
-                let (b1, b2) = bloom_bits(h, bloom_bit_mask);
-                bloom[b1 >> 6] |= 1u64 << (b1 & 63);
-                bloom[b2 >> 6] |= 1u64 << (b2 & 63);
+                let (word_idx, bit_mask) = bloom_word_and_mask(h, bloom_word_mask);
+                bloom[word_idx] |= bit_mask;
             }
         }
 
         Self {
             bloom,
-            bloom_bit_mask,
+            bloom_word_mask,
             bucket_offsets,
             keys_u16,
             keys_u32,
@@ -487,10 +487,8 @@ impl SelectiveCsgFilter {
 
     #[inline]
     pub fn contains(&self, hash: u64) -> bool {
-        let (b1, b2) = bloom_bits(hash, self.bloom_bit_mask);
-        if ((self.bloom[b1 >> 6] >> (b1 & 63)) & 1) == 0
-            || ((self.bloom[b2 >> 6] >> (b2 & 63)) & 1) == 0
-        {
+        let (word_idx, bit_mask) = bloom_word_and_mask(hash, self.bloom_word_mask);
+        if (self.bloom[word_idx] & bit_mask) != bit_mask {
             return false;
         }
         if self.key_lo_u16 {
@@ -514,10 +512,14 @@ impl SelectiveCsgFilter {
 }
 
 #[inline]
-const fn bloom_bits(h: u64, mask: usize) -> (usize, usize) {
-    let h1 = (h ^ (h >> 17)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-    let h2 = (h ^ (h >> 23)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    (((h1 >> 32) as usize) & mask, ((h2 >> 32) as usize) & mask)
+const fn bloom_word_and_mask(h: u64, word_mask: usize) -> (usize, u64) {
+    let m = (h ^ (h >> 17)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    let word_idx = ((m >> 42) as usize) & word_mask;
+    let bit_mask = (1u64 << ((m >> 36) & 63))
+        | (1u64 << ((m >> 30) & 63))
+        | (1u64 << ((m >> 24) & 63))
+        | (1u64 << ((m >> 18) & 63));
+    (word_idx, bit_mask)
 }
 
 #[derive(Copy, Clone)]
