@@ -8,7 +8,9 @@ use crate::index::format::{
     find_key_in_bucket_u16, pack_csg_inline_slot, pack_csg_multi_slot, pack_decoy_multi_slot,
     write_u32_to_u16, write_u64_to_u16, AnnoJunctionRecord, GeneRecord, NodeRecord, PackedSeedHit,
 };
-use crate::seq::{extract_minimizers, for_each_minimizer, is_bijective_hash, Minimizer};
+use crate::seq::{
+    extract_minimizers, for_each_minimizer, is_bijective_hash, Minimizer, ReadMinimizer,
+};
 use rayon::prelude::*;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -17,6 +19,10 @@ const RADIX_BITS: u32 = 6;
 const NUM_RADIX_PARTS: usize = 1 << RADIX_BITS;
 const EXTRACT_BATCH_GENES: usize = 2048;
 const EXTRACT_WORK_GRAIN: usize = 16;
+/// Base per-partition posting watermark before triggering early bijective decoy compaction.
+/// At 16 B/posting, 1,048,576 postings/partition = 16 MiB per hot radix partition.
+pub(crate) const DECOY_COMPACT_BASE_WATERMARK: usize = 1_048_576;
+const DECOY_COLLIDING_MAX_DOUBLE_CAP: usize = 524_288;
 
 /// Compact 16-byte raw posting used for all bijective `k <= 27` builds (`33%` smaller than 24-byte).
 #[derive(Copy, Clone, Debug)]
@@ -140,12 +146,152 @@ fn compact_bijective_partition(
     part.truncate(write);
 }
 
+fn compact_decoy_bijective_partition(part: &mut Vec<BijectivePosting>, max_decoy_occ: usize) {
+    let n = part.len();
+    if n <= 1 {
+        return;
+    }
+    let limit = max_decoy_occ.saturating_add(1);
+    let mut read = 0usize;
+    let mut write = 0usize;
+    while read < n {
+        let h = part[read].hash;
+        let mut uniq = 0usize;
+        let mut last_hit = 0u64;
+        while read < n && part[read].hash == h {
+            let p = part[read];
+            read += 1;
+            if uniq == 0 || p.hit.0 != last_hit {
+                last_hit = p.hit.0;
+                part[write] = p;
+                write += 1;
+                uniq += 1;
+                if uniq == limit {
+                    while read < n && part[read].hash == h {
+                        read += 1;
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    part.truncate(write);
+}
+
+fn grow_part_bounded<T>(part: &mut Vec<T>, max_double_cap: usize) {
+    let cap = part.capacity();
+    if cap < max_double_cap {
+        let next_cap = if cap == 0 {
+            16
+        } else {
+            cap.saturating_mul(2).min(max_double_cap)
+        };
+        part.reserve_exact(next_cap - cap);
+    } else {
+        let add = (cap / 2).max(4096);
+        part.reserve_exact(add);
+    }
+}
+
+fn grow_decoy_part(part: &mut Vec<BijectivePosting>, watermark: &mut usize, base_watermark: usize) {
+    let cap = part.capacity();
+    if cap < base_watermark {
+        let next_cap = if cap == 0 {
+            16
+        } else {
+            cap.saturating_mul(2).min(base_watermark)
+        };
+        part.reserve_exact(next_cap - cap);
+    } else {
+        let min_next = cap.saturating_add((cap / 2).max(4096));
+        let target = (*watermark).max(min_next);
+        part.reserve_exact(target - cap);
+        *watermark = part.capacity();
+    }
+}
+
+fn compact_one_decoy_part(
+    part: &mut Vec<BijectivePosting>,
+    watermark: &mut usize,
+    max_decoy_occ: usize,
+    base_watermark: usize,
+) {
+    part.par_sort_unstable_by_key(|p| (p.hash, p.hit.0));
+    compact_decoy_bijective_partition(part, max_decoy_occ);
+    let post_len = part.len();
+    // Retain the current capacity without reallocating when compaction frees >= 1/3 of slots;
+    // otherwise require at least +50% growth above post-compaction length before compacting again.
+    *watermark = post_len
+        .saturating_add(post_len / 2)
+        .max(part.capacity())
+        .max(base_watermark);
+}
+
+fn compact_near_full_decoy_partitions(
+    parts: &mut [Vec<BijectivePosting>],
+    watermarks: &mut [usize],
+    trigger_part: usize,
+    max_decoy_occ: usize,
+    base_watermark: usize,
+) {
+    parts
+        .par_iter_mut()
+        .zip(watermarks.par_iter_mut())
+        .enumerate()
+        .for_each(|(i, (part, wm))| {
+            if i == trigger_part || part.len() >= (*wm).saturating_sub(*wm / 8) {
+                compact_one_decoy_part(part, wm, max_decoy_occ, base_watermark);
+            }
+        });
+}
+
+/// Adaptive per-partition compaction state for bijective decoy postings.
+pub(crate) struct DecoyPostingCompactor {
+    max_decoy_occ: usize,
+    base_watermark: usize,
+    watermarks: Vec<usize>,
+}
+
+impl DecoyPostingCompactor {
+    pub(crate) fn new(max_decoy_occ: usize, base_watermark: usize) -> Self {
+        let bw = base_watermark.max(16);
+        Self {
+            max_decoy_occ,
+            base_watermark: bw,
+            watermarks: vec![bw; NUM_RADIX_PARTS],
+        }
+    }
+}
+
 impl PostingVec {
     pub fn empty(bijective: bool) -> Self {
         if bijective {
             Self::Bijective(Vec::new())
         } else {
             Self::Colliding(Vec::new())
+        }
+    }
+
+    /// Create an empty `PostingVec` partitioned into 64 top-bit hash radix partitions aligned
+    /// with `(bucket_bits, key_lo_u16)` whenever `bucket_bits >= RADIX_BITS`, falling back to
+    /// a flat `PostingVec` for tiny `bucket_bits`.
+    pub fn empty_partitioned(bijective: bool, bucket_bits: u16, key_lo_u16: bool) -> Self {
+        let bb = bucket_bits as u32;
+        if bb < RADIX_BITS {
+            return Self::empty(bijective);
+        }
+        let key_lo_bits: u32 = if key_lo_u16 { 16 } else { 32 };
+        let hash_shift = bb + key_lo_bits - RADIX_BITS;
+        if bijective {
+            Self::BijectivePartitioned {
+                parts: (0..NUM_RADIX_PARTS).map(|_| Vec::new()).collect(),
+                hash_shift,
+            }
+        } else {
+            Self::CollidingPartitioned {
+                parts: (0..NUM_RADIX_PARTS).map(|_| Vec::new()).collect(),
+                hash_shift,
+            }
         }
     }
 
@@ -222,6 +368,160 @@ impl PostingVec {
                     canon_kmer,
                     hit,
                 });
+            }
+        }
+    }
+
+    pub(crate) fn push_bijective_decoy_hits(
+        &mut self,
+        decoy_id: u32,
+        hits: &[ReadMinimizer],
+        compactor: Option<&mut DecoyPostingCompactor>,
+    ) {
+        match self {
+            Self::BijectivePartitioned { parts, hash_shift } => {
+                let mask = parts.len() - 1;
+                let shift = *hash_shift;
+                if let Some(comp) = compactor {
+                    for m in hits {
+                        let p = ((m.hash >> shift) as usize) & mask;
+                        let hit = PackedSeedHit::decoy(decoy_id, m.pos, m.is_rc);
+                        if parts[p].len() == parts[p].capacity() {
+                            if parts[p].len() >= comp.watermarks[p] {
+                                compact_near_full_decoy_partitions(
+                                    parts,
+                                    &mut comp.watermarks,
+                                    p,
+                                    comp.max_decoy_occ,
+                                    comp.base_watermark,
+                                );
+                            }
+                            if parts[p].len() == parts[p].capacity() {
+                                grow_decoy_part(
+                                    &mut parts[p],
+                                    &mut comp.watermarks[p],
+                                    comp.base_watermark,
+                                );
+                            }
+                        }
+                        parts[p].push(BijectivePosting { hash: m.hash, hit });
+                    }
+                } else {
+                    for m in hits {
+                        let p = ((m.hash >> shift) as usize) & mask;
+                        let hit = PackedSeedHit::decoy(decoy_id, m.pos, m.is_rc);
+                        if parts[p].len() == parts[p].capacity() {
+                            grow_part_bounded(&mut parts[p], DECOY_COMPACT_BASE_WATERMARK);
+                        }
+                        parts[p].push(BijectivePosting { hash: m.hash, hit });
+                    }
+                }
+            }
+            Self::Bijective(v) => {
+                if let Some(comp) = compactor {
+                    for m in hits {
+                        let hit = PackedSeedHit::decoy(decoy_id, m.pos, m.is_rc);
+                        if v.len() == v.capacity() {
+                            if v.len() >= comp.watermarks[0] {
+                                compact_one_decoy_part(
+                                    v,
+                                    &mut comp.watermarks[0],
+                                    comp.max_decoy_occ,
+                                    comp.base_watermark,
+                                );
+                            }
+                            if v.len() == v.capacity() {
+                                grow_decoy_part(v, &mut comp.watermarks[0], comp.base_watermark);
+                            }
+                        }
+                        v.push(BijectivePosting { hash: m.hash, hit });
+                    }
+                } else {
+                    for m in hits {
+                        v.push(BijectivePosting {
+                            hash: m.hash,
+                            hit: PackedSeedHit::decoy(decoy_id, m.pos, m.is_rc),
+                        });
+                    }
+                }
+            }
+            Self::Colliding(v) => {
+                for m in hits {
+                    v.push(CollidingPosting {
+                        hash: m.hash,
+                        canon_kmer: 0,
+                        hit: PackedSeedHit::decoy(decoy_id, m.pos, m.is_rc),
+                    });
+                }
+            }
+            Self::CollidingPartitioned { parts, hash_shift } => {
+                let mask = parts.len() - 1;
+                let shift = *hash_shift;
+                for m in hits {
+                    let p = ((m.hash >> shift) as usize) & mask;
+                    let hit = PackedSeedHit::decoy(decoy_id, m.pos, m.is_rc);
+                    if parts[p].len() == parts[p].capacity() {
+                        grow_part_bounded(&mut parts[p], DECOY_COLLIDING_MAX_DOUBLE_CAP);
+                    }
+                    parts[p].push(CollidingPosting {
+                        hash: m.hash,
+                        canon_kmer: 0,
+                        hit,
+                    });
+                }
+            }
+        }
+    }
+
+    pub(crate) fn push_colliding_decoy_hits(&mut self, decoy_id: u32, hits: &[Minimizer]) {
+        match self {
+            Self::CollidingPartitioned { parts, hash_shift } => {
+                let mask = parts.len() - 1;
+                let shift = *hash_shift;
+                for m in hits {
+                    let p = ((m.hash >> shift) as usize) & mask;
+                    let hit = PackedSeedHit::decoy(decoy_id, m.pos, m.is_rc);
+                    if parts[p].len() == parts[p].capacity() {
+                        grow_part_bounded(&mut parts[p], DECOY_COLLIDING_MAX_DOUBLE_CAP);
+                    }
+                    parts[p].push(CollidingPosting {
+                        hash: m.hash,
+                        canon_kmer: m.canon_kmer,
+                        hit,
+                    });
+                }
+            }
+            Self::Colliding(v) => {
+                for m in hits {
+                    if v.len() == v.capacity() {
+                        grow_part_bounded(v, DECOY_COLLIDING_MAX_DOUBLE_CAP);
+                    }
+                    v.push(CollidingPosting {
+                        hash: m.hash,
+                        canon_kmer: m.canon_kmer,
+                        hit: PackedSeedHit::decoy(decoy_id, m.pos, m.is_rc),
+                    });
+                }
+            }
+            Self::Bijective(v) => {
+                for m in hits {
+                    v.push(BijectivePosting {
+                        hash: m.hash,
+                        hit: PackedSeedHit::decoy(decoy_id, m.pos, m.is_rc),
+                    });
+                }
+            }
+            Self::BijectivePartitioned { parts, hash_shift } => {
+                let mask = parts.len() - 1;
+                let shift = *hash_shift;
+                for m in hits {
+                    let p = ((m.hash >> shift) as usize) & mask;
+                    let hit = PackedSeedHit::decoy(decoy_id, m.pos, m.is_rc);
+                    if parts[p].len() == parts[p].capacity() {
+                        grow_part_bounded(&mut parts[p], DECOY_COMPACT_BASE_WATERMARK);
+                    }
+                    parts[p].push(BijectivePosting { hash: m.hash, hit });
+                }
             }
         }
     }

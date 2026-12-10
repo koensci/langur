@@ -7,7 +7,7 @@
 
 use crate::graph::BuiltSpliceGraph;
 use crate::index::format::{DecoyRecord, NodeRecord, PackedSeedHit};
-use crate::index::minimizer::{PostingVec, SelectiveCsgFilter};
+use crate::index::minimizer::{DecoyPostingCompactor, PostingVec, SelectiveCsgFilter};
 use crate::seq::{
     extract_minimizers, for_each_minimizer, for_each_minimizer_clean, is_ambiguous,
     is_bijective_hash, pack_2bit_append, Minimizer, ReadMinimizer,
@@ -264,6 +264,7 @@ pub fn extract_chrom_decoys(
         decoys_out,
         decoy_seq_2bit,
         decoy_postings,
+        None,
     );
 }
 
@@ -281,6 +282,7 @@ pub(crate) fn extract_chrom_decoys_with_masked(
     decoys_out: &mut Vec<DecoyRecord>,
     decoy_seq_2bit: &mut Vec<u8>,
     decoy_postings: &mut PostingVec,
+    mut compactor: Option<&mut DecoyPostingCompactor>,
 ) {
     let chrom_len = chrom_seq.len() as u32;
     let gaps = unmasked_gaps(masked, chrom_len);
@@ -435,22 +437,14 @@ pub(crate) fn extract_chrom_decoys_with_masked(
             });
             match pd.hits {
                 PendingHits::Bijective(hits) => {
-                    for m in hits {
-                        decoy_postings.push(
-                            m.hash,
-                            0,
-                            PackedSeedHit::decoy(decoy_id, m.pos, m.is_rc),
-                        );
-                    }
+                    decoy_postings.push_bijective_decoy_hits(
+                        decoy_id,
+                        &hits,
+                        compactor.as_deref_mut(),
+                    );
                 }
                 PendingHits::Colliding(hits) => {
-                    for m in hits {
-                        decoy_postings.push(
-                            m.hash,
-                            m.canon_kmer,
-                            PackedSeedHit::decoy(decoy_id, m.pos, m.is_rc),
-                        );
-                    }
+                    decoy_postings.push_colliding_decoy_hits(decoy_id, &hits);
                 }
             }
         }
@@ -469,6 +463,31 @@ pub fn extract_external_decoy_seq(
     decoys_out: &mut Vec<DecoyRecord>,
     decoy_seq_2bit: &mut Vec<u8>,
     decoy_postings: &mut PostingVec,
+) {
+    extract_external_decoy_seq_with_compactor(
+        seq,
+        csg_filter,
+        k,
+        w,
+        hash_bits,
+        decoys_out,
+        decoy_seq_2bit,
+        decoy_postings,
+        None,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn extract_external_decoy_seq_with_compactor(
+    seq: &[u8],
+    csg_filter: &SelectiveCsgFilter,
+    k: usize,
+    w: usize,
+    hash_bits: u32,
+    decoys_out: &mut Vec<DecoyRecord>,
+    decoy_seq_2bit: &mut Vec<u8>,
+    decoy_postings: &mut PostingVec,
+    mut compactor: Option<&mut DecoyPostingCompactor>,
 ) {
     if seq.len() < k {
         return;
@@ -517,22 +536,14 @@ pub fn extract_external_decoy_seq(
         });
         match matched {
             PendingHits::Bijective(hits) => {
-                for m in hits {
-                    decoy_postings.push(
-                        m.hash,
-                        0,
-                        PackedSeedHit::decoy(decoy_id, m.pos, m.is_rc),
-                    );
-                }
+                decoy_postings.push_bijective_decoy_hits(
+                    decoy_id,
+                    &hits,
+                    compactor.as_deref_mut(),
+                );
             }
             PendingHits::Colliding(hits) => {
-                for m in hits {
-                    decoy_postings.push(
-                        m.hash,
-                        m.canon_kmer,
-                        PackedSeedHit::decoy(decoy_id, m.pos, m.is_rc),
-                    );
-                }
+                decoy_postings.push_colliding_decoy_hits(decoy_id, &hits);
             }
         }
     }

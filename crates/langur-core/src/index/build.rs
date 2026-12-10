@@ -8,7 +8,7 @@ use crate::error::{Result, LangurError};
 use crate::graph::{build_splice_graph, BuiltSpliceGraph, GC_BINS, GC_WINDOW_LEN};
 use crate::index::decoy::{
     build_masked_csg_intervals_from_nodes, extract_chrom_decoys_with_masked,
-    extract_external_decoy_seq, DecoyExtractConfig,
+    extract_external_decoy_seq_with_compactor, DecoyExtractConfig,
 };
 use crate::index::format::{
     AnnoJunctionRecord, ChromRecord, DecoyRecord, GeneRecord, IndexHeader, MmapIndex, NodeRecord,
@@ -18,7 +18,8 @@ use crate::index::format::{
 };
 use crate::index::minimizer::{
     choose_bucket_bits, extract_csg_postings_from_flat, plan_minimizer_table,
-    stream_minimizer_table_batches, PostingVec, SelectiveCsgFilter,
+    stream_minimizer_table_batches, DecoyPostingCompactor, PostingVec, SelectiveCsgFilter,
+    DECOY_COMPACT_BASE_WATERMARK,
 };
 use crate::seq::is_bijective_hash;
 use flate2::read::MultiGzDecoder;
@@ -785,9 +786,15 @@ fn build_index_from_files_impl(
     // Build selective decoys (Pass 2 over FASTA or external FASTA)
     let mut decoys: Vec<DecoyRecord> = Vec::new();
     let mut decoy_seq_2bit: Vec<u8> = Vec::new();
-    let mut decoy_postings = PostingVec::empty(phase.bijective);
+    let mut decoy_postings = if cfg.decoy_mode == DecoyMode::None {
+        PostingVec::empty(phase.bijective)
+    } else {
+        PostingVec::empty_partitioned(phase.bijective, phase.bucket_bits, phase.key_lo_u16)
+    };
 
     if cfg.decoy_mode != DecoyMode::None {
+        let mut decoy_compactor =
+            DecoyPostingCompactor::new(cfg.max_decoy_occ, DECOY_COMPACT_BASE_WATERMARK);
         let csg_filter = SelectiveCsgFilter::build_from_sorted(
             &phase.csg_postings,
             phase.bucket_bits,
@@ -830,6 +837,7 @@ fn build_index_from_files_impl(
                             &mut decoys,
                             &mut decoy_seq_2bit,
                             &mut decoy_postings,
+                            Some(&mut decoy_compactor),
                         );
                     } else {
                         // Unannotated chromosome/contig (e.g. decoy/alt/unplaced contig) -> scan fully!
@@ -851,6 +859,7 @@ fn build_index_from_files_impl(
                             &mut decoys,
                             &mut decoy_seq_2bit,
                             &mut decoy_postings,
+                            Some(&mut decoy_compactor),
                         );
                     }
                 }
@@ -861,7 +870,7 @@ fn build_index_from_files_impl(
                     let rec = rec_res.map_err(|e| {
                         LangurError::Fasta(format!("decoy FASTA record error: {e}"))
                     })?;
-                    extract_external_decoy_seq(
+                    extract_external_decoy_seq_with_compactor(
                         rec.seq().as_ref(),
                         &csg_filter,
                         cfg.minimizer_k,
@@ -870,6 +879,7 @@ fn build_index_from_files_impl(
                         &mut decoys,
                         &mut decoy_seq_2bit,
                         &mut decoy_postings,
+                        Some(&mut decoy_compactor),
                     );
                 }
             }
@@ -975,7 +985,13 @@ pub fn build_index_from_memory(
 
     let mut decoys: Vec<DecoyRecord> = Vec::new();
     let mut decoy_seq_2bit: Vec<u8> = Vec::new();
-    let mut decoy_postings = PostingVec::empty(phase.bijective);
+    let mut decoy_postings = if cfg.decoy_mode == DecoyMode::None {
+        PostingVec::empty(phase.bijective)
+    } else {
+        PostingVec::empty_partitioned(phase.bijective, phase.bucket_bits, phase.key_lo_u16)
+    };
+    let mut decoy_compactor =
+        DecoyPostingCompactor::new(cfg.max_decoy_occ, DECOY_COMPACT_BASE_WATERMARK);
 
     match &cfg.decoy_mode {
         DecoyMode::SelectiveGenome => {
@@ -1018,6 +1034,7 @@ pub fn build_index_from_memory(
                         &mut decoys,
                         &mut decoy_seq_2bit,
                         &mut decoy_postings,
+                        Some(&mut decoy_compactor),
                     );
                 } else {
                     extract_chrom_decoys_with_masked(
@@ -1031,6 +1048,7 @@ pub fn build_index_from_memory(
                         &mut decoys,
                         &mut decoy_seq_2bit,
                         &mut decoy_postings,
+                        Some(&mut decoy_compactor),
                     );
                 }
             }
@@ -1046,7 +1064,7 @@ pub fn build_index_from_memory(
             while let Some(rec_res) = d_reader.next() {
                 let rec = rec_res
                     .map_err(|e| LangurError::Fasta(format!("decoy FASTA record error: {e}")))?;
-                extract_external_decoy_seq(
+                extract_external_decoy_seq_with_compactor(
                     rec.seq().as_ref(),
                     &csg_filter,
                     cfg.minimizer_k,
@@ -1055,6 +1073,7 @@ pub fn build_index_from_memory(
                     &mut decoys,
                     &mut decoy_seq_2bit,
                     &mut decoy_postings,
+                    Some(&mut decoy_compactor),
                 );
             }
         }
