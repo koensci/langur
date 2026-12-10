@@ -1303,6 +1303,663 @@ fn extract_clean_run_general(
     }
 }
 
+fn is_8_acgt(w: u64, t: u64) -> bool {
+    let u = w & 0xDFDF_DFDF_DFDF_DFDF;
+    let t0 = t & 0x0101_0101_0101_0101;
+    let t1 = (t >> 1) & 0x0101_0101_0101_0101;
+    let both = t0 & t1;
+    let expected = (0x4141_4141_4141_4141 ^ both)
+        | (both << 4)
+        | (t1 << 2)
+        | ((t0 ^ t1) << 1);
+    u == expected
+}
+
+/// Stream compact canonical odd-`k` minimizers (`ReadMinimizer`, 16 B) from an arbitrary ASCII
+/// sequence without allocating an intermediate `Vec<Minimizer>` buffer.
+///
+/// Bit-identical to [`extract_minimizers`] for `(hash, pos, is_rc)` across all `(k, w, hash_bits)`,
+/// using a single-pass 8-wide SWAR + branchless van Herk block-8 kernel when
+/// `w == 8 && k <= 24 && is_bijective_hash(k, hash_bits) && hash_bits <= 54`.
+pub fn for_each_minimizer<F>(seq: &[u8], k: usize, w: usize, hash_bits: u32, emit: F)
+where
+    F: FnMut(ReadMinimizer),
+{
+    for_each_minimizer_impl::<true, _>(seq, k, w, hash_bits, emit);
+}
+
+/// Stream compact canonical odd-`k` minimizers from a sequence guaranteed free of ambiguous bases
+/// (every byte in `{A,C,G,T,U,a,c,g,t,u}`), skipping per-base ambiguity checks.
+pub fn for_each_minimizer_clean<F>(seq: &[u8], k: usize, w: usize, hash_bits: u32, emit: F)
+where
+    F: FnMut(ReadMinimizer),
+{
+    debug_assert!(seq.iter().all(|&b| ASCII_TO_2BIT[b as usize] != 0xFF));
+    for_each_minimizer_impl::<false, _>(seq, k, w, hash_bits, emit);
+}
+
+fn for_each_minimizer_impl<const CHECK_AMBIG: bool, F>(
+    seq: &[u8],
+    k: usize,
+    w: usize,
+    hash_bits: u32,
+    emit: F,
+) where
+    F: FnMut(ReadMinimizer),
+{
+    debug_assert!((1..=31).contains(&k) && k % 2 == 1, "k must be odd in 1..=31");
+    debug_assert!(w >= 1);
+    if seq.len() < k {
+        return;
+    }
+    if w == 8 && k <= 24 && is_bijective_hash(k, hash_bits) && hash_bits <= 54 {
+        match hash_bits {
+            38 => for_each_minimizer_w8::<CHECK_AMBIG, 38, _>(seq, k, hash_bits, emit),
+            54 => for_each_minimizer_w8::<CHECK_AMBIG, 54, _>(seq, k, hash_bits, emit),
+            _ => for_each_minimizer_w8::<CHECK_AMBIG, 0, _>(seq, k, hash_bits, emit),
+        }
+    } else if w < 32 {
+        for_each_minimizer_general_stack::<CHECK_AMBIG, _>(seq, k, w, hash_bits, emit);
+    } else {
+        for_each_minimizer_general_heap::<CHECK_AMBIG, _>(seq, k, w, hash_bits, emit);
+    }
+}
+
+/// Single-pass streaming 8-wide SWAR + branchless van Herk block-8 minimizer extractor
+/// (`w == 8`, `k <= 24`, bijective `hash_bits <= 54`), rebasing local indices every 504 k-mers
+/// so clean runs of arbitrary length execute in one pass with zero heap allocations.
+fn for_each_minimizer_w8<const CHECK_AMBIG: bool, const HASH_BITS: u32, F>(
+    seq: &[u8],
+    k: usize,
+    hash_bits: u32,
+    mut emit: F,
+) where
+    F: FnMut(ReadMinimizer),
+{
+    let kmer_mask = (1u64 << (2 * k)) - 1;
+    let rc_shift = 2 * (k - 1);
+    let rc_shift2 = (2 * k) as u32;
+    let hash_mask = if HASH_BITS == 38 {
+        (1u64 << 38) - 1
+    } else if HASH_BITS == 54 {
+        (1u64 << 54) - 1
+    } else if hash_bits == 64 {
+        u64::MAX
+    } else {
+        (1u64 << hash_bits) - 1
+    };
+    let s1_h = if HASH_BITS == 38 {
+        19
+    } else if HASH_BITS == 54 {
+        27
+    } else {
+        hash_bits / 2
+    };
+    let s2_h = if HASH_BITS == 38 {
+        15
+    } else if HASH_BITS == 54 {
+        23
+    } else {
+        (hash_bits / 2).saturating_sub(4).max(1)
+    };
+
+    macro_rules! mix_lane {
+        ($x:expr) => {{
+            let mut v: u64 = $x;
+            if HASH_BITS == 38 {
+                const MASK38: u64 = (1u64 << 38) - 1;
+                v ^= v >> 19;
+                v = v.wrapping_mul(0x3C79_AC49_2BA7_B653) & MASK38;
+                v ^= v >> 15;
+                v = v.wrapping_mul(0x1C69_B3F7_4AC4_AE35) & MASK38;
+                v ^= v >> 19;
+                v
+            } else if HASH_BITS == 54 {
+                mix_bits_54(v)
+            } else {
+                mix_bits_hoisted(v, hash_mask, s1_h, s2_h)
+            }
+        }};
+    }
+
+    macro_rules! hash_8_from_t {
+        ($fwd:expr, $rc:expr, $t:expr, $idx0:expr) => {{
+            let p8 = compress_2bit_per_byte($t.swap_bytes());
+            let r8 = compress_2bit_per_byte($t ^ 0x0303_0303_0303_0303);
+            let fw = ($fwd << 16) | p8;
+            let rw = $rc | (r8 << rc_shift2);
+            $fwd = fw & kmer_mask;
+            $rc = (rw >> 16) & kmer_mask;
+
+            let f0 = (fw >> 14) & kmer_mask;
+            let r0 = (rw >> 2) & kmer_mask;
+            let f1 = (fw >> 12) & kmer_mask;
+            let r1 = (rw >> 4) & kmer_mask;
+            let f2 = (fw >> 10) & kmer_mask;
+            let r2 = (rw >> 6) & kmer_mask;
+            let f3 = (fw >> 8) & kmer_mask;
+            let r3 = (rw >> 8) & kmer_mask;
+            let f4 = (fw >> 6) & kmer_mask;
+            let r4 = (rw >> 10) & kmer_mask;
+            let f5 = (fw >> 4) & kmer_mask;
+            let r5 = (rw >> 12) & kmer_mask;
+            let f6 = (fw >> 2) & kmer_mask;
+            let r6 = (rw >> 14) & kmer_mask;
+            let f7 = fw & kmer_mask;
+            let r7 = $rc;
+
+            let rc0 = r0 < f0;
+            let h0 = mix_lane!(if rc0 { r0 } else { f0 });
+            let rc1 = r1 < f1;
+            let h1 = mix_lane!(if rc1 { r1 } else { f1 });
+            let rc2 = r2 < f2;
+            let h2 = mix_lane!(if rc2 { r2 } else { f2 });
+            let rc3 = r3 < f3;
+            let h3 = mix_lane!(if rc3 { r3 } else { f3 });
+            let rc4 = r4 < f4;
+            let h4 = mix_lane!(if rc4 { r4 } else { f4 });
+            let rc5 = r5 < f5;
+            let h5 = mix_lane!(if rc5 { r5 } else { f5 });
+            let rc6 = r6 < f6;
+            let h6 = mix_lane!(if rc6 { r6 } else { f6 });
+            let rc7 = r7 < f7;
+            let h7 = mix_lane!(if rc7 { r7 } else { f7 });
+
+            [
+                pack_read_min_key(h0, $idx0, rc0),
+                pack_read_min_key(h1, $idx0 + 1, rc1),
+                pack_read_min_key(h2, $idx0 + 2, rc2),
+                pack_read_min_key(h3, $idx0 + 3, rc3),
+                pack_read_min_key(h4, $idx0 + 4, rc4),
+                pack_read_min_key(h5, $idx0 + 5, rc5),
+                pack_read_min_key(h6, $idx0 + 6, rc6),
+                pack_read_min_key(h7, $idx0 + 7, rc7),
+            ]
+        }};
+    }
+
+    let len = seq.len();
+    let mut pos = 0usize;
+
+    while pos < len {
+        if CHECK_AMBIG {
+            while pos + 8 <= len
+                && u64::from_le_bytes(seq[pos..pos + 8].try_into().unwrap())
+                    == 0x4E4E_4E4E_4E4E_4E4E
+            {
+                pos += 8;
+            }
+            while pos < len && ASCII_TO_2BIT[seq[pos] as usize] == 0xFF {
+                pos += 1;
+            }
+        }
+        if len - pos < k {
+            break;
+        }
+
+        // Warm up the first k - 1 bases of this run.
+        let mut fwd = 0u64;
+        let mut rc = 0u64;
+        let mut warm_off = 0usize;
+        let mut warm_bad = None;
+        let (w_chunks, w_rem) = seq[pos..pos + k - 1].as_chunks::<8>();
+        for ch in w_chunks {
+            let word = u64::from_le_bytes(*ch);
+            let t = ((word >> 1) ^ (word >> 2)) & 0x0303_0303_0303_0303;
+            if CHECK_AMBIG && !is_8_acgt(word, t) {
+                if let Some(bad_j) = ch.iter().position(|&b| ASCII_TO_2BIT[b as usize] == 0xFF) {
+                    warm_bad = Some(warm_off + bad_j);
+                    break;
+                }
+            }
+            let p8 = compress_2bit_per_byte(t.swap_bytes());
+            let r8 = compress_2bit_per_byte(t ^ 0x0303_0303_0303_0303);
+            fwd = (fwd << 16) | p8;
+            rc = ((rc | (r8 << rc_shift2)) >> 16) & kmer_mask;
+            warm_off += 8;
+        }
+        if let Some(bad) = warm_bad {
+            pos += bad + 1;
+            continue;
+        }
+        for (j, &b) in w_rem.iter().enumerate() {
+            let c = ASCII_TO_2BIT[b as usize];
+            if CHECK_AMBIG && c == 0xFF {
+                warm_bad = Some(warm_off + j);
+                break;
+            }
+            let c = c as u64;
+            fwd = (fwd << 2) | c;
+            rc = (rc >> 2) | ((3 ^ c) << rc_shift);
+        }
+        if let Some(bad) = warm_bad {
+            pos += bad + 1;
+            continue;
+        }
+
+        let mut p = pos + k - 1;
+        let mut base_pos = pos as u32;
+
+        // First 8 k-mers (or short run with 1..=7 k-mers).
+        let first_t = if p + 8 <= len {
+            let ch: &[u8; 8] = seq[p..p + 8].try_into().unwrap();
+            let word = u64::from_le_bytes(*ch);
+            let t = ((word >> 1) ^ (word >> 2)) & 0x0303_0303_0303_0303;
+            if !CHECK_AMBIG
+                || is_8_acgt(word, t)
+                || ch.iter().all(|&b| ASCII_TO_2BIT[b as usize] != 0xFF)
+            {
+                Some(t)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let Some(t0) = first_t else {
+            // Short run (< 8 k-mers) ending at either an ambiguous byte or slice end.
+            let mut min_key = u64::MAX;
+            let mut n_valid = 0usize;
+            let mut hit_ambig = false;
+            let tail_end = (p + 8).min(len);
+            for (idx, &b) in seq[p..tail_end].iter().enumerate() {
+                let c = ASCII_TO_2BIT[b as usize];
+                if CHECK_AMBIG && c == 0xFF {
+                    hit_ambig = true;
+                    break;
+                }
+                let c = c as u64;
+                fwd = ((fwd << 2) | c) & kmer_mask;
+                rc = (rc >> 2) | ((3 ^ c) << rc_shift);
+                let is_rc = rc < fwd;
+                let canon = if is_rc { rc } else { fwd };
+                let h = mix_lane!(canon);
+                min_key = min_key.min(pack_read_min_key(h, idx, is_rc));
+                n_valid += 1;
+            }
+            if n_valid > 0 {
+                emit(unpack_read_min_key(min_key, base_pos));
+            }
+            if hit_ambig {
+                pos = p + n_valid + 1;
+                continue;
+            }
+            break;
+        };
+
+        let k0 = hash_8_from_t!(fwd, rc, t0, 0);
+        let mut s7 = k0[7];
+        let mut s6 = k0[6].min(s7);
+        let mut s5 = k0[5].min(s6);
+        let mut s4 = k0[4].min(s5);
+        let mut s3 = k0[3].min(s4);
+        let mut s2 = k0[2].min(s3);
+        let mut s1 = k0[1].min(s2);
+        let s0 = k0[0].min(s1);
+        emit(unpack_read_min_key(s0, base_pos));
+        let mut prev = s0;
+        let mut idx = 8usize;
+        p += 8;
+
+        let mut hit_ambig = false;
+        let mut rem_len = 0usize;
+
+        while p + 8 <= len {
+            let ch: &[u8; 8] = seq[p..p + 8].try_into().unwrap();
+            let word = u64::from_le_bytes(*ch);
+            let t = ((word >> 1) ^ (word >> 2)) & 0x0303_0303_0303_0303;
+            if CHECK_AMBIG && !is_8_acgt(word, t) {
+                if let Some(bad_j) = ch.iter().position(|&b| ASCII_TO_2BIT[b as usize] == 0xFF) {
+                    hit_ambig = true;
+                    rem_len = bad_j;
+                    break;
+                }
+            }
+
+            let kv = hash_8_from_t!(fwd, rc, t, idx);
+            let p0 = kv[0];
+            let w0 = s1.min(p0);
+            let p1 = p0.min(kv[1]);
+            let w1 = s2.min(p1);
+            let p2 = p1.min(kv[2]);
+            let w2 = s3.min(p2);
+            let p3 = p2.min(kv[3]);
+            let w3 = s4.min(p3);
+            let p4 = p3.min(kv[4]);
+            let w4 = s5.min(p4);
+            let p5 = p4.min(kv[5]);
+            let w5 = s6.min(p5);
+            let p6 = p5.min(kv[6]);
+            let w6 = s7.min(p6);
+            let w7 = p6.min(kv[7]);
+
+            let mut tmp = [0u64; 8];
+            let mut n = 0usize;
+            tmp[n] = w0;
+            n += usize::from(w0 != prev);
+            tmp[n] = w1;
+            n += usize::from(w1 != w0);
+            tmp[n] = w2;
+            n += usize::from(w2 != w1);
+            tmp[n] = w3;
+            n += usize::from(w3 != w2);
+            tmp[n] = w4;
+            n += usize::from(w4 != w3);
+            tmp[n] = w5;
+            n += usize::from(w5 != w4);
+            tmp[n] = w6;
+            n += usize::from(w6 != w5);
+            tmp[n] = w7;
+            n += usize::from(w7 != w6);
+            prev = w7;
+
+            for &key in &tmp[..n] {
+                emit(unpack_read_min_key(key, base_pos));
+            }
+
+            s7 = kv[7];
+            s6 = kv[6].min(s7);
+            s5 = kv[5].min(s6);
+            s4 = kv[4].min(s5);
+            s3 = kv[3].min(s4);
+            s2 = kv[2].min(s3);
+            s1 = kv[1].min(s2);
+            idx += 8;
+            p += 8;
+
+            if idx == 512 {
+                const REBASE: u64 = 504u64 << 1;
+                base_pos += 504;
+                prev += REBASE;
+                s1 += REBASE;
+                s2 += REBASE;
+                s3 += REBASE;
+                s4 += REBASE;
+                s5 += REBASE;
+                s6 += REBASE;
+                s7 += REBASE;
+                idx = 8;
+            }
+        }
+
+        if !hit_ambig {
+            let tail = &seq[p..];
+            if CHECK_AMBIG {
+                if let Some(bad_j) = tail.iter().position(|&b| ASCII_TO_2BIT[b as usize] == 0xFF) {
+                    hit_ambig = true;
+                    rem_len = bad_j;
+                } else {
+                    rem_len = tail.len();
+                }
+            } else {
+                rem_len = tail.len();
+            }
+        }
+
+        if rem_len > 0 {
+            let suff = [s1, s2, s3, s4, s5, s6, s7];
+            let mut pref = u64::MAX;
+            for (j, &b) in seq[p..p + rem_len].iter().enumerate() {
+                let c = ASCII_TO_2BIT[b as usize] as u64;
+                fwd = ((fwd << 2) | c) & kmer_mask;
+                rc = (rc >> 2) | ((3 ^ c) << rc_shift);
+                let is_rc = rc < fwd;
+                let canon = if is_rc { rc } else { fwd };
+                let h = mix_lane!(canon);
+                pref = pref.min(pack_read_min_key(h, idx + j, is_rc));
+                let wv = suff[j].min(pref);
+                if wv != prev {
+                    emit(unpack_read_min_key(wv, base_pos));
+                    prev = wv;
+                }
+            }
+        }
+
+        if hit_ambig {
+            pos = p + rem_len + 1;
+        } else {
+            break;
+        }
+    }
+}
+
+fn for_each_minimizer_general_stack<const CHECK_AMBIG: bool, F>(
+    seq: &[u8],
+    k: usize,
+    w: usize,
+    hash_bits: u32,
+    mut emit: F,
+) where
+    F: FnMut(ReadMinimizer),
+{
+    let kmer_mask: u64 = if k == 32 {
+        u64::MAX
+    } else {
+        (1u64 << (2 * k)) - 1
+    };
+    let rc_shift = 2 * (k - 1);
+    let bijective = is_bijective_hash(k, hash_bits);
+    let hash_mask = if hash_bits == 64 {
+        u64::MAX
+    } else {
+        (1u64 << hash_bits) - 1
+    };
+    let s1 = hash_bits / 2;
+    let s2 = (hash_bits / 2).saturating_sub(4).max(1);
+
+    let mut fwd: u64 = 0;
+    let mut rc: u64 = 0;
+    let mut valid_bases: usize = 0;
+    let mut valid_kmers_in_run: usize = 0;
+    let mut emitted_in_run = false;
+    let mut last_emitted_pos: u32 = u32::MAX;
+
+    const CAP: usize = 32;
+    const MASK: usize = CAP - 1;
+    let mut ring = [ReadDequeElem {
+        hash: 0,
+        pos: 0,
+        is_rc: false,
+    }; CAP];
+    let mut head: usize = 0;
+    let mut tail: usize = 0;
+
+    for (i, &base) in seq.iter().enumerate() {
+        let code = ASCII_TO_2BIT[base as usize];
+        if CHECK_AMBIG && code == 0xFF {
+            if !emitted_in_run && valid_kmers_in_run > 0 && head != tail {
+                let front = ring[head & MASK];
+                emit(ReadMinimizer {
+                    hash: front.hash,
+                    pos: front.pos,
+                    is_rc: front.is_rc,
+                });
+            }
+            fwd = 0;
+            rc = 0;
+            valid_bases = 0;
+            valid_kmers_in_run = 0;
+            emitted_in_run = false;
+            last_emitted_pos = u32::MAX;
+            head = 0;
+            tail = 0;
+            continue;
+        }
+
+        fwd = ((fwd << 2) | (code as u64)) & kmer_mask;
+        rc = (rc >> 2) | (((3 - code) as u64) << rc_shift);
+        valid_bases += 1;
+
+        if valid_bases >= k {
+            let pos = (i + 1 - k) as u32;
+            let is_rc = rc < fwd;
+            let canon = if is_rc { rc } else { fwd };
+            let hash = if bijective {
+                mix_bits_hoisted(canon, hash_mask, s1, s2)
+            } else {
+                mix64(canon) & hash_mask
+            };
+            valid_kmers_in_run += 1;
+
+            while tail != head && ring[(tail - 1) & MASK].hash >= hash {
+                tail -= 1;
+            }
+            ring[tail & MASK] = ReadDequeElem {
+                hash,
+                pos,
+                is_rc,
+            };
+            tail += 1;
+
+            let min_pos = pos.saturating_sub((w - 1) as u32);
+            while head != tail && ring[head & MASK].pos < min_pos {
+                head += 1;
+            }
+
+            if valid_kmers_in_run >= w && head != tail {
+                let front = ring[head & MASK];
+                if front.pos != last_emitted_pos {
+                    emit(ReadMinimizer {
+                        hash: front.hash,
+                        pos: front.pos,
+                        is_rc: front.is_rc,
+                    });
+                    last_emitted_pos = front.pos;
+                    emitted_in_run = true;
+                }
+            }
+        }
+    }
+
+    if !emitted_in_run && valid_kmers_in_run > 0 && head != tail {
+        let front = ring[head & MASK];
+        emit(ReadMinimizer {
+            hash: front.hash,
+            pos: front.pos,
+            is_rc: front.is_rc,
+        });
+    }
+}
+
+fn for_each_minimizer_general_heap<const CHECK_AMBIG: bool, F>(
+    seq: &[u8],
+    k: usize,
+    w: usize,
+    hash_bits: u32,
+    mut emit: F,
+) where
+    F: FnMut(ReadMinimizer),
+{
+    let kmer_mask: u64 = if k == 32 {
+        u64::MAX
+    } else {
+        (1u64 << (2 * k)) - 1
+    };
+    let rc_shift = 2 * (k - 1);
+    let bijective = is_bijective_hash(k, hash_bits);
+    let hash_mask = if hash_bits == 64 {
+        u64::MAX
+    } else {
+        (1u64 << hash_bits) - 1
+    };
+    let s1 = hash_bits / 2;
+    let s2 = (hash_bits / 2).saturating_sub(4).max(1);
+
+    let mut fwd: u64 = 0;
+    let mut rc: u64 = 0;
+    let mut valid_bases: usize = 0;
+    let mut valid_kmers_in_run: usize = 0;
+    let mut emitted_in_run = false;
+    let mut last_emitted_pos: u32 = u32::MAX;
+    let mut deque: VecDeque<ReadDequeElem> = VecDeque::with_capacity(w + 1);
+
+    for (i, &base) in seq.iter().enumerate() {
+        let code = ASCII_TO_2BIT[base as usize];
+        if CHECK_AMBIG && code == 0xFF {
+            if !emitted_in_run && valid_kmers_in_run > 0 {
+                if let Some(front) = deque.front() {
+                    emit(ReadMinimizer {
+                        hash: front.hash,
+                        pos: front.pos,
+                        is_rc: front.is_rc,
+                    });
+                }
+            }
+            fwd = 0;
+            rc = 0;
+            valid_bases = 0;
+            valid_kmers_in_run = 0;
+            emitted_in_run = false;
+            last_emitted_pos = u32::MAX;
+            deque.clear();
+            continue;
+        }
+
+        fwd = ((fwd << 2) | (code as u64)) & kmer_mask;
+        rc = (rc >> 2) | (((3 - code) as u64) << rc_shift);
+        valid_bases += 1;
+
+        if valid_bases >= k {
+            let pos = (i + 1 - k) as u32;
+            let is_rc = rc < fwd;
+            let canon = if is_rc { rc } else { fwd };
+            let hash = if bijective {
+                mix_bits_hoisted(canon, hash_mask, s1, s2)
+            } else {
+                mix64(canon) & hash_mask
+            };
+            valid_kmers_in_run += 1;
+
+            while let Some(back) = deque.back() {
+                if back.hash >= hash {
+                    deque.pop_back();
+                } else {
+                    break;
+                }
+            }
+            deque.push_back(ReadDequeElem {
+                hash,
+                pos,
+                is_rc,
+            });
+
+            let min_pos = pos.saturating_sub((w - 1) as u32);
+            while let Some(front) = deque.front() {
+                if front.pos < min_pos {
+                    deque.pop_front();
+                } else {
+                    break;
+                }
+            }
+
+            if valid_kmers_in_run >= w {
+                if let Some(front) = deque.front() {
+                    if front.pos != last_emitted_pos {
+                        emit(ReadMinimizer {
+                            hash: front.hash,
+                            pos: front.pos,
+                            is_rc: front.is_rc,
+                        });
+                        last_emitted_pos = front.pos;
+                        emitted_in_run = true;
+                    }
+                }
+            }
+        }
+    }
+
+    if !emitted_in_run && valid_kmers_in_run > 0 {
+        if let Some(front) = deque.front() {
+            emit(ReadMinimizer {
+                hash: front.hash,
+                pos: front.pos,
+                is_rc: front.is_rc,
+            });
+        }
+    }
+}
+
 /// Encode up to 16 bases MSB-aligned in a `u32` (for `acceptor_flank_2bit`).
 /// Stops at the first ambiguous base (`N`/IUPAC) and returns `(packed_u32, valid_len)`.
 pub fn encode_flank_msb(seq: &[u8]) -> (u32, u8) {

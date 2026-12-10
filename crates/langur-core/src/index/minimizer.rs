@@ -8,7 +8,7 @@ use crate::index::format::{
     find_key_in_bucket_u16, pack_csg_inline_slot, pack_csg_multi_slot, pack_decoy_multi_slot,
     write_u32_to_u16, write_u64_to_u16, AnnoJunctionRecord, GeneRecord, NodeRecord, PackedSeedHit,
 };
-use crate::seq::{extract_minimizers, is_bijective_hash, Minimizer};
+use crate::seq::{extract_minimizers, for_each_minimizer, is_bijective_hash, Minimizer};
 use rayon::prelude::*;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -875,6 +875,7 @@ fn extract_one_flat_gene_postings<F>(
     let w = params.w;
     let hash_bits = params.hash_bits;
     let include_jnc_seeds = params.include_jnc_seeds;
+    let bijective = is_bijective_hash(k, hash_bits);
     let min_buf = &mut scratch.min_buf;
     let bridge_buf = &mut scratch.bridge_buf;
 
@@ -901,21 +902,38 @@ fn extract_one_flat_gene_postings<F>(
         let seq_end = (last_nd.gene_seq_offset + last_nd.len) as usize;
         let run_seq = &seq[seq_start..seq_end];
 
-        extract_minimizers(run_seq, k, w, hash_bits, min_buf);
         let mut cur_node = run_start;
-        for m in min_buf.iter() {
-            let gene_off = (seq_start as u32) + m.pos;
-            while cur_node < run_end
-                && gene_off >= nodes[cur_node].gene_seq_offset + nodes[cur_node].len
-            {
-                cur_node += 1;
+        if bijective {
+            for_each_minimizer(run_seq, k, w, hash_bits, |m| {
+                let gene_off = (seq_start as u32) + m.pos;
+                while cur_node < run_end
+                    && gene_off >= nodes[cur_node].gene_seq_offset + nodes[cur_node].len
+                {
+                    cur_node += 1;
+                }
+                let node_off = gene_off - nodes[cur_node].gene_seq_offset;
+                emit(
+                    m.hash,
+                    0,
+                    PackedSeedHit::csg_node(gene_id, cur_node as u16, node_off, m.is_rc),
+                );
+            });
+        } else {
+            extract_minimizers(run_seq, k, w, hash_bits, min_buf);
+            for m in min_buf.iter() {
+                let gene_off = (seq_start as u32) + m.pos;
+                while cur_node < run_end
+                    && gene_off >= nodes[cur_node].gene_seq_offset + nodes[cur_node].len
+                {
+                    cur_node += 1;
+                }
+                let node_off = gene_off - nodes[cur_node].gene_seq_offset;
+                emit(
+                    m.hash,
+                    m.canon_kmer,
+                    PackedSeedHit::csg_node(gene_id, cur_node as u16, node_off, m.is_rc),
+                );
             }
-            let node_off = gene_off - nodes[cur_node].gene_seq_offset;
-            emit(
-                m.hash,
-                m.canon_kmer,
-                PackedSeedHit::csg_node(gene_id, cur_node as u16, node_off, m.is_rc),
-            );
         }
 
         run_start = run_end + 1;
@@ -959,21 +977,39 @@ fn extract_one_flat_gene_postings<F>(
             bridge_buf.extend_from_slice(left_slice);
             bridge_buf.extend_from_slice(right_slice);
 
-            extract_minimizers(bridge_buf, k, w, hash_bits, min_buf);
             let left_len = left_slice.len() as u32;
-            for m in min_buf.iter() {
-                if m.pos < left_len && m.pos + (k as u32) > left_len {
-                    let left_overhang = (left_len - m.pos) as u8;
-                    emit(
-                        m.hash,
-                        m.canon_kmer,
-                        PackedSeedHit::anno_junction(
-                            gene_id,
-                            jnc_idx as u32,
-                            left_overhang,
-                            m.is_rc,
-                        ),
-                    );
+            if bijective {
+                for_each_minimizer(bridge_buf, k, w, hash_bits, |m| {
+                    if m.pos < left_len && m.pos + (k as u32) > left_len {
+                        let left_overhang = (left_len - m.pos) as u8;
+                        emit(
+                            m.hash,
+                            0,
+                            PackedSeedHit::anno_junction(
+                                gene_id,
+                                jnc_idx as u32,
+                                left_overhang,
+                                m.is_rc,
+                            ),
+                        );
+                    }
+                });
+            } else {
+                extract_minimizers(bridge_buf, k, w, hash_bits, min_buf);
+                for m in min_buf.iter() {
+                    if m.pos < left_len && m.pos + (k as u32) > left_len {
+                        let left_overhang = (left_len - m.pos) as u8;
+                        emit(
+                            m.hash,
+                            m.canon_kmer,
+                            PackedSeedHit::anno_junction(
+                                gene_id,
+                                jnc_idx as u32,
+                                left_overhang,
+                                m.is_rc,
+                            ),
+                        );
+                    }
                 }
             }
         }
@@ -993,6 +1029,7 @@ fn extract_one_gene_postings<F>(
     let w = params.w;
     let hash_bits = params.hash_bits;
     let include_jnc_seeds = params.include_jnc_seeds;
+    let bijective = is_bijective_hash(k, hash_bits);
     let min_buf = &mut scratch.min_buf;
     let bridge_buf = &mut scratch.bridge_buf;
 
@@ -1015,21 +1052,38 @@ fn extract_one_gene_postings<F>(
         let seq_end = (last_nd.gene_seq_offset + last_nd.len) as usize;
         let run_seq = &sg.seq[seq_start..seq_end];
 
-        extract_minimizers(run_seq, k, w, hash_bits, min_buf);
         let mut cur_node = run_start;
-        for m in min_buf.iter() {
-            let gene_off = (seq_start as u32) + m.pos;
-            while cur_node < run_end
-                && gene_off >= sg.nodes[cur_node].gene_seq_offset + sg.nodes[cur_node].len
-            {
-                cur_node += 1;
+        if bijective {
+            for_each_minimizer(run_seq, k, w, hash_bits, |m| {
+                let gene_off = (seq_start as u32) + m.pos;
+                while cur_node < run_end
+                    && gene_off >= sg.nodes[cur_node].gene_seq_offset + sg.nodes[cur_node].len
+                {
+                    cur_node += 1;
+                }
+                let node_off = gene_off - sg.nodes[cur_node].gene_seq_offset;
+                emit(
+                    m.hash,
+                    0,
+                    PackedSeedHit::csg_node(gene_id, cur_node as u16, node_off, m.is_rc),
+                );
+            });
+        } else {
+            extract_minimizers(run_seq, k, w, hash_bits, min_buf);
+            for m in min_buf.iter() {
+                let gene_off = (seq_start as u32) + m.pos;
+                while cur_node < run_end
+                    && gene_off >= sg.nodes[cur_node].gene_seq_offset + sg.nodes[cur_node].len
+                {
+                    cur_node += 1;
+                }
+                let node_off = gene_off - sg.nodes[cur_node].gene_seq_offset;
+                emit(
+                    m.hash,
+                    m.canon_kmer,
+                    PackedSeedHit::csg_node(gene_id, cur_node as u16, node_off, m.is_rc),
+                );
             }
-            let node_off = gene_off - sg.nodes[cur_node].gene_seq_offset;
-            emit(
-                m.hash,
-                m.canon_kmer,
-                PackedSeedHit::csg_node(gene_id, cur_node as u16, node_off, m.is_rc),
-            );
         }
 
         run_start = run_end + 1;
@@ -1081,21 +1135,39 @@ fn extract_one_gene_postings<F>(
             bridge_buf.extend_from_slice(left_slice);
             bridge_buf.extend_from_slice(right_slice);
 
-            extract_minimizers(bridge_buf, k, w, hash_bits, min_buf);
             let left_len = left_slice.len() as u32;
-            for m in min_buf.iter() {
-                if m.pos < left_len && m.pos + (k as u32) > left_len {
-                    let left_overhang = (left_len - m.pos) as u8;
-                    emit(
-                        m.hash,
-                        m.canon_kmer,
-                        PackedSeedHit::anno_junction(
-                            gene_id,
-                            jnc_idx as u32,
-                            left_overhang,
-                            m.is_rc,
-                        ),
-                    );
+            if bijective {
+                for_each_minimizer(bridge_buf, k, w, hash_bits, |m| {
+                    if m.pos < left_len && m.pos + (k as u32) > left_len {
+                        let left_overhang = (left_len - m.pos) as u8;
+                        emit(
+                            m.hash,
+                            0,
+                            PackedSeedHit::anno_junction(
+                                gene_id,
+                                jnc_idx as u32,
+                                left_overhang,
+                                m.is_rc,
+                            ),
+                        );
+                    }
+                });
+            } else {
+                extract_minimizers(bridge_buf, k, w, hash_bits, min_buf);
+                for m in min_buf.iter() {
+                    if m.pos < left_len && m.pos + (k as u32) > left_len {
+                        let left_overhang = (left_len - m.pos) as u8;
+                        emit(
+                            m.hash,
+                            m.canon_kmer,
+                            PackedSeedHit::anno_junction(
+                                gene_id,
+                                jnc_idx as u32,
+                                left_overhang,
+                                m.is_rc,
+                            ),
+                        );
+                    }
                 }
             }
         }

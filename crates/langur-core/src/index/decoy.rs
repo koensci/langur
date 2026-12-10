@@ -8,7 +8,10 @@
 use crate::graph::BuiltSpliceGraph;
 use crate::index::format::{DecoyRecord, NodeRecord, PackedSeedHit};
 use crate::index::minimizer::{PostingVec, SelectiveCsgFilter};
-use crate::seq::{extract_minimizers, is_ambiguous, pack_2bit_append, Minimizer};
+use crate::seq::{
+    extract_minimizers, for_each_minimizer, for_each_minimizer_clean, is_ambiguous,
+    is_bijective_hash, pack_2bit_append, Minimizer, ReadMinimizer,
+};
 use rayon::prelude::*;
 
 /// Subdivide unmasked gaps larger than 1 Mb into overlapped parallel tiles so giant
@@ -166,12 +169,18 @@ fn split_unambiguous_runs(seq: &[u8], min_len: usize) -> Vec<(usize, usize)> {
     runs
 }
 
+/// Decoy hits collected for a single unambiguous contig.
+enum PendingHits {
+    Bijective(Vec<ReadMinimizer>),
+    Colliding(Vec<Minimizer>),
+}
+
 /// Per-gap decoy candidate discovered in parallel before deterministic assembly.
 struct PendingDecoy {
     genomic_start: u32,
     genomic_end: u32,
     /// Minimizers on this clean (ambiguous-free) contig that collide with `csg_filter`.
-    hits: Vec<Minimizer>,
+    hits: PendingHits,
 }
 
 /// Collect CSG-colliding `(abs_1based_pos, hash)` across `[gap_start..=gap_end]` (1-based),
@@ -183,17 +192,15 @@ fn collect_gap_raw_hits(
     k: usize,
     w: usize,
     hash_bits: u32,
-    min_buf: &mut Vec<Minimizer>,
 ) -> Vec<(u32, u64)> {
     let gap_len = gap_slice.len();
     if gap_len <= GAP_TILE_BP {
-        extract_minimizers(gap_slice, k, w, hash_bits, min_buf);
         let mut raw_hits = Vec::new();
-        for m in min_buf.iter() {
+        for_each_minimizer(gap_slice, k, w, hash_bits, |m| {
             if csg_filter.contains(m.hash) {
                 raw_hits.push((gap_start + m.pos, m.hash));
             }
-        }
+        });
         return raw_hits;
     }
 
@@ -208,17 +215,15 @@ fn collect_gap_raw_hits(
             let keep_hi = (keep_lo + GAP_TILE_BP).min(gap_len);
             let slice_lo = keep_lo.saturating_sub(pad);
             let slice_hi = (keep_hi + pad).min(gap_len);
-            let mut local_min = Vec::new();
-            extract_minimizers(&gap_slice[slice_lo..slice_hi], k, w, hash_bits, &mut local_min);
             let rel_lo = (keep_lo - slice_lo) as u32;
             let rel_hi = (keep_hi - slice_lo) as u32;
             let mut hits = Vec::new();
-            for m in &local_min {
+            for_each_minimizer(&gap_slice[slice_lo..slice_hi], k, w, hash_bits, |m| {
                 if m.pos >= rel_lo && m.pos < rel_hi && csg_filter.contains(m.hash) {
                     let gap_off = (slice_lo as u32) + m.pos;
                     hits.push((gap_start + gap_off, m.hash));
                 }
-            }
+            });
             hits
         })
         .collect();
@@ -282,6 +287,7 @@ pub(crate) fn extract_chrom_decoys_with_masked(
     let min_len = cfg.min_decoy_len.max(k);
     let req = cfg.min_cluster_hits.max(1);
     let span = cfg.cluster_span_bp;
+    let bijective = is_bijective_hash(k, hash_bits);
 
     let per_gap_pending: Vec<Vec<PendingDecoy>> = gaps
         .par_iter()
@@ -294,8 +300,7 @@ pub(crate) fn extract_chrom_decoys_with_masked(
             let g1 = gap_end as usize;
             let gap_slice = &chrom_seq[g0..g1];
 
-            let raw_hits =
-                collect_gap_raw_hits(gap_slice, gap_start, csg_filter, k, w, hash_bits, min_buf);
+            let raw_hits = collect_gap_raw_hits(gap_slice, gap_start, csg_filter, k, w, hash_bits);
             if raw_hits.len() < req {
                 return Vec::new();
             }
@@ -360,21 +365,41 @@ pub(crate) fn extract_chrom_decoys_with_masked(
                 // Split window at ambiguous ('N'/IUPAC) runs so 2-bit decoy never encodes 'N'
                 for (rs, re) in split_unambiguous_runs(win_slice, min_len) {
                     let clean_slice = &win_slice[rs..re];
-                    extract_minimizers(clean_slice, k, w, hash_bits, min_buf);
-                    let hits: Vec<Minimizer> = min_buf
-                        .iter()
-                        .copied()
-                        .filter(|m| csg_filter.contains(m.hash))
-                        .collect();
-                    if hits.len() < req {
-                        continue;
-                    }
-                    if req >= 2 {
-                        let h0 = hits[0].hash;
-                        if !hits[1..].iter().any(|m| m.hash != h0) {
+                    let hits = if bijective {
+                        let mut hits = Vec::new();
+                        for_each_minimizer_clean(clean_slice, k, w, hash_bits, |m| {
+                            if csg_filter.contains(m.hash) {
+                                hits.push(m);
+                            }
+                        });
+                        if hits.len() < req {
                             continue;
                         }
-                    }
+                        if req >= 2 {
+                            let h0 = hits[0].hash;
+                            if !hits[1..].iter().any(|m| m.hash != h0) {
+                                continue;
+                            }
+                        }
+                        PendingHits::Bijective(hits)
+                    } else {
+                        extract_minimizers(clean_slice, k, w, hash_bits, min_buf);
+                        let hits: Vec<Minimizer> = min_buf
+                            .iter()
+                            .copied()
+                            .filter(|m| csg_filter.contains(m.hash))
+                            .collect();
+                        if hits.len() < req {
+                            continue;
+                        }
+                        if req >= 2 {
+                            let h0 = hits[0].hash;
+                            if !hits[1..].iter().any(|m| m.hash != h0) {
+                                continue;
+                            }
+                        }
+                        PendingHits::Colliding(hits)
+                    };
                     let abs_s = ws + (rs as u32);
                     let abs_e = ws + (re as u32) - 1;
                     local_decoys.push(PendingDecoy {
@@ -408,12 +433,25 @@ pub(crate) fn extract_chrom_decoys_with_masked(
                 seq_byte_offset,
                 seq_len: clean_slice.len() as u32,
             });
-            for m in pd.hits {
-                decoy_postings.push(
-                    m.hash,
-                    m.canon_kmer,
-                    PackedSeedHit::decoy(decoy_id, m.pos, m.is_rc),
-                );
+            match pd.hits {
+                PendingHits::Bijective(hits) => {
+                    for m in hits {
+                        decoy_postings.push(
+                            m.hash,
+                            0,
+                            PackedSeedHit::decoy(decoy_id, m.pos, m.is_rc),
+                        );
+                    }
+                }
+                PendingHits::Colliding(hits) => {
+                    for m in hits {
+                        decoy_postings.push(
+                            m.hash,
+                            m.canon_kmer,
+                            PackedSeedHit::decoy(decoy_id, m.pos, m.is_rc),
+                        );
+                    }
+                }
             }
         }
     }
@@ -435,18 +473,33 @@ pub fn extract_external_decoy_seq(
     if seq.len() < k {
         return;
     }
+    let bijective = is_bijective_hash(k, hash_bits);
     let mut min_buf: Vec<Minimizer> = Vec::new();
     for (rs, re) in split_unambiguous_runs(seq, k) {
         let clean_slice = &seq[rs..re];
-        extract_minimizers(clean_slice, k, w, hash_bits, &mut min_buf);
-        let matched: Vec<Minimizer> = min_buf
-            .iter()
-            .copied()
-            .filter(|m| csg_filter.contains(m.hash))
-            .collect();
-        if matched.is_empty() {
-            continue;
-        }
+        let matched = if bijective {
+            let mut hits = Vec::new();
+            for_each_minimizer_clean(clean_slice, k, w, hash_bits, |m| {
+                if csg_filter.contains(m.hash) {
+                    hits.push(m);
+                }
+            });
+            if hits.is_empty() {
+                continue;
+            }
+            PendingHits::Bijective(hits)
+        } else {
+            extract_minimizers(clean_slice, k, w, hash_bits, &mut min_buf);
+            let hits: Vec<Minimizer> = min_buf
+                .iter()
+                .copied()
+                .filter(|m| csg_filter.contains(m.hash))
+                .collect();
+            if hits.is_empty() {
+                continue;
+            }
+            PendingHits::Colliding(hits)
+        };
         let decoy_id = decoys_out.len() as u32;
         if decoy_id >= PackedSeedHit::MAX_DECOY_ID {
             return;
@@ -462,12 +515,25 @@ pub fn extract_external_decoy_seq(
             seq_byte_offset,
             seq_len,
         });
-        for m in matched {
-            decoy_postings.push(
-                m.hash,
-                m.canon_kmer,
-                PackedSeedHit::decoy(decoy_id, m.pos, m.is_rc),
-            );
+        match matched {
+            PendingHits::Bijective(hits) => {
+                for m in hits {
+                    decoy_postings.push(
+                        m.hash,
+                        0,
+                        PackedSeedHit::decoy(decoy_id, m.pos, m.is_rc),
+                    );
+                }
+            }
+            PendingHits::Colliding(hits) => {
+                for m in hits {
+                    decoy_postings.push(
+                        m.hash,
+                        m.canon_kmer,
+                        PackedSeedHit::decoy(decoy_id, m.pos, m.is_rc),
+                    );
+                }
+            }
         }
     }
 }
