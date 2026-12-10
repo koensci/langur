@@ -41,10 +41,13 @@ pub struct ApaConfig {
     pub priming_mask: bool,
     /// Tolerance (bp) around terminal 3'-UTR boundaries when matching external `--pas` BED sites (default `50`).
     pub bed_end_pad_bp: u32,
-    /// Merge annotated GTF terminal ends with `--pas` BED sites per exclusive block (default `false`).
+    /// Gene-selective GTF fallback when `--pas` is supplied (default `false`).
     /// Kept `false` for curated external atlases (PolyASite 2.0 / PolyA_DB) so `Q-H1` phantom-ALE
     /// filtering stays intact; enabled automatically by `langur run --discover` when `--pas` is
-    /// sourced from sparse de novo `discover --pas-out` clips.
+    /// sourced from sparse de novo `discover --pas-out` clips. Genes with `>= 1` unmasked passing
+    /// BED PAS site stay purely BED-anchored (preventing noisy internal GENCODE transcript ends
+    /// from diluting deep-cohort BED accuracy), while genes with `0` passing BED hits cleanly fall
+    /// back to annotated GTF terminal ends (rescuing shallow cohorts and FLD calibration genes).
     pub merge_gtf_pas: bool,
     /// Deterministic RNG seed for Dirichlet-bootstrap `Inf_Var` estimation (default `42`).
     pub seed: u64,
@@ -809,11 +812,15 @@ pub fn build_apa_index(idx: &MmapIndex, cfg: &ApaConfig) -> Result<ApaIndex> {
         // cannot inflate `gene_max_score` and prune genuine lower-scoring sites).
         // Never drops sites on unweighted/uniform BEDs (min == max -> adaptive_min == 0.0) and
         // preserves low-expression genes while pruning < min(0.5% of gene max, 0.05) noise splits.
-        let eff_min_score = if let Some(sites) = bed_sites {
+        // Also tracks `gene_has_unmasked_bed` so `merge_gtf_pas` stays strictly gene-selective:
+        // BED-covered genes remain purely BED-anchored (zero noisy GTF internal ends injected),
+        // while 0-BED genes fall back cleanly to GTF terminal ends.
+        let (eff_min_score, gene_has_unmasked_bed) = if let Some(sites) = bed_sites {
             let mut excl_min = f64::INFINITY;
             let mut excl_max = f64::NEG_INFINITY;
             let mut all_min = f64::INFINITY;
             let mut all_max = f64::NEG_INFINITY;
+            let mut has_valid_excl_block = false;
             let gene_seq = if cfg.priming_mask {
                 Some(idx.gene_seq(gid as u32))
             } else {
@@ -829,6 +836,9 @@ pub fn build_apa_index(idx: &MmapIndex, cfg: &ApaConfig) -> Result<ApaIndex> {
                     || nodes[u_end].len == 0
                 {
                     continue;
+                }
+                if !is_dr {
+                    has_valid_excl_block = true;
                 }
                 let (gs, ge) = if is_pos {
                     (
@@ -910,10 +920,21 @@ pub fn build_apa_index(idx: &MmapIndex, cfg: &ApaConfig) -> Result<ApaIndex> {
             } else {
                 0.0
             };
-            min_pas_score.max(adaptive_min)
+            let eff = min_pas_score.max(adaptive_min);
+            // Prioritize exclusive 3'-UTR blocks over trimmed donor-readthrough tails (matching D1/D2)
+            // so a stray BED hit on an upstream `is_dr` tail never suppresses GTF fallback on an
+            // uncovered canonical 3'-UTR block.
+            let has_bed = if has_valid_excl_block {
+                excl_max.is_finite() && excl_max >= eff
+            } else {
+                all_max.is_finite() && all_max >= eff
+            };
+            (eff, has_bed)
         } else {
-            min_pas_score
+            (min_pas_score, false)
         };
+        let use_gtf_for_gene =
+            bed_map.is_none() || (cfg.merge_gtf_pas && !gene_has_unmasked_bed);
 
         // M6: Cap single-PAS calibration proximity tolerance at 100 bp so large user `--pas-min-sep`
         // never leaks genuine multi-PAS exons into `single_pas_cal`.
@@ -1032,7 +1053,7 @@ pub fn build_apa_index(idx: &MmapIndex, cfg: &ApaConfig) -> Result<ApaIndex> {
                         if raw_pos >= cal_tol && block_len.saturating_sub(raw_pos) >= cal_tol {
                             saw_proximal_bed_pas = true;
                         }
-                        if s.score < eff_min_score {
+                        if use_gtf_for_gene || s.score < eff_min_score {
                             continue;
                         }
                         if raw_pos >= min_sep {
@@ -1040,7 +1061,7 @@ pub fn build_apa_index(idx: &MmapIndex, cfg: &ApaConfig) -> Result<ApaIndex> {
                         }
                     }
                 }
-                if !cfg.merge_gtf_pas {
+                if !use_gtf_for_gene {
                     // Only anchor annotated distal 3' end on blocks with >= 1 matching external BED site
                     // (prevents unexpressed/unmatched minor exons from fabricating phantom ALE/Composite blocks).
                     if !cands.is_empty() {
@@ -1048,7 +1069,7 @@ pub fn build_apa_index(idx: &MmapIndex, cfg: &ApaConfig) -> Result<ApaIndex> {
                     }
                 }
             }
-            if bed_map.is_none() || cfg.merge_gtf_pas {
+            if use_gtf_for_gene {
                 for tx in idx.gene_transcripts(gid as u32) {
                     let ts = tx.tx_node_offset as usize;
                     let tnodes = &tx_nodes_all[ts..ts + (tx.num_nodes as usize)];
@@ -3293,6 +3314,8 @@ mod tests {
              chr1\tt\texon\t10001\t10600\t.\t+\t.\tgene_id \"G_BED_PRIO\"; transcript_id \"T8e\";\n\
              chr1\tt\texon\t9701\t9900\t.\t+\t.\tgene_id \"G_BED_PRIO\"; transcript_id \"T8f\";\n\
              chr1\tt\texon\t10001\t11500\t.\t+\t.\tgene_id \"G_BED_PRIO\"; transcript_id \"T8f\";\n\
+             chr1\tt\texon\t9701\t9900\t.\t+\t.\tgene_id \"G_BED_PRIO\"; transcript_id \"T8g\";\n\
+             chr1\tt\texon\t10001\t11000\t.\t+\t.\tgene_id \"G_BED_PRIO\"; transcript_id \"T8g\";\n\
              chr1\tt\texon\t12001\t12500\t.\t+\t.\tgene_id \"G_CAL_0BED\"; transcript_id \"T9\";\n\
              chr1\tt\texon\t13001\t14500\t.\t+\t.\tgene_id \"G_CAL_0BED\"; transcript_id \"T9\";\n\
              chr1\tt\texon\t15001\t15500\t.\t+\t.\tgene_id \"G_CAL_PROX_BED\"; transcript_id \"T10\";\n\
@@ -3308,23 +3331,32 @@ mod tests {
              chr1\tt\texon\t22001\t22200\t.\t-\t.\tgene_id \"G_NEG_HYB\"; transcript_id \"T12c\";\n\
              chr1\tt\texon\t20901\t21500\t.\t-\t.\tgene_id \"G_NEG_HYB\"; transcript_id \"T12c\";\n\
              chr1\tt\texon\t22001\t22200\t.\t-\t.\tgene_id \"G_NEG_HYB\"; transcript_id \"T12d\";\n\
-             chr1\tt\texon\t20001\t21500\t.\t-\t.\tgene_id \"G_NEG_HYB\"; transcript_id \"T12d\";\n",
+             chr1\tt\texon\t20001\t21500\t.\t-\t.\tgene_id \"G_NEG_HYB\"; transcript_id \"T12d\";\n\
+             chr1\tt\texon\t23001\t23200\t.\t+\t.\tgene_id \"G_DR_FALLBACK\"; transcript_id \"T13_DR\";\n\
+             chr1\tt\texon\t23001\t23600\t.\t+\t.\tgene_id \"G_DR_FALLBACK\"; transcript_id \"T13_DR\";\n\
+             chr1\tt\texon\t23001\t23200\t.\t+\t.\tgene_id \"G_DR_FALLBACK\"; transcript_id \"T13_PROX\";\n\
+             chr1\tt\texon\t24001\t24600\t.\t+\t.\tgene_id \"G_DR_FALLBACK\"; transcript_id \"T13_PROX\";\n\
+             chr1\tt\texon\t23001\t23200\t.\t+\t.\tgene_id \"G_DR_FALLBACK\"; transcript_id \"T13_DIST\";\n\
+             chr1\tt\texon\t24001\t25500\t.\t+\t.\tgene_id \"G_DR_FALLBACK\"; transcript_id \"T13_DIST\";\n",
         )
         .unwrap();
 
         std::fs::write(
             &bed,
             // Sparse BED: distal-only on G_TUTR_1BED, block2-only on G_ALE_1BED, proximal on G_PROMOTE,
-            // 3-read peak at 10625 on G_BED_PRIO (beating 5x GTF at 10600), low-score proximal on G_CAL_PROX_BED,
-            // priming-masked BED at 18625 on G_PRIME_HYB (25 bp from unmasked GTF end 18600),
-            // minus-strand BED at 20880 on G_NEG_HYB (21 bp from 3x GTF proximal end 20901).
+            // 3-read peak at 10625 on G_BED_PRIO (covered gene must stay purely BED-anchored, excluding
+            // GTF ends 10600 and 11000), low-score proximal on G_CAL_PROX_BED, priming-masked BED at
+            // 18625 on G_PRIME_HYB (0 surviving BED -> GTF fallback), minus-strand BED at 20880 on
+            // G_NEG_HYB, and a stray distal BED hit on G_DR_FALLBACK's trimmed donor-readthrough tail
+            // (23201..23600, 400 bp >= 250) while its canonical 3'-UTR (24001..25500) has 0 BED hits.
             "chr1\t3999\t4000\tdist_only\t10.0\t+\n\
              chr1\t6499\t6500\tale_b2\t10.0\t+\n\
              chr1\t8499\t8500\tprox_new\t6.0\t+\n\
              chr1\t10624\t10625\tbed_prio\t3.0\t+\n\
              chr1\t16699\t16700\tlow_prox\t1.0\t+\n\
              chr1\t18624\t18625\tprimed_bed\t20.0\t+\n\
-             chr1\t20879\t20880\tneg_bed_prio\t3.0\t-\n",
+             chr1\t20879\t20880\tneg_bed_prio\t3.0\t-\n\
+             chr1\t23599\t23600\tdr_stray\t10.0\t+\n",
         )
         .unwrap();
 
@@ -3370,7 +3402,9 @@ mod tests {
         assert!(!is_cal(&apa_bed, "G_CAL_0BED"));
         assert!(!is_cal(&apa_bed, "G_CAL_PROX_BED"));
 
-        // Hybrid mode (`merge_gtf_pas = true`): strict superset of GTF + BED priority + cal recovery
+        // Hybrid gene-selective mode (`merge_gtf_pas = true`):
+        // - Uncovered 0-BED genes (G_GTF_ONLY, G_CAL_0BED, priming-masked-only G_PRIME_HYB) fall back cleanly to GTF.
+        // - BED-covered genes stay purely BED-anchored (zero noisy internal GENCODE GTF ends or phantom ALE blocks injected).
         let apa_hyb = build_apa_index(
             &idx,
             &ApaConfig {
@@ -3383,15 +3417,19 @@ mod tests {
         )
         .unwrap();
         assert_eq!(find(&apa_hyb, "G_GTF_ONLY").unwrap().pas_genomic.as_slice(), &[1200, 2000]);
-        assert_eq!(find(&apa_hyb, "G_TUTR_1BED").unwrap().pas_genomic.as_slice(), &[3200, 4000]);
-        let g_ale = find(&apa_hyb, "G_ALE_1BED").expect("2-block ALE with 1 sparse BED hit must survive");
-        assert_eq!(g_ale.apa_type, ApaType::Ale);
-        assert_eq!(g_ale.pas_genomic.as_slice(), &[5500, 6500]);
+        assert!(
+            find(&apa_hyb, "G_TUTR_1BED").is_none(),
+            "distal-only 1-BED gene must stay purely BED-anchored (not polluted by internal GTF ends)"
+        );
+        assert!(
+            find(&apa_hyb, "G_ALE_1BED").is_none(),
+            "BED-covered gene must not fabricate phantom ALE blocks from uncovered GTF exons"
+        );
         assert_eq!(find(&apa_hyb, "G_PROMOTE").unwrap().pas_genomic.as_slice(), &[8500, 9500]);
         assert_eq!(
             find(&apa_hyb, "G_BED_PRIO").unwrap().pas_genomic.as_slice(),
             &[10625, 11500],
-            "3-read BED peak at 10625 must beat 5x GTF end at 10600"
+            "BED-covered gene must keep exact BED peak 10625 + distal 11500 without GTF ends 10600 or 11000"
         );
         assert!(is_cal(&apa_hyb, "G_CAL_0BED"), "0-BED single-PAS gene must recover into single_pas_cal");
         assert!(
@@ -3401,12 +3439,16 @@ mod tests {
         assert_eq!(
             find(&apa_hyb, "G_PRIME_HYB").unwrap().pas_genomic.as_slice(),
             &[18600, 19500],
-            "priming-masked BED at 18625 must be dropped before NMS so unmasked GTF end 18600 survives"
+            "gene whose only BED site is priming-masked must fall back cleanly to GTF ends"
         );
         assert_eq!(
             find(&apa_hyb, "G_NEG_HYB").unwrap().pas_genomic.as_slice(),
             &[20880, 20001],
-            "minus-strand BED at 20880 must beat 3x GTF proximal end 20901 while keeping distal 20001"
+            "minus-strand BED-covered gene must keep exact BED peak 20880 + distal 20001"
         );
+        let g_dr_fb = find(&apa_hyb, "G_DR_FALLBACK")
+            .expect("stray BED hit on is_dr tail must not suppress GTF fallback on canonical 3'-UTR");
+        assert_eq!(g_dr_fb.apa_type, ApaType::Tutr);
+        assert_eq!(g_dr_fb.pas_genomic.as_slice(), &[24600, 25500]);
     }
 }

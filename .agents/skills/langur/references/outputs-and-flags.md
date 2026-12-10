@@ -128,7 +128,7 @@ Isoform  TpM  Read_Counts  Length  EffectiveLength
 ### `langur quant`
 - `--batch <manifest.csv>` + `-o <out_dir>` + `--qc-out <cohort_qc.tsv>`: Cohort mode (maps `.lidx` once, emits `cohort_qc.tsv`; `out_prefix` column optional in headered manifests).
 - `--stranded [auto|fr|rf|unstranded]` / `--pair-same-strand` / `--force-gz`: Library strand orientation (defaults to `auto`).
-- `--pas <BED[.gz]>` + `--pas-min-score <0.0>` + `--pas-merge-gtf`: External curated PAS cleavage-site BED for APA (weighted BEDs also apply adaptive gene-relative pruning; pass `--pas-merge-gtf` with sparse de novo `discover --pas-out` BEDs to retain all GTF multi-PAS genes with BED coordinate priority).
+- `--pas <BED[.gz]>` + `--pas-min-score <0.0>` + `--pas-merge-gtf`: External curated PAS cleavage-site BED for APA (weighted BEDs also apply adaptive gene-relative pruning; pass `--pas-merge-gtf` with sparse de novo `discover --pas-out` BEDs to keep BED-covered genes purely poly(A)-anchored while falling back to GTF ends on genes with 0 passing BED hits).
 - `--circ`: Enable circular back-splicing (`BS`) detection.
 - `--no-apa`, `--no-biascorrect`: Opt out of APA quantification or 5'-hexamer + 20-bin GC bias correction (both ON by default).
 - `--sam`: Stream SAM alignments to stdout (cannot be combined with `--batch`).

@@ -66,7 +66,7 @@ pub struct QuantArgs {
     #[arg(long = "pas-min-score", default_value_t = 0.0, help_heading = "Modalities")]
     pub pas_min_score: f64,
 
-    /// Merge annotated GTF terminal ends with --pas BED sites per block (recommended for sparse `discover --pas-out` BEDs)
+    /// Gene-selective GTF fallback for genes with 0 passing --pas BED hits (recommended for sparse `discover --pas-out` BEDs)
     #[arg(long = "pas-merge-gtf", requires = "pas", conflicts_with = "no_apa", help_heading = "Modalities")]
     pub pas_merge_gtf: bool,
 

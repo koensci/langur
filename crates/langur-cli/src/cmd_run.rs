@@ -75,7 +75,7 @@ pub struct RunArgs {
     #[arg(long = "pas-min-score", default_value_t = 0.0, help_heading = "Discovery & Modalities")]
     pub pas_min_score: f64,
 
-    /// Merge annotated GTF terminal ends with --pas BED sites per block (auto-enabled when --discover generates PAS without --pas)
+    /// Gene-selective GTF fallback for genes with 0 passing --pas BED hits (auto-enabled when --discover generates PAS without --pas)
     #[arg(long = "pas-merge-gtf", requires = "pas", conflicts_with = "no_apa", help_heading = "Discovery & Modalities")]
     pub pas_merge_gtf: bool,
 

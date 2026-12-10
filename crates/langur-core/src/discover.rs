@@ -14,7 +14,7 @@
 //!   `--flank-pad` for cryptic first/last exons), builds an ephemeral sorted `k=10` seed index
 //!   over the active search window, matches each collapsed boundary clip using 2- or 3-seed
 //!   `k=10` pigeonhole seeding (tolerating up to 2 SNPs for clips `>= 32 bp`), checks 2-step
-//!   short cryptic microexon jumps (`3..=36 bp`) when contiguous matching fails, resolves mid-exon
+//!   short cryptic microexon jumps (`6..=36 bp`) when contiguous matching fails, resolves mid-exon
 //!   cryptic donors/acceptors directly against annotated partner splice sites (with `±3 bp`
 //!   microhomology), verifies paired canonical `GT-AG` / `GC-AG` / `AT-AC` splice dinucleotides,
 //!   rejects ambiguous repeat multi-hits and already-annotated junctions, and emits a 1-based
@@ -51,16 +51,16 @@ const SEED_K: usize = 10;
 const SEED_MASK: u32 = (1u32 << (2 * SEED_K)) - 1;
 const MAX_BOUNDARY_SLACK: u32 = 4;
 const AUTO_STRAND_PROBE_LIMIT: usize = 50_000;
-const MICROEXON_MIN_LEN: usize = 3;
+const MICROEXON_MIN_LEN: usize = 6;
 const MICROEXON_MAX_LEN: usize = 36;
 const MICROEXON_MIN_EXON_SUF_LONG: usize = 6;
 /// Minimum clip length `qlen` that can ever satisfy `me_len + min_suf(me_len)`:
-/// `min(3 + 12, 6 + 10, 12 + 6) = 15`.
-const MICROEXON_MIN_QLEN: usize = 15;
+/// `min(6 + 10, 12 + 6) = 16`.
+const MICROEXON_MIN_QLEN: usize = 16;
 const MID_EXON_MICROHOMOLOGY: i32 = 3;
 
 /// Internal ablation knobs for reproducible synthetic microexon benchmarking
-/// (`v1.5` -> `P3+P4` -> `+P2` -> `+(P1+P2)`). Production runs always use `DEFAULT`.
+/// (`v1.5` -> `+P4` -> `+P2` -> `+(P1+P2)`). Production runs always use `DEFAULT`.
 #[derive(Clone, Copy, Debug)]
 struct MicroexonAblation {
     min_len: usize,
@@ -77,15 +77,12 @@ impl MicroexonAblation {
         enable_p1: true,
     };
 
-    /// Pre-registered adaptive partner-exon suffix floor by microexon length (Milestone 2 / P2+P3):
-    /// - `3..=5 bp`   -> `12 bp` (`0 mm`, `GT-AG` only, `!me_tied`)
+    /// Adaptive partner-exon suffix floor by microexon length (Milestone 2 / P2):
     /// - `6..=11 bp`  -> `10 bp` (`0 mm`)
     /// - `12..=36 bp` -> `6 bp` when P2 enabled (`0 mm`, `GT-AG` only whenever `suf_len < 10`)
     #[inline]
     const fn min_suf(self, me_len: usize) -> usize {
-        if me_len < 6 {
-            12
-        } else if me_len < 12 || !self.enable_p2 {
+        if me_len < 12 || !self.enable_p2 {
             10
         } else {
             MICROEXON_MIN_EXON_SUF_LONG
@@ -103,11 +100,8 @@ impl MicroexonAblation {
 
     #[inline]
     const fn min_qlen(self) -> usize {
-        if self.min_len <= 3 {
-            MICROEXON_MIN_QLEN
-        } else {
-            16
-        }
+        let _ = self.min_len;
+        MICROEXON_MIN_QLEN
     }
 }
 const SEED_CAND_CAP: usize = 256;
@@ -4385,7 +4379,7 @@ fn discover_gene_junctions_from_tx_seq_with_ablation(
                                 {
                                     continue;
                                 }
-                                let require_gtag_only = me_len < 6 || suf_len < 10;
+                                let require_gtag_only = suf_len < 10;
                                 let me_seq = &q_slice[..me_len];
                                 let me_mm_lim = if me_len >= 14 && suf_len >= 10 {
                                     1u32
@@ -4461,7 +4455,7 @@ fn discover_gene_junctions_from_tx_seq_with_ablation(
                                         }
                                     }
                                 } else if intr_hi - intr_lo <= ablation.max_direct_intron {
-                                    // P4: zero-allocation inline scan for 3..=9 bp microexons up to
+                                    // P4: zero-allocation inline scan for 6..=9 bp microexons up to
                                     // `cfg.max_intron` with lossless early exit on a 2nd exact
                                     // `(tot_mm == 0, tot_rank == 0)` hit.
                                     let b0 = me_seq[0];
@@ -4474,23 +4468,13 @@ fn discover_gene_junctions_from_tx_seq_with_ablation(
                                         {
                                             continue;
                                         }
-                                        if require_gtag_only {
-                                            if gene_tx_seq[ms - 2] != b'A'
-                                                || gene_tx_seq[ms - 1] != b'G'
-                                                || gene_tx_seq[ms + me_len] != b'G'
-                                                || gene_tx_seq[ms + me_len + 1] != b'T'
-                                            {
-                                                continue;
-                                            }
-                                        } else if gene_tx_seq[ms - 2] != b'A'
+                                        if gene_tx_seq[ms - 2] != b'A'
                                             || (gene_tx_seq[ms - 1] != b'G'
                                                 && gene_tx_seq[ms - 1] != b'C')
                                         {
                                             continue;
                                         }
-                                        if me_len > 3
-                                            && gene_tx_seq[ms + 3..ms + me_len] != me_seq[3..]
-                                        {
+                                        if gene_tx_seq[ms + 3..ms + me_len] != me_seq[3..] {
                                             continue;
                                         }
                                         let me_end = ms + me_len - 1;
@@ -4504,9 +4488,6 @@ fn discover_gene_junctions_from_tx_seq_with_ablation(
                                         else {
                                             continue;
                                         };
-                                        if require_gtag_only && (r1 != 0 || r2 != 0) {
-                                            continue;
-                                        }
                                         let tot_mm = suf_mm;
                                         let tot_rank = r1 + r2;
                                         let cand = (
@@ -4721,7 +4702,7 @@ fn discover_gene_junctions_from_tx_seq_with_ablation(
                                 {
                                     continue;
                                 }
-                                let require_gtag_only = me_len < 6 || pre_len < 10;
+                                let require_gtag_only = pre_len < 10;
                                 let me_seq = &q_slice[raw_pre..];
                                 let me_mm_lim = if me_len >= 14 && pre_len >= 10 {
                                     1u32
@@ -4797,7 +4778,7 @@ fn discover_gene_junctions_from_tx_seq_with_ablation(
                                         }
                                     }
                                 } else if intr_hi - intr_lo <= ablation.max_direct_intron {
-                                    // P4: zero-allocation inline scan for 3..=9 bp microexons
+                                    // P4: zero-allocation inline scan for 6..=9 bp microexons
                                     let b0 = me_seq[0];
                                     let b1 = me_seq[1];
                                     let b2 = me_seq[2];
@@ -4808,23 +4789,13 @@ fn discover_gene_junctions_from_tx_seq_with_ablation(
                                         {
                                             continue;
                                         }
-                                        if require_gtag_only {
-                                            if gene_tx_seq[ms - 2] != b'A'
-                                                || gene_tx_seq[ms - 1] != b'G'
-                                                || gene_tx_seq[ms + me_len] != b'G'
-                                                || gene_tx_seq[ms + me_len + 1] != b'T'
-                                            {
-                                                continue;
-                                            }
-                                        } else if gene_tx_seq[ms - 2] != b'A'
+                                        if gene_tx_seq[ms - 2] != b'A'
                                             || (gene_tx_seq[ms - 1] != b'G'
                                                 && gene_tx_seq[ms - 1] != b'C')
                                         {
                                             continue;
                                         }
-                                        if me_len > 3
-                                            && gene_tx_seq[ms + 3..ms + me_len] != me_seq[3..]
-                                        {
+                                        if gene_tx_seq[ms + 3..ms + me_len] != me_seq[3..] {
                                             continue;
                                         }
                                         let me_end = ms + me_len - 1;
@@ -4838,9 +4809,6 @@ fn discover_gene_junctions_from_tx_seq_with_ablation(
                                         else {
                                             continue;
                                         };
-                                        if require_gtag_only && (r1 != 0 || r2 != 0) {
-                                            continue;
-                                        }
                                         let tot_mm = pre_mm;
                                         let tot_rank = r1 + r2;
                                         let cand = (
@@ -8491,7 +8459,7 @@ chr1\ttest\texon\t1001\t1100\t.\t+\t.\tgene_id \"G1\"; transcript_id \"T1\";
             fq.push_str(&format!("@{name}\n{rseq}\n+\n{}\n", "I".repeat(rseq.len())));
         };
 
-        // G_P3: 6 reads with 65 bp E1 + 3 bp ME3 + 12 bp E2 (qlen = 15 = MICROEXON_MIN_QLEN!)
+        // G_P3: 6 reads with 65 bp E1 + 3 bp ME3 + 12 bp E2 (qlen = 15 < MICROEXON_MIN_QLEN = 16 -> must NOT emit!)
         for i in 0..6 {
             let r = format!("{}{}{}", &s[235..300], &s[1200..1203], &s[2300..2312]);
             push_r(&format!("p3_{i}"), &r);
@@ -8565,14 +8533,14 @@ chr1\ttest\texon\t1001\t1100\t.\t+\t.\tgene_id \"G1\"; transcript_id \"T1\";
             enable_p2: false,
             enable_p1: false,
         });
-        let arm_p3p4 = run_arm(MicroexonAblation {
-            min_len: 3,
+        let arm_p4 = run_arm(MicroexonAblation {
+            min_len: 6,
             max_direct_intron: usize::MAX,
             enable_p2: false,
             enable_p1: false,
         });
         let arm_p2 = run_arm(MicroexonAblation {
-            min_len: 3,
+            min_len: 6,
             max_direct_intron: usize::MAX,
             enable_p2: true,
             enable_p1: false,
@@ -8580,7 +8548,6 @@ chr1\ttest\texon\t1001\t1100\t.\t+\t.\tgene_id \"G1\"; transcript_id \"T1\";
         let arm_full = run_arm(MicroexonAblation::DEFAULT);
 
         let truth_microexons = [
-            ("G_P3 (3bp)", (301, 1200), (1204, 2300)),
             ("G_P4 (6bp/200kb)", (20301, 120100), (120107, 220300)),
             ("G_P2 (25bp/6bp-suf)", (6301, 7200), (7226, 8300)),
             ("G_P1 (18bp/2-read-partner)", (9301, 10200), (10219, 11300)),
@@ -8592,14 +8559,15 @@ chr1\ttest\texon\t1001\t1100\t.\t+\t.\tgene_id \"G1\"; transcript_id \"T1\";
                 .count()
         };
 
-        // Strictly monotonic synthetic ablation progression: 0 (v1.5) -> 2 (P3+P4) -> 3 (+P2) -> 4 (+P1+P2)!
-        assert_eq!(count_both(&arm_v15), 0, "v1.5 should miss all 4 synthetic microexons: {arm_v15:?}");
-        assert_eq!(count_both(&arm_p3p4), 2, "P3+P4 should recover G_P3 and G_P4: {arm_p3p4:?}");
-        assert_eq!(count_both(&arm_p2), 3, "+P2 should also recover G_P2: {arm_p2:?}");
-        assert_eq!(count_both(&arm_full), 4, "+P1+P2 should recover all 4 synthetic microexons: {arm_full:?}");
+        // Strictly monotonic synthetic ablation progression: 0 (v1.5) -> 1 (+P4) -> 2 (+P2) -> 3 (+P1+P2)!
+        assert_eq!(count_both(&arm_v15), 0, "v1.5 should miss all 3 synthetic >=6bp microexons: {arm_v15:?}");
+        assert_eq!(count_both(&arm_p4), 1, "+P4 should recover G_P4 (6bp/200kb): {arm_p4:?}");
+        assert_eq!(count_both(&arm_p2), 2, "+P2 should also recover G_P2: {arm_p2:?}");
+        assert_eq!(count_both(&arm_full), 3, "+P1+P2 should recover all 3 synthetic >=6bp microexons: {arm_full:?}");
 
         // Precision guardrails:
-        // (1) Duplicate 3 bp microexon (G_P3_TIE) MUST NOT be emitted
+        // (1) 3-5 bp microexons (G_P3 and G_P3_TIE) MUST NOT be emitted (P3 reverted due to 3.2% real-data precision)
+        assert!(!arm_full.contains(&(301, 1200)) && !arm_full.contains(&(1204, 2300)));
         assert!(!arm_full.contains(&(3301, 4100)) && !arm_full.contains(&(3301, 4700)));
         // (2) Large 150 bp cryptic exon (G_CE150) emits ONLY its real left flank (12301, 13100),
         //     NEVER a fake internal GT microexon donor at (13113, 14300)!
@@ -8608,8 +8576,8 @@ chr1\ttest\texon\t1001\t1100\t.\t+\t.\tgene_id \"G1\"; transcript_id \"T1\";
             !arm_full.contains(&(13113, 14300)),
             "long_intronic_acceptors guardrail failed: fake internal GT emitted inside 150 bp CE: {arm_full:?}"
         );
-        // Total junctions in full arm = 4*2 (microexons) + 1 (CE150 left flank) = 9 (100% precision!)
-        assert_eq!(arm_full.len(), 9, "unexpected false-positive junction in arm_full: {arm_full:?}");
+        // Total junctions in full arm = 3*2 (microexons) + 1 (CE150 left flank) = 7 (100% precision!)
+        assert_eq!(arm_full.len(), 7, "unexpected false-positive junction in arm_full: {arm_full:?}");
 
         // Verify H6 min_frac still rejects P1 completion when partner fraction falls below min_frac!
         let cfg_strict_frac = DiscoverConfig {
