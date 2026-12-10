@@ -5,9 +5,10 @@ use crate::annotation::bam::{supplement_refset_from_bam, BamSupplementOptions};
 use crate::annotation::sj::{supplement_refset_from_sj, SjSupplementOptions};
 use crate::annotation::{load_gtf_file, GtfOptions, RefGene, RefSet};
 use crate::error::{Result, LangurError};
-use crate::graph::{build_splice_graph, BuiltSpliceGraph, BuiltTx, GC_BINS, GC_WINDOW_LEN};
+use crate::graph::{build_splice_graph, BuiltSpliceGraph, GC_BINS, GC_WINDOW_LEN};
 use crate::index::decoy::{
-    extract_chrom_decoys, extract_external_decoy_seq, DecoyExtractConfig,
+    build_masked_csg_intervals_from_nodes, extract_chrom_decoys_with_masked,
+    extract_external_decoy_seq, DecoyExtractConfig,
 };
 use crate::index::format::{
     AnnoJunctionRecord, ChromRecord, DecoyRecord, GeneRecord, IndexHeader, MmapIndex, NodeRecord,
@@ -16,7 +17,7 @@ use crate::index::format::{
     LIDX_VERSION,
 };
 use crate::index::minimizer::{
-    choose_bucket_bits, extract_csg_postings, plan_minimizer_table,
+    choose_bucket_bits, extract_csg_postings_from_flat, plan_minimizer_table,
     stream_minimizer_table_batches, PostingVec, SelectiveCsgFilter,
 };
 use crate::seq::is_bijective_hash;
@@ -215,6 +216,506 @@ pub fn build_index_with_aux_from_files(
     )
 }
 
+fn reserve_quarter<T>(v: &mut Vec<T>, add: usize) {
+    if add == 0 {
+        return;
+    }
+    if v.len() + add > v.capacity() {
+        let extra = if v.capacity() == 0 {
+            0
+        } else {
+            (v.capacity() / 4).max(256)
+        };
+        v.reserve_exact(add.saturating_add(extra));
+    }
+}
+
+/// Compact flat `.lidx` graph section buffers populated chromosome-by-chromosome during Pass 1
+/// so `BuiltSpliceGraph` trees and their small per-transcript allocations are dropped per chrom.
+struct FlatGraphTables {
+    chrom_list: Vec<(String, u32)>,
+    chrom_gene_ranges: Vec<(u32, u32)>,
+    chrom_masked_intervals: Vec<Vec<(u32, u32)>>,
+    gene_string_pool: Vec<u8>,
+    genes: Vec<GeneRecord>,
+    gene_prefix_max_end: Vec<u32>,
+    nodes: Vec<NodeRecord>,
+    anno_junctions: Vec<AnnoJunctionRecord>,
+    transcripts: Vec<TranscriptRecord>,
+    tx_nodes: Vec<u16>,
+    tx_node_prefix_len: Vec<u32>,
+    tx_expected_gc: Vec<f32>,
+    csg_seq: Vec<u8>,
+    anno_junctions_by_dst: Vec<AnnoJunctionRecord>,
+    node_tx_mask: Vec<u64>,
+}
+
+impl FlatGraphTables {
+    fn new() -> Self {
+        Self {
+            chrom_list: Vec::new(),
+            chrom_gene_ranges: Vec::new(),
+            chrom_masked_intervals: Vec::new(),
+            gene_string_pool: Vec::new(),
+            genes: Vec::new(),
+            gene_prefix_max_end: Vec::new(),
+            nodes: Vec::new(),
+            anno_junctions: Vec::new(),
+            transcripts: Vec::new(),
+            tx_nodes: Vec::new(),
+            tx_node_prefix_len: Vec::new(),
+            tx_expected_gc: Vec::new(),
+            csg_seq: Vec::new(),
+            anno_junctions_by_dst: Vec::new(),
+            node_tx_mask: Vec::new(),
+        }
+    }
+
+    fn push_chrom(
+        &mut self,
+        chrom_name: String,
+        chrom_len: u32,
+        built: Vec<BuiltSpliceGraph>,
+        compute_masked: bool,
+        k: usize,
+    ) -> Result<()> {
+        let total_genes_after = self.genes.len() + built.len();
+        if total_genes_after > (PackedSeedHit::MAX_GENE_ID as usize) + 1 {
+            return Err(LangurError::InvalidParam(format!(
+                "index gene count {} exceeds 20-bit PackedSeedHit limit ({})",
+                total_genes_after,
+                (PackedSeedHit::MAX_GENE_ID as usize) + 1
+            )));
+        }
+
+        let mut add_nodes = 0usize;
+        let mut add_jncs = 0usize;
+        let mut add_tx = 0usize;
+        let mut add_tx_nodes = 0usize;
+        let mut add_tx_gc = 0usize;
+        let mut add_csg_seq = 0usize;
+        let mut add_str_bytes = 0usize;
+        for sg in &built {
+            if sg.nodes.len() > (PackedSeedHit::MAX_NODE_ID as usize) + 1 {
+                return Err(LangurError::InvalidParam(format!(
+                    "gene '{}' has {} nodes, exceeding 16-bit limit ({})",
+                    sg.gene_id,
+                    sg.nodes.len(),
+                    (PackedSeedHit::MAX_NODE_ID as usize) + 1
+                )));
+            }
+            if sg.anno_junctions.len() > (1usize << 20) {
+                return Err(LangurError::InvalidParam(format!(
+                    "gene '{}' has {} annotated junctions, exceeding 20-bit limit",
+                    sg.gene_id,
+                    sg.anno_junctions.len()
+                )));
+            }
+            for nd in &sg.nodes {
+                if nd.len > PackedSeedHit::MAX_NODE_OFFSET + 1 {
+                    return Err(LangurError::InvalidParam(format!(
+                        "gene '{}' node length {} exceeds 24-bit PackedSeedHit offset limit",
+                        sg.gene_id, nd.len
+                    )));
+                }
+            }
+            add_nodes += sg.nodes.len();
+            add_jncs += sg.anno_junctions.len();
+            add_tx += sg.transcripts.len();
+            add_csg_seq += sg.seq.len();
+            add_str_bytes += sg.gene_id.len() + sg.gene_name.len();
+            for tx in &sg.transcripts {
+                add_tx_nodes += tx.nodes.len();
+                add_tx_gc += tx.expected_gc.len();
+                add_str_bytes += tx.tx_id.len();
+            }
+        }
+
+        let chrom_id = self.chrom_list.len() as u32;
+        let first_gene = self.genes.len() as u32;
+        let num_genes_chr = built.len() as u32;
+        let chrom_node_start = self.nodes.len();
+
+        self.chrom_list.push((chrom_name, chrom_len));
+        self.chrom_gene_ranges.push((first_gene, num_genes_chr));
+
+        reserve_quarter(&mut self.gene_string_pool, add_str_bytes);
+        reserve_quarter(&mut self.genes, built.len());
+        reserve_quarter(&mut self.gene_prefix_max_end, built.len());
+        reserve_quarter(&mut self.nodes, add_nodes);
+        reserve_quarter(&mut self.anno_junctions, add_jncs);
+        reserve_quarter(&mut self.transcripts, add_tx);
+        reserve_quarter(&mut self.tx_nodes, add_tx_nodes);
+        reserve_quarter(&mut self.tx_node_prefix_len, add_tx_nodes);
+        reserve_quarter(&mut self.tx_expected_gc, add_tx_gc);
+        reserve_quarter(&mut self.csg_seq, add_csg_seq);
+        reserve_quarter(&mut self.anno_junctions_by_dst, add_jncs);
+        reserve_quarter(&mut self.node_tx_mask, add_nodes);
+
+        let mut running_max_end = 0u32;
+        for (local_g, sg) in built.into_iter().enumerate() {
+            let gidx = first_gene + (local_g as u32);
+            let seq_offset = self.csg_seq.len() as u64;
+            let node_offset = self.nodes.len() as u32;
+            let tx_offset = self.transcripts.len() as u32;
+            let anno_jnc_offset = self.anno_junctions.len() as u32;
+
+            // Preserve exact StringPool order per gene: all tx_ids, then gene_id, then gene_name.
+            for tx in &sg.transcripts {
+                let tx_str_off = self.gene_string_pool.len() as u32;
+                self.gene_string_pool.extend_from_slice(tx.tx_id.as_bytes());
+                let tx_id = StrRef {
+                    offset: tx_str_off,
+                    len: tx.tx_id.len() as u32,
+                };
+                let tx_node_offset = self.tx_nodes.len() as u32;
+                let tx_flags = (tx.is_basic as u32) | (((tx.tsl as u32) & 0x07) << 1);
+                self.transcripts.push(TranscriptRecord {
+                    tx_id,
+                    gene_id: gidx,
+                    tx_node_offset,
+                    num_nodes: tx.nodes.len() as u32,
+                    seq_len: tx.seq_len,
+                    genomic_start: tx.tx_start,
+                    genomic_end: tx.tx_end,
+                    flags: tx_flags,
+                });
+                self.tx_nodes.extend_from_slice(&tx.nodes);
+                self.tx_node_prefix_len
+                    .extend_from_slice(&tx.node_prefix_len);
+                self.tx_expected_gc.extend_from_slice(&tx.expected_gc);
+            }
+
+            let gene_id_off = self.gene_string_pool.len() as u32;
+            self.gene_string_pool
+                .extend_from_slice(sg.gene_id.as_bytes());
+            let gene_id = StrRef {
+                offset: gene_id_off,
+                len: sg.gene_id.len() as u32,
+            };
+            let gene_name_off = self.gene_string_pool.len() as u32;
+            self.gene_string_pool
+                .extend_from_slice(sg.gene_name.as_bytes());
+            let gene_name = StrRef {
+                offset: gene_name_off,
+                len: sg.gene_name.len() as u32,
+            };
+
+            let mut g_flags = 0u32;
+            if sg.strand {
+                g_flags |= GeneRecord::FLAG_POS_STRAND;
+            }
+            if sg.has_ambig {
+                g_flags |= GeneRecord::FLAG_HAS_AMBIG;
+            }
+            if sg.has_bam_novel {
+                g_flags |= GeneRecord::FLAG_HAS_BAM_NOVEL;
+            }
+
+            self.genes.push(GeneRecord {
+                gene_id,
+                gene_name,
+                seq_offset,
+                chrom_id,
+                genomic_start: sg.genomic_start,
+                genomic_end: sg.genomic_end,
+                seq_len: sg.seq.len() as u32,
+                node_offset,
+                num_nodes: sg.nodes.len() as u32,
+                tx_offset,
+                num_tx: sg.transcripts.len() as u32,
+                anno_jnc_offset,
+                num_anno_jnc: sg.anno_junctions.len() as u32,
+                mean_tx_len: sg.mean_tx_len,
+                flags: g_flags,
+            });
+
+            if sg.genomic_end > running_max_end {
+                running_max_end = sg.genomic_end;
+            }
+            self.gene_prefix_max_end.push(running_max_end);
+
+            for nd in &sg.nodes {
+                let edges_packed = nd.left_edge.as_u8() | (nd.right_edge.as_u8() << 4);
+                let splice_meta = (nd.acc_dinuc as u8)
+                    | ((nd.don_dinuc as u8) << 2)
+                    | ((nd.is_novel_acc as u8) << 4)
+                    | ((nd.is_novel_don as u8) << 5)
+                    | ((nd.has_ambig as u8) << 6);
+                self.nodes.push(NodeRecord {
+                    gene_seq_offset: nd.gene_seq_offset,
+                    genomic_coord: nd.genomic_coord,
+                    len: nd.len,
+                    acceptor_flank_2bit: nd.acceptor_flank_2bit,
+                    donor_flank_2bit: nd.donor_flank_2bit,
+                    edges_packed,
+                    splice_meta,
+                    acceptor_flank_len: nd.acceptor_flank_len,
+                    donor_flank_len: nd.donor_flank_len,
+                });
+            }
+
+            let mask_start = self.node_tx_mask.len();
+            let num_nodes_g = sg.nodes.len();
+            self.node_tx_mask.resize(mask_start + num_nodes_g, 0u64);
+            if sg.transcripts.len() <= 64 {
+                let masks = &mut self.node_tx_mask[mask_start..mask_start + num_nodes_g];
+                for (rel_tx, tx) in sg.transcripts.iter().enumerate() {
+                    let bit = 1u64 << rel_tx;
+                    for &nid in &tx.nodes {
+                        masks[nid as usize] |= bit;
+                    }
+                }
+            }
+
+            let dst_jnc_start = self.anno_junctions_by_dst.len();
+            for j in &sg.anno_junctions {
+                let rec = AnnoJunctionRecord {
+                    src_node: j.src_node,
+                    dst_node: j.dst_node,
+                    flags: j.flags,
+                    tx_support: j.tx_support,
+                };
+                self.anno_junctions.push(rec);
+                self.anno_junctions_by_dst.push(rec);
+            }
+            self.anno_junctions_by_dst[dst_jnc_start..]
+                .sort_unstable_by_key(|j| (j.dst_node, j.src_node));
+
+            self.csg_seq.extend_from_slice(&sg.seq);
+        }
+
+        if compute_masked {
+            let masked = build_masked_csg_intervals_from_nodes(
+                &self.nodes[chrom_node_start..],
+                chrom_len,
+                k,
+            );
+            self.chrom_masked_intervals.push(masked);
+        }
+
+        Ok(())
+    }
+}
+
+struct GraphPhaseOutput {
+    writer: StreamingIndexWriter,
+    csg_postings: PostingVec,
+    anno_junctions_by_dst: Vec<AnnoJunctionRecord>,
+    node_tx_mask: Vec<u64>,
+    chrom_list: Vec<(String, u32)>,
+    chrom_masked_intervals: Vec<Vec<(u32, u32)>>,
+    num_chroms: usize,
+    num_genes: usize,
+    tot_nodes: usize,
+    tot_jncs: usize,
+    tot_tx: usize,
+    tot_csg_seq: usize,
+    bucket_bits: u16,
+    key_lo_u16: bool,
+    hash_bits: u32,
+    bijective: bool,
+}
+
+/// Write `.lidx` sections 1..=11 (`StringPool`..`CsgSeq`) and optional auxiliary `.exons.tsv.gz`
+/// / `.paths.tsv.gz` directly from `FlatGraphTables`, extract and sort/cap CSG minimizer postings,
+/// and release all large graph/sequence buffers before Pass 2 decoy extraction.
+fn write_graph_sections_and_extract_csg(
+    out_idx_path: &Path,
+    aux_paths: Option<(&Path, &Path)>,
+    mut flat: FlatGraphTables,
+    cfg: &IndexBuildConfig,
+) -> Result<GraphPhaseOutput> {
+    if flat.genes.is_empty() {
+        return Err(LangurError::NoMatchingGenes);
+    }
+
+    let mut chrom_str_pool: Vec<u8> = Vec::new();
+    let mut chroms: Vec<ChromRecord> = Vec::with_capacity(flat.chrom_list.len());
+    for ((cname, clen), &(fg, ng)) in flat.chrom_list.iter().zip(flat.chrom_gene_ranges.iter()) {
+        let off = chrom_str_pool.len() as u32;
+        chrom_str_pool.extend_from_slice(cname.as_bytes());
+        chroms.push(ChromRecord {
+            name: StrRef {
+                offset: off,
+                len: cname.len() as u32,
+            },
+            length: *clen,
+            first_gene: fg,
+            num_genes: ng,
+            _pad: 0,
+        });
+    }
+    let chrom_str_end = chrom_str_pool.len() as u32;
+    for g in &mut flat.genes {
+        g.gene_id.offset = g.gene_id.offset.wrapping_add(chrom_str_end);
+        g.gene_name.offset = g.gene_name.offset.wrapping_add(chrom_str_end);
+    }
+    for tx in &mut flat.transcripts {
+        tx.tx_id.offset = tx.tx_id.offset.wrapping_add(chrom_str_end);
+    }
+
+    let num_chroms = chroms.len();
+    let num_genes = flat.genes.len();
+    let tot_nodes = flat.nodes.len();
+    let tot_jncs = flat.anno_junctions.len();
+    let tot_tx = flat.transcripts.len();
+    let tot_csg_seq = flat.csg_seq.len();
+
+    let mut writer = StreamingIndexWriter::create(out_idx_path)?;
+
+    // Section 0: StringPool (chrom names, then per-gene tx_ids, gene_id, gene_name).
+    writer.begin_section(SectionTag::StringPool)?;
+    writer.write_active_bytes(&chrom_str_pool)?;
+    writer.write_active_bytes(&flat.gene_string_pool)?;
+    let total_str_bytes = (chrom_str_pool.len() + flat.gene_string_pool.len()) as u64;
+    writer.end_section(total_str_bytes)?;
+
+    // Section 1: Chroms
+    writer.write_section_slice(
+        SectionTag::Chroms,
+        bytemuck::cast_slice(&chroms),
+        num_chroms as u64,
+    )?;
+
+    // Section 2: Genes
+    writer.write_section_slice(
+        SectionTag::Genes,
+        bytemuck::cast_slice(&flat.genes),
+        num_genes as u64,
+    )?;
+
+    // Section 3: GenePrefixMaxEnd
+    writer.write_section_slice(
+        SectionTag::GenePrefixMaxEnd,
+        bytemuck::cast_slice(&flat.gene_prefix_max_end),
+        num_genes as u64,
+    )?;
+    drop(flat.gene_prefix_max_end);
+
+    // Section 4: Nodes
+    writer.write_section_slice(
+        SectionTag::Nodes,
+        bytemuck::cast_slice(&flat.nodes),
+        tot_nodes as u64,
+    )?;
+
+    // Section 5: AnnoJunctions
+    writer.write_section_slice(
+        SectionTag::AnnoJunctions,
+        bytemuck::cast_slice(&flat.anno_junctions),
+        tot_jncs as u64,
+    )?;
+
+    // Section 6: Transcripts
+    writer.write_section_slice(
+        SectionTag::Transcripts,
+        bytemuck::cast_slice(&flat.transcripts),
+        tot_tx as u64,
+    )?;
+
+    // Section 7: TxNodes
+    writer.write_section_slice(
+        SectionTag::TxNodes,
+        bytemuck::cast_slice(&flat.tx_nodes),
+        flat.tx_nodes.len() as u64,
+    )?;
+
+    // Write Whippet2-compatible `.exons.tsv.gz` and `.paths.tsv.gz` directly from flat tables
+    // before releasing string/transcript tables.
+    if let Some((exons_path, paths_path)) = aux_paths {
+        let aux = AuxTableView {
+            chrom_str_pool: &chrom_str_pool,
+            gene_str_pool: &flat.gene_string_pool,
+            gene_str_base: chrom_str_end,
+            chroms: &chroms,
+            genes: &flat.genes,
+            nodes: &flat.nodes,
+            transcripts: &flat.transcripts,
+            tx_nodes: &flat.tx_nodes,
+        };
+        write_exons_tsv_gz_from_tables(exons_path, &aux)?;
+        write_paths_tsv_gz_from_tables(paths_path, &aux)?;
+    }
+    drop(chrom_str_pool);
+    drop(flat.gene_string_pool);
+    drop(chroms);
+    drop(flat.transcripts);
+    drop(flat.tx_nodes);
+
+    // Section 8: TxNodePrefixLen
+    writer.write_section_slice(
+        SectionTag::TxNodePrefixLen,
+        bytemuck::cast_slice(&flat.tx_node_prefix_len),
+        flat.tx_node_prefix_len.len() as u64,
+    )?;
+    drop(flat.tx_node_prefix_len);
+
+    // Section 9: TxExpectedGc
+    writer.write_section_slice(
+        SectionTag::TxExpectedGc,
+        bytemuck::cast_slice(&flat.tx_expected_gc),
+        flat.tx_expected_gc.len() as u64,
+    )?;
+    drop(flat.tx_expected_gc);
+
+    // Section 10: CsgSeq
+    writer.write_section_slice(SectionTag::CsgSeq, &flat.csg_seq, tot_csg_seq as u64)?;
+
+    // Estimate unique minimizers to choose optimal `(bucket_bits, key_lo_u16)` BEFORE extracting hashes.
+    let est_unique = (tot_csg_seq * 2) / (cfg.minimizer_w + 1);
+    let (bucket_bits, key_lo_u16) = choose_bucket_bits(cfg.minimizer_k, est_unique, cfg.bucket_bits);
+    let key_lo_bits: u32 = if key_lo_u16 { 16 } else { 32 };
+    let hash_bits = (bucket_bits as u32) + key_lo_bits;
+    let bijective = is_bijective_hash(cfg.minimizer_k, hash_bits);
+
+    // Extract CSG (+ annotated junction bridge) minimizer postings directly from flat tables,
+    // then drop `csg_seq`/`nodes`/`anno_junctions`/`genes` immediately before sorting and Pass 2.
+    let mut csg_postings = extract_csg_postings_from_flat(
+        &flat.genes,
+        &flat.nodes,
+        &flat.anno_junctions,
+        &flat.csg_seq,
+        cfg.minimizer_k,
+        cfg.minimizer_w,
+        hash_bits,
+        cfg.include_jnc_seeds,
+    );
+    drop(flat.csg_seq);
+    drop(flat.nodes);
+    drop(flat.anno_junctions);
+    drop(flat.genes);
+    drop(flat.chrom_gene_ranges);
+
+    let min_raw_cap = if cfg.decoy_mode == DecoyMode::None {
+        cfg.max_csg_occ.saturating_add(1)
+    } else {
+        cfg.max_csg_occ
+            .max(cfg.decoy_max_csg_occ)
+            .saturating_add(1)
+    };
+    csg_postings.sort_and_cap_parallel(cfg.max_csg_occ, min_raw_cap);
+
+    Ok(GraphPhaseOutput {
+        writer,
+        csg_postings,
+        anno_junctions_by_dst: flat.anno_junctions_by_dst,
+        node_tx_mask: flat.node_tx_mask,
+        chrom_list: flat.chrom_list,
+        chrom_masked_intervals: flat.chrom_masked_intervals,
+        num_chroms,
+        num_genes,
+        tot_nodes,
+        tot_jncs,
+        tot_tx,
+        tot_csg_seq,
+        bucket_bits,
+        key_lo_u16,
+        hash_bits,
+        bijective,
+    })
+}
+
 fn build_index_from_files_impl(
     fasta_path: &Path,
     gtf_path: &Path,
@@ -242,87 +743,55 @@ fn build_index_from_files_impl(
         chrom_genes.entry(g.chrom.clone()).or_default().push(g);
     }
 
-    // Pass 1 over genome FASTA: build CSGs per chromosome in parallel, drop chrom seq immediately.
-    let mut chrom_list: Vec<(String, u32)> = Vec::new();
-    let mut all_graphs: Vec<BuiltSpliceGraph> = Vec::new();
-    let mut chrom_gene_ranges: Vec<(u32, u32)> = Vec::new();
+    // Pass 1 over genome FASTA: build CSGs per chromosome in parallel, flatten directly into
+    // compact section buffers, and drop both `BuiltSpliceGraph`s and chrom sequence immediately.
+    let compute_masked = cfg.decoy_mode == DecoyMode::SelectiveGenome;
+    let mut flat = FlatGraphTables::new();
+    {
+        let mut fa_reader = open_fasta_reader(fasta_path)?;
+        while let Some(rec_res) = fa_reader.next() {
+            let rec = rec_res.map_err(|e| LangurError::Fasta(format!("FASTA record error: {e}")))?;
+            let chrom_name = extract_fasta_id(rec.id());
+            let seq = rec.seq();
+            let chrom_len = u32::try_from(seq.len()).map_err(|_| {
+                LangurError::InvalidParam(format!(
+                    "chromosome '{chrom_name}' length {} exceeds u32::MAX",
+                    seq.len()
+                ))
+            })?;
 
-    let mut fa_reader = open_fasta_reader(fasta_path)?;
+            let Some(genes_on_chr) = chrom_genes.get(&chrom_name) else {
+                continue;
+            };
 
-    while let Some(rec_res) = fa_reader.next() {
-        let rec = rec_res.map_err(|e| LangurError::Fasta(format!("FASTA record error: {e}")))?;
-        let chrom_name = extract_fasta_id(rec.id());
-        let seq = rec.seq();
-        let chrom_len = u32::try_from(seq.len()).map_err(|_| {
-            LangurError::InvalidParam(format!(
-                "chromosome '{chrom_name}' length {} exceeds u32::MAX",
-                seq.len()
-            ))
-        })?;
+            let built_res: Result<Vec<BuiltSpliceGraph>> = genes_on_chr
+                .par_iter()
+                .map(|gene| build_splice_graph(gene, seq.as_ref()))
+                .collect();
+            let mut built = built_res?;
+            // Sort genes deterministically on each chromosome by (genomic_start, genomic_end, gene_id)
+            built.sort_by(|a, b| {
+                (a.genomic_start, a.genomic_end)
+                    .cmp(&(b.genomic_start, b.genomic_end))
+                    .then_with(|| a.gene_id.cmp(&b.gene_id))
+            });
 
-        let Some(genes_on_chr) = chrom_genes.get(&chrom_name) else {
-            continue;
-        };
-
-        let built_res: Result<Vec<BuiltSpliceGraph>> = genes_on_chr
-            .par_iter()
-            .map(|gene| build_splice_graph(gene, seq.as_ref()))
-            .collect();
-        let mut built = built_res?;
-        // Sort genes deterministically on each chromosome by (genomic_start, genomic_end, gene_id)
-        built.sort_by(|a, b| {
-            (a.genomic_start, a.genomic_end)
-                .cmp(&(b.genomic_start, b.genomic_end))
-                .then_with(|| a.gene_id.cmp(&b.gene_id))
-        });
-
-        let first_gene = all_graphs.len() as u32;
-        let num_genes = built.len() as u32;
-        chrom_list.push((chrom_name, chrom_len));
-        chrom_gene_ranges.push((first_gene, num_genes));
-        all_graphs.extend(built);
+            flat.push_chrom(chrom_name, chrom_len, built, compute_masked, cfg.minimizer_k)?;
+        }
     }
 
-    if all_graphs.is_empty() {
-        return Err(LangurError::NoMatchingGenes);
-    }
-
-    // Estimate unique minimizers to choose optimal `(bucket_bits, key_lo_u16)` BEFORE extracting hashes
-    let total_csg_bases: usize = all_graphs.iter().map(|g| g.seq.len()).sum();
-    let est_unique = (total_csg_bases * 2) / (cfg.minimizer_w + 1);
-    let (bucket_bits, key_lo_u16) = choose_bucket_bits(cfg.minimizer_k, est_unique, cfg.bucket_bits);
-    let key_lo_bits: u32 = if key_lo_u16 { 16 } else { 32 };
-    let hash_bits = (bucket_bits as u32) + key_lo_bits;
-    let bijective = is_bijective_hash(cfg.minimizer_k, hash_bits);
-
-    // Extract, radix-sort, and (in bijective mode) cap high-frequency CSG (+ annotated
-    // junction bridge) minimizer postings once before Pass 2.
-    let mut csg_postings = extract_csg_postings(
-        &all_graphs,
-        cfg.minimizer_k,
-        cfg.minimizer_w,
-        hash_bits,
-        cfg.include_jnc_seeds,
-    );
-    let min_raw_cap = if cfg.decoy_mode == DecoyMode::None {
-        cfg.max_csg_occ.saturating_add(1)
-    } else {
-        cfg.max_csg_occ
-            .max(cfg.decoy_max_csg_occ)
-            .saturating_add(1)
-    };
-    csg_postings.sort_and_cap_parallel(cfg.max_csg_occ, min_raw_cap);
+    let phase = write_graph_sections_and_extract_csg(out_idx_path, aux_paths, flat, cfg)?;
 
     // Build selective decoys (Pass 2 over FASTA or external FASTA)
     let mut decoys: Vec<DecoyRecord> = Vec::new();
     let mut decoy_seq_2bit: Vec<u8> = Vec::new();
-    let mut decoy_postings = PostingVec::empty(bijective);
+    let mut decoy_postings = PostingVec::empty(phase.bijective);
 
     if cfg.decoy_mode != DecoyMode::None {
         let csg_filter = SelectiveCsgFilter::build_from_sorted(
-            &csg_postings,
-            bucket_bits,
-            key_lo_u16,
+            &phase.csg_postings,
+            phase.bucket_bits,
+            phase.key_lo_u16,
             cfg.decoy_max_csg_occ,
         );
         let decoy_cfg = DecoyExtractConfig {
@@ -334,7 +803,8 @@ fn build_index_from_files_impl(
 
         match &cfg.decoy_mode {
             DecoyMode::SelectiveGenome => {
-                let chrom_to_idx: FxHashMap<&str, usize> = chrom_list
+                let chrom_to_idx: FxHashMap<&str, usize> = phase
+                    .chrom_list
                     .iter()
                     .enumerate()
                     .map(|(i, (name, _))| (name.as_str(), i))
@@ -349,18 +819,13 @@ fn build_index_from_files_impl(
                     let seq = rec.seq();
 
                     if let Some(&cidx) = chrom_to_idx.get(chrom_name.as_str()) {
-                        let (fg, ng) = chrom_gene_ranges[cidx];
-                        let graphs_ref: Vec<&BuiltSpliceGraph> = all_graphs
-                            [fg as usize..(fg + ng) as usize]
-                            .iter()
-                            .collect();
-                        extract_chrom_decoys(
+                        extract_chrom_decoys_with_masked(
                             seq.as_ref(),
-                            &graphs_ref,
+                            &phase.chrom_masked_intervals[cidx],
                             &csg_filter,
                             cfg.minimizer_k,
                             cfg.minimizer_w,
-                            hash_bits,
+                            phase.hash_bits,
                             &decoy_cfg,
                             &mut decoys,
                             &mut decoy_seq_2bit,
@@ -375,13 +840,13 @@ fn build_index_from_files_impl(
                                 u32::MAX
                             )));
                         }
-                        extract_chrom_decoys(
+                        extract_chrom_decoys_with_masked(
                             seq.as_ref(),
                             &[],
                             &csg_filter,
                             cfg.minimizer_k,
                             cfg.minimizer_w,
-                            hash_bits,
+                            phase.hash_bits,
                             &decoy_cfg,
                             &mut decoys,
                             &mut decoy_seq_2bit,
@@ -401,7 +866,7 @@ fn build_index_from_files_impl(
                         &csg_filter,
                         cfg.minimizer_k,
                         cfg.minimizer_w,
-                        hash_bits,
+                        phase.hash_bits,
                         &mut decoys,
                         &mut decoy_seq_2bit,
                         &mut decoy_postings,
@@ -412,16 +877,39 @@ fn build_index_from_files_impl(
         }
     }
 
-    // Drop GTF `RefSet` before finalizing large output tables to minimize peak RSS.
+    // Drop GTF `RefSet` and Pass 2 masked intervals before finalizing large output tables.
     drop(chrom_genes);
     drop(refset);
+    let GraphPhaseOutput {
+        writer,
+        csg_postings,
+        anno_junctions_by_dst,
+        node_tx_mask,
+        chrom_list,
+        chrom_masked_intervals,
+        num_chroms,
+        num_genes,
+        tot_nodes,
+        tot_jncs,
+        tot_tx,
+        tot_csg_seq,
+        bucket_bits,
+        key_lo_u16,
+        ..
+    } = phase;
+    drop(chrom_masked_intervals);
+    drop(chrom_list);
 
-    finalize_and_write_index(
-        out_idx_path,
-        aux_paths,
-        &chrom_list,
-        &chrom_gene_ranges,
-        all_graphs,
+    finalize_streaming_index(
+        writer,
+        num_chroms,
+        num_genes,
+        tot_nodes,
+        tot_jncs,
+        tot_tx,
+        tot_csg_seq,
+        anno_junctions_by_dst,
+        node_tx_mask,
         csg_postings,
         decoys,
         decoy_seq_2bit,
@@ -450,9 +938,8 @@ pub fn build_index_from_memory(
         chrom_genes.entry(g.chrom.as_str()).or_default().push(g);
     }
 
-    let mut chrom_list: Vec<(String, u32)> = Vec::new();
-    let mut chrom_gene_ranges: Vec<(u32, u32)> = Vec::new();
-    let mut all_graphs: Vec<BuiltSpliceGraph> = Vec::new();
+    let compute_masked = cfg.decoy_mode == DecoyMode::SelectiveGenome;
+    let mut flat = FlatGraphTables::new();
 
     for &(cname, cseq) in chroms {
         let Some(genes_on_chr) = chrom_genes.get(cname) else {
@@ -475,50 +962,27 @@ pub fn build_index_from_memory(
                 u32::MAX
             ))
         })?;
-        let fg = all_graphs.len() as u32;
-        let ng = built.len() as u32;
-        chrom_list.push((cname.to_owned(), chrom_len_u32));
-        chrom_gene_ranges.push((fg, ng));
-        all_graphs.extend(built);
+        flat.push_chrom(
+            cname.to_owned(),
+            chrom_len_u32,
+            built,
+            compute_masked,
+            cfg.minimizer_k,
+        )?;
     }
 
-    if all_graphs.is_empty() {
-        return Err(LangurError::NoMatchingGenes);
-    }
-
-    let total_csg_bases: usize = all_graphs.iter().map(|g| g.seq.len()).sum();
-    let est_unique = (total_csg_bases * 2) / (cfg.minimizer_w + 1);
-    let (bucket_bits, key_lo_u16) = choose_bucket_bits(cfg.minimizer_k, est_unique, cfg.bucket_bits);
-    let key_lo_bits: u32 = if key_lo_u16 { 16 } else { 32 };
-    let hash_bits = (bucket_bits as u32) + key_lo_bits;
-    let bijective = is_bijective_hash(cfg.minimizer_k, hash_bits);
-
-    let mut csg_postings = extract_csg_postings(
-        &all_graphs,
-        cfg.minimizer_k,
-        cfg.minimizer_w,
-        hash_bits,
-        cfg.include_jnc_seeds,
-    );
-    let min_raw_cap = if cfg.decoy_mode == DecoyMode::None {
-        cfg.max_csg_occ.saturating_add(1)
-    } else {
-        cfg.max_csg_occ
-            .max(cfg.decoy_max_csg_occ)
-            .saturating_add(1)
-    };
-    csg_postings.sort_and_cap_parallel(cfg.max_csg_occ, min_raw_cap);
+    let phase = write_graph_sections_and_extract_csg(out_idx_path, None, flat, cfg)?;
 
     let mut decoys: Vec<DecoyRecord> = Vec::new();
     let mut decoy_seq_2bit: Vec<u8> = Vec::new();
-    let mut decoy_postings = PostingVec::empty(bijective);
+    let mut decoy_postings = PostingVec::empty(phase.bijective);
 
     match &cfg.decoy_mode {
         DecoyMode::SelectiveGenome => {
             let csg_filter = SelectiveCsgFilter::build_from_sorted(
-                &csg_postings,
-                bucket_bits,
-                key_lo_u16,
+                &phase.csg_postings,
+                phase.bucket_bits,
+                phase.key_lo_u16,
                 cfg.decoy_max_csg_occ,
             );
             let decoy_cfg = DecoyExtractConfig {
@@ -527,7 +991,8 @@ pub fn build_index_from_memory(
                 min_cluster_hits: cfg.decoy_min_cluster_hits,
                 cluster_span_bp: cfg.decoy_cluster_span_bp,
             };
-            let chrom_to_idx: FxHashMap<&str, usize> = chrom_list
+            let chrom_to_idx: FxHashMap<&str, usize> = phase
+                .chrom_list
                 .iter()
                 .enumerate()
                 .map(|(i, (name, _))| (name.as_str(), i))
@@ -542,29 +1007,26 @@ pub fn build_index_from_memory(
                     )));
                 }
                 if let Some(&cidx) = chrom_to_idx.get(cname) {
-                    let (fg, ng) = chrom_gene_ranges[cidx];
-                    let graphs_ref: Vec<&BuiltSpliceGraph> =
-                        all_graphs[fg as usize..(fg + ng) as usize].iter().collect();
-                    extract_chrom_decoys(
+                    extract_chrom_decoys_with_masked(
                         cseq,
-                        &graphs_ref,
+                        &phase.chrom_masked_intervals[cidx],
                         &csg_filter,
                         cfg.minimizer_k,
                         cfg.minimizer_w,
-                        hash_bits,
+                        phase.hash_bits,
                         &decoy_cfg,
                         &mut decoys,
                         &mut decoy_seq_2bit,
                         &mut decoy_postings,
                     );
                 } else {
-                    extract_chrom_decoys(
+                    extract_chrom_decoys_with_masked(
                         cseq,
                         &[],
                         &csg_filter,
                         cfg.minimizer_k,
                         cfg.minimizer_w,
-                        hash_bits,
+                        phase.hash_bits,
                         &decoy_cfg,
                         &mut decoys,
                         &mut decoy_seq_2bit,
@@ -575,9 +1037,9 @@ pub fn build_index_from_memory(
         }
         DecoyMode::ExternalFasta(decoy_fa) => {
             let csg_filter = SelectiveCsgFilter::build_from_sorted(
-                &csg_postings,
-                bucket_bits,
-                key_lo_u16,
+                &phase.csg_postings,
+                phase.bucket_bits,
+                phase.key_lo_u16,
                 cfg.decoy_max_csg_occ,
             );
             let mut d_reader = open_fasta_reader(decoy_fa)?;
@@ -589,7 +1051,7 @@ pub fn build_index_from_memory(
                     &csg_filter,
                     cfg.minimizer_k,
                     cfg.minimizer_w,
-                    hash_bits,
+                    phase.hash_bits,
                     &mut decoys,
                     &mut decoy_seq_2bit,
                     &mut decoy_postings,
@@ -599,12 +1061,36 @@ pub fn build_index_from_memory(
         DecoyMode::None => {}
     }
 
-    finalize_and_write_index(
-        out_idx_path,
-        None,
-        &chrom_list,
-        &chrom_gene_ranges,
-        all_graphs,
+    let GraphPhaseOutput {
+        writer,
+        csg_postings,
+        anno_junctions_by_dst,
+        node_tx_mask,
+        chrom_list,
+        chrom_masked_intervals,
+        num_chroms,
+        num_genes,
+        tot_nodes,
+        tot_jncs,
+        tot_tx,
+        tot_csg_seq,
+        bucket_bits,
+        key_lo_u16,
+        ..
+    } = phase;
+    drop(chrom_masked_intervals);
+    drop(chrom_list);
+
+    finalize_streaming_index(
+        writer,
+        num_chroms,
+        num_genes,
+        tot_nodes,
+        tot_jncs,
+        tot_tx,
+        tot_csg_seq,
+        anno_junctions_by_dst,
+        node_tx_mask,
         csg_postings,
         decoys,
         decoy_seq_2bit,
@@ -619,12 +1105,16 @@ pub fn build_index_from_memory(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn finalize_and_write_index(
-    out_idx_path: &Path,
-    aux_paths: Option<(&Path, &Path)>,
-    chrom_list: &[(String, u32)],
-    chrom_gene_ranges: &[(u32, u32)],
-    all_graphs: Vec<BuiltSpliceGraph>,
+fn finalize_streaming_index(
+    mut writer: StreamingIndexWriter,
+    num_chroms: usize,
+    num_genes: usize,
+    tot_nodes: usize,
+    tot_jncs: usize,
+    tot_tx: usize,
+    tot_csg_seq: usize,
+    anno_junctions_by_dst: Vec<AnnoJunctionRecord>,
+    node_tx_mask: Vec<u64>,
     csg_postings: PostingVec,
     decoys: Vec<DecoyRecord>,
     decoy_seq_2bit: Vec<u8>,
@@ -636,52 +1126,6 @@ fn finalize_and_write_index(
     sj_junctions_loaded: usize,
     cfg: &IndexBuildConfig,
 ) -> Result<IndexBuildStats> {
-    if all_graphs.len() > (PackedSeedHit::MAX_GENE_ID as usize) + 1 {
-        return Err(LangurError::InvalidParam(format!(
-            "index gene count {} exceeds 20-bit PackedSeedHit limit ({})",
-            all_graphs.len(),
-            (PackedSeedHit::MAX_GENE_ID as usize) + 1
-        )));
-    }
-    let mut tot_nodes = 0usize;
-    let mut tot_jncs = 0usize;
-    let mut tot_tx = 0usize;
-    let mut tot_tx_nodes = 0usize;
-    let mut tot_tx_gc = 0usize;
-    let mut tot_csg_seq = 0usize;
-    for sg in &all_graphs {
-        if sg.nodes.len() > (PackedSeedHit::MAX_NODE_ID as usize) + 1 {
-            return Err(LangurError::InvalidParam(format!(
-                "gene '{}' has {} nodes, exceeding 16-bit limit ({})",
-                sg.gene_id,
-                sg.nodes.len(),
-                (PackedSeedHit::MAX_NODE_ID as usize) + 1
-            )));
-        }
-        if sg.anno_junctions.len() > (1usize << 20) {
-            return Err(LangurError::InvalidParam(format!(
-                "gene '{}' has {} annotated junctions, exceeding 20-bit limit",
-                sg.gene_id,
-                sg.anno_junctions.len()
-            )));
-        }
-        for nd in &sg.nodes {
-            if nd.len > PackedSeedHit::MAX_NODE_OFFSET + 1 {
-                return Err(LangurError::InvalidParam(format!(
-                    "gene '{}' node length {} exceeds 24-bit PackedSeedHit offset limit",
-                    sg.gene_id, nd.len
-                )));
-            }
-        }
-        tot_nodes += sg.nodes.len();
-        tot_jncs += sg.anno_junctions.len();
-        tot_tx += sg.transcripts.len();
-        tot_csg_seq += sg.seq.len();
-        for tx in &sg.transcripts {
-            tot_tx_nodes += tx.nodes.len();
-            tot_tx_gc += tx.expected_gc.len();
-        }
-    }
     if decoys.len() > (PackedSeedHit::MAX_DECOY_ID as usize) + 1 {
         return Err(LangurError::InvalidParam(format!(
             "decoy count {} exceeds 24-bit PackedSeedHit limit",
@@ -689,281 +1133,8 @@ fn finalize_and_write_index(
         )));
     }
 
-    let num_chroms = chrom_list.len();
-    let num_genes = all_graphs.len();
     let num_decoys = decoys.len();
     let decoy_seq_bases: u64 = decoys.iter().map(|d| d.seq_len as u64).sum();
-
-    let mut writer = StreamingIndexWriter::create(out_idx_path)?;
-
-    // Section 0: StringPool (exact push order: chrom names, then per-gene tx_ids, gene_id, gene_name).
-    writer.begin_section(SectionTag::StringPool)?;
-    let mut chrom_str_end = 0u32;
-    let mut str_bytes = 0u64;
-    for (cname, _) in chrom_list {
-        writer.write_active_bytes(cname.as_bytes())?;
-        chrom_str_end = chrom_str_end.wrapping_add(cname.len() as u32);
-        str_bytes += cname.len() as u64;
-    }
-    for sg in &all_graphs {
-        for tx in &sg.transcripts {
-            writer.write_active_bytes(tx.tx_id.as_bytes())?;
-            str_bytes += tx.tx_id.len() as u64;
-        }
-        writer.write_active_bytes(sg.gene_id.as_bytes())?;
-        str_bytes += sg.gene_id.len() as u64;
-        writer.write_active_bytes(sg.gene_name.as_bytes())?;
-        str_bytes += sg.gene_name.len() as u64;
-    }
-    writer.end_section(str_bytes)?;
-
-    // Section 1: Chroms
-    writer.begin_section(SectionTag::Chroms)?;
-    let mut str_off = 0u32;
-    for ((cname, clen), &(fg, ng)) in chrom_list.iter().zip(chrom_gene_ranges.iter()) {
-        let name = StrRef {
-            offset: str_off,
-            len: cname.len() as u32,
-        };
-        str_off = str_off.wrapping_add(cname.len() as u32);
-        let rec = ChromRecord {
-            name,
-            length: *clen,
-            first_gene: fg,
-            num_genes: ng,
-            _pad: 0,
-        };
-        writer.write_active_bytes(bytemuck::bytes_of(&rec))?;
-    }
-    writer.end_section(num_chroms as u64)?;
-
-    // Section 2: Genes
-    writer.begin_section(SectionTag::Genes)?;
-    str_off = chrom_str_end;
-    let mut seq_offset = 0u64;
-    let mut node_offset = 0u32;
-    let mut tx_offset = 0u32;
-    let mut anno_jnc_offset = 0u32;
-    for (cidx, &(fg, ng)) in chrom_gene_ranges.iter().enumerate() {
-        for sg in &all_graphs[(fg as usize)..((fg + ng) as usize)] {
-            for tx in &sg.transcripts {
-                str_off = str_off.wrapping_add(tx.tx_id.len() as u32);
-            }
-            let gene_id = StrRef {
-                offset: str_off,
-                len: sg.gene_id.len() as u32,
-            };
-            str_off = str_off.wrapping_add(sg.gene_id.len() as u32);
-            let gene_name = StrRef {
-                offset: str_off,
-                len: sg.gene_name.len() as u32,
-            };
-            str_off = str_off.wrapping_add(sg.gene_name.len() as u32);
-
-            let mut g_flags = 0u32;
-            if sg.strand {
-                g_flags |= GeneRecord::FLAG_POS_STRAND;
-            }
-            if sg.has_ambig {
-                g_flags |= GeneRecord::FLAG_HAS_AMBIG;
-            }
-            if sg.has_bam_novel {
-                g_flags |= GeneRecord::FLAG_HAS_BAM_NOVEL;
-            }
-
-            let rec = GeneRecord {
-                gene_id,
-                gene_name,
-                seq_offset,
-                chrom_id: cidx as u32,
-                genomic_start: sg.genomic_start,
-                genomic_end: sg.genomic_end,
-                seq_len: sg.seq.len() as u32,
-                node_offset,
-                num_nodes: sg.nodes.len() as u32,
-                tx_offset,
-                num_tx: sg.transcripts.len() as u32,
-                anno_jnc_offset,
-                num_anno_jnc: sg.anno_junctions.len() as u32,
-                mean_tx_len: sg.mean_tx_len,
-                flags: g_flags,
-            };
-            writer.write_active_bytes(bytemuck::bytes_of(&rec))?;
-
-            seq_offset += sg.seq.len() as u64;
-            node_offset += sg.nodes.len() as u32;
-            tx_offset += sg.transcripts.len() as u32;
-            anno_jnc_offset += sg.anno_junctions.len() as u32;
-        }
-    }
-    writer.end_section(num_genes as u64)?;
-
-    // Section 3: GenePrefixMaxEnd
-    writer.begin_section(SectionTag::GenePrefixMaxEnd)?;
-    let mut pmax_buf: Vec<u32> = Vec::new();
-    for &(fg, ng) in chrom_gene_ranges {
-        pmax_buf.clear();
-        let mut running_max_end = 0u32;
-        for sg in &all_graphs[(fg as usize)..((fg + ng) as usize)] {
-            if sg.genomic_end > running_max_end {
-                running_max_end = sg.genomic_end;
-            }
-            pmax_buf.push(running_max_end);
-        }
-        writer.write_active_bytes(bytemuck::cast_slice(&pmax_buf))?;
-    }
-    drop(pmax_buf);
-    writer.end_section(num_genes as u64)?;
-
-    // Section 4: Nodes
-    writer.begin_section(SectionTag::Nodes)?;
-    let mut node_buf: Vec<NodeRecord> = Vec::new();
-    for sg in &all_graphs {
-        node_buf.clear();
-        for nd in &sg.nodes {
-            let edges_packed = nd.left_edge.as_u8() | (nd.right_edge.as_u8() << 4);
-            let splice_meta = (nd.acc_dinuc as u8)
-                | ((nd.don_dinuc as u8) << 2)
-                | ((nd.is_novel_acc as u8) << 4)
-                | ((nd.is_novel_don as u8) << 5)
-                | ((nd.has_ambig as u8) << 6);
-            node_buf.push(NodeRecord {
-                gene_seq_offset: nd.gene_seq_offset,
-                genomic_coord: nd.genomic_coord,
-                len: nd.len,
-                acceptor_flank_2bit: nd.acceptor_flank_2bit,
-                donor_flank_2bit: nd.donor_flank_2bit,
-                edges_packed,
-                splice_meta,
-                acceptor_flank_len: nd.acceptor_flank_len,
-                donor_flank_len: nd.donor_flank_len,
-            });
-        }
-        writer.write_active_bytes(bytemuck::cast_slice(&node_buf))?;
-    }
-    drop(node_buf);
-    writer.end_section(tot_nodes as u64)?;
-
-    // Section 5: AnnoJunctions
-    writer.begin_section(SectionTag::AnnoJunctions)?;
-    let mut jnc_buf: Vec<AnnoJunctionRecord> = Vec::new();
-    for sg in &all_graphs {
-        jnc_buf.clear();
-        for j in &sg.anno_junctions {
-            jnc_buf.push(AnnoJunctionRecord {
-                src_node: j.src_node,
-                dst_node: j.dst_node,
-                flags: j.flags,
-                tx_support: j.tx_support,
-            });
-        }
-        writer.write_active_bytes(bytemuck::cast_slice(&jnc_buf))?;
-    }
-    drop(jnc_buf);
-    writer.end_section(tot_jncs as u64)?;
-
-    // Section 6: Transcripts
-    writer.begin_section(SectionTag::Transcripts)?;
-    str_off = chrom_str_end;
-    let mut tx_node_off = 0u32;
-    let mut tx_buf: Vec<TranscriptRecord> = Vec::new();
-    for (gidx, sg) in all_graphs.iter().enumerate() {
-        tx_buf.clear();
-        for tx in &sg.transcripts {
-            let tx_id = StrRef {
-                offset: str_off,
-                len: tx.tx_id.len() as u32,
-            };
-            str_off = str_off.wrapping_add(tx.tx_id.len() as u32);
-            let tx_flags = (tx.is_basic as u32) | (((tx.tsl as u32) & 0x07) << 1);
-            tx_buf.push(TranscriptRecord {
-                tx_id,
-                gene_id: gidx as u32,
-                tx_node_offset: tx_node_off,
-                num_nodes: tx.nodes.len() as u32,
-                seq_len: tx.seq_len,
-                genomic_start: tx.tx_start,
-                genomic_end: tx.tx_end,
-                flags: tx_flags,
-            });
-            tx_node_off += tx.nodes.len() as u32;
-        }
-        str_off = str_off.wrapping_add((sg.gene_id.len() + sg.gene_name.len()) as u32);
-        writer.write_active_bytes(bytemuck::cast_slice(&tx_buf))?;
-    }
-    drop(tx_buf);
-    writer.end_section(tot_tx as u64)?;
-
-    // Section 7: TxNodes
-    writer.begin_section(SectionTag::TxNodes)?;
-    for sg in &all_graphs {
-        for tx in &sg.transcripts {
-            writer.write_active_bytes(bytemuck::cast_slice(&tx.nodes))?;
-        }
-    }
-    writer.end_section(tot_tx_nodes as u64)?;
-
-    // Section 8: TxNodePrefixLen
-    writer.begin_section(SectionTag::TxNodePrefixLen)?;
-    for sg in &all_graphs {
-        for tx in &sg.transcripts {
-            writer.write_active_bytes(bytemuck::cast_slice(&tx.node_prefix_len))?;
-        }
-    }
-    writer.end_section(tot_tx_nodes as u64)?;
-
-    // Section 9: TxExpectedGc
-    writer.begin_section(SectionTag::TxExpectedGc)?;
-    for sg in &all_graphs {
-        for tx in &sg.transcripts {
-            writer.write_active_bytes(bytemuck::cast_slice(&tx.expected_gc))?;
-        }
-    }
-    writer.end_section(tot_tx_gc as u64)?;
-
-    // Section 10: CsgSeq
-    writer.begin_section(SectionTag::CsgSeq)?;
-    for sg in &all_graphs {
-        writer.write_active_bytes(&sg.seq)?;
-    }
-    writer.end_section(tot_csg_seq as u64)?;
-
-    // Materialize only the two small late graph sections (~12 MB on GRCh38) before dropping `all_graphs`.
-    let mut anno_junctions_by_dst: Vec<AnnoJunctionRecord> = Vec::with_capacity(tot_jncs);
-    let mut node_tx_mask: Vec<u64> = Vec::with_capacity(tot_nodes);
-    for sg in &all_graphs {
-        let mask_start = node_tx_mask.len();
-        let num_nodes_g = sg.nodes.len();
-        node_tx_mask.resize(mask_start + num_nodes_g, 0u64);
-        if sg.transcripts.len() <= 64 {
-            let masks = &mut node_tx_mask[mask_start..mask_start + num_nodes_g];
-            for (rel_tx, tx) in sg.transcripts.iter().enumerate() {
-                let bit = 1u64 << rel_tx;
-                for &nid in &tx.nodes {
-                    masks[nid as usize] |= bit;
-                }
-            }
-        }
-
-        let dst_jnc_start = anno_junctions_by_dst.len();
-        for j in &sg.anno_junctions {
-            anno_junctions_by_dst.push(AnnoJunctionRecord {
-                src_node: j.src_node,
-                dst_node: j.dst_node,
-                flags: j.flags,
-                tx_support: j.tx_support,
-            });
-        }
-        anno_junctions_by_dst[dst_jnc_start..].sort_unstable_by_key(|j| (j.dst_node, j.src_node));
-    }
-
-    // Write Whippet2-compatible `.exons.tsv.gz` and `.paths.tsv.gz` directly from `all_graphs`
-    // so `all_graphs` can be released before sorting decoy postings and streaming minimizer tables.
-    if let Some((exons_path, paths_path)) = aux_paths {
-        write_exons_tsv_gz_from_graphs(exons_path, chrom_list, chrom_gene_ranges, &all_graphs)?;
-        write_paths_tsv_gz_from_graphs(paths_path, chrom_gene_ranges, &all_graphs)?;
-    }
-    drop(all_graphs);
 
     // Sort decoy postings and run the parallel read-only count pass to precompute exact
     // section sizes, bucket offset tables, and per-partition absolute posting bases.
@@ -1164,7 +1335,9 @@ fn extract_fasta_id(raw: &[u8]) -> String {
 }
 
 struct AuxTableView<'a> {
-    string_pool: &'a [u8],
+    chrom_str_pool: &'a [u8],
+    gene_str_pool: &'a [u8],
+    gene_str_base: u32,
     chroms: &'a [ChromRecord],
     genes: &'a [GeneRecord],
     nodes: &'a [NodeRecord],
@@ -1175,7 +1348,9 @@ struct AuxTableView<'a> {
 impl<'a> AuxTableView<'a> {
     fn from_mmap(idx: &'a MmapIndex) -> Self {
         Self {
-            string_pool: idx.string_pool(),
+            chrom_str_pool: idx.string_pool(),
+            gene_str_pool: idx.string_pool(),
+            gene_str_base: 0,
             chroms: idx.chroms(),
             genes: idx.genes(),
             nodes: idx.nodes(),
@@ -1184,10 +1359,16 @@ impl<'a> AuxTableView<'a> {
         }
     }
 
-    fn get_str(&self, s: StrRef) -> &'a str {
+    fn get_chrom_str(&self, s: StrRef) -> &'a str {
         let start = s.offset as usize;
         let end = start + (s.len as usize);
-        std::str::from_utf8(&self.string_pool[start..end]).unwrap_or("")
+        std::str::from_utf8(&self.chrom_str_pool[start..end]).unwrap_or("")
+    }
+
+    fn get_gene_str(&self, s: StrRef) -> &'a str {
+        let start = s.offset.wrapping_sub(self.gene_str_base) as usize;
+        let end = start + (s.len as usize);
+        std::str::from_utf8(&self.gene_str_pool[start..end]).unwrap_or("")
     }
 
     fn gene_nodes(&self, gene: &GeneRecord) -> &'a [NodeRecord] {
@@ -1207,121 +1388,6 @@ impl<'a> AuxTableView<'a> {
     }
 }
 
-fn write_exons_tsv_gz_from_graphs(
-    path: &Path,
-    chrom_list: &[(String, u32)],
-    chrom_gene_ranges: &[(u32, u32)],
-    all_graphs: &[BuiltSpliceGraph],
-) -> Result<()> {
-    let file = File::create(path).map_err(|source| LangurError::IoPath {
-        path: path.to_path_buf(),
-        source,
-    })?;
-    let mut w = GzEncoder::new(BufWriter::with_capacity(512 * 1024, file), Compression::fast());
-    writeln!(w, "Gene\tPotential_Exon\tWhippet_Nodes\tIs_Annotated")?;
-
-    for (cidx, &(fg, ng)) in chrom_gene_ranges.iter().enumerate() {
-        let chrom = chrom_list[cidx].0.as_str();
-        for sg in &all_graphs[(fg as usize)..((fg + ng) as usize)] {
-            let gname = sg.gene_id.as_str();
-            let strand_ch = if sg.strand { '+' } else { '-' };
-            let nodes = &sg.nodes;
-            let txs = &sg.transcripts;
-
-            for i in 0..nodes.len() {
-                if nodes[i].left_edge.is_exon_start() {
-                    for j in i..nodes.len() {
-                        if nodes[j].right_edge.is_exon_stop() {
-                            let is_anno = is_range_in_any_built_tx(txs, i as u16, j as u16);
-                            let (coord_s, coord_e) = if sg.strand {
-                                (
-                                    nodes[i].genomic_coord,
-                                    nodes[j].genomic_coord + nodes[j].len.saturating_sub(1),
-                                )
-                            } else {
-                                (
-                                    nodes[j].genomic_coord,
-                                    nodes[i].genomic_coord + nodes[i].len.saturating_sub(1),
-                                )
-                            };
-                            write!(w, "{gname}\t{chrom}:{coord_s}-{coord_e}:{strand_ch}\t")?;
-                            for k in i..=j {
-                                if k > i {
-                                    write!(w, ",")?;
-                                }
-                                write!(w, "{}", k + 1)?; // 1-based node numbering for Whippet2 parity
-                            }
-                            writeln!(w, "\t{}", if is_anno { "Y" } else { "N" })?;
-                        }
-                        if nodes[j].right_edge.is_hard_edge() {
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-    }
-    let mut bw = w.finish()?;
-    bw.flush()?;
-    Ok(())
-}
-
-fn is_range_in_any_built_tx(txs: &[BuiltTx], lo: u16, hi: u16) -> bool {
-    for tx in txs {
-        let tnodes = &tx.nodes;
-        if let Ok(pos) = tnodes.binary_search(&lo) {
-            let span = (hi - lo + 1) as usize;
-            if pos + span <= tnodes.len()
-                && (0..span).all(|d| tnodes[pos + d] == lo + (d as u16))
-            {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-fn write_paths_tsv_gz_from_graphs(
-    path: &Path,
-    chrom_gene_ranges: &[(u32, u32)],
-    all_graphs: &[BuiltSpliceGraph],
-) -> Result<()> {
-    let file = File::create(path).map_err(|source| LangurError::IoPath {
-        path: path.to_path_buf(),
-        source,
-    })?;
-    let mut w = GzEncoder::new(BufWriter::with_capacity(512 * 1024, file), Compression::fast());
-    writeln!(w, "Gene\tIsoform\tPath\tEdges")?;
-
-    for &(fg, ng) in chrom_gene_ranges {
-        for sg in &all_graphs[(fg as usize)..((fg + ng) as usize)] {
-            let gname = sg.gene_id.as_str();
-            for tx in &sg.transcripts {
-                let tx_name = tx.tx_id.as_str();
-                let tnodes = &tx.nodes;
-                write!(w, "{gname}\t{tx_name}\t")?;
-                for (k, &n) in tnodes.iter().enumerate() {
-                    if k > 0 {
-                        write!(w, "-")?;
-                    }
-                    write!(w, "{}", (n as u32) + 1)?;
-                }
-                write!(w, "\t")?;
-                for (k, win) in tnodes.windows(2).enumerate() {
-                    if k > 0 {
-                        write!(w, ",")?;
-                    }
-                    write!(w, "{}-{}", (win[0] as u32) + 1, (win[1] as u32) + 1)?;
-                }
-                writeln!(w)?;
-            }
-        }
-    }
-    let mut bw = w.finish()?;
-    bw.flush()?;
-    Ok(())
-}
-
 /// Write Whippet2-compatible `<prefix>.exons.tsv.gz` directly from an open `MmapIndex`.
 pub fn write_exons_tsv_gz(path: &Path, idx: &MmapIndex) -> Result<()> {
     write_exons_tsv_gz_from_tables(path, &AuxTableView::from_mmap(idx))
@@ -1336,8 +1402,8 @@ fn write_exons_tsv_gz_from_tables(path: &Path, aux: &AuxTableView<'_>) -> Result
     writeln!(w, "Gene\tPotential_Exon\tWhippet_Nodes\tIs_Annotated")?;
 
     for gene in aux.genes {
-        let gname = aux.get_str(gene.gene_id);
-        let chrom = aux.get_str(aux.chroms[gene.chrom_id as usize].name);
+        let gname = aux.get_gene_str(gene.gene_id);
+        let chrom = aux.get_chrom_str(aux.chroms[gene.chrom_id as usize].name);
         let strand_ch = if gene.is_pos_strand() { '+' } else { '-' };
         let nodes = aux.gene_nodes(gene);
         let txs = aux.gene_transcripts(gene);
@@ -1414,10 +1480,10 @@ fn write_paths_tsv_gz_from_tables(path: &Path, aux: &AuxTableView<'_>) -> Result
     writeln!(w, "Gene\tIsoform\tPath\tEdges")?;
 
     for gene in aux.genes {
-        let gname = aux.get_str(gene.gene_id);
+        let gname = aux.get_gene_str(gene.gene_id);
         let txs = aux.gene_transcripts(gene);
         for (rel, tx) in txs.iter().enumerate() {
-            let tx_name = aux.get_str(tx.tx_id);
+            let tx_name = aux.get_gene_str(tx.tx_id);
             let tnodes = aux.transcript_nodes(gene.tx_offset as usize + rel);
             write!(w, "{gname}\t{tx_name}\t")?;
             for (k, &n) in tnodes.iter().enumerate() {

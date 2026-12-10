@@ -6,7 +6,7 @@ use crate::error::Result;
 use crate::graph::BuiltSpliceGraph;
 use crate::index::format::{
     find_key_in_bucket_u16, pack_csg_inline_slot, pack_csg_multi_slot, pack_decoy_multi_slot,
-    write_u32_to_u16, write_u64_to_u16, PackedSeedHit,
+    write_u32_to_u16, write_u64_to_u16, AnnoJunctionRecord, GeneRecord, NodeRecord, PackedSeedHit,
 };
 use crate::seq::{extract_minimizers, is_bijective_hash, Minimizer};
 use rayon::prelude::*;
@@ -542,21 +542,103 @@ impl GeneExtractScratch {
     }
 }
 
-fn extract_csg_postings_flat<P, F>(
-    graphs: &[BuiltSpliceGraph],
+trait CsgGeneSource: Sync {
+    fn num_genes(&self) -> usize;
+    fn total_csg_bases(&self) -> usize;
+    fn total_anno_jncs(&self) -> usize;
+    fn extract_gene_postings<F>(
+        &self,
+        gene_id: u32,
+        params: CsgExtractParams,
+        scratch: &mut GeneExtractScratch,
+        emit: F,
+    ) where
+        F: FnMut(u64, u64, PackedSeedHit);
+}
+
+impl CsgGeneSource for [BuiltSpliceGraph] {
+    fn num_genes(&self) -> usize {
+        self.len()
+    }
+
+    fn total_csg_bases(&self) -> usize {
+        self.iter().map(|g| g.seq.len()).sum()
+    }
+
+    fn total_anno_jncs(&self) -> usize {
+        self.iter().map(|g| g.anno_junctions.len()).sum()
+    }
+
+    fn extract_gene_postings<F>(
+        &self,
+        gene_id: u32,
+        params: CsgExtractParams,
+        scratch: &mut GeneExtractScratch,
+        emit: F,
+    ) where
+        F: FnMut(u64, u64, PackedSeedHit),
+    {
+        extract_one_gene_postings(gene_id, &self[gene_id as usize], params, scratch, emit);
+    }
+}
+
+struct FlatCsgSource<'a> {
+    genes: &'a [GeneRecord],
+    nodes: &'a [NodeRecord],
+    anno_junctions: &'a [AnnoJunctionRecord],
+    csg_seq: &'a [u8],
+}
+
+impl CsgGeneSource for FlatCsgSource<'_> {
+    fn num_genes(&self) -> usize {
+        self.genes.len()
+    }
+
+    fn total_csg_bases(&self) -> usize {
+        self.csg_seq.len()
+    }
+
+    fn total_anno_jncs(&self) -> usize {
+        self.anno_junctions.len()
+    }
+
+    fn extract_gene_postings<F>(
+        &self,
+        gene_id: u32,
+        params: CsgExtractParams,
+        scratch: &mut GeneExtractScratch,
+        emit: F,
+    ) where
+        F: FnMut(u64, u64, PackedSeedHit),
+    {
+        extract_one_flat_gene_postings(
+            gene_id,
+            &self.genes[gene_id as usize],
+            self.nodes,
+            self.anno_junctions,
+            self.csg_seq,
+            params,
+            scratch,
+            emit,
+        );
+    }
+}
+
+fn extract_csg_postings_flat<S, P, F>(
+    source: &S,
     params: CsgExtractParams,
     make_posting: F,
 ) -> Vec<P>
 where
+    S: CsgGeneSource + ?Sized,
     P: Copy + Send + Sync,
     F: Fn(u64, u64, PackedSeedHit) -> P + Sync,
 {
-    let per_gene: Vec<Vec<P>> = graphs
-        .par_iter()
-        .enumerate()
-        .map_init(GeneExtractScratch::new, |scratch, (gene_idx, sg)| {
+    let per_gene: Vec<Vec<P>> = (0..source.num_genes())
+        .into_par_iter()
+        .map_init(GeneExtractScratch::new, |scratch, gene_idx| {
             let mut out = Vec::new();
-            extract_one_gene_postings(gene_idx as u32, sg, params, scratch, |h, ck, hit| {
+            source.extract_gene_postings(gene_idx as u32, params, scratch, |h, ck, hit| {
                 out.push(make_posting(h, ck, hit));
             });
             out
@@ -570,26 +652,28 @@ where
     flat
 }
 
-fn extract_csg_postings_partitioned<P, F>(
-    graphs: &[BuiltSpliceGraph],
+fn extract_csg_postings_partitioned<S, P, F>(
+    source: &S,
     params: CsgExtractParams,
     hash_shift: u32,
     make_posting: F,
 ) -> Vec<Vec<P>>
 where
+    S: CsgGeneSource + ?Sized,
     P: Copy + Send + Sync,
     F: Fn(u64, u64, PackedSeedHit) -> P + Sync,
 {
-    let total_csg_bases: usize = graphs.iter().map(|g| g.seq.len()).sum();
-    let total_anno_jncs: usize = if params.include_jnc_seeds && params.k > 1 {
-        graphs.iter().map(|g| g.anno_junctions.len()).sum()
+    let num_genes = source.num_genes();
+    let total_csg_bases = source.total_csg_bases();
+    let total_anno_jncs = if params.include_jnc_seeds && params.k > 1 {
+        source.total_anno_jncs()
     } else {
         0
     };
     let est_total = (total_csg_bases.saturating_mul(2)
         + total_anno_jncs.saturating_mul(2 * params.k.saturating_sub(1)))
         / (params.w + 1);
-    let init_part_cap = if graphs.len() >= 256 {
+    let init_part_cap = if num_genes >= 256 {
         (est_total / NUM_RADIX_PARTS).saturating_mul(108) / 100
     } else {
         0
@@ -599,13 +683,13 @@ where
         .collect();
 
     let n_workers = rayon::current_num_threads()
-        .min(graphs.len().div_ceil(EXTRACT_WORK_GRAIN))
+        .min(num_genes.div_ceil(EXTRACT_WORK_GRAIN))
         .clamp(1, 32);
 
     if n_workers == 1 {
         let mut scratch = GeneExtractScratch::new();
-        for (gene_idx, sg) in graphs.iter().enumerate() {
-            extract_one_gene_postings(gene_idx as u32, sg, params, &mut scratch, |h, ck, hit| {
+        for gene_idx in 0..num_genes {
+            source.extract_gene_postings(gene_idx as u32, params, &mut scratch, |h, ck, hit| {
                 let p = ((h >> hash_shift) as usize) & (NUM_RADIX_PARTS - 1);
                 parts[p].push(make_posting(h, ck, hit));
             });
@@ -625,11 +709,11 @@ where
         })
         .collect();
 
-    let num_batches = graphs.len().div_ceil(EXTRACT_BATCH_GENES);
-    for (batch_idx, batch) in graphs.chunks(EXTRACT_BATCH_GENES).enumerate() {
+    let num_batches = num_genes.div_ceil(EXTRACT_BATCH_GENES);
+    for batch_idx in 0..num_batches {
         let base_gene_idx = batch_idx * EXTRACT_BATCH_GENES;
+        let batch_len = (num_genes - base_gene_idx).min(EXTRACT_BATCH_GENES);
         let next_local = AtomicUsize::new(0);
-        let batch_len = batch.len();
 
         workers.par_iter_mut().for_each(|ws| {
             for b in &mut ws.buckets {
@@ -641,11 +725,10 @@ where
                     break;
                 }
                 let hi = (lo + EXTRACT_WORK_GRAIN).min(batch_len);
-                for (offset, sg) in batch[lo..hi].iter().enumerate() {
-                    let gene_id = (base_gene_idx + lo + offset) as u32;
-                    extract_one_gene_postings(
+                for local_idx in lo..hi {
+                    let gene_id = (base_gene_idx + local_idx) as u32;
+                    source.extract_gene_postings(
                         gene_id,
-                        sg,
                         params,
                         &mut ws.scratch,
                         |h, ck, hit| {
@@ -680,17 +763,15 @@ where
     parts
 }
 
-/// Extract CSG node minimizers and (optionally) annotated junction-bridge minimizers
-/// across all splice graphs in bounded parallel batches scattered into 64 top-bit radix partitions.
-pub fn extract_csg_postings(
-    graphs: &[BuiltSpliceGraph],
+fn extract_csg_postings_from_source<S: CsgGeneSource + ?Sized>(
+    source: &S,
     k: usize,
     w: usize,
     hash_bits: u32,
     include_jnc_seeds: bool,
 ) -> PostingVec {
     let bijective = is_bijective_hash(k, hash_bits);
-    if graphs.is_empty() {
+    if source.num_genes() == 0 {
         return PostingVec::empty(bijective);
     }
     let params = CsgExtractParams {
@@ -701,11 +782,11 @@ pub fn extract_csg_postings(
     };
     if hash_bits < 16 + RADIX_BITS {
         if bijective {
-            PostingVec::Bijective(extract_csg_postings_flat(graphs, params, |h, _, hit| {
+            PostingVec::Bijective(extract_csg_postings_flat(source, params, |h, _, hit| {
                 BijectivePosting { hash: h, hit }
             }))
         } else {
-            PostingVec::Colliding(extract_csg_postings_flat(graphs, params, |h, ck, hit| {
+            PostingVec::Colliding(extract_csg_postings_flat(source, params, |h, ck, hit| {
                 CollidingPosting {
                     hash: h,
                     canon_kmer: ck,
@@ -717,13 +798,13 @@ pub fn extract_csg_postings(
         let hash_shift = hash_bits - RADIX_BITS;
         if bijective {
             let parts =
-                extract_csg_postings_partitioned(graphs, params, hash_shift, |h, _, hit| {
+                extract_csg_postings_partitioned(source, params, hash_shift, |h, _, hit| {
                     BijectivePosting { hash: h, hit }
                 });
             PostingVec::BijectivePartitioned { parts, hash_shift }
         } else {
             let parts =
-                extract_csg_postings_partitioned(graphs, params, hash_shift, |h, ck, hit| {
+                extract_csg_postings_partitioned(source, params, hash_shift, |h, ck, hit| {
                     CollidingPosting {
                         hash: h,
                         canon_kmer: ck,
@@ -731,6 +812,170 @@ pub fn extract_csg_postings(
                     }
                 });
             PostingVec::CollidingPartitioned { parts, hash_shift }
+        }
+    }
+}
+
+/// Extract CSG node minimizers and (optionally) annotated junction-bridge minimizers
+/// across all splice graphs in bounded parallel batches scattered into 64 top-bit radix partitions.
+pub fn extract_csg_postings(
+    graphs: &[BuiltSpliceGraph],
+    k: usize,
+    w: usize,
+    hash_bits: u32,
+    include_jnc_seeds: bool,
+) -> PostingVec {
+    extract_csg_postings_from_source(graphs, k, w, hash_bits, include_jnc_seeds)
+}
+
+/// Extract CSG node minimizers and (optionally) annotated junction-bridge minimizers
+/// directly from flattened `.lidx` graph section tables without retaining `BuiltSpliceGraph`s.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn extract_csg_postings_from_flat(
+    genes: &[GeneRecord],
+    nodes: &[NodeRecord],
+    anno_junctions: &[AnnoJunctionRecord],
+    csg_seq: &[u8],
+    k: usize,
+    w: usize,
+    hash_bits: u32,
+    include_jnc_seeds: bool,
+) -> PostingVec {
+    let source = FlatCsgSource {
+        genes,
+        nodes,
+        anno_junctions,
+        csg_seq,
+    };
+    extract_csg_postings_from_source(&source, k, w, hash_bits, include_jnc_seeds)
+}
+
+fn are_node_records_contiguous(prev: &NodeRecord, next: &NodeRecord, strand: bool) -> bool {
+    if strand {
+        prev.genomic_coord + prev.len == next.genomic_coord
+    } else {
+        next.genomic_coord + next.len == prev.genomic_coord
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn extract_one_flat_gene_postings<F>(
+    gene_id: u32,
+    gene: &GeneRecord,
+    all_nodes: &[NodeRecord],
+    all_anno_junctions: &[AnnoJunctionRecord],
+    all_csg_seq: &[u8],
+    params: CsgExtractParams,
+    scratch: &mut GeneExtractScratch,
+    mut emit: F,
+) where
+    F: FnMut(u64, u64, PackedSeedHit),
+{
+    let k = params.k;
+    let w = params.w;
+    let hash_bits = params.hash_bits;
+    let include_jnc_seeds = params.include_jnc_seeds;
+    let min_buf = &mut scratch.min_buf;
+    let bridge_buf = &mut scratch.bridge_buf;
+
+    let strand = gene.is_pos_strand();
+    let seq_base = gene.seq_offset as usize;
+    let seq = &all_csg_seq[seq_base..seq_base + (gene.seq_len as usize)];
+    let node_base = gene.node_offset as usize;
+    let nodes = &all_nodes[node_base..node_base + (gene.num_nodes as usize)];
+    let jnc_base = gene.anno_jnc_offset as usize;
+    let anno_junctions = &all_anno_junctions[jnc_base..jnc_base + (gene.num_anno_jnc as usize)];
+
+    // 1. Extract minimizers across contiguous exonic runs so short AA/AD nodes don't miss boundary seeds.
+    let mut run_start = 0usize;
+    while run_start < nodes.len() {
+        let mut run_end = run_start;
+        while run_end + 1 < nodes.len()
+            && are_node_records_contiguous(&nodes[run_end], &nodes[run_end + 1], strand)
+        {
+            run_end += 1;
+        }
+
+        let seq_start = nodes[run_start].gene_seq_offset as usize;
+        let last_nd = &nodes[run_end];
+        let seq_end = (last_nd.gene_seq_offset + last_nd.len) as usize;
+        let run_seq = &seq[seq_start..seq_end];
+
+        extract_minimizers(run_seq, k, w, hash_bits, min_buf);
+        let mut cur_node = run_start;
+        for m in min_buf.iter() {
+            let gene_off = (seq_start as u32) + m.pos;
+            while cur_node < run_end
+                && gene_off >= nodes[cur_node].gene_seq_offset + nodes[cur_node].len
+            {
+                cur_node += 1;
+            }
+            let node_off = gene_off - nodes[cur_node].gene_seq_offset;
+            emit(
+                m.hash,
+                m.canon_kmer,
+                PackedSeedHit::csg_node(gene_id, cur_node as u16, node_off, m.is_rc),
+            );
+        }
+
+        run_start = run_end + 1;
+    }
+
+    // 2. Optionally extract annotated junction-bridge minimizers: (k-1)+(k-1).
+    if include_jnc_seeds && k > 1 {
+        let flank = k - 1;
+        for (jnc_idx, jnc) in anno_junctions.iter().enumerate() {
+            let src = jnc.src_node as usize;
+            let dst = jnc.dst_node as usize;
+
+            let src_end = (nodes[src].gene_seq_offset + nodes[src].len) as usize;
+            let mut left_start = nodes[src].gene_seq_offset as usize;
+            let mut cur = src;
+            while src_end - left_start < flank
+                && cur > 0
+                && are_node_records_contiguous(&nodes[cur - 1], &nodes[cur], strand)
+            {
+                cur -= 1;
+                left_start = nodes[cur].gene_seq_offset as usize;
+            }
+            let left_slice = &seq[left_start.max(src_end.saturating_sub(flank))..src_end];
+
+            let dst_start = nodes[dst].gene_seq_offset as usize;
+            let mut right_end = dst_start + (nodes[dst].len as usize);
+            let mut cur = dst;
+            while right_end - dst_start < flank
+                && cur + 1 < nodes.len()
+                && are_node_records_contiguous(&nodes[cur], &nodes[cur + 1], strand)
+            {
+                cur += 1;
+                right_end += nodes[cur].len as usize;
+            }
+            let right_slice = &seq[dst_start..right_end.min(dst_start + flank)];
+
+            if left_slice.len() + right_slice.len() < k {
+                continue;
+            }
+            bridge_buf.clear();
+            bridge_buf.extend_from_slice(left_slice);
+            bridge_buf.extend_from_slice(right_slice);
+
+            extract_minimizers(bridge_buf, k, w, hash_bits, min_buf);
+            let left_len = left_slice.len() as u32;
+            for m in min_buf.iter() {
+                if m.pos < left_len && m.pos + (k as u32) > left_len {
+                    let left_overhang = (left_len - m.pos) as u8;
+                    emit(
+                        m.hash,
+                        m.canon_kmer,
+                        PackedSeedHit::anno_junction(
+                            gene_id,
+                            jnc_idx as u32,
+                            left_overhang,
+                            m.is_rc,
+                        ),
+                    );
+                }
+            }
         }
     }
 }

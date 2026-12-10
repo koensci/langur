@@ -6,7 +6,7 @@
 //! gaps (subdividing giant centromeric/intergenic gaps into 1 Mb overlapped tiles).
 
 use crate::graph::BuiltSpliceGraph;
-use crate::index::format::{DecoyRecord, PackedSeedHit};
+use crate::index::format::{DecoyRecord, NodeRecord, PackedSeedHit};
 use crate::index::minimizer::{PostingVec, SelectiveCsgFilter};
 use crate::seq::{extract_minimizers, is_ambiguous, pack_2bit_append, Minimizer};
 use rayon::prelude::*;
@@ -68,6 +68,35 @@ pub fn build_masked_csg_intervals(
             if s <= e {
                 intervals.push((s, e));
             }
+        }
+    }
+    merge_intervals(intervals)
+}
+
+/// Build sorted, merged, 1-based inclusive masked intervals directly from flattened `NodeRecord`s
+/// for a chromosome, each padded by `± (k - 1)` bp (clamped to `[1, chrom_len]`).
+pub(crate) fn build_masked_csg_intervals_from_nodes(
+    nodes: &[NodeRecord],
+    chrom_len: u32,
+    k: usize,
+) -> Vec<(u32, u32)> {
+    if chrom_len == 0 {
+        return Vec::new();
+    }
+    let pad = (k.saturating_sub(1)) as u32;
+    let mut intervals: Vec<(u32, u32)> = Vec::with_capacity(nodes.len());
+    for nd in nodes {
+        if nd.len == 0 {
+            continue;
+        }
+        let s = nd.genomic_coord.saturating_sub(pad).max(1);
+        let e = nd
+            .genomic_coord
+            .saturating_add(nd.len - 1)
+            .saturating_add(pad)
+            .min(chrom_len);
+        if s <= e {
+            intervals.push((s, e));
         }
     }
     merge_intervals(intervals)
@@ -219,7 +248,37 @@ pub fn extract_chrom_decoys(
 ) {
     let chrom_len = chrom_seq.len() as u32;
     let masked = build_masked_csg_intervals(chrom_graphs, chrom_len, k);
-    let gaps = unmasked_gaps(&masked, chrom_len);
+    extract_chrom_decoys_with_masked(
+        chrom_seq,
+        &masked,
+        csg_filter,
+        k,
+        w,
+        hash_bits,
+        cfg,
+        decoys_out,
+        decoy_seq_2bit,
+        decoy_postings,
+    );
+}
+
+/// Extract selective genomic decoys for a single chromosome outside precomputed sorted, merged
+/// 1-based inclusive `masked` CSG node intervals.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn extract_chrom_decoys_with_masked(
+    chrom_seq: &[u8],
+    masked: &[(u32, u32)],
+    csg_filter: &SelectiveCsgFilter,
+    k: usize,
+    w: usize,
+    hash_bits: u32,
+    cfg: &DecoyExtractConfig,
+    decoys_out: &mut Vec<DecoyRecord>,
+    decoy_seq_2bit: &mut Vec<u8>,
+    decoy_postings: &mut PostingVec,
+) {
+    let chrom_len = chrom_seq.len() as u32;
+    let gaps = unmasked_gaps(masked, chrom_len);
     let min_len = cfg.min_decoy_len.max(k);
     let req = cfg.min_cluster_hits.max(1);
     let span = cfg.cluster_span_bp;
