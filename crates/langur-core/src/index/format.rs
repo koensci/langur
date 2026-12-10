@@ -8,7 +8,7 @@ use bytemuck::{Pod, Zeroable};
 use memmap2::Mmap;
 use rayon::prelude::*;
 use std::fs::File;
-use std::io::{BufWriter, Write};
+use std::io::{BufWriter, Seek, SeekFrom, Write};
 use std::path::Path;
 
 pub const LIDX_MAGIC: [u8; 8] = *b"LANGUR01";
@@ -719,6 +719,313 @@ pub struct IndexBuffers {
     pub decoy_min_postings: Vec<PackedSeedHit>,
     pub decoys: Vec<DecoyRecord>,
     pub decoy_seq_2bit: Vec<u8>,
+}
+
+/// Canonical section order for `.lidx` v2 files.
+pub const LIDX_SECTION_ORDER: [SectionTag; SectionTag::COUNT] = [
+    SectionTag::StringPool,
+    SectionTag::Chroms,
+    SectionTag::Genes,
+    SectionTag::GenePrefixMaxEnd,
+    SectionTag::Nodes,
+    SectionTag::AnnoJunctions,
+    SectionTag::Transcripts,
+    SectionTag::TxNodes,
+    SectionTag::TxNodePrefixLen,
+    SectionTag::TxExpectedGc,
+    SectionTag::CsgSeq,
+    SectionTag::MinBucketOffsets,
+    SectionTag::MinBuckets,
+    SectionTag::MinPostings,
+    SectionTag::Decoys,
+    SectionTag::DecoySeq2Bit,
+    SectionTag::AnnoJunctionsByDst,
+    SectionTag::NodeTxMask,
+    SectionTag::DecoyMinBucketOffsets,
+    SectionTag::DecoyMinBuckets,
+    SectionTag::DecoyMinPostings,
+];
+
+/// Handle to a reserved section in `StreamingIndexWriter` that is filled incrementally
+/// (possibly out-of-order relative to subsequent sections) with incremental CRC32.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct ReservedSection(usize);
+
+struct SectionWriteState {
+    tag: SectionTag,
+    byte_offset: u64,
+    expected_len: Option<u64>,
+    written_len: u64,
+    elem_count: u64,
+    hasher: crc32fast::Hasher,
+    finalized: bool,
+}
+
+/// Streaming 64-byte-aligned `.lidx` v2 writer with incremental per-section CRC32 and
+/// seek-back header/table finalization.
+///
+/// Supports both sequential sections (`begin_section` / `write_active_bytes` / `end_section`
+/// or `write_section_slice`) and fixed-length reserved sections (`reserve_section` /
+/// `write_reserved_chunk` / `finish_reserved_section`) so large sections can be streamed in
+/// bounded-memory batches without materializing all 21 sections simultaneously in RAM.
+pub struct StreamingIndexWriter {
+    writer: BufWriter<File>,
+    states: Vec<SectionWriteState>,
+    next_section_idx: usize,
+    cur_alloc_offset: u64,
+    file_pos: u64,
+    active_section: Option<usize>,
+}
+
+impl StreamingIndexWriter {
+    pub fn create(path: &Path) -> Result<Self> {
+        let file = File::create(path).map_err(|source| LangurError::IoPath {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        let mut writer = BufWriter::with_capacity(1024 * 1024, file);
+        let header_size = std::mem::size_of::<IndexHeader>() as u64;
+        let table_size = (SectionTag::COUNT * std::mem::size_of::<SectionEntry>()) as u64;
+        let data_start = align_up(header_size + table_size, SECTION_ALIGN);
+
+        let placeholder = vec![0u8; data_start as usize];
+        writer.write_all(&placeholder)?;
+
+        let mut states = Vec::with_capacity(SectionTag::COUNT);
+        for tag in LIDX_SECTION_ORDER {
+            states.push(SectionWriteState {
+                tag,
+                byte_offset: 0,
+                expected_len: None,
+                written_len: 0,
+                elem_count: 0,
+                hasher: crc32fast::Hasher::new(),
+                finalized: false,
+            });
+        }
+
+        Ok(Self {
+            writer,
+            states,
+            next_section_idx: 0,
+            cur_alloc_offset: data_start,
+            file_pos: data_start,
+            active_section: None,
+        })
+    }
+
+    fn seek_to(&mut self, pos: u64) -> Result<()> {
+        if self.file_pos != pos {
+            self.writer.seek(SeekFrom::Start(pos))?;
+            self.file_pos = pos;
+        }
+        Ok(())
+    }
+
+    pub fn begin_section(&mut self, tag: SectionTag) -> Result<()> {
+        assert!(
+            self.active_section.is_none(),
+            "cannot begin section {tag:?} while another section is active"
+        );
+        let idx = self.next_section_idx;
+        assert!(
+            idx < SectionTag::COUNT && LIDX_SECTION_ORDER[idx] == tag,
+            "unexpected section order: got {tag:?} at slot {idx}"
+        );
+        let offset = self.cur_alloc_offset;
+        self.seek_to(offset)?;
+        let st = &mut self.states[idx];
+        st.byte_offset = offset;
+        st.expected_len = None;
+        st.written_len = 0;
+        st.elem_count = 0;
+        st.hasher = crc32fast::Hasher::new();
+        st.finalized = false;
+        self.active_section = Some(idx);
+        Ok(())
+    }
+
+    pub fn write_active_bytes(&mut self, bytes: &[u8]) -> Result<()> {
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        let idx = self
+            .active_section
+            .expect("write_active_bytes called without active section");
+        self.writer.write_all(bytes)?;
+        let st = &mut self.states[idx];
+        st.hasher.update(bytes);
+        let len_u64 = bytes.len() as u64;
+        st.written_len += len_u64;
+        self.file_pos += len_u64;
+        Ok(())
+    }
+
+    pub fn end_section(&mut self, elem_count: u64) -> Result<()> {
+        let idx = self
+            .active_section
+            .take()
+            .expect("end_section called without active section");
+        let end_pos = self.states[idx].byte_offset + self.states[idx].written_len;
+        let aligned_end = align_up(end_pos, SECTION_ALIGN);
+        if aligned_end > end_pos {
+            let zeros = [0u8; SECTION_ALIGN as usize];
+            let pad = (aligned_end - end_pos) as usize;
+            self.writer.write_all(&zeros[..pad])?;
+            self.file_pos += pad as u64;
+        }
+        let st = &mut self.states[idx];
+        st.elem_count = elem_count;
+        st.finalized = true;
+        self.cur_alloc_offset = aligned_end;
+        self.next_section_idx += 1;
+        Ok(())
+    }
+
+    pub fn write_section_slice(
+        &mut self,
+        tag: SectionTag,
+        bytes: &[u8],
+        elem_count: u64,
+    ) -> Result<()> {
+        self.begin_section(tag)?;
+        self.write_active_bytes(bytes)?;
+        self.end_section(elem_count)
+    }
+
+    pub fn reserve_section(
+        &mut self,
+        tag: SectionTag,
+        byte_len: u64,
+        elem_count: u64,
+    ) -> Result<ReservedSection> {
+        assert!(
+            self.active_section.is_none(),
+            "cannot reserve section {tag:?} while another section is active"
+        );
+        let idx = self.next_section_idx;
+        assert!(
+            idx < SectionTag::COUNT && LIDX_SECTION_ORDER[idx] == tag,
+            "unexpected section order: got {tag:?} at slot {idx}"
+        );
+        let offset = self.cur_alloc_offset;
+        let st = &mut self.states[idx];
+        st.byte_offset = offset;
+        st.expected_len = Some(byte_len);
+        st.written_len = 0;
+        st.elem_count = elem_count;
+        st.hasher = crc32fast::Hasher::new();
+        st.finalized = false;
+        self.cur_alloc_offset = align_up(offset + byte_len, SECTION_ALIGN);
+        self.next_section_idx += 1;
+        Ok(ReservedSection(idx))
+    }
+
+    pub fn write_reserved_chunk(&mut self, handle: ReservedSection, bytes: &[u8]) -> Result<()> {
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        assert!(
+            self.active_section.is_none(),
+            "cannot write reserved section while a sequential section is active"
+        );
+        let idx = handle.0;
+        let expected = self.states[idx]
+            .expected_len
+            .expect("write_reserved_chunk called on non-reserved section");
+        let len_u64 = bytes.len() as u64;
+        let written_before = self.states[idx].written_len;
+        assert!(
+            written_before + len_u64 <= expected,
+            "reserved section {:?} overflow ({} + {} > {})",
+            self.states[idx].tag,
+            written_before,
+            len_u64,
+            expected
+        );
+        let target_pos = self.states[idx].byte_offset + written_before;
+        self.seek_to(target_pos)?;
+        self.writer.write_all(bytes)?;
+        let st = &mut self.states[idx];
+        st.hasher.update(bytes);
+        st.written_len += len_u64;
+        self.file_pos += len_u64;
+        Ok(())
+    }
+
+    pub fn finish_reserved_section(&mut self, handle: ReservedSection) -> Result<()> {
+        assert!(
+            self.active_section.is_none(),
+            "cannot finish reserved section while a sequential section is active"
+        );
+        let idx = handle.0;
+        let expected = self.states[idx]
+            .expected_len
+            .expect("finish_reserved_section called on non-reserved section");
+        let written = self.states[idx].written_len;
+        assert!(
+            written == expected,
+            "reserved section {:?} underflow ({} != {})",
+            self.states[idx].tag,
+            written,
+            expected
+        );
+        let end_pos = self.states[idx].byte_offset + written;
+        let aligned_end = align_up(end_pos, SECTION_ALIGN);
+        if aligned_end > end_pos {
+            self.seek_to(end_pos)?;
+            let zeros = [0u8; SECTION_ALIGN as usize];
+            let pad = (aligned_end - end_pos) as usize;
+            self.writer.write_all(&zeros[..pad])?;
+            self.file_pos += pad as u64;
+        }
+        self.states[idx].finalized = true;
+        Ok(())
+    }
+
+    pub fn finish(mut self, mut header: IndexHeader) -> Result<u64> {
+        assert!(
+            self.active_section.is_none(),
+            "cannot finish StreamingIndexWriter with an active section"
+        );
+        assert_eq!(
+            self.next_section_idx,
+            SectionTag::COUNT,
+            "cannot finish StreamingIndexWriter before all sections are written"
+        );
+        let mut entries = [SectionEntry::zeroed(); SectionTag::COUNT];
+        for (i, st) in self.states.iter().enumerate() {
+            assert!(
+                st.finalized,
+                "section {:?} was not finalized before finish()",
+                st.tag
+            );
+            entries[i] = SectionEntry {
+                tag: st.tag as u32,
+                crc32: st.hasher.clone().finalize(),
+                byte_offset: st.byte_offset,
+                byte_len: st.written_len,
+                elem_count: st.elem_count,
+            };
+        }
+
+        header.magic = LIDX_MAGIC;
+        header.format_version = LIDX_VERSION;
+        header.flags |= FLAG_HAS_SECTION_CRC32;
+        header.section_count = SectionTag::COUNT as u16;
+        header.header_crc32 = 0;
+
+        let mut hasher = crc32fast::Hasher::new();
+        hasher.update(bytemuck::bytes_of(&header));
+        hasher.update(bytemuck::cast_slice(&entries));
+        header.header_crc32 = hasher.finalize();
+
+        self.seek_to(0)?;
+        self.writer.write_all(bytemuck::bytes_of(&header))?;
+        self.writer.write_all(bytemuck::cast_slice(&entries))?;
+        self.writer.flush()?;
+        Ok(self.cur_alloc_offset)
+    }
 }
 
 /// Write an `IndexBuffers` payload to a 64-byte-aligned `.lidx` v2 file with parallel per-section CRC32.
