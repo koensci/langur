@@ -158,7 +158,7 @@ When `out_prefix` is omitted from the manifest, `-o <dir>` sets the output direc
 
 ## 3. Multi-Modal Differential Splicing, APA & DGE (`langur delta`)
 
-`langur delta` fits a depth-trended Beta-Binomial QLF GLM (`BB-QLF`) with Lun–Smyth exact zero-boundary $d_{\text{eff}}$, two-sided Phipson–Smyth robust moderation with exact finite-df $\log F$ MAD prior inversion, condition-blind independent filtering, per-event-type stratified BH, and column-15 `Inf_Var` weighting for complex ($K_n \ge 2$) events. By default it tests canonical spliced + composite-IPA events (`CE`, `AA`, `AD`, `RI`, `AF`, `AL`, `IPA`, plus `--include-circ` for `BS`); pass `--include-utr` to include exploratory tandem UTR (`TS`/`TE`) nodes in a separate stratified EB/BH stratum.
+`langur delta` fits a depth-trended Beta-Binomial QLF GLM (`BB-QLF`) with Lun–Smyth exact zero-boundary $d_{\text{eff}}$, Phipson–Smyth robust moderation, condition-blind independent filtering, isolated `IPA`/`UTR` BH strata, and column-15 `Inf_Var` weighting for complex ($K_n \ge 2$) events. By default it tests canonical spliced + composite-IPA events (`CE`, `AA`, `AD`, `RI`, `AF`, `AL`, `IPA`, plus `--include-circ` for `BS`); pass `--include-utr` to include exploratory tandem UTR (`TS`/`TE`) nodes in a separate stratified EB/BH stratum.
 
 ### Two-Group Comparison (`DeltaPsi = Psi_A - Psi_B`)
 

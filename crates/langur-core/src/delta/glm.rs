@@ -11,7 +11,7 @@ use crate::delta::eb_posterior::{compute_eb_posteriors, EbPosteriorResult};
 use crate::delta::gene_summary::{compute_gene_summaries, write_gene_summary_gz_full};
 use crate::delta::math::{
     bb_loglik, bb_saturated_loglik, bh_fdr, cholesky_decompose, cholesky_solve,
-    estimate_raw_theta, fit_bb_beta, fit_binomial_beta, fit_depth_dispersion_trend_from_phi,
+    estimate_raw_theta, fit_bb_beta, fit_binomial_beta, fit_depth_dispersion_trend,
     fit_eb_dispersion_prior, fit_ql_dispersion_prior, logistic, matrix_rank_pivoted_qr,
     DispersionTrendPrior, Matrix, QlDispersionPrior, THETA_MAX, THETA_MIN,
 };
@@ -178,8 +178,9 @@ fn compute_filtered_bh(
     let nev = events.len();
     let mut fdr = vec![1.0f64; nev];
     if stratify_class {
-        let mut groups: std::collections::BTreeMap<&str, Vec<usize>> =
-            std::collections::BTreeMap::new();
+        let mut sp_idx = Vec::new();
+        let mut ipa_idx = Vec::new();
+        let mut utr_idx = Vec::new();
         for i in 0..nev {
             if !results[i].tested || !results[i].pvalue.is_finite() {
                 fdr[i] = f64::NAN;
@@ -189,21 +190,17 @@ fn compute_filtered_bh(
                 fdr[i] = 1.0;
                 continue;
             }
-            groups.entry(events[i].etype.as_str()).or_default().push(i);
-        }
-        let mut small_canon: Vec<usize> = Vec::new();
-        let mut small_utr: Vec<usize> = Vec::new();
-        let mut big_groups: Vec<Vec<usize>> = Vec::new();
-        for (etype, idxs) in groups {
-            if idxs.len() >= 20 {
-                big_groups.push(idxs);
-            } else if matches!(etype, "TS" | "TE") {
-                small_utr.extend_from_slice(&idxs);
-            } else {
-                small_canon.extend_from_slice(&idxs);
+            match events[i].etype.as_str() {
+                "TS" | "TE" => utr_idx.push(i),
+                "IPA" => ipa_idx.push(i),
+                _ => sp_idx.push(i),
             }
         }
-        for group in big_groups.iter().chain([&small_canon, &small_utr]) {
+        // Pool sparse `< 20` IPA stratum into canonical spliced so tiny classes keep multiplicity control
+        if ipa_idx.len() < 20 {
+            sp_idx.append(&mut ipa_idx);
+        }
+        for group in [&sp_idx, &ipa_idx, &utr_idx] {
             if group.is_empty() {
                 continue;
             }
@@ -822,52 +819,45 @@ pub fn fit_glm_cohort(
             if d_eff == 0 {
                 return (true, ln_n, f64::NAN);
             }
-            let mean_n_act = if active_rows.len() == m {
-                mean_n
-            } else {
-                active_rows.iter().map(|&j| n[j]).sum::<f64>() / (active_rows.len() as f64)
-            };
-            if mean_n_act <= 2.0 {
-                return (true, ln_n, f64::NAN);
-            }
             let s2_bin = chi2_bin / (d_eff as f64);
-            // Left-unclamped MOM overdispersion (`E[phi_mom] == phi` on the lower tail): avoids
-            // both left-truncation inflation (`s2_bin > 1.05`) and finite-df median zero-collapse
-            // when aggregated per depth bin via a 5% winsorized mean, while capping extreme upper
-            // Pearson-chi2 explosions (e.g. `mu = MU_EPS` under quasi-separation) at `5.0`.
-            let phi_mom = ((s2_bin - 1.0) / (mean_n_act - 1.0)).min(5.0);
-            (true, ln_n, phi_mom)
+            if s2_bin > 1.05 {
+                let phi_mom = ((s2_bin - 1.0) / (mean_n - 1.0)).clamp(1e-5, 0.95);
+                let th_mom = ((1.0 - phi_mom) / phi_mom).ln();
+                (true, ln_n, th_mom)
+            } else {
+                (true, ln_n, f64::NAN)
+            }
         })
         .collect();
 
     let is_poly: Vec<bool> = pass1.iter().map(|x| x.0).collect();
     let ln_ns: Vec<f64> = pass1.iter().map(|x| x.1).collect();
-    let mom_phis: Vec<f64> = pass1.iter().map(|x| x.2).collect();
+    let mom_thetas: Vec<f64> = pass1.iter().map(|x| x.2).collect();
 
-    let combined_trend = fit_depth_dispersion_trend_from_phi(&ln_ns, &mom_phis);
+    let combined_trend = fit_depth_dispersion_trend(&ln_ns, &mom_thetas);
     let (spliced_trend, utr_trend_opt): (DispersionTrendPrior, Option<DispersionTrendPrior>) =
         if opts.stratify_eb {
             let (mut sp_x, mut sp_y) = (Vec::new(), Vec::new());
             let (mut u_x, mut u_y) = (Vec::new(), Vec::new());
             for (i, ev) in events.iter().enumerate() {
-                if !is_poly[i] || !mom_phis[i].is_finite() {
+                if !is_poly[i] || !mom_thetas[i].is_finite() {
                     continue;
                 }
                 if is_utr_event(ev) {
                     u_x.push(ln_ns[i]);
-                    u_y.push(mom_phis[i]);
+                    u_y.push(mom_thetas[i]);
                 } else {
                     sp_x.push(ln_ns[i]);
-                    sp_y.push(mom_phis[i]);
+                    sp_y.push(mom_thetas[i]);
                 }
             }
             let sp = if sp_y.len() >= 20 {
-                fit_depth_dispersion_trend_from_phi(&sp_x, &sp_y)
+                fit_depth_dispersion_trend(&sp_x, &sp_y)
             } else {
                 combined_trend
             };
             let utr = if u_y.len() >= 20 {
-                Some(fit_depth_dispersion_trend_from_phi(&u_x, &u_y))
+                Some(fit_depth_dispersion_trend(&u_x, &u_y))
             } else {
                 None
             };
@@ -980,10 +970,10 @@ pub fn fit_glm_cohort(
                         }
                     }
                 }
-                // Standard edgeR::glmQLFTest two-sided EB shrinkage (preserving Phipson-Smyth
-                // upper-tail outlier protection when `s2 > s0_sq` without one-sided `.max(s0_sq)`
-                // truncation that makes null F-test p-values 21-32% conservative).
-                let post = (d0_cur * s0_sq + d_res_f * s2) / (d0_cur + d_res_f);
+                // Empirical Bayes QL dispersion moderation with lower floor at `s0_sq`
+                // (guards high-depth small-N null exons with accidentally tiny `s2` against
+                // 2x F-statistic inflation while preserving Phipson-Smyth upper-tail protection).
+                let post = ((d0_cur * s0_sq + d_res_f * s2) / (d0_cur + d_res_f)).max(s0_sq);
                 (post, d0_cur)
             } else {
                 (s0_sq, d0)
