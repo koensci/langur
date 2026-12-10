@@ -21,255 +21,57 @@ use crate::index::minimizer::{
     stream_minimizer_table_batches, DecoyPostingCompactor, PostingVec, SelectiveCsgFilter,
     DECOY_COMPACT_BASE_WATERMARK,
 };
+use crate::io::StreamingFastaReader;
 use crate::seq::is_bijective_hash;
-use flate2::read::MultiGzDecoder;
 use flate2::write::GzEncoder;
 use flate2::Compression;
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 use std::fs::File;
-use std::io::{BufRead, BufReader, BufWriter, Read, Write};
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 
-const FASTA_READ_BUF_CAP: usize = 256 * 1024;
 const AUX_BUF_FLUSH_BYTES: usize = 256 * 1024;
 
-struct PrefixFile {
-    prefix: [u8; 2],
-    pos: usize,
-    len: usize,
-    file: File,
+/// RAII cleanup guard for `.exons.tsv.gz` / `.paths.tsv.gz` created mid-build so any
+/// subsequent Pass-2 or finalization error removes orphaned auxiliary outputs.
+struct AuxCleanupGuard<'a> {
+    paths: Option<(&'a Path, &'a Path)>,
+    armed: bool,
 }
 
-impl Read for PrefixFile {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        if self.pos < self.len {
-            let avail = self.len - self.pos;
-            let n = avail.min(buf.len());
-            buf[..n].copy_from_slice(&self.prefix[self.pos..self.pos + n]);
-            self.pos += n;
-            return Ok(n);
+impl<'a> AuxCleanupGuard<'a> {
+    fn new(paths: Option<(&'a Path, &'a Path)>) -> Self {
+        Self {
+            paths,
+            armed: false,
         }
-        loop {
-            match self.file.read(buf) {
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                other => return other,
+    }
+
+    fn arm(&mut self) {
+        if self.paths.is_some() {
+            self.armed = true;
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for AuxCleanupGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            if let Some((exons_path, paths_path)) = self.paths {
+                let _ = std::fs::remove_file(exons_path);
+                let _ = std::fs::remove_file(paths_path);
             }
         }
     }
 }
 
-enum FastaSource {
-    Plain(BufReader<PrefixFile>),
-    Gzip(Box<BufReader<MultiGzDecoder<BufReader<PrefixFile>>>>),
-}
-
-impl FastaSource {
-    fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
-        match self {
-            FastaSource::Plain(r) => r.fill_buf(),
-            FastaSource::Gzip(r) => r.fill_buf(),
-        }
-    }
-
-    fn consume(&mut self, amt: usize) {
-        match self {
-            FastaSource::Plain(r) => r.consume(amt),
-            FastaSource::Gzip(r) => r.consume(amt),
-        }
-    }
-}
-
-struct FastaRecord<'a> {
-    id: &'a [u8],
-    seq: &'a [u8],
-}
-
-/// Compact single-buffer streaming FASTA reader (plain and `MultiGzDecoder`) that strips
-/// `\r`/`\n` directly into one reusable `Vec<u8>` dropped at pass end.
-struct StreamingFastaReader {
-    source: FastaSource,
-    header: Vec<u8>,
-    seq: Vec<u8>,
-    eof: bool,
-}
-
-fn append_without_cr(dst: &mut Vec<u8>, mut chunk: &[u8]) {
-    while let Some(cr) = memchr::memchr(b'\r', chunk) {
-        dst.extend_from_slice(&chunk[..cr]);
-        chunk = &chunk[cr + 1..];
-    }
-    dst.extend_from_slice(chunk);
-}
-
-impl StreamingFastaReader {
-    fn next_record(&mut self) -> std::io::Result<Option<FastaRecord<'_>>> {
-        if self.eof {
-            return Ok(None);
-        }
-
-        self.header.clear();
-        self.seq.clear();
-
-        {
-            let buf = self.source.fill_buf()?;
-            if buf.is_empty() {
-                self.eof = true;
-                return Ok(None);
-            }
-            if buf[0] != b'>' {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    format!(
-                        "expected '>' at start of FASTA record, found byte 0x{:02x}",
-                        buf[0]
-                    ),
-                ));
-            }
-            self.source.consume(1);
-        }
-
-        loop {
-            let buf = self.source.fill_buf()?;
-            if buf.is_empty() {
-                self.eof = true;
-                break;
-            }
-            if let Some(nl) = memchr::memchr(b'\n', buf) {
-                self.header.extend_from_slice(&buf[..nl]);
-                self.source.consume(nl + 1);
-                break;
-            }
-            self.header.extend_from_slice(buf);
-            let n = buf.len();
-            self.source.consume(n);
-        }
-        if self.header.last() == Some(&b'\r') {
-            self.header.pop();
-        }
-
-        if !self.eof {
-            let mut at_line_start = true;
-            'seq: loop {
-                let buf = self.source.fill_buf()?;
-                if buf.is_empty() {
-                    self.eof = true;
-                    break;
-                }
-                let has_cr = memchr::memchr(b'\r', buf).is_some();
-                let mut pos = 0usize;
-                let len = buf.len();
-
-                if !has_cr {
-                    while pos < len {
-                        if at_line_start && buf[pos] == b'>' {
-                            self.source.consume(pos);
-                            break 'seq;
-                        }
-                        if let Some(rel_nl) = memchr::memchr(b'\n', &buf[pos..]) {
-                            self.seq.extend_from_slice(&buf[pos..pos + rel_nl]);
-                            pos += rel_nl + 1;
-                            at_line_start = true;
-                        } else {
-                            self.seq.extend_from_slice(&buf[pos..]);
-                            pos = len;
-                            at_line_start = false;
-                        }
-                    }
-                } else {
-                    while pos < len {
-                        if at_line_start && buf[pos] == b'>' {
-                            self.source.consume(pos);
-                            break 'seq;
-                        }
-                        if let Some(rel_nl) = memchr::memchr(b'\n', &buf[pos..]) {
-                            let mut line_end = pos + rel_nl;
-                            if line_end > pos && buf[line_end - 1] == b'\r' {
-                                line_end -= 1;
-                            }
-                            append_without_cr(&mut self.seq, &buf[pos..line_end]);
-                            pos += rel_nl + 1;
-                            at_line_start = true;
-                        } else {
-                            append_without_cr(&mut self.seq, &buf[pos..]);
-                            pos = len;
-                            at_line_start = false;
-                        }
-                    }
-                }
-                self.source.consume(len);
-            }
-        }
-
-        Ok(Some(FastaRecord {
-            id: &self.header,
-            seq: &self.seq,
-        }))
-    }
-}
-
-/// Open a plain or gzip/bgzip/multi-member-gzip FASTA file using explicit `MultiGzDecoder`
-/// so concatenated multi-member `.fa.gz` and `bgzip` streams never silently truncate after member 1.
 fn open_fasta_reader(path: &Path) -> Result<StreamingFastaReader> {
-    let mut f = File::open(path).map_err(|source| LangurError::IoPath {
-        path: path.to_path_buf(),
-        source,
-    })?;
-    let mut magic = [0u8; 2];
-    let mut n = 0usize;
-    while n < magic.len() {
-        match f.read(&mut magic[n..]) {
-            Ok(0) => break,
-            Ok(k) => n += k,
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(LangurError::Io(e)),
-        }
-    }
-    if n == 0 {
-        return Err(LangurError::Fasta(format!(
-            "failed to open FASTA {}: empty file",
-            path.display()
-        )));
-    }
-
-    let prefix_file = PrefixFile {
-        prefix: magic,
-        pos: 0,
-        len: n,
-        file: f,
-    };
-    let mut source = if n == 2 && magic == [0x1F, 0x8B] {
-        FastaSource::Gzip(Box::new(BufReader::with_capacity(
-            FASTA_READ_BUF_CAP,
-            MultiGzDecoder::new(BufReader::with_capacity(FASTA_READ_BUF_CAP, prefix_file)),
-        )))
-    } else {
-        FastaSource::Plain(BufReader::with_capacity(FASTA_READ_BUF_CAP, prefix_file))
-    };
-
-    let first = source
-        .fill_buf()
-        .map_err(|e| LangurError::Fasta(format!("failed to open FASTA {}: {e}", path.display())))?;
-    if first.is_empty() {
-        return Err(LangurError::Fasta(format!(
-            "failed to open FASTA {}: empty file",
-            path.display()
-        )));
-    }
-    if first[0] != b'>' {
-        return Err(LangurError::Fasta(format!(
-            "failed to open FASTA {}: expected '>' at start of FASTA, found byte 0x{:02x}",
-            path.display(),
-            first[0]
-        )));
-    }
-
-    Ok(StreamingFastaReader {
-        source,
-        header: Vec::with_capacity(256),
-        seq: Vec::new(),
-        eof: false,
-    })
+    StreamingFastaReader::open(path)
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -740,6 +542,7 @@ struct GraphPhaseOutput {
 fn write_graph_sections_and_extract_csg(
     out_idx_path: &Path,
     aux_paths: Option<(&Path, &Path)>,
+    mut aux_guard: Option<&mut AuxCleanupGuard<'_>>,
     mut flat: FlatGraphTables,
     cfg: &IndexBuildConfig,
 ) -> Result<GraphPhaseOutput> {
@@ -841,6 +644,9 @@ fn write_graph_sections_and_extract_csg(
     // Write Whippet2-compatible `.exons.tsv.gz` and `.paths.tsv.gz` concurrently from flat tables
     // before releasing string/transcript tables.
     if let Some((exons_path, paths_path)) = aux_paths {
+        if let Some(ref mut guard) = aux_guard {
+            guard.arm();
+        }
         let aux = AuxTableView {
             chrom_str_pool: &chrom_str_pool,
             gene_str_pool: &flat.gene_string_pool,
@@ -946,6 +752,10 @@ fn build_index_from_files_impl(
     cfg: &IndexBuildConfig,
 ) -> Result<IndexBuildStats> {
     cfg.validate()?;
+    let mut preopened_decoy_reader = match &cfg.decoy_mode {
+        DecoyMode::ExternalFasta(decoy_fa) => Some(open_fasta_reader(decoy_fa)?),
+        _ => None,
+    };
 
     let mut refset = load_gtf_file(gtf_path, &cfg.gtf)?;
     let bam_novel_ss = if let Some(ref bam_path) = cfg.bam_path {
@@ -1004,7 +814,14 @@ fn build_index_from_files_impl(
         }
     }
 
-    let phase = write_graph_sections_and_extract_csg(out_idx_path, aux_paths, flat, cfg)?;
+    let mut aux_guard = AuxCleanupGuard::new(aux_paths);
+    let phase = write_graph_sections_and_extract_csg(
+        out_idx_path,
+        aux_paths,
+        Some(&mut aux_guard),
+        flat,
+        cfg,
+    )?;
 
     // Build selective decoys (Pass 2 over FASTA or external FASTA)
     let mut decoys: Vec<DecoyRecord> = Vec::new();
@@ -1089,7 +906,10 @@ fn build_index_from_files_impl(
                 }
             }
             DecoyMode::ExternalFasta(decoy_fa) => {
-                let mut d_reader = open_fasta_reader(decoy_fa)?;
+                let mut d_reader = match preopened_decoy_reader.take() {
+                    Some(r) => r,
+                    None => open_fasta_reader(decoy_fa)?,
+                };
                 while let Some(rec) = d_reader
                     .next_record()
                     .map_err(|e| LangurError::Fasta(format!("decoy FASTA record error: {e}")))?
@@ -1134,7 +954,7 @@ fn build_index_from_files_impl(
     drop(chrom_masked_intervals);
     drop(chrom_list);
 
-    finalize_streaming_index(
+    let stats = finalize_streaming_index(
         writer,
         num_chroms,
         num_genes,
@@ -1154,7 +974,9 @@ fn build_index_from_files_impl(
         sj_novel_ss,
         sj_junctions_loaded,
         cfg,
-    )
+    )?;
+    aux_guard.disarm();
+    Ok(stats)
 }
 
 /// Build a `.lidx` index directly from in-memory chromosomes `(chrom_name, seq)` and a `RefSet`.
@@ -1166,6 +988,10 @@ pub fn build_index_from_memory(
     cfg: &IndexBuildConfig,
 ) -> Result<IndexBuildStats> {
     cfg.validate()?;
+    let mut preopened_decoy_reader = match &cfg.decoy_mode {
+        DecoyMode::ExternalFasta(decoy_fa) => Some(open_fasta_reader(decoy_fa)?),
+        _ => None,
+    };
 
     let mut chrom_genes: FxHashMap<&str, Vec<&RefGene>> = FxHashMap::default();
     for g in &refset.genes {
@@ -1205,7 +1031,7 @@ pub fn build_index_from_memory(
         )?;
     }
 
-    let phase = write_graph_sections_and_extract_csg(out_idx_path, None, flat, cfg)?;
+    let phase = write_graph_sections_and_extract_csg(out_idx_path, None, None, flat, cfg)?;
 
     let mut decoys: Vec<DecoyRecord> = Vec::new();
     let mut decoy_seq_2bit: Vec<u8> = Vec::new();
@@ -1284,7 +1110,10 @@ pub fn build_index_from_memory(
                 phase.key_lo_u16,
                 cfg.decoy_max_csg_occ,
             );
-            let mut d_reader = open_fasta_reader(decoy_fa)?;
+            let mut d_reader = match preopened_decoy_reader.take() {
+                Some(r) => r,
+                None => open_fasta_reader(decoy_fa)?,
+            };
             while let Some(rec) = d_reader
                 .next_record()
                 .map_err(|e| LangurError::Fasta(format!("decoy FASTA record error: {e}")))?
@@ -1907,4 +1736,107 @@ fn write_paths_tsv_gz_from_tables(path: &Path, aux: &AuxTableView<'_>) -> Result
     let mut bw = w.finish()?;
     bw.flush()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_streaming_index_cleanup_on_pass2_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let fa_path = dir.path().join("genome.fa");
+        let gtf_path = dir.path().join("anno.gtf");
+        let out_idx = dir.path().join("out.lidx");
+        let exons_path = dir.path().join("out.exons.tsv.gz");
+        let paths_path = dir.path().join("out.paths.tsv.gz");
+        let missing_decoy = dir.path().join("does_not_exist.fa");
+
+        std::fs::write(&fa_path, ">chr1\n".to_owned() + &"ACGTACGTACGTACGT".repeat(40) + "\n")
+            .unwrap();
+        std::fs::write(
+            &gtf_path,
+            "chr1\ttest\texon\t1\t100\t.\t+\t.\tgene_id \"G1\"; transcript_id \"T1\";\n",
+        )
+        .unwrap();
+
+        let cfg = IndexBuildConfig {
+            decoy_mode: DecoyMode::ExternalFasta(missing_decoy),
+            ..Default::default()
+        };
+        let res = build_index_with_aux_from_files(
+            &fa_path,
+            &gtf_path,
+            &out_idx,
+            &exons_path,
+            &paths_path,
+            &cfg,
+        );
+        assert!(res.is_err());
+        assert!(!out_idx.exists(), "partial .lidx must not remain on disk after error");
+        assert!(!exons_path.exists(), "orphaned .exons.tsv.gz must not remain on disk");
+        assert!(!paths_path.exists(), "orphaned .paths.tsv.gz must not remain on disk");
+
+        // Trigger a Pass-2 error AFTER `.lidx`, `.exons.tsv.gz`, and `.paths.tsv.gz` are written:
+        // valid gzip member 1 (so eager open succeeds) + corrupt trailing gzip member 2.
+        let corrupt_decoy_gz = dir.path().join("corrupt_decoy.fa.gz");
+        let mut gz_bytes = Vec::new();
+        {
+            let mut enc = GzEncoder::new(&mut gz_bytes, Compression::fast());
+            enc.write_all(b">d1\nACGTACGTACGTACGTACGTACGT\n").unwrap();
+            enc.finish().unwrap();
+        }
+        // Corrupt member 2 (starts with gzip magic so MultiGzDecoder attempts to decode and errors)
+        gz_bytes.extend_from_slice(&[0x1F, 0x8B, 0x08, 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x00]);
+        std::fs::write(&corrupt_decoy_gz, &gz_bytes).unwrap();
+
+        let cfg_p2 = IndexBuildConfig {
+            decoy_mode: DecoyMode::ExternalFasta(corrupt_decoy_gz),
+            ..Default::default()
+        };
+        let res_p2 = build_index_with_aux_from_files(
+            &fa_path,
+            &gtf_path,
+            &out_idx,
+            &exons_path,
+            &paths_path,
+            &cfg_p2,
+        );
+        assert!(res_p2.is_err(), "corrupt Pass-2 decoy FASTA must fail");
+        assert!(!out_idx.exists(), "Pass-2 error must remove partial .lidx");
+        assert!(!exons_path.exists(), "Pass-2 error must remove orphaned .exons.tsv.gz");
+        assert!(!paths_path.exists(), "Pass-2 error must remove orphaned .paths.tsv.gz");
+
+        // Verify early error (NoMatchingGenes) does NOT unlink pre-existing aux files.
+        let bad_gtf = dir.path().join("other_chrom.gtf");
+        std::fs::write(
+            &bad_gtf,
+            "chr99\ttest\texon\t1\t100\t.\t+\t.\tgene_id \"G9\"; transcript_id \"T9\";\n",
+        )
+        .unwrap();
+        std::fs::write(&exons_path, b"preexisting").unwrap();
+        std::fs::write(&paths_path, b"preexisting").unwrap();
+        let res_nomatch = build_index_with_aux_from_files(
+            &fa_path,
+            &bad_gtf,
+            &out_idx,
+            &exons_path,
+            &paths_path,
+            &IndexBuildConfig::default(),
+        );
+        assert!(res_nomatch.is_err());
+        assert!(exons_path.exists(), "early failure must not unlink untouched pre-existing exons file");
+        assert!(paths_path.exists(), "early failure must not unlink untouched pre-existing paths file");
+
+        // Also verify Dropping an unfinished StreamingIndexWriter deletes the partial file.
+        let partial_idx = dir.path().join("partial.lidx");
+        {
+            let _writer = StreamingIndexWriter::create(&partial_idx).unwrap();
+            assert!(partial_idx.exists());
+        }
+        assert!(
+            !partial_idx.exists(),
+            "dropping unfinished StreamingIndexWriter must remove partial .lidx"
+        );
+    }
 }

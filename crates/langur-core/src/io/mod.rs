@@ -2,10 +2,12 @@
 //! gzip output writers (`.psi.gz`, `.tpm.gz`, `.jnc.gz`, `.map.gz`), SAM output,
 //! and end-to-end `quantify_sample` / `--batch` pipeline orchestration.
 
+pub mod fasta;
 pub mod fastq;
 pub mod pipeline;
 pub mod writers;
 
+pub use fasta::{FastaRecord, StreamingFastaReader};
 pub use fastq::{FastqBatchReader, FastqChunk, FastqRec, PairedFastqBatchReader};
 pub use pipeline::{
     quantify_batch_manifest, quantify_batch_manifest_with_qc, quantify_sample,

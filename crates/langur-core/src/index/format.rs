@@ -9,7 +9,7 @@ use memmap2::Mmap;
 use rayon::prelude::*;
 use std::fs::File;
 use std::io::{BufWriter, Seek, SeekFrom, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub const LIDX_MAGIC: [u8; 8] = *b"LANGUR01";
 pub const LEGACY_LIDX_MAGIC: [u8; 8] = *b"WHIP3IDX";
@@ -769,12 +769,24 @@ struct SectionWriteState {
 /// `write_reserved_chunk` / `finish_reserved_section`) so large sections can be streamed in
 /// bounded-memory batches without materializing all 21 sections simultaneously in RAM.
 pub struct StreamingIndexWriter {
-    writer: BufWriter<File>,
+    path: PathBuf,
+    writer: Option<BufWriter<File>>,
     states: Vec<SectionWriteState>,
     next_section_idx: usize,
     cur_alloc_offset: u64,
     file_pos: u64,
     active_section: Option<usize>,
+    finished: bool,
+}
+
+impl Drop for StreamingIndexWriter {
+    fn drop(&mut self) {
+        if !self.finished {
+            // Close the underlying file handle before unlinking (required on Windows).
+            drop(self.writer.take());
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
 }
 
 impl StreamingIndexWriter {
@@ -783,13 +795,9 @@ impl StreamingIndexWriter {
             path: path.to_path_buf(),
             source,
         })?;
-        let mut writer = BufWriter::with_capacity(1024 * 1024, file);
         let header_size = std::mem::size_of::<IndexHeader>() as u64;
         let table_size = (SectionTag::COUNT * std::mem::size_of::<SectionEntry>()) as u64;
         let data_start = align_up(header_size + table_size, SECTION_ALIGN);
-
-        let placeholder = vec![0u8; data_start as usize];
-        writer.write_all(&placeholder)?;
 
         let mut states = Vec::with_capacity(SectionTag::COUNT);
         for tag in LIDX_SECTION_ORDER {
@@ -804,19 +812,31 @@ impl StreamingIndexWriter {
             });
         }
 
-        Ok(Self {
-            writer,
+        let mut me = Self {
+            path: path.to_path_buf(),
+            writer: Some(BufWriter::with_capacity(1024 * 1024, file)),
             states,
             next_section_idx: 0,
             cur_alloc_offset: data_start,
             file_pos: data_start,
             active_section: None,
-        })
+            finished: false,
+        };
+
+        let placeholder = vec![0u8; data_start as usize];
+        me.writer_mut().write_all(&placeholder)?;
+        Ok(me)
+    }
+
+    fn writer_mut(&mut self) -> &mut BufWriter<File> {
+        self.writer
+            .as_mut()
+            .expect("StreamingIndexWriter file handle already closed")
     }
 
     fn seek_to(&mut self, pos: u64) -> Result<()> {
         if self.file_pos != pos {
-            self.writer.seek(SeekFrom::Start(pos))?;
+            self.writer_mut().seek(SeekFrom::Start(pos))?;
             self.file_pos = pos;
         }
         Ok(())
@@ -852,7 +872,7 @@ impl StreamingIndexWriter {
         let idx = self
             .active_section
             .expect("write_active_bytes called without active section");
-        self.writer.write_all(bytes)?;
+        self.writer_mut().write_all(bytes)?;
         let st = &mut self.states[idx];
         st.hasher.update(bytes);
         let len_u64 = bytes.len() as u64;
@@ -871,7 +891,7 @@ impl StreamingIndexWriter {
         if aligned_end > end_pos {
             let zeros = [0u8; SECTION_ALIGN as usize];
             let pad = (aligned_end - end_pos) as usize;
-            self.writer.write_all(&zeros[..pad])?;
+            self.writer_mut().write_all(&zeros[..pad])?;
             self.file_pos += pad as u64;
         }
         let st = &mut self.states[idx];
@@ -945,7 +965,7 @@ impl StreamingIndexWriter {
         );
         let target_pos = self.states[idx].byte_offset + written_before;
         self.seek_to(target_pos)?;
-        self.writer.write_all(bytes)?;
+        self.writer_mut().write_all(bytes)?;
         let st = &mut self.states[idx];
         st.hasher.update(bytes);
         st.written_len += len_u64;
@@ -976,7 +996,7 @@ impl StreamingIndexWriter {
             self.seek_to(end_pos)?;
             let zeros = [0u8; SECTION_ALIGN as usize];
             let pad = (aligned_end - end_pos) as usize;
-            self.writer.write_all(&zeros[..pad])?;
+            self.writer_mut().write_all(&zeros[..pad])?;
             self.file_pos += pad as u64;
         }
         self.states[idx].finalized = true;
@@ -1021,9 +1041,10 @@ impl StreamingIndexWriter {
         header.header_crc32 = hasher.finalize();
 
         self.seek_to(0)?;
-        self.writer.write_all(bytemuck::bytes_of(&header))?;
-        self.writer.write_all(bytemuck::cast_slice(&entries))?;
-        self.writer.flush()?;
+        self.writer_mut().write_all(bytemuck::bytes_of(&header))?;
+        self.writer_mut().write_all(bytemuck::cast_slice(&entries))?;
+        self.writer_mut().flush()?;
+        self.finished = true;
         Ok(self.cur_alloc_offset)
     }
 }

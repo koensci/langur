@@ -30,18 +30,17 @@ use crate::align::{AlignConfig, ReadAlignment, SingleAlignOutcome, StrandMode};
 use crate::error::{LangurError, Result};
 use crate::index::MmapIndex;
 use crate::io::fastq::{FastqBatchReader, FastqChunk};
+use crate::io::StreamingFastaReader;
 use crate::seq::{
     append_normalized, append_revcomp_normalized, base_to_2bit, extract_window_minimizer_clean,
     is_clean_upper_acgt, ReadMinimizer,
 };
-use flate2::read::MultiGzDecoder;
-use needletail::{parse_fastx_reader, FastxReader};
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::fs::File;
-use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
+use std::io::{BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{mpsc, Mutex};
@@ -2473,24 +2472,8 @@ fn scan_fastq_file(
     Ok((total_reads, total_clips, total_pas, strand_mode))
 }
 
-fn open_fasta_reader(path: &Path) -> Result<Box<dyn FastxReader>> {
-    let mut f = File::open(path).map_err(|source| LangurError::IoPath {
-        path: path.to_path_buf(),
-        source,
-    })?;
-    let (magic, n) = crate::annotate::read_magic_2(&mut f).map_err(|source| LangurError::IoPath {
-        path: path.to_path_buf(),
-        source,
-    })?;
-    // FIFO-safe header peek via Cursor::chain (zero seek required for process substitution / pipes)
-    let chained = io::Cursor::new(magic[..n].to_vec()).chain(f);
-    let stream: Box<dyn Read + Send> = if n == 2 && magic == [0x1F, 0x8B] {
-        Box::new(MultiGzDecoder::new(BufReader::with_capacity(256 * 1024, chained)))
-    } else {
-        Box::new(BufReader::with_capacity(256 * 1024, chained))
-    };
-    parse_fastx_reader(stream)
-        .map_err(|e| LangurError::Fasta(format!("failed to open FASTA {}: {e}", path.display())))
+fn open_fasta_reader(path: &Path) -> Result<StreamingFastaReader> {
+    StreamingFastaReader::open(path)
 }
 
 /// Lookup table mapping raw FASTA ASCII byte -> uppercase normalized (`A/C/G/T/N`),
@@ -6353,10 +6336,11 @@ fn discover_novel_features_with_ablation(
         if !used_fai {
             let mut fa = open_fasta_reader(fasta_path)?;
             let mut seen_chroms: FxHashSet<String> = FxHashSet::default();
-            while let Some(rec_res) = fa.next() {
-                let rec =
-                    rec_res.map_err(|e| LangurError::Fasta(format!("FASTA parse error: {e}")))?;
-                let chrom_name = std::str::from_utf8(rec.id())
+            while let Some(rec) = fa
+                .next_record()
+                .map_err(|e| LangurError::Fasta(format!("FASTA parse error: {e}")))?
+            {
+                let chrom_name = std::str::from_utf8(rec.id)
                     .unwrap_or("")
                     .split_whitespace()
                     .next()
@@ -6368,7 +6352,7 @@ fn discover_novel_features_with_ablation(
                     continue;
                 };
                 matched_chroms += 1;
-                let seq = rec.seq();
+                let seq = rec.seq;
                 let per_gene: Vec<(Vec<DiscoveredJunction>, Vec<RawPasCluster>)> = gids
                     .par_iter()
                     .map_init(Vec::new, |tx_buf, &gid| {
@@ -6377,7 +6361,7 @@ fn discover_novel_features_with_ablation(
                             let hits = discover_gene_junctions_with_ablation(
                                 idx,
                                 gid,
-                                &seq,
+                                seq,
                                 cmap,
                                 &anchor_anno_map,
                                 cfg,
@@ -6411,7 +6395,7 @@ fn discover_novel_features_with_ablation(
                                 idx,
                                 gid,
                                 chrom_name,
-                                &seq,
+                                seq,
                                 &global_pas[&gid],
                             )
                         } else {

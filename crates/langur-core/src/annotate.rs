@@ -16,11 +16,11 @@ use crate::delta::manifest::{
     relative_path_string, resolve_manifest_member, strip_delta_output_suffix, DeltaManifest,
 };
 use crate::error::{LangurError, Result};
+use crate::io::StreamingFastaReader;
 use crate::seq::revcomp;
 use flate2::read::MultiGzDecoder;
 use flate2::write::GzEncoder;
 use flate2::Compression;
-use needletail::{parse_fastx_reader, FastxReader};
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::fs::File;
@@ -149,16 +149,158 @@ struct GtfAnnotIndex {
     by_gene_noversion: FxHashMap<(String, String), String>,
 }
 
-struct TxBuilder {
+struct AnnotTxAccum {
     tx_id: String,
-    chrom: String,
-    gene_id: String,
+    chrom_id: u32,
+    gene_id: u32,
     is_pos: bool,
     biotype_rank: Option<u8>,
     tag_rank: u8,
     exons: Vec<(u32, u32)>,
     cds_segments: Vec<(u32, u32, u8)>,
     stop_codons: Vec<(u32, u32)>,
+}
+
+struct AnnotStringInterner {
+    strings: Vec<String>,
+    buckets: Vec<u32>,
+    last_id: Option<u32>,
+}
+
+const ANNOT_EMPTY_SLOT: u32 = u32::MAX;
+
+fn fnv1a_bytes(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+fn hash_annot_tx_key(chrom_id: u32, tx_id: &[u8]) -> u64 {
+    let mut h = (chrom_id as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0xcbf2_9ce4_8422_2325;
+    for &b in tx_id {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+impl AnnotStringInterner {
+    fn new() -> Self {
+        Self {
+            strings: Vec::new(),
+            buckets: Vec::new(),
+            last_id: None,
+        }
+    }
+
+    fn intern(&mut self, bytes: &[u8]) -> u32 {
+        if let Some(id) = self.last_id {
+            if self.strings[id as usize].as_bytes() == bytes {
+                return id;
+            }
+        }
+        let hash = fnv1a_bytes(bytes);
+        if !self.buckets.is_empty() {
+            let mask = self.buckets.len() - 1;
+            let mut slot = (hash as usize) & mask;
+            loop {
+                let entry = self.buckets[slot];
+                if entry == ANNOT_EMPTY_SLOT {
+                    break;
+                }
+                if self.strings[entry as usize].as_bytes() == bytes {
+                    self.last_id = Some(entry);
+                    return entry;
+                }
+                slot = (slot + 1) & mask;
+            }
+        }
+        let id = self.strings.len() as u32;
+        let s = String::from_utf8_lossy(bytes).into_owned();
+        self.strings.push(s);
+        if self.strings.len() * 10 >= self.buckets.len() * 7 {
+            let new_cap = (self.buckets.len() * 2).max(64);
+            self.buckets = vec![ANNOT_EMPTY_SLOT; new_cap];
+            let mask = new_cap - 1;
+            for (i, st) in self.strings.iter().enumerate() {
+                let h = fnv1a_bytes(st.as_bytes());
+                let mut slot = (h as usize) & mask;
+                while self.buckets[slot] != ANNOT_EMPTY_SLOT {
+                    slot = (slot + 1) & mask;
+                }
+                self.buckets[slot] = i as u32;
+            }
+        } else {
+            let mask = self.buckets.len() - 1;
+            let mut slot = (hash as usize) & mask;
+            while self.buckets[slot] != ANNOT_EMPTY_SLOT {
+                slot = (slot + 1) & mask;
+            }
+            self.buckets[slot] = id;
+        }
+        self.last_id = Some(id);
+        id
+    }
+}
+
+struct AnnotTxIndex {
+    buckets: Vec<u32>,
+}
+
+impl AnnotTxIndex {
+    fn new() -> Self {
+        Self {
+            buckets: Vec::new(),
+        }
+    }
+
+    fn get(&self, txs: &[AnnotTxAccum], chrom_id: u32, tx_id: &[u8]) -> Option<u32> {
+        if self.buckets.is_empty() {
+            return None;
+        }
+        let hash = hash_annot_tx_key(chrom_id, tx_id);
+        let mask = self.buckets.len() - 1;
+        let mut slot = (hash as usize) & mask;
+        loop {
+            let entry = self.buckets[slot];
+            if entry == ANNOT_EMPTY_SLOT {
+                return None;
+            }
+            let tx = &txs[entry as usize];
+            if tx.chrom_id == chrom_id && tx.tx_id.as_bytes() == tx_id {
+                return Some(entry);
+            }
+            slot = (slot + 1) & mask;
+        }
+    }
+
+    fn insert(&mut self, txs: &[AnnotTxAccum], new_idx: u32) {
+        if txs.len() * 10 >= self.buckets.len() * 7 {
+            let new_cap = (self.buckets.len() * 2).max(64);
+            self.buckets = vec![ANNOT_EMPTY_SLOT; new_cap];
+            let mask = new_cap - 1;
+            for (i, tx) in txs.iter().enumerate() {
+                let h = hash_annot_tx_key(tx.chrom_id, tx.tx_id.as_bytes());
+                let mut slot = (h as usize) & mask;
+                while self.buckets[slot] != ANNOT_EMPTY_SLOT {
+                    slot = (slot + 1) & mask;
+                }
+                self.buckets[slot] = i as u32;
+            }
+        } else {
+            let tx = &txs[new_idx as usize];
+            let h = hash_annot_tx_key(tx.chrom_id, tx.tx_id.as_bytes());
+            let mask = self.buckets.len() - 1;
+            let mut slot = (h as usize) & mask;
+            while self.buckets[slot] != ANNOT_EMPTY_SLOT {
+                slot = (slot + 1) & mask;
+            }
+            self.buckets[slot] = new_idx;
+        }
+    }
 }
 
 /// Read up to 2 magic bytes safely across short reads and `EINTR` (works on regular files and FIFOs).
@@ -176,7 +318,20 @@ pub(crate) fn read_magic_2(reader: &mut dyn Read) -> io::Result<([u8; 2], usize)
     Ok((magic, filled))
 }
 
-/// FIFO-safe, multi-member `.gz` / `bgzip`-safe reader returning a `BufReader`.
+struct EintrRetryRead<R: Read>(R);
+
+impl<R: Read> Read for EintrRetryRead<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        loop {
+            match self.0.read(buf) {
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                other => return other,
+            }
+        }
+    }
+}
+
+/// FIFO-safe, multi-member `.gz` / `bgzip`-safe reader returning a `BufReader` (`EINTR`-retrying).
 pub(crate) fn open_text_or_gz_fifo_safe(path: &Path) -> Result<BufReader<Box<dyn Read + Send>>> {
     let mut file = File::open(path).map_err(|source| LangurError::IoPath {
         path: path.to_path_buf(),
@@ -186,60 +341,13 @@ pub(crate) fn open_text_or_gz_fifo_safe(path: &Path) -> Result<BufReader<Box<dyn
         path: path.to_path_buf(),
         source,
     })?;
-    let chained = Cursor::new(magic[..n].to_vec()).chain(file);
+    let chained = Cursor::new(magic[..n].to_vec()).chain(EintrRetryRead(file));
     let boxed: Box<dyn Read + Send> = if n == 2 && magic == [0x1f, 0x8b] {
         Box::new(MultiGzDecoder::new(chained))
     } else {
         Box::new(chained)
     };
     Ok(BufReader::with_capacity(256 * 1024, boxed))
-}
-
-/// Read up to `N` leading bytes safely across short reads and `EINTR` (works on regular files and FIFOs).
-fn read_exact_up_to<const N: usize>(reader: &mut dyn Read) -> io::Result<([u8; N], usize)> {
-    let mut buf = [0u8; N];
-    let mut filled = 0usize;
-    while filled < N {
-        match reader.read(&mut buf[filled..]) {
-            Ok(0) => break,
-            Ok(k) => filled += k,
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e),
-        }
-    }
-    Ok((buf, filled))
-}
-
-/// FIFO-safe, UTF-8 BOM-safe FASTA reader supporting plain and multi-member `.fa.gz` / `bgzip`.
-fn open_fasta_reader_fifo_safe(path: &Path) -> Result<Box<dyn FastxReader>> {
-    let mut file = File::open(path).map_err(|source| LangurError::IoPath {
-        path: path.to_path_buf(),
-        source,
-    })?;
-    let (magic, n) = read_magic_2(&mut file).map_err(|source| LangurError::IoPath {
-        path: path.to_path_buf(),
-        source,
-    })?;
-    let chained = Cursor::new(magic[..n].to_vec()).chain(file);
-    let mut decompressed: Box<dyn Read + Send> = if n == 2 && magic == [0x1f, 0x8b] {
-        Box::new(MultiGzDecoder::new(chained))
-    } else {
-        Box::new(chained)
-    };
-    // Strip UTF-8 BOM (EF BB BF) from the decompressed FASTA stream if present
-    let (head, hn) = read_exact_up_to::<3>(&mut decompressed).map_err(|source| {
-        LangurError::IoPath {
-            path: path.to_path_buf(),
-            source,
-        }
-    })?;
-    let prefix = if hn == 3 && head == [0xEF, 0xBB, 0xBF] {
-        Vec::new()
-    } else {
-        head[..hn].to_vec()
-    };
-    let reader: Box<dyn Read + Send> = Box::new(Cursor::new(prefix).chain(decompressed));
-    parse_fastx_reader(reader).map_err(|e| LangurError::Fasta(format!("{}: {e}", path.display())))
 }
 
 /// Extract `gene_id`, `transcript_id`, canonical `tag` priority rank, and optional `transcript_biotype` rank.
@@ -264,15 +372,7 @@ fn parse_gtf_attrs(attrs: &str) -> (Option<&str>, Option<&str>, u8, Option<u8>) 
             "gene_id" => gene_id = Some(val),
             "transcript_id" => tx_id = Some(val),
             "transcript_biotype" | "transcript_type" => {
-                let r = if val.eq_ignore_ascii_case("protein_coding") {
-                    0
-                } else if val.eq_ignore_ascii_case("nonsense_mediated_decay")
-                    || val.eq_ignore_ascii_case("non_stop_decay")
-                {
-                    2
-                } else {
-                    1
-                };
+                let r = classify_biotype_bytes(val.as_bytes());
                 biotype_rank = Some(match biotype_rank {
                     Some(prev) => prev.min(r),
                     None => r,
@@ -281,17 +381,7 @@ fn parse_gtf_attrs(attrs: &str) -> (Option<&str>, Option<&str>, u8, Option<u8>) 
             "tag" => {
                 for tok in val.split(',') {
                     let t = tok.trim().trim_matches('"');
-                    let r = if t.eq_ignore_ascii_case("MANE_Select")
-                        || t.eq_ignore_ascii_case("MANE Select")
-                    {
-                        0
-                    } else if t.eq_ignore_ascii_case("Ensembl_canonical") {
-                        1
-                    } else if t.eq_ignore_ascii_case("appris_principal_1") {
-                        2
-                    } else {
-                        3
-                    };
+                    let r = classify_tag_bytes(t.as_bytes());
                     if r < tag_rank {
                         tag_rank = r;
                     }
@@ -303,87 +393,380 @@ fn parse_gtf_attrs(attrs: &str) -> (Option<&str>, Option<&str>, u8, Option<u8>) 
     (gene_id, tx_id, tag_rank, biotype_rank)
 }
 
-fn load_annotation_gtf(path: &Path) -> Result<GtfAnnotIndex> {
-    let mut reader = open_text_or_gz_fifo_safe(path)?;
-    // Key by `(chrom, transcript_id)` so PAR_Y / alt-contig duplicate transcript IDs never merge
-    let mut tx_map: FxHashMap<(String, String), TxBuilder> = FxHashMap::default();
-    let mut line = String::new();
-    let mut is_first = true;
+fn classify_biotype_bytes(val: &[u8]) -> u8 {
+    if val.eq_ignore_ascii_case(b"protein_coding") {
+        0
+    } else if val.eq_ignore_ascii_case(b"nonsense_mediated_decay")
+        || val.eq_ignore_ascii_case(b"non_stop_decay")
+    {
+        2
+    } else {
+        1
+    }
+}
 
-    loop {
-        line.clear();
-        let n = reader.read_line(&mut line)?;
-        if n == 0 {
+fn classify_tag_bytes(tok: &[u8]) -> u8 {
+    if tok.eq_ignore_ascii_case(b"MANE_Select") || tok.eq_ignore_ascii_case(b"MANE Select") {
+        0
+    } else if tok.eq_ignore_ascii_case(b"Ensembl_canonical") {
+        1
+    } else if tok.eq_ignore_ascii_case(b"appris_principal_1") {
+        2
+    } else {
+        3
+    }
+}
+
+fn trim_ascii_ws(mut b: &[u8]) -> &[u8] {
+    while let Some(&c) = b.first() {
+        if c.is_ascii_whitespace() {
+            b = &b[1..];
+        } else {
             break;
         }
-        let mut s = line.as_str();
+    }
+    while let Some(&c) = b.last() {
+        if c.is_ascii_whitespace() {
+            b = &b[..b.len() - 1];
+        } else {
+            break;
+        }
+    }
+    b
+}
+
+fn trim_ascii_quotes(mut b: &[u8]) -> &[u8] {
+    while let Some(&b'"') = b.first() {
+        b = &b[1..];
+    }
+    while let Some(&b'"') = b.last() {
+        b = &b[..b.len() - 1];
+    }
+    b
+}
+
+fn parse_u32_ascii(bytes: &[u8]) -> Option<u32> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut val: u32 = 0;
+    for &b in bytes {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        val = val.checked_mul(10)?.checked_add((b - b'0') as u32)?;
+    }
+    Some(val)
+}
+
+fn gene_base_bytes(gid: &[u8]) -> &[u8] {
+    match memchr::memchr(b'.', gid) {
+        Some(pos) => &gid[..pos],
+        None => gid,
+    }
+}
+
+type ParsedGtfAttrsBytes<'a> = (Option<&'a [u8]>, Option<&'a [u8]>, u8, Option<u8>);
+
+/// ASCII fast-path byte scanner matching `parse_gtf_attrs` exactly (with UTF-8 fallback when any byte >= 0x80 or 0x0B).
+fn parse_gtf_attrs_bytes(attrs: &[u8]) -> ParsedGtfAttrsBytes<'_> {
+    if attrs.iter().any(|&b| b >= 0x80 || b == 0x0B) {
+        if let Ok(s) = std::str::from_utf8(attrs) {
+            let (gid, tid, tr, br) = parse_gtf_attrs(s);
+            return (gid.map(str::as_bytes), tid.map(str::as_bytes), tr, br);
+        }
+    }
+
+    let mut gene_id: Option<&[u8]> = None;
+    let mut tx_id: Option<&[u8]> = None;
+    let mut tag_rank: u8 = 3;
+    let mut biotype_rank: Option<u8> = None;
+
+    let mut rest = attrs;
+    while !rest.is_empty() {
+        let part = match memchr::memchr(b';', rest) {
+            Some(semi) => {
+                let p = &rest[..semi];
+                rest = &rest[semi + 1..];
+                p
+            }
+            None => {
+                let p = rest;
+                rest = &[];
+                p
+            }
+        };
+        let part = trim_ascii_ws(part);
+        if part.is_empty() {
+            continue;
+        }
+        let mut sep = 0usize;
+        while sep < part.len() && !part[sep].is_ascii_whitespace() && part[sep] != b'=' {
+            sep += 1;
+        }
+        if sep >= part.len() {
+            continue;
+        }
+        let key = &part[..sep];
+        // Skip irrelevant GENCODE attributes before scanning/trimming values.
+        let kind: u8 = match key {
+            b"gene_id" => 1,
+            b"transcript_id" => 2,
+            b"transcript_biotype" | b"transcript_type" => 3,
+            b"tag" => 4,
+            _ => continue,
+        };
+        let val = trim_ascii_quotes(trim_ascii_ws(&part[sep + 1..]));
+        if val.is_empty() {
+            continue;
+        }
+        match kind {
+            1 => gene_id = Some(val),
+            2 => tx_id = Some(val),
+            3 => {
+                let r = classify_biotype_bytes(val);
+                biotype_rank = Some(match biotype_rank {
+                    Some(prev) => prev.min(r),
+                    None => r,
+                });
+            }
+            4 => {
+                let mut vrest = val;
+                while !vrest.is_empty() {
+                    let tok = match memchr::memchr(b',', vrest) {
+                        Some(comma) => {
+                            let t = &vrest[..comma];
+                            vrest = &vrest[comma + 1..];
+                            t
+                        }
+                        None => {
+                            let t = vrest;
+                            vrest = &[];
+                            t
+                        }
+                    };
+                    let t = trim_ascii_quotes(trim_ascii_ws(tok));
+                    let r = classify_tag_bytes(t);
+                    if r < tag_rank {
+                        tag_rank = r;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    (gene_id, tx_id, tag_rank, biotype_rank)
+}
+
+#[allow(dead_code)]
+fn load_annotation_gtf(path: &Path) -> Result<GtfAnnotIndex> {
+    load_annotation_gtf_with_filter(path, None)
+}
+
+fn load_annotation_gtf_with_filter(
+    path: &Path,
+    needed_gene_bases: Option<&FxHashSet<Vec<u8>>>,
+) -> Result<GtfAnnotIndex> {
+    let mut reader = open_text_or_gz_fifo_safe(path)?;
+
+    let mut chroms = AnnotStringInterner::new();
+    let mut genes = AnnotStringInterner::new();
+    let mut txs: Vec<AnnotTxAccum> = Vec::new();
+    let mut tx_index = AnnotTxIndex::new();
+    let mut last_tx: Option<u32> = None;
+    let mut last_skip_gene: Vec<u8> = Vec::new();
+    let mut last_keep_gene: Vec<u8> = Vec::new();
+
+    let mut is_first = true;
+    let mut line_buf: Vec<u8> = Vec::with_capacity(512);
+
+    let mut process_line = |raw_line: &[u8]| -> Result<()> {
+        if !raw_line.is_ascii() && std::str::from_utf8(raw_line).is_err() {
+            return Err(LangurError::Io(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "stream did not contain valid UTF-8",
+            )));
+        }
+        let mut s = raw_line;
         if is_first {
             is_first = false;
-            if let Some(stripped) = s.strip_prefix('\u{FEFF}') {
+            if let Some(stripped) = s.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
                 s = stripped;
             }
         }
-        let trimmed = s.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        let mut cols = trimmed.split('\t');
-        let chrom = match cols.next() {
-            Some(c) if !c.is_empty() => c,
-            _ => continue,
-        };
-        let _src = cols.next();
-        let feature = match cols.next() {
-            Some(f) => f,
-            None => continue,
-        };
-        if feature != "exon"
-            && feature != "CDS"
-            && feature != "stop_codon"
-            && feature != "transcript"
+        // Strip ASCII whitespace first, then fall back to `str::trim()` if any leading/trailing
+        // non-ASCII or vertical-tab (`0x0B`) byte remains (exact parity with `str::trim()`).
+        let ascii_trimmed = trim_ascii_ws(s);
+        let trimmed: &[u8] = if ascii_trimmed
+            .first()
+            .is_some_and(|&b| b >= 0x80 || b == 0x0B)
+            || ascii_trimmed
+                .last()
+                .is_some_and(|&b| b >= 0x80 || b == 0x0B)
         {
-            continue;
+            std::str::from_utf8(ascii_trimmed)
+                .map_or(ascii_trimmed, |st| st.trim().as_bytes())
+        } else {
+            ascii_trimmed
+        };
+        if trimmed.is_empty() || trimmed[0] == b'#' {
+            return Ok(());
         }
-        let start: u32 = match cols.next().and_then(|v| v.parse().ok()) {
-            Some(v) if v >= 1 => v,
-            _ => continue,
+
+        // Column 0: chrom
+        let Some(t1) = memchr::memchr(b'\t', trimmed) else {
+            return Ok(());
         };
-        let end: u32 = match cols.next().and_then(|v| v.parse().ok()) {
-            Some(v) if v >= start => v,
-            _ => continue,
-        };
-        let _score = cols.next();
-        let strand_str = cols.next().unwrap_or(".");
-        if strand_str != "+" && strand_str != "-" {
-            continue;
+        let chrom = &trimmed[..t1];
+        if chrom.is_empty() {
+            return Ok(());
         }
-        let is_pos = strand_str == "+";
-        let frame_str = cols.next().unwrap_or(".");
-        let phase: u8 = match frame_str {
-            "1" => 1,
-            "2" => 2,
-            _ => 0,
+        // Column 1: source
+        let rest = &trimmed[t1 + 1..];
+        let Some(t2) = memchr::memchr(b'\t', rest) else {
+            return Ok(());
         };
-        let attrs = match cols.next() {
-            Some(a) => a,
-            None => continue,
+        // Column 2: feature
+        let rest = &rest[t2 + 1..];
+        let Some(t3) = memchr::memchr(b'\t', rest) else {
+            return Ok(());
         };
-        let (Some(gid), Some(tid), rank, bt_rank) = parse_gtf_attrs(attrs) else {
-            continue;
+        let feature = &rest[..t3];
+        let feat_kind: u8 = match feature {
+            b"exon" => 1,
+            b"CDS" => 2,
+            b"stop_codon" => 3,
+            b"transcript" => 4,
+            _ => return Ok(()),
         };
 
-        let key = (chrom.to_owned(), tid.to_owned());
-        let entry = tx_map.entry(key).or_insert_with(|| TxBuilder {
-            tx_id: tid.to_owned(),
-            chrom: chrom.to_owned(),
-            gene_id: gid.to_owned(),
-            is_pos,
-            biotype_rank: bt_rank,
-            tag_rank: rank,
-            exons: Vec::new(),
-            cds_segments: Vec::new(),
-            stop_codons: Vec::new(),
-        });
+        // Column 3: start
+        let rest = &rest[t3 + 1..];
+        let Some(t4) = memchr::memchr(b'\t', rest) else {
+            return Ok(());
+        };
+        let Some(start) = parse_u32_ascii(&rest[..t4]) else {
+            return Ok(());
+        };
+        if start < 1 {
+            return Ok(());
+        }
+
+        // Column 4: end
+        let rest = &rest[t4 + 1..];
+        let Some(t5) = memchr::memchr(b'\t', rest) else {
+            return Ok(());
+        };
+        let Some(end) = parse_u32_ascii(&rest[..t5]) else {
+            return Ok(());
+        };
+        if end < start {
+            return Ok(());
+        }
+
+        // Column 5: score
+        let rest = &rest[t5 + 1..];
+        let Some(t6) = memchr::memchr(b'\t', rest) else {
+            return Ok(());
+        };
+
+        // Column 6: strand
+        let rest = &rest[t6 + 1..];
+        let Some(t7) = memchr::memchr(b'\t', rest) else {
+            return Ok(());
+        };
+        let strand_bytes = &rest[..t7];
+        let is_pos = match strand_bytes {
+            b"+" => true,
+            b"-" => false,
+            _ => return Ok(()),
+        };
+
+        // Column 7: frame/phase
+        let rest = &rest[t7 + 1..];
+        let Some(t8) = memchr::memchr(b'\t', rest) else {
+            return Ok(());
+        };
+        let phase: u8 = match &rest[..t8] {
+            b"1" => 1,
+            b"2" => 2,
+            _ => 0,
+        };
+
+        // Column 8: attributes (truncate at any extra 9th tab to match `split('\t')`)
+        let attrs_rest = &rest[t8 + 1..];
+        let attrs = match memchr::memchr(b'\t', attrs_rest) {
+            Some(t9) => &attrs_rest[..t9],
+            None => attrs_rest,
+        };
+        let (Some(gid), Some(tid), rank, bt_rank) = parse_gtf_attrs_bytes(attrs) else {
+            return Ok(());
+        };
+
+        if let Some(needed) = needed_gene_bases {
+            if gid == last_skip_gene.as_slice() {
+                return Ok(());
+            }
+            if gid != last_keep_gene.as_slice() {
+                if !needed.contains(gene_base_bytes(gid)) {
+                    last_skip_gene.clear();
+                    last_skip_gene.extend_from_slice(gid);
+                    return Ok(());
+                }
+                last_keep_gene.clear();
+                last_keep_gene.extend_from_slice(gid);
+            }
+        }
+
+        let chrom_id = chroms.intern(chrom);
+        let tx_idx = if let Some(prev) = last_tx {
+            let p = &txs[prev as usize];
+            if p.chrom_id == chrom_id && p.tx_id.as_bytes() == tid {
+                prev as usize
+            } else if let Some(found) = tx_index.get(&txs, chrom_id, tid) {
+                last_tx = Some(found);
+                found as usize
+            } else {
+                let gene_id = genes.intern(gid);
+                let new_idx = txs.len() as u32;
+                txs.push(AnnotTxAccum {
+                    tx_id: String::from_utf8_lossy(tid).into_owned(),
+                    chrom_id,
+                    gene_id,
+                    is_pos,
+                    biotype_rank: bt_rank,
+                    tag_rank: rank,
+                    exons: Vec::new(),
+                    cds_segments: Vec::new(),
+                    stop_codons: Vec::new(),
+                });
+                tx_index.insert(&txs, new_idx);
+                last_tx = Some(new_idx);
+                new_idx as usize
+            }
+        } else if let Some(found) = tx_index.get(&txs, chrom_id, tid) {
+            last_tx = Some(found);
+            found as usize
+        } else {
+            let gene_id = genes.intern(gid);
+            let new_idx = txs.len() as u32;
+            txs.push(AnnotTxAccum {
+                tx_id: String::from_utf8_lossy(tid).into_owned(),
+                chrom_id,
+                gene_id,
+                is_pos,
+                biotype_rank: bt_rank,
+                tag_rank: rank,
+                exons: Vec::new(),
+                cds_segments: Vec::new(),
+                stop_codons: Vec::new(),
+            });
+            tx_index.insert(&txs, new_idx);
+            last_tx = Some(new_idx);
+            new_idx as usize
+        };
+
+        let entry = &mut txs[tx_idx];
         if rank < entry.tag_rank {
             entry.tag_rank = rank;
         }
@@ -393,25 +776,64 @@ fn load_annotation_gtf(path: &Path) -> Result<GtfAnnotIndex> {
                 None => r,
             });
         }
-        match feature {
-            "exon" => entry.exons.push((start, end)),
-            "CDS" => entry.cds_segments.push((start, end, phase)),
-            "stop_codon" => entry.stop_codons.push((start, end)),
+        match feat_kind {
+            1 => entry.exons.push((start, end)),
+            2 => entry.cds_segments.push((start, end, phase)),
+            3 => entry.stop_codons.push((start, end)),
             _ => {}
         }
+        Ok(())
+    };
+
+    loop {
+        let buf = reader.fill_buf()?;
+        if buf.is_empty() {
+            if !line_buf.is_empty() {
+                process_line(&line_buf)?;
+                line_buf.clear();
+            }
+            break;
+        }
+        let mut pos = 0usize;
+        let len = buf.len();
+        if !line_buf.is_empty() {
+            if let Some(nl) = memchr::memchr(b'\n', buf) {
+                line_buf.extend_from_slice(&buf[..nl]);
+                process_line(&line_buf)?;
+                line_buf.clear();
+                pos = nl + 1;
+            } else {
+                line_buf.extend_from_slice(buf);
+                reader.consume(len);
+                continue;
+            }
+        }
+        while pos < len {
+            if let Some(rel_nl) = memchr::memchr(b'\n', &buf[pos..]) {
+                process_line(&buf[pos..pos + rel_nl])?;
+                pos += rel_nl + 1;
+            } else {
+                line_buf.extend_from_slice(&buf[pos..]);
+                break;
+            }
+        }
+        reader.consume(len);
     }
+
+    drop(tx_index);
+    let chrom_strings = chroms.strings;
+    let gene_strings = genes.strings;
 
     let mut idx = GtfAnnotIndex::default();
     // Deterministic materialization across genes & contigs
-    let mut txs_all: Vec<TxBuilder> = tx_map.into_values().collect();
-    txs_all.sort_by(|a, b| {
-        a.gene_id
-            .cmp(&b.gene_id)
-            .then_with(|| a.chrom.cmp(&b.chrom))
+    txs.sort_by(|a, b| {
+        gene_strings[a.gene_id as usize]
+            .cmp(&gene_strings[b.gene_id as usize])
+            .then_with(|| chrom_strings[a.chrom_id as usize].cmp(&chrom_strings[b.chrom_id as usize]))
             .then_with(|| a.tx_id.cmp(&b.tx_id))
     });
 
-    for mut tb in txs_all {
+    for mut tb in txs {
         if tb.exons.is_empty() {
             // Rare GTF with CDS lines only (no exon lines): fall back to CDS intervals as exons
             if tb.cds_segments.is_empty() {
@@ -467,8 +889,8 @@ fn load_annotation_gtf(path: &Path) -> Result<GtfAnnotIndex> {
                 (clen, cmin, cmax, start_gen, phase)
             };
 
-        let gene_id = tb.gene_id;
-        let chrom = tb.chrom;
+        let gene_id = gene_strings[tb.gene_id as usize].clone();
+        let chrom = chrom_strings[tb.chrom_id as usize].clone();
         if let Some((base, _)) = gene_id.split_once('.') {
             idx.by_gene_noversion
                 .entry((chrom.clone(), base.to_owned()))
@@ -1878,8 +2300,12 @@ pub fn annotate_diff_file(
         }
     }
 
-    // 2. Load GTF exon & CDS annotations
-    let gtf = load_annotation_gtf(gtf_path)?;
+    // 2. Load GTF exon & CDS annotations (filtered to gene_id bases present in the input diff)
+    let needed_gene_bases: FxHashSet<Vec<u8>> = rows
+        .iter()
+        .map(|r| gene_base_bytes(r.gene_id.as_bytes()).to_vec())
+        .collect();
+    let gtf = load_annotation_gtf_with_filter(gtf_path, Some(&needed_gene_bases))?;
 
     // 3. Stream FASTA one chromosome at a time, annotating rows on each chrom in parallel
     let mut results: Vec<Option<EventAnnotation>> = vec![None; rows.len()];
@@ -1887,10 +2313,12 @@ pub fn annotate_diff_file(
     let mut seen_chroms: FxHashSet<String> = FxHashSet::default();
 
     if !by_chrom.is_empty() {
-        let mut fa = open_fasta_reader_fifo_safe(fasta_path)?;
-        while let Some(rec_res) = fa.next() {
-            let rec = rec_res.map_err(|e| LangurError::Fasta(format!("FASTA parse error: {e}")))?;
-            let chrom_name = std::str::from_utf8(rec.id())
+        let mut fa = StreamingFastaReader::open(fasta_path)?;
+        while let Some(rec) = fa
+            .next_record()
+            .map_err(|e| LangurError::Fasta(format!("FASTA parse error: {e}")))?
+        {
+            let chrom_name = std::str::from_utf8(rec.id)
                 .unwrap_or("")
                 .split_whitespace()
                 .next()
@@ -1902,14 +2330,14 @@ pub fn annotate_diff_file(
                 continue;
             };
             matched_chroms += 1;
-            let seq = rec.seq();
+            let seq = rec.seq;
             let annotated_chunk: Vec<(usize, EventAnnotation)> = row_indices
                 .par_iter()
                 .map(|&ri| {
                     let r = &rows[ri];
                     let ann = annotate_single_event(
                         &gtf,
-                        Some(&seq),
+                        Some(seq),
                         chrom_name,
                         &r.gene_id,
                         r.ev_start,
@@ -1992,8 +2420,9 @@ pub fn annotate_diff_file(
     };
 
     let write_rows = |writer: &mut dyn Write, sum: &mut AnnotateSummary| -> io::Result<()> {
-        writer.write_all(out_header.as_bytes())?;
-        let mut line_out = String::with_capacity(320);
+        const OUT_BUF_FLUSH_BYTES: usize = 256 * 1024;
+        let mut out_buf = String::with_capacity(OUT_BUF_FLUSH_BYTES + 1024);
+        out_buf.push_str(&out_header);
         for (r, ann_opt) in rows.iter().zip(results.iter()) {
             let ann = ann_opt.as_ref().expect("all rows populated");
             match ann.consequence {
@@ -2028,10 +2457,9 @@ pub fn annotate_diff_file(
                 "Circular_RNA" => sum.circular_rna += 1,
                 _ => sum.unannotated_na += 1,
             }
-            line_out.clear();
-            line_out.push_str(&r.raw_line);
-            line_out.push('\t');
-            line_out.push_str(&ann.fmt_columns());
+            out_buf.push_str(&r.raw_line);
+            out_buf.push('\t');
+            out_buf.push_str(&ann.fmt_columns());
             if let Some(ref dt) = dge_table {
                 let dstat = dt.by_gene.get(&r.gene_id).copied();
                 let tag = classify_mechanism_tag(
@@ -2046,17 +2474,23 @@ pub fn annotate_diff_file(
                     dt.is_continuous,
                     cfg,
                 );
-                line_out.push('\t');
-                line_out.push_str(&fmt_opt_stat(dstat.and_then(|d| d.log2fc), false));
-                line_out.push('\t');
-                line_out.push_str(&fmt_opt_stat(dstat.and_then(|d| d.pvalue), true));
-                line_out.push('\t');
-                line_out.push_str(&fmt_opt_stat(dstat.and_then(|d| d.fdr), true));
-                line_out.push('\t');
-                line_out.push_str(tag);
+                out_buf.push('\t');
+                out_buf.push_str(&fmt_opt_stat(dstat.and_then(|d| d.log2fc), false));
+                out_buf.push('\t');
+                out_buf.push_str(&fmt_opt_stat(dstat.and_then(|d| d.pvalue), true));
+                out_buf.push('\t');
+                out_buf.push_str(&fmt_opt_stat(dstat.and_then(|d| d.fdr), true));
+                out_buf.push('\t');
+                out_buf.push_str(tag);
             }
-            line_out.push('\n');
-            writer.write_all(line_out.as_bytes())?;
+            out_buf.push('\n');
+            if out_buf.len() >= OUT_BUF_FLUSH_BYTES {
+                writer.write_all(out_buf.as_bytes())?;
+                out_buf.clear();
+            }
+        }
+        if !out_buf.is_empty() {
+            writer.write_all(out_buf.as_bytes())?;
         }
         Ok(())
     };
@@ -2874,5 +3308,51 @@ GPAR\t1\tchr2:150-158\t+\tCE\t0.5\t0.1\t0.4\t1e-3\t1e-2
             classify_mechanism_tag("CE", "In-frame_CDS", Some(20), Some(0.003), Some(0.001), Some(1.0), true, Some(DgeGeneStat { log2fc: Some(-0.008), pvalue: Some(1e-4), fdr: Some(0.01) }), true, &cfg),
             "Complex_Coupled"
         );
+    }
+
+    #[test]
+    fn test_load_annotation_gtf_byte_scanner_and_gene_filter_parity() {
+        let dir = tempfile::tempdir().unwrap();
+        let gtf_path = dir.path().join("annot_filter.gtf");
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
+        raw.extend_from_slice(
+            concat!(
+                "# comment line\r\n",
+                "chr1\tHAVANA\tgene\t1\t500\t.\t+\t.\tgene_id \"ENSG000001.12\";\r\n",
+                "chr1\tHAVANA\ttranscript\t1\t500\t.\t+\t.\tgene_id \"ENSG000001.12\"; transcript_id \"ENST000001.1\"; transcript_type \"protein_coding\"; tag \"MANE_Select\";\r\n",
+                "chr1\tHAVANA\texon\t1\t200\t.\t+\t.\tgene_id \"ENSG000001.12\"; transcript_id \"ENST000001.1\";\r\n",
+                "chr1\tHAVANA\tCDS\t50\t200\t.\t+\t0\tgene_id \"ENSG000001.12\"; transcript_id \"ENST000001.1\";\r\n",
+                "chr1\tHAVANA\texon\t300\t500\t.\t+\t.\tgene_id \"ENSG000001.12\"; transcript_id \"ENST000001.1\";\r\n",
+                "chr1\tHAVANA\tCDS\t300\t450\t.\t+\t1\tgene_id \"ENSG000001.12\"; transcript_id \"ENST000001.1\";\r\n",
+                "chr1\tHAVANA\tstop_codon\t451\t453\t.\t+\t0\tgene_id \"ENSG000001.12\"; transcript_id \"ENST000001.1\";\r\n",
+                "chr1\tHAVANA\texon\t1000\t1200\t.\t-\t.\tgene_id \"ENSG000002.3\"; transcript_id \"ENST000002.1\"; tag \"Ensembl_canonical\";\n"
+            )
+            .as_bytes(),
+        );
+        std::fs::write(&gtf_path, &raw).unwrap();
+
+        let full = load_annotation_gtf(&gtf_path).unwrap();
+        assert_eq!(full.by_gene.len(), 2);
+
+        // Request only ENSG000001.5 (different version suffix!) -> must match ENSG000001.12 via base!
+        let mut needed = FxHashSet::default();
+        needed.insert(gene_base_bytes(b"ENSG000001.5").to_vec());
+        let filt = load_annotation_gtf_with_filter(&gtf_path, Some(&needed)).unwrap();
+        assert_eq!(filt.by_gene.len(), 1);
+        assert!(filt.by_gene.contains_key("ENSG000001.12"));
+        assert!(!filt.by_gene.contains_key("ENSG000002.3"));
+
+        let tx_full = select_reference_tx(&full, "ENSG000001.5", "chr1", true, 50, 200).unwrap();
+        let tx_filt = select_reference_tx(&filt, "ENSG000001.5", "chr1", true, 50, 200).unwrap();
+        assert_eq!(tx_full.tx_id, tx_filt.tx_id);
+        assert_eq!(tx_full.exons, tx_filt.exons);
+        assert_eq!(tx_full.cds_len, tx_filt.cds_len);
+        assert_eq!(tx_full.cds_min, tx_filt.cds_min);
+        assert_eq!(tx_full.cds_max, tx_filt.cds_max);
+        assert_eq!(tx_full.cds_start_genomic, tx_filt.cds_start_genomic);
+        assert_eq!(tx_full.cds_start_phase, tx_filt.cds_start_phase);
+        assert_eq!(tx_full.tag_rank, 0);
+        assert_eq!(tx_full.biotype_rank, 0);
     }
 }

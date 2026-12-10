@@ -587,10 +587,13 @@ impl PostingVec {
             };
             (rp, lo, hi)
         } else {
-            debug_assert!(!matches!(
-                self,
-                Self::BijectivePartitioned { .. } | Self::CollidingPartitioned { .. }
-            ));
+            assert!(
+                !matches!(
+                    self,
+                    Self::BijectivePartitioned { .. } | Self::CollidingPartitioned { .. }
+                ),
+                "partitioned PostingVec cannot be indexed with mismatched bucket_bits={bucket_bits}/key_lo_bits={key_lo_bits}"
+            );
             let slice = self.part_slice(0);
             let lo = if b_start == 0 {
                 0
@@ -972,8 +975,9 @@ where
     } else {
         0
     };
-    let est_total = (total_csg_bases.saturating_mul(2)
-        + total_anno_jncs.saturating_mul(2 * params.k.saturating_sub(1)))
+    let est_total = total_csg_bases
+        .saturating_mul(2)
+        .saturating_add(total_anno_jncs.saturating_mul(2 * params.k.saturating_sub(1)))
         / (params.w + 1);
     let init_part_cap = if num_genes >= 256 {
         (est_total / NUM_RADIX_PARTS).saturating_mul(108) / 100
