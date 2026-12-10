@@ -2,10 +2,7 @@ use clap::Args;
 use std::path::PathBuf;
 use std::time::Instant;
 use langur_core::annotation::{BamSupplementOptions, GtfOptions, SjFormat, SjSupplementOptions};
-use langur_core::index::{
-    build_index_from_files, write_exons_tsv_gz, write_paths_tsv_gz, DecoyMode, IndexBuildConfig,
-    MmapIndex,
-};
+use langur_core::index::{build_index_with_aux_from_files, DecoyMode, IndexBuildConfig};
 use langur_core::Result;
 
 #[derive(Args)]
@@ -163,13 +160,16 @@ pub fn run(args: IndexArgs) -> Result<()> {
         cfg.minimizer_w
     );
 
-    let stats = build_index_from_files(&args.fasta, &args.gtf, &idx_path, &cfg)?;
-
-    let mmap_idx = MmapIndex::open(&idx_path)?;
     let exons_path = PathBuf::from(format!("{aux_prefix}.exons.tsv.gz"));
     let paths_path = PathBuf::from(format!("{aux_prefix}.paths.tsv.gz"));
-    write_exons_tsv_gz(&exons_path, &mmap_idx)?;
-    write_paths_tsv_gz(&paths_path, &mmap_idx)?;
+    let stats = build_index_with_aux_from_files(
+        &args.fasta,
+        &args.gtf,
+        &idx_path,
+        &exons_path,
+        &paths_path,
+        &cfg,
+    )?;
 
     let elapsed = t0.elapsed().as_secs_f64();
     if stats.sj_junctions_loaded > 0 || !args.sj.is_empty() {

@@ -6,8 +6,8 @@ pub mod format;
 pub mod minimizer;
 
 pub use build::{
-    build_index_from_files, build_index_from_memory, write_exons_tsv_gz, write_paths_tsv_gz,
-    DecoyMode, IndexBuildConfig, IndexBuildStats,
+    build_index_from_files, build_index_from_memory, build_index_with_aux_from_files,
+    write_exons_tsv_gz, write_paths_tsv_gz, DecoyMode, IndexBuildConfig, IndexBuildStats,
 };
 pub use format::{
     AnnoJunctionRecord, ChromRecord, DecoyLookup, DecoyRecord, GeneRecord, IndexHeader,

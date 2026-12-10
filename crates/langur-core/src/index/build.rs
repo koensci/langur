@@ -11,7 +11,7 @@ use crate::index::decoy::{
 };
 use crate::index::format::{
     write_index_file, AnnoJunctionRecord, ChromRecord, DecoyRecord, GeneRecord, IndexBuffers,
-    IndexHeader, MmapIndex, NodeRecord, PackedSeedHit, SectionTag, StringPoolBuilder,
+    IndexHeader, MmapIndex, NodeRecord, PackedSeedHit, SectionTag, StrRef, StringPoolBuilder,
     TranscriptRecord, FLAG_HAS_BAM_NOVEL, FLAG_HAS_DECOYS, FLAG_HAS_JNC_SEEDS,
     FLAG_HASH_MAY_COLLIDE, FLAG_KEY_LO_U16, LIDX_MAGIC, LIDX_VERSION,
 };
@@ -191,6 +191,35 @@ pub fn build_index_from_files(
     fasta_path: &Path,
     gtf_path: &Path,
     out_idx_path: &Path,
+    cfg: &IndexBuildConfig,
+) -> Result<IndexBuildStats> {
+    build_index_from_files_impl(fasta_path, gtf_path, out_idx_path, None, cfg)
+}
+
+/// Build a `.lidx` index and write Whippet2-compatible `.exons.tsv.gz` and `.paths.tsv.gz`
+/// directly from the in-memory flattened tables without reopening the `.lidx` via `mmap`.
+pub fn build_index_with_aux_from_files(
+    fasta_path: &Path,
+    gtf_path: &Path,
+    out_idx_path: &Path,
+    out_exons_path: &Path,
+    out_paths_path: &Path,
+    cfg: &IndexBuildConfig,
+) -> Result<IndexBuildStats> {
+    build_index_from_files_impl(
+        fasta_path,
+        gtf_path,
+        out_idx_path,
+        Some((out_exons_path, out_paths_path)),
+        cfg,
+    )
+}
+
+fn build_index_from_files_impl(
+    fasta_path: &Path,
+    gtf_path: &Path,
+    out_idx_path: &Path,
+    aux_paths: Option<(&Path, &Path)>,
     cfg: &IndexBuildConfig,
 ) -> Result<IndexBuildStats> {
     cfg.validate()?;
@@ -382,6 +411,7 @@ pub fn build_index_from_files(
 
     finalize_and_write_index(
         out_idx_path,
+        aux_paths,
         &chrom_list,
         &chrom_gene_ranges,
         all_graphs,
@@ -557,6 +587,7 @@ pub fn build_index_from_memory(
 
     finalize_and_write_index(
         out_idx_path,
+        None,
         &chrom_list,
         &chrom_gene_ranges,
         all_graphs,
@@ -576,6 +607,7 @@ pub fn build_index_from_memory(
 #[allow(clippy::too_many_arguments)]
 fn finalize_and_write_index(
     out_idx_path: &Path,
+    aux_paths: Option<(&Path, &Path)>,
     chrom_list: &[(String, u32)],
     chrom_gene_ranges: &[(u32, u32)],
     all_graphs: Vec<BuiltSpliceGraph>,
@@ -870,7 +902,7 @@ fn finalize_and_write_index(
 
     let file_size_bytes = write_index_file(out_idx_path, &buffers)?;
 
-    Ok(IndexBuildStats {
+    let stats = IndexBuildStats {
         num_chroms: buffers.chroms.len(),
         num_genes: buffers.genes.len(),
         num_nodes: buffers.nodes.len(),
@@ -886,7 +918,34 @@ fn finalize_and_write_index(
         sj_novel_ss,
         sj_junctions_loaded,
         file_size_bytes,
-    })
+    };
+
+    if let Some((exons_path, paths_path)) = aux_paths {
+        // Release large minimizer/decoy/sequence buffers before opening gzip writers.
+        let (string_pool, chroms, genes, nodes, transcripts, tx_nodes) = {
+            let b = buffers;
+            (
+                b.string_pool,
+                b.chroms,
+                b.genes,
+                b.nodes,
+                b.transcripts,
+                b.tx_nodes,
+            )
+        };
+        let aux = AuxTableView {
+            string_pool: &string_pool,
+            chroms: &chroms,
+            genes: &genes,
+            nodes: &nodes,
+            transcripts: &transcripts,
+            tx_nodes: &tx_nodes,
+        };
+        write_exons_tsv_gz_from_tables(exons_path, &aux)?;
+        write_paths_tsv_gz_from_tables(paths_path, &aux)?;
+    }
+
+    Ok(stats)
 }
 
 fn extract_fasta_id(raw: &[u8]) -> String {
@@ -894,8 +953,56 @@ fn extract_fasta_id(raw: &[u8]) -> String {
     s.split_whitespace().next().unwrap_or(s).to_owned()
 }
 
+struct AuxTableView<'a> {
+    string_pool: &'a [u8],
+    chroms: &'a [ChromRecord],
+    genes: &'a [GeneRecord],
+    nodes: &'a [NodeRecord],
+    transcripts: &'a [TranscriptRecord],
+    tx_nodes: &'a [u16],
+}
+
+impl<'a> AuxTableView<'a> {
+    fn from_mmap(idx: &'a MmapIndex) -> Self {
+        Self {
+            string_pool: idx.string_pool(),
+            chroms: idx.chroms(),
+            genes: idx.genes(),
+            nodes: idx.nodes(),
+            transcripts: idx.transcripts(),
+            tx_nodes: idx.tx_nodes(),
+        }
+    }
+
+    fn get_str(&self, s: StrRef) -> &'a str {
+        let start = s.offset as usize;
+        let end = start + (s.len as usize);
+        std::str::from_utf8(&self.string_pool[start..end]).unwrap_or("")
+    }
+
+    fn gene_nodes(&self, gene: &GeneRecord) -> &'a [NodeRecord] {
+        let s = gene.node_offset as usize;
+        &self.nodes[s..s + (gene.num_nodes as usize)]
+    }
+
+    fn gene_transcripts(&self, gene: &GeneRecord) -> &'a [TranscriptRecord] {
+        let s = gene.tx_offset as usize;
+        &self.transcripts[s..s + (gene.num_tx as usize)]
+    }
+
+    fn transcript_nodes(&self, tx_idx: usize) -> &'a [u16] {
+        let tx = &self.transcripts[tx_idx];
+        let s = tx.tx_node_offset as usize;
+        &self.tx_nodes[s..s + (tx.num_nodes as usize)]
+    }
+}
+
 /// Write Whippet2-compatible `<prefix>.exons.tsv.gz` directly from an open `MmapIndex`.
 pub fn write_exons_tsv_gz(path: &Path, idx: &MmapIndex) -> Result<()> {
+    write_exons_tsv_gz_from_tables(path, &AuxTableView::from_mmap(idx))
+}
+
+fn write_exons_tsv_gz_from_tables(path: &Path, aux: &AuxTableView<'_>) -> Result<()> {
     let file = File::create(path).map_err(|source| LangurError::IoPath {
         path: path.to_path_buf(),
         source,
@@ -903,18 +1010,24 @@ pub fn write_exons_tsv_gz(path: &Path, idx: &MmapIndex) -> Result<()> {
     let mut w = GzEncoder::new(BufWriter::with_capacity(512 * 1024, file), Compression::fast());
     writeln!(w, "Gene\tPotential_Exon\tWhippet_Nodes\tIs_Annotated")?;
 
-    for (gidx, gene) in idx.genes().iter().enumerate() {
-        let gname = idx.get_str(gene.gene_id);
-        let chrom = idx.get_str(idx.chroms()[gene.chrom_id as usize].name);
+    for gene in aux.genes {
+        let gname = aux.get_str(gene.gene_id);
+        let chrom = aux.get_str(aux.chroms[gene.chrom_id as usize].name);
         let strand_ch = if gene.is_pos_strand() { '+' } else { '-' };
-        let nodes = idx.gene_nodes(gidx as u32);
-        let txs = idx.gene_transcripts(gidx as u32);
+        let nodes = aux.gene_nodes(gene);
+        let txs = aux.gene_transcripts(gene);
 
         for i in 0..nodes.len() {
             if nodes[i].left_edge().is_exon_start() {
                 for j in i..nodes.len() {
                     if nodes[j].right_edge().is_exon_stop() {
-                        let is_anno = is_range_in_any_tx(idx, gene.tx_offset as usize, txs.len(), i as u16, j as u16);
+                        let is_anno = is_range_in_any_tx(
+                            aux,
+                            gene.tx_offset as usize,
+                            txs.len(),
+                            i as u16,
+                            j as u16,
+                        );
                         let (coord_s, coord_e) = if gene.is_pos_strand() {
                             (nodes[i].genomic_coord, nodes[j].genomic_coord + nodes[j].len.saturating_sub(1))
                         } else {
@@ -941,9 +1054,15 @@ pub fn write_exons_tsv_gz(path: &Path, idx: &MmapIndex) -> Result<()> {
     Ok(())
 }
 
-fn is_range_in_any_tx(idx: &MmapIndex, tx_off: usize, num_tx: usize, lo: u16, hi: u16) -> bool {
+fn is_range_in_any_tx(
+    aux: &AuxTableView<'_>,
+    tx_off: usize,
+    num_tx: usize,
+    lo: u16,
+    hi: u16,
+) -> bool {
     for t in 0..num_tx {
-        let tnodes = idx.transcript_nodes(tx_off + t);
+        let tnodes = aux.transcript_nodes(tx_off + t);
         if let Ok(pos) = tnodes.binary_search(&lo) {
             let span = (hi - lo + 1) as usize;
             if pos + span <= tnodes.len()
@@ -958,6 +1077,10 @@ fn is_range_in_any_tx(idx: &MmapIndex, tx_off: usize, num_tx: usize, lo: u16, hi
 
 /// Write Whippet2-compatible `<prefix>.paths.tsv.gz` directly from an open `MmapIndex`.
 pub fn write_paths_tsv_gz(path: &Path, idx: &MmapIndex) -> Result<()> {
+    write_paths_tsv_gz_from_tables(path, &AuxTableView::from_mmap(idx))
+}
+
+fn write_paths_tsv_gz_from_tables(path: &Path, aux: &AuxTableView<'_>) -> Result<()> {
     let file = File::create(path).map_err(|source| LangurError::IoPath {
         path: path.to_path_buf(),
         source,
@@ -965,12 +1088,12 @@ pub fn write_paths_tsv_gz(path: &Path, idx: &MmapIndex) -> Result<()> {
     let mut w = GzEncoder::new(BufWriter::with_capacity(512 * 1024, file), Compression::fast());
     writeln!(w, "Gene\tIsoform\tPath\tEdges")?;
 
-    for (gidx, gene) in idx.genes().iter().enumerate() {
-        let gname = idx.get_str(gene.gene_id);
-        let txs = idx.gene_transcripts(gidx as u32);
+    for gene in aux.genes {
+        let gname = aux.get_str(gene.gene_id);
+        let txs = aux.gene_transcripts(gene);
         for (rel, tx) in txs.iter().enumerate() {
-            let tx_name = idx.get_str(tx.tx_id);
-            let tnodes = idx.transcript_nodes(gene.tx_offset as usize + rel);
+            let tx_name = aux.get_str(tx.tx_id);
+            let tnodes = aux.transcript_nodes(gene.tx_offset as usize + rel);
             write!(w, "{gname}\t{tx_name}\t")?;
             for (k, &n) in tnodes.iter().enumerate() {
                 if k > 0 {
