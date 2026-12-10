@@ -5,7 +5,10 @@
 use crate::annotation::{RefGene, RefTx};
 use crate::error::{Result, LangurError};
 use crate::graph::edge_type::EdgeType;
-use crate::graph::gc::{expected_gc, GC_BINS, GC_WINDOW_LEN};
+use crate::graph::gc::{
+    accumulate_gc_50, accumulate_gc_50_dual, expected_gc, normalize_gc_counts, GC_BINS,
+    GC_WINDOW_LEN,
+};
 use crate::seq::{
     append_normalized, append_revcomp_normalized, encode_flank_lsb_from_end, encode_flank_msb,
     ASCII_COMPLEMENT, ASCII_NORM,
@@ -433,21 +436,24 @@ pub fn build_splice_graph(gene: &RefGene, chrom_seq: &[u8]) -> Result<BuiltSplic
     // Build annotated transcript paths, prefix lengths, ExpectedGC, and annotated splice junctions
     let mut transcripts = Vec::with_capacity(gene.reftx.len());
     let mut jnc_counts: FxHashMap<(u16, u16), u16> = FxHashMap::default();
-    let mut tx_seq_buf: Vec<u8> = Vec::new();
+    let use_node_gc_cache =
+        gene.reftx.len() > 1 && nodes.iter().any(|n| (n.len as usize) >= GC_WINDOW_LEN);
+    let mut node_gc_cache: Vec<Option<[u32; GC_BINS]>> = if use_node_gc_cache {
+        vec![None; nodes.len()]
+    } else {
+        Vec::new()
+    };
+    const OVERLAP: usize = GC_WINDOW_LEN - 1;
+    let mut bridge_buf = [0u8; 2 * OVERLAP];
 
     for tx in &gene.reftx {
         let tx_nodes = build_annotated_path(&nodes, tx, strand);
         let mut prefix_lens = Vec::with_capacity(tx_nodes.len());
-        tx_seq_buf.clear();
         let mut running_len: u32 = 0;
 
         for &nid in &tx_nodes {
             prefix_lens.push(running_len);
-            let nd = &nodes[nid as usize];
-            let s = nd.gene_seq_offset as usize;
-            let e = s + (nd.len as usize);
-            tx_seq_buf.extend_from_slice(&seq[s..e]);
-            running_len += nd.len;
+            running_len += nodes[nid as usize].len;
         }
 
         // Extract annotated splice junctions between consecutive transcript nodes
@@ -465,7 +471,74 @@ pub fn build_splice_graph(gene: &RefGene, chrom_seq: &[u8]) -> Result<BuiltSplic
             }
         }
 
-        let gc = expected_gc(&tx_seq_buf, GC_WINDOW_LEN);
+        let gc = if (running_len as usize) < GC_WINDOW_LEN {
+            [0.0f32; GC_BINS]
+        } else if !use_node_gc_cache
+            && (tx_nodes.last().unwrap() - tx_nodes.first().unwrap()) as usize + 1
+                == tx_nodes.len()
+        {
+            // Single-transcript gene with contiguous CSG nodes: scan slice directly in `seq`.
+            let first = &nodes[*tx_nodes.first().unwrap() as usize];
+            let last = &nodes[*tx_nodes.last().unwrap() as usize];
+            let start = first.gene_seq_offset as usize;
+            let end = (last.gene_seq_offset + last.len) as usize;
+            expected_gc(&seq[start..end], GC_WINDOW_LEN)
+        } else {
+            let mut c0 = [0u32; GC_BINS];
+            let mut c1 = [0u32; GC_BINS];
+            let mut tail_len = 0usize;
+
+            for &nid in &tx_nodes {
+                let nd = &nodes[nid as usize];
+                let nlen = nd.len as usize;
+                if nlen == 0 {
+                    continue;
+                }
+                let s = nd.gene_seq_offset as usize;
+                let node_seq = &seq[s..s + nlen];
+
+                if nlen < GC_WINDOW_LEN {
+                    let new_len = tail_len + nlen;
+                    bridge_buf[tail_len..new_len].copy_from_slice(node_seq);
+                    if new_len >= GC_WINDOW_LEN {
+                        accumulate_gc_50_dual(&bridge_buf[..new_len], &mut c0, &mut c1);
+                        let drop_n = new_len - OVERLAP;
+                        bridge_buf.copy_within(drop_n..new_len, 0);
+                        tail_len = OVERLAP;
+                    } else {
+                        tail_len = new_len;
+                    }
+                } else {
+                    if tail_len > 0 {
+                        let bridge_len = tail_len + OVERLAP;
+                        bridge_buf[tail_len..bridge_len].copy_from_slice(&node_seq[..OVERLAP]);
+                        accumulate_gc_50_dual(&bridge_buf[..bridge_len], &mut c0, &mut c1);
+                    }
+                    if use_node_gc_cache {
+                        let hist = if let Some(cached) = node_gc_cache[nid as usize] {
+                            cached
+                        } else {
+                            let mut h = [0u32; GC_BINS];
+                            accumulate_gc_50(node_seq, &mut h);
+                            node_gc_cache[nid as usize] = Some(h);
+                            h
+                        };
+                        for (dst, &src) in c0.iter_mut().zip(&hist) {
+                            *dst += src;
+                        }
+                    } else {
+                        accumulate_gc_50_dual(node_seq, &mut c0, &mut c1);
+                    }
+                    bridge_buf[..OVERLAP].copy_from_slice(&node_seq[nlen - OVERLAP..]);
+                    tail_len = OVERLAP;
+                }
+            }
+
+            for (dst, &src) in c0.iter_mut().zip(&c1) {
+                *dst += src;
+            }
+            normalize_gc_counts(&c0)
+        };
         transcripts.push(BuiltTx {
             tx_id: tx.tx_id.clone(),
             tx_start: tx.tx_start,

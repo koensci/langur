@@ -4,35 +4,128 @@
 pub const GC_BINS: usize = 20;
 pub const GC_WINDOW_LEN: usize = 50;
 
+const BIN_LUT_50: [u8; 64] = {
+    let mut lut = [0u8; 64];
+    let mut c = 0;
+    while c < 64 {
+        let bin = (c * GC_BINS) / GC_WINDOW_LEN;
+        lut[c] = if bin >= GC_BINS {
+            (GC_BINS - 1) as u8
+        } else {
+            bin as u8
+        };
+        c += 1;
+    }
+    lut
+};
+
 #[inline]
 fn is_gc(b: u8) -> u32 {
-    matches!(b, b'G' | b'g' | b'C' | b'c') as u32
+    // Clearing bits 5 (0x20, ASCII case) and 2 (0x04, 'G' vs 'C') maps
+    // exclusively {'C', 'G', 'c', 'g'} (0x43, 0x47, 0x63, 0x67) to b'C'.
+    ((b & !0x24) == b'C') as u32
+}
+
+/// Accumulate 50-bp sliding-window GC bin counts for `seq` across two alternating
+/// histogram banks (`c0`, `c1`) to avoid consecutive store-to-load stalls.
+pub(crate) fn accumulate_gc_50_dual(
+    seq: &[u8],
+    c0: &mut [u32; GC_BINS],
+    c1: &mut [u32; GC_BINS],
+) {
+    if seq.len() < GC_WINDOW_LEN {
+        return;
+    }
+
+    let mut gc: usize = 0;
+    for &b in &seq[..GC_WINDOW_LEN] {
+        gc += is_gc(b) as usize;
+    }
+    c0[BIN_LUT_50[gc & 63] as usize] += 1;
+
+    let out_s = &seq[..seq.len() - GC_WINDOW_LEN];
+    let in_s = &seq[GC_WINDOW_LEN..];
+    let (out_chunks, out_rem) = out_s.as_chunks::<2>();
+    let (in_chunks, in_rem) = in_s.as_chunks::<2>();
+    for (&[o0, o1], &[i0, i1]) in out_chunks.iter().zip(in_chunks) {
+        gc = gc + is_gc(i0) as usize - is_gc(o0) as usize;
+        c1[BIN_LUT_50[gc & 63] as usize] += 1;
+        gc = gc + is_gc(i1) as usize - is_gc(o1) as usize;
+        c0[BIN_LUT_50[gc & 63] as usize] += 1;
+    }
+    if let (Some(&o), Some(&i)) = (out_rem.first(), in_rem.first()) {
+        gc = gc + is_gc(i) as usize - is_gc(o) as usize;
+        c1[BIN_LUT_50[gc & 63] as usize] += 1;
+    }
+}
+
+/// Accumulate 50-bp sliding-window GC bin counts for `seq` into `counts`.
+pub(crate) fn accumulate_gc_50(seq: &[u8], counts: &mut [u32; GC_BINS]) {
+    let mut c1 = [0u32; GC_BINS];
+    accumulate_gc_50_dual(seq, counts, &mut c1);
+    for (dst, &src) in counts.iter_mut().zip(&c1) {
+        *dst += src;
+    }
+}
+
+/// Convert integer 20-bin GC window counts to a normalized `[f32; GC_BINS]` distribution,
+/// bit-identical to repeated `+= 1.0f32` accumulation and normalization.
+pub(crate) fn normalize_gc_counts(counts: &[u32; GC_BINS]) -> [f32; GC_BINS] {
+    let mut bins = [0.0f32; GC_BINS];
+    let mut sum = 0.0f32;
+    for (dst, &cnt) in bins.iter_mut().zip(counts) {
+        // Matches repeated `+= 1.0f32` IEEE-754 saturation at 2^24 exactly.
+        let v = cnt.min(1 << 24) as f32;
+        *dst = v;
+        sum += v;
+    }
+    if sum > 0.0 {
+        let inv_sum = 1.0 / sum;
+        for b in &mut bins {
+            *b *= inv_sum;
+        }
+    }
+    bins
 }
 
 /// Compute normalized 20-bin expected GC distribution over sliding windows of `window_len` bp.
 /// Matches `Whippet2.jl/src/graph.jl::ExpectedGC` (`div(gc_content, 0.05)` clamped to `0..GC_BINS`).
 pub fn expected_gc(seq: &[u8], window_len: usize) -> [f32; GC_BINS] {
-    let mut bins = [0.0f32; GC_BINS];
     if window_len == 0 || seq.len() < window_len {
-        return bins;
+        return [0.0f32; GC_BINS];
     }
 
+    if seq.len() <= u32::MAX as usize {
+        let mut counts = [0u32; GC_BINS];
+        if window_len == GC_WINDOW_LEN {
+            accumulate_gc_50(seq, &mut counts);
+        } else {
+            let mut gc_count: u32 = 0;
+            for &b in &seq[..window_len] {
+                gc_count += is_gc(b);
+            }
+            let bin = ((gc_count as usize) * GC_BINS / window_len).min(GC_BINS - 1);
+            counts[bin] += 1;
+            for (&out_b, &in_b) in seq.iter().zip(&seq[window_len..]) {
+                gc_count = gc_count + is_gc(in_b) - is_gc(out_b);
+                let bin = ((gc_count as usize) * GC_BINS / window_len).min(GC_BINS - 1);
+                counts[bin] += 1;
+            }
+        }
+        return normalize_gc_counts(&counts);
+    }
+
+    let mut bins = [0.0f32; GC_BINS];
     let mut gc_count: u32 = 0;
     for &b in &seq[..window_len] {
         gc_count += is_gc(b);
     }
-
-    let n_windows = seq.len() - window_len + 1;
-
-    for i in 0..n_windows {
-        // Exact integer binning: avoids IEEE-754 boundary drift (e.g. 35/50 = 0.70 / 0.05 = 13.9999...)
+    let bin = ((gc_count as usize) * GC_BINS / window_len).min(GC_BINS - 1);
+    bins[bin] += 1.0;
+    for (&out_b, &in_b) in seq.iter().zip(&seq[window_len..]) {
+        gc_count = gc_count + is_gc(in_b) - is_gc(out_b);
         let bin = ((gc_count as usize) * GC_BINS / window_len).min(GC_BINS - 1);
         bins[bin] += 1.0;
-
-        if i + window_len < seq.len() {
-            gc_count -= is_gc(seq[i]);
-            gc_count += is_gc(seq[i + window_len]);
-        }
     }
 
     let sum: f32 = bins.iter().sum();
