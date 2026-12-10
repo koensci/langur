@@ -23,7 +23,7 @@ pub struct DiscoverArgs {
     #[arg(short = 'o', long = "out", default_value = "./discovered.sj.tsv", help_heading = "Inputs & Outputs")]
     pub out: PathBuf,
 
-    /// Optional output BED6+3 path for de novo poly(A)-clipped cleavage sites (use with `langur quant --pas <bed> --pas-merge-gtf`)
+    /// Optional output BED6+3 path for de novo poly(A)-clipped cleavage sites (use with `langur quant --pas <bed>`, optionally with `--pas-merge-gtf`)
     #[arg(long = "pas-out", help_heading = "Inputs & Outputs")]
     pub pas_out: Option<PathBuf>,
 

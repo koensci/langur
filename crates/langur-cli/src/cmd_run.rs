@@ -75,8 +75,8 @@ pub struct RunArgs {
     #[arg(long = "pas-min-score", default_value_t = 0.0, help_heading = "Discovery & Modalities")]
     pub pas_min_score: f64,
 
-    /// Gene-selective GTF fallback for genes with 0 passing --pas BED hits (auto-enabled when --discover generates PAS without --pas)
-    #[arg(long = "pas-merge-gtf", requires = "pas", conflicts_with = "no_apa", help_heading = "Discovery & Modalities")]
+    /// Opt-in gene-selective GTF fallback for genes with 0 passing --pas / discovered BED hits (requires --pas or --discover)
+    #[arg(long = "pas-merge-gtf", conflicts_with = "no_apa", help_heading = "Discovery & Modalities")]
     pub pas_merge_gtf: bool,
 
     /// Enable circular back-splicing (`BS`) quantification and differential testing
@@ -266,10 +266,16 @@ pub fn run(args: RunArgs) -> Result<()> {
         index_dir.join("langur.lidx")
     };
 
+    if args.pas_merge_gtf && args.pas.is_none() && !args.discover {
+        return Err(LangurError::InvalidParam(
+            "--pas-merge-gtf requires --pas or --discover".into(),
+        ));
+    }
+
     // --- Stage 2: Optional De Novo Discovery + Index Augmentation ---
     let mut active_idx_path = base_idx_path.clone();
     let mut active_pas_bed = args.pas.clone();
-    let mut merge_gtf_pas = args.pas_merge_gtf;
+    let merge_gtf_pas = args.pas_merge_gtf;
 
     if args.discover {
         step += 1;
@@ -327,7 +333,6 @@ pub fn run(args: RunArgs) -> Result<()> {
             );
             if dsum.pas_sites > 0 {
                 active_pas_bed = Some(pas_out);
-                merge_gtf_pas = true;
             }
         }
 

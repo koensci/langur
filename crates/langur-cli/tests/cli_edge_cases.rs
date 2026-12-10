@@ -2224,8 +2224,11 @@ fn test_cli_pas_merge_gtf_and_run_discover_hybrid_apa() {
     assert!(apa_hyb.contains("G_DISC\t"), "hybrid should include G_DISC:\n{apa_hyb}");
     assert!(apa_hyb.contains("G_GTF\t"), "hybrid should recover 0-BED G_GTF:\n{apa_hyb}");
 
-    // 3. End-to-end `langur run --discover` WITHOUT --pas auto-enables hybrid merge;
-    //    `langur run --discover --pas external.bed` keeps BED-only mode.
+    // 3. End-to-end `langur run --discover`:
+    //    - default (no --pas-merge-gtf): keeps strict BED-only mode on discovered.pas.bed;
+    //    - opt-in `--pas-merge-gtf`: enables gene-selective GTF fallback for 0-BED genes;
+    //    - `--pas-merge-gtf` without `--pas` or `--discover`: rejected cleanly;
+    //    - `--discover --pas external.bed`: keeps BED-only mode.
     let manifest = dir.join("samples.csv");
     fs::write(
         &manifest,
@@ -2243,7 +2246,22 @@ fn test_cli_pas_merge_gtf_and_run_discover_hybrid_apa() {
     )
     .unwrap();
 
-    let run_hyb = dir.join("run_discover_no_pas");
+    // Guard: `langur run --pas-merge-gtf` without --pas or --discover must fail
+    let st_bad_run = Command::new(langur_bin())
+        .args(["run", "--index"])
+        .arg(&idx)
+        .args(["--samples"])
+        .arg(&manifest)
+        .args(["--formula", "~ condition", "--pas-merge-gtf", "-o"])
+        .arg(dir.join("run_bad_merge"))
+        .output()
+        .expect("langur run --pas-merge-gtf without --pas or --discover");
+    assert!(
+        !st_bad_run.status.success(),
+        "expected `langur run --pas-merge-gtf` without --pas/--discover to fail"
+    );
+
+    let run_default = dir.join("run_discover_default");
     let st_r1 = Command::new(langur_bin())
         .args(["run", "--index"])
         .arg(&idx)
@@ -2254,13 +2272,32 @@ fn test_cli_pas_merge_gtf_and_run_discover_hybrid_apa() {
         .args(["--samples"])
         .arg(&manifest)
         .args(["--formula", "~ condition", "--stranded", "fr", "--discover", "--discover-min-reads", "3", "--discover-min-samples", "2", "--no-decoys", "-o"])
+        .arg(&run_default)
+        .output()
+        .expect("langur run --discover (default opt-out merge)");
+    assert!(st_r1.status.success(), "run --discover failed:\n{}", String::from_utf8_lossy(&st_r1.stderr));
+    let run_apa_default = read_gz(run_default.join("quant/S1.apa.gz"));
+    assert!(run_apa_default.contains("G_DISC\t"), "run --discover must keep discovered G_DISC:\n{run_apa_default}");
+    assert!(!run_apa_default.contains("G_GTF\t"), "run --discover without --pas-merge-gtf must keep BED-only:\n{run_apa_default}");
+
+    let run_hyb = dir.join("run_discover_merge_optin");
+    let st_r1_optin = Command::new(langur_bin())
+        .args(["run", "--index"])
+        .arg(&idx)
+        .args(["--fasta"])
+        .arg(&fa)
+        .args(["--gtf"])
+        .arg(&gtf)
+        .args(["--samples"])
+        .arg(&manifest)
+        .args(["--formula", "~ condition", "--stranded", "fr", "--discover", "--discover-min-reads", "3", "--discover-min-samples", "2", "--pas-merge-gtf", "--no-decoys", "-o"])
         .arg(&run_hyb)
         .output()
-        .expect("langur run --discover (atlas-free)");
-    assert!(st_r1.status.success(), "run --discover failed:\n{}", String::from_utf8_lossy(&st_r1.stderr));
+        .expect("langur run --discover --pas-merge-gtf (opt-in)");
+    assert!(st_r1_optin.status.success(), "run --discover --pas-merge-gtf failed:\n{}", String::from_utf8_lossy(&st_r1_optin.stderr));
     let run_apa_hyb = read_gz(run_hyb.join("quant/S1.apa.gz"));
-    assert!(run_apa_hyb.contains("G_DISC\t"), "run --discover must keep discovered G_DISC:\n{run_apa_hyb}");
-    assert!(run_apa_hyb.contains("G_GTF\t"), "run --discover without --pas must recover GTF G_GTF:\n{run_apa_hyb}");
+    assert!(run_apa_hyb.contains("G_DISC\t"), "opt-in --pas-merge-gtf must keep discovered G_DISC:\n{run_apa_hyb}");
+    assert!(run_apa_hyb.contains("G_GTF\t"), "opt-in --pas-merge-gtf must recover 0-BED GTF G_GTF:\n{run_apa_hyb}");
 
     let run_ext = dir.join("run_discover_ext_pas");
     let st_r2 = Command::new(langur_bin())

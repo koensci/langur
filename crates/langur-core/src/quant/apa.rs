@@ -41,13 +41,11 @@ pub struct ApaConfig {
     pub priming_mask: bool,
     /// Tolerance (bp) around terminal 3'-UTR boundaries when matching external `--pas` BED sites (default `50`).
     pub bed_end_pad_bp: u32,
-    /// Gene-selective GTF fallback when `--pas` is supplied (default `false`).
-    /// Kept `false` for curated external atlases (PolyASite 2.0 / PolyA_DB) so `Q-H1` phantom-ALE
-    /// filtering stays intact; enabled automatically by `langur run --discover` when `--pas` is
-    /// sourced from sparse de novo `discover --pas-out` clips. Genes with `>= 1` unmasked passing
-    /// BED PAS site stay purely BED-anchored (preventing noisy internal GENCODE transcript ends
-    /// from diluting deep-cohort BED accuracy), while genes with `0` passing BED hits cleanly fall
-    /// back to annotated GTF terminal ends (rescuing shallow cohorts and FLD calibration genes).
+    /// Opt-in gene-selective GTF fallback when `--pas` is supplied (default `false`).
+    /// Genes with `>= 1` unmasked passing BED PAS site on a valid exclusive 3'-UTR block stay
+    /// purely BED-anchored (preventing noisy internal GENCODE transcript ends from diluting
+    /// deep-cohort BED accuracy), while genes with `0` passing exclusive-block BED hits cleanly
+    /// fall back to annotated GTF terminal ends (rescuing shallow cohorts and FLD calibration genes).
     pub merge_gtf_pas: bool,
     /// Deterministic RNG seed for Dirichlet-bootstrap `Inf_Var` estimation (default `42`).
     pub seed: u64,

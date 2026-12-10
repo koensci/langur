@@ -43,7 +43,7 @@ langur run \
 ```
 
 - Pass `-x index/my_index.lidx` to reuse an existing index (skip base `index` build).
-- Omit `--discover` for annotated-only runs; when `--discover` is enabled and `--pas` is omitted, `langur run` automatically extracts de novo poly(A) cleavage sites alongside cryptic junctions and enables gene-selective `--pas-merge-gtf` (keeping BED-covered genes purely poly(A)-anchored while falling back to GTF ends on 0-BED genes).
+- Omit `--discover` for annotated-only runs; when `--discover` is enabled and `--pas` is omitted, `langur run` automatically extracts de novo poly(A) cleavage sites alongside cryptic junctions and uses them directly for APA (add opt-in `--pas-merge-gtf` on shallow cohorts to fall back to GTF terminal ends on genes with 0 passing discovered PAS hits).
 - Opens directly with `uvx marimo run --sandbox results/study/langur_report.py` (or `uvx marimo edit --sandbox`).
 
 For Snakemake/Nextflow/HPC pipelines or custom stage parameters, all modular subcommands remain available below.
