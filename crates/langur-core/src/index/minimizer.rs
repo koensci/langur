@@ -11,6 +11,13 @@ use crate::index::format::{
 use crate::seq::{extract_minimizers, is_bijective_hash, Minimizer};
 use rayon::prelude::*;
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+const RADIX_BITS: u32 = 6;
+const NUM_RADIX_PARTS: usize = 1 << RADIX_BITS;
+const EXTRACT_BATCH_GENES: usize = 2048;
+const EXTRACT_WORK_GRAIN: usize = 16;
+
 /// Compact 16-byte raw posting used for all bijective `k <= 27` builds (`33%` smaller than 24-byte).
 #[derive(Copy, Clone, Debug)]
 pub struct BijectivePosting {
@@ -27,10 +34,110 @@ pub struct CollidingPosting {
 }
 
 /// Polymorphic container storing compact 16-byte postings whenever hashing is strictly bijective
-/// (`k <= 27`) and 24-byte postings only when collision detection is required (`k > 27`).
+/// (`k <= 27`) and 24-byte postings only when collision detection is required (`k > 27`), either
+/// flat or top-bit radix-partitioned into `NUM_RADIX_PARTS` contiguous hash partitions.
 pub enum PostingVec {
     Bijective(Vec<BijectivePosting>),
     Colliding(Vec<CollidingPosting>),
+    BijectivePartitioned {
+        parts: Vec<Vec<BijectivePosting>>,
+        hash_shift: u32,
+    },
+    CollidingPartitioned {
+        parts: Vec<Vec<CollidingPosting>>,
+        hash_shift: u32,
+    },
+}
+
+#[derive(Copy, Clone)]
+enum PostingSlice<'a> {
+    Bijective(&'a [BijectivePosting]),
+    Colliding(&'a [CollidingPosting]),
+}
+
+impl<'a> PostingSlice<'a> {
+    fn len(self) -> usize {
+        match self {
+            Self::Bijective(s) => s.len(),
+            Self::Colliding(s) => s.len(),
+        }
+    }
+
+    fn hash_at(self, i: usize) -> u64 {
+        match self {
+            Self::Bijective(s) => s[i].hash,
+            Self::Colliding(s) => s[i].hash,
+        }
+    }
+
+    fn hit_at(self, i: usize) -> PackedSeedHit {
+        match self {
+            Self::Bijective(s) => s[i].hit,
+            Self::Colliding(s) => s[i].hit,
+        }
+    }
+
+    fn canon_at(self, i: usize) -> u64 {
+        match self {
+            Self::Bijective(_) => 0,
+            Self::Colliding(s) => s[i].canon_kmer,
+        }
+    }
+
+    fn partition_point_bucket(self, target_bucket: usize, key_lo_bits: u32) -> usize {
+        let tb = target_bucket as u64;
+        match self {
+            Self::Bijective(s) => s.partition_point(|p| (p.hash >> key_lo_bits) < tb),
+            Self::Colliding(s) => s.partition_point(|p| (p.hash >> key_lo_bits) < tb),
+        }
+    }
+}
+
+fn compact_bijective_partition(
+    part: &mut Vec<BijectivePosting>,
+    max_csg_occ: usize,
+    min_raw_cap: usize,
+) {
+    let n = part.len();
+    let cap = min_raw_cap.max(max_csg_occ.saturating_add(1));
+    if n <= cap {
+        return;
+    }
+    let mut read = 0usize;
+    let mut write = 0usize;
+    while read < n {
+        let h = part[read].hash;
+        let run_start = read;
+        read += 1;
+        while read < n && part[read].hash == h {
+            read += 1;
+        }
+        let run_len = read - run_start;
+        if run_len <= cap {
+            if write != run_start {
+                part.copy_within(run_start..read, write);
+            }
+            write += run_len;
+        } else {
+            let mut kept = 0usize;
+            let mut uniq = 0usize;
+            let mut last_hit = 0u64;
+            for i in run_start..read {
+                let p = part[i];
+                if kept == 0 || p.hit.0 != last_hit {
+                    last_hit = p.hit.0;
+                    uniq += 1;
+                }
+                part[write] = p;
+                write += 1;
+                kept += 1;
+                if kept >= cap && uniq > max_csg_occ {
+                    break;
+                }
+            }
+        }
+    }
+    part.truncate(write);
 }
 
 impl PostingVec {
@@ -46,6 +153,8 @@ impl PostingVec {
         match self {
             Self::Bijective(v) => v.len(),
             Self::Colliding(v) => v.len(),
+            Self::BijectivePartitioned { parts, .. } => parts.iter().map(Vec::len).sum(),
+            Self::CollidingPartitioned { parts, .. } => parts.iter().map(Vec::len).sum(),
         }
     }
 
@@ -57,6 +166,39 @@ impl PostingVec {
         match self {
             Self::Bijective(v) => v.par_sort_unstable_by_key(|p| (p.hash, p.hit.0)),
             Self::Colliding(v) => v.par_sort_unstable_by_key(|p| (p.hash, p.hit.0)),
+            Self::BijectivePartitioned { parts, .. } => {
+                parts.par_iter_mut().for_each(|part| {
+                    part.par_sort_unstable_by_key(|p| (p.hash, p.hit.0));
+                });
+            }
+            Self::CollidingPartitioned { parts, .. } => {
+                parts.par_iter_mut().for_each(|part| {
+                    part.par_sort_unstable_by_key(|p| (p.hash, p.hit.0));
+                });
+            }
+        }
+    }
+
+    /// Sort all postings in parallel, and in bijective mode cap any hash run once it has
+    /// kept at least `min_raw_cap` raw postings and strictly more than `max_csg_occ` unique hits.
+    pub fn sort_and_cap_parallel(&mut self, max_csg_occ: usize, min_raw_cap: usize) {
+        match self {
+            Self::Bijective(v) => {
+                v.par_sort_unstable_by_key(|p| (p.hash, p.hit.0));
+                compact_bijective_partition(v, max_csg_occ, min_raw_cap);
+            }
+            Self::Colliding(v) => v.par_sort_unstable_by_key(|p| (p.hash, p.hit.0)),
+            Self::BijectivePartitioned { parts, .. } => {
+                parts.par_iter_mut().for_each(|part| {
+                    part.par_sort_unstable_by_key(|p| (p.hash, p.hit.0));
+                    compact_bijective_partition(part, max_csg_occ, min_raw_cap);
+                });
+            }
+            Self::CollidingPartitioned { parts, .. } => {
+                parts.par_iter_mut().for_each(|part| {
+                    part.par_sort_unstable_by_key(|p| (p.hash, p.hit.0));
+                });
+            }
         }
     }
 
@@ -69,38 +211,120 @@ impl PostingVec {
                 canon_kmer,
                 hit,
             }),
+            Self::BijectivePartitioned { parts, hash_shift } => {
+                let p = ((hash >> *hash_shift) as usize) & (parts.len() - 1);
+                parts[p].push(BijectivePosting { hash, hit });
+            }
+            Self::CollidingPartitioned { parts, hash_shift } => {
+                let p = ((hash >> *hash_shift) as usize) & (parts.len() - 1);
+                parts[p].push(CollidingPosting {
+                    hash,
+                    canon_kmer,
+                    hit,
+                });
+            }
         }
     }
 
-    #[inline]
-    fn hash_at(&self, i: usize) -> u64 {
+    fn radix_bucket_shift(&self, bucket_bits: u16, key_lo_bits: u32) -> Option<u32> {
+        let bb = bucket_bits as u32;
+        if bb < RADIX_BITS {
+            return None;
+        }
+        let expected_shift = bb + key_lo_bits - RADIX_BITS;
         match self {
-            Self::Bijective(v) => v[i].hash,
-            Self::Colliding(v) => v[i].hash,
+            Self::BijectivePartitioned { parts, hash_shift }
+                if parts.len() == NUM_RADIX_PARTS && *hash_shift == expected_shift =>
+            {
+                Some(bb - RADIX_BITS)
+            }
+            Self::CollidingPartitioned { parts, hash_shift }
+                if parts.len() == NUM_RADIX_PARTS && *hash_shift == expected_shift =>
+            {
+                Some(bb - RADIX_BITS)
+            }
+            _ => None,
         }
     }
 
-    #[inline]
-    fn hit_at(&self, i: usize) -> PackedSeedHit {
+    fn part_slice(&self, part_idx: usize) -> PostingSlice<'_> {
         match self {
-            Self::Bijective(v) => v[i].hit,
-            Self::Colliding(v) => v[i].hit,
+            Self::Bijective(v) => PostingSlice::Bijective(v.as_slice()),
+            Self::Colliding(v) => PostingSlice::Colliding(v.as_slice()),
+            Self::BijectivePartitioned { parts, .. } => {
+                PostingSlice::Bijective(parts[part_idx].as_slice())
+            }
+            Self::CollidingPartitioned { parts, .. } => {
+                PostingSlice::Colliding(parts[part_idx].as_slice())
+            }
         }
     }
 
-    #[inline]
-    fn canon_at(&self, i: usize) -> u64 {
-        match self {
-            Self::Bijective(_) => 0,
-            Self::Colliding(v) => v[i].canon_kmer,
+    fn bucket_range_in_part(
+        &self,
+        b_start: usize,
+        b_end: usize,
+        bucket_bits: u16,
+        num_buckets: usize,
+        key_lo_bits: u32,
+    ) -> (usize, usize, usize) {
+        if let Some(b_shift) = self.radix_bucket_shift(bucket_bits, key_lo_bits) {
+            let rp = b_start >> b_shift;
+            debug_assert!(b_start < b_end);
+            debug_assert_eq!(rp, (b_end - 1) >> b_shift);
+            let rp_b_start = rp << b_shift;
+            let rp_b_end = (rp + 1) << b_shift;
+            let slice = self.part_slice(rp);
+            let lo = if b_start == rp_b_start {
+                0
+            } else {
+                slice.partition_point_bucket(b_start, key_lo_bits)
+            };
+            let hi = if b_end >= rp_b_end || b_end == num_buckets {
+                slice.len()
+            } else {
+                slice.partition_point_bucket(b_end, key_lo_bits)
+            };
+            (rp, lo, hi)
+        } else {
+            debug_assert!(!matches!(
+                self,
+                Self::BijectivePartitioned { .. } | Self::CollidingPartitioned { .. }
+            ));
+            let slice = self.part_slice(0);
+            let lo = if b_start == 0 {
+                0
+            } else {
+                slice.partition_point_bucket(b_start, key_lo_bits)
+            };
+            let hi = if b_end == num_buckets {
+                slice.len()
+            } else {
+                slice.partition_point_bucket(b_end, key_lo_bits)
+            };
+            (0, lo, hi)
         }
     }
 
-    fn partition_point_bucket(&self, target_bucket: usize, key_lo_bits: u32) -> usize {
-        let tb = target_bucket as u64;
+    fn drop_partitions_before(&mut self, next_min_part: usize) {
         match self {
-            Self::Bijective(v) => v.partition_point(|p| (p.hash >> key_lo_bits) < tb),
-            Self::Colliding(v) => v.partition_point(|p| (p.hash >> key_lo_bits) < tb),
+            Self::Bijective(_) | Self::Colliding(_) => {}
+            Self::BijectivePartitioned { parts, .. } => {
+                let limit = next_min_part.min(parts.len());
+                for p in &mut parts[..limit] {
+                    if !p.is_empty() || p.capacity() > 0 {
+                        *p = Vec::new();
+                    }
+                }
+            }
+            Self::CollidingPartitioned { parts, .. } => {
+                let limit = next_min_part.min(parts.len());
+                for p in &mut parts[..limit] {
+                    if !p.is_empty() || p.capacity() > 0 {
+                        *p = Vec::new();
+                    }
+                }
+            }
         }
     }
 }
@@ -128,7 +352,15 @@ impl SelectiveCsgFilter {
         let key_lo_bits: u32 = if key_lo_u16 { 16 } else { 32 };
         let num_buckets = 1usize << (bucket_bits as usize);
         let cap = max_occ.min(u32::MAX as usize);
-        let n_parts = (num_buckets / 4096).clamp(1, 128);
+        let min_parts = if csg_postings
+            .radix_bucket_shift(bucket_bits, key_lo_bits)
+            .is_some()
+        {
+            NUM_RADIX_PARTS
+        } else {
+            1
+        };
+        let n_parts = (num_buckets / 4096).clamp(min_parts, 128);
         let buckets_per_part = num_buckets.div_ceil(n_parts);
 
         struct FilterPart {
@@ -150,12 +382,14 @@ impl SelectiveCsgFilter {
                         hashes: Vec::new(),
                     };
                 }
-                let c_lo = csg_postings.partition_point_bucket(b_start, key_lo_bits);
-                let c_hi = if b_end == num_buckets {
-                    csg_postings.len()
-                } else {
-                    csg_postings.partition_point_bucket(b_end, key_lo_bits)
-                };
+                let (c_part, c_lo, c_hi) = csg_postings.bucket_range_in_part(
+                    b_start,
+                    b_end,
+                    bucket_bits,
+                    num_buckets,
+                    key_lo_bits,
+                );
+                let csg_slice = csg_postings.part_slice(c_part);
                 let mut counts = vec![0u32; b_end - b_start];
                 let est = (c_hi - c_lo) / 2;
                 let mut k16 = if key_lo_u16 {
@@ -172,10 +406,10 @@ impl SelectiveCsgFilter {
 
                 let mut ci = c_lo;
                 while ci < c_hi {
-                    let h = csg_postings.hash_at(ci);
+                    let h = csg_slice.hash_at(ci);
                     let start = ci;
                     ci += 1;
-                    while ci < c_hi && csg_postings.hash_at(ci) == h {
+                    while ci < c_hi && csg_slice.hash_at(ci) == h {
                         ci += 1;
                     }
                     if ci - start <= cap {
@@ -286,8 +520,168 @@ const fn bloom_bits(h: u64, mask: usize) -> (usize, usize) {
     (((h1 >> 32) as usize) & mask, ((h2 >> 32) as usize) & mask)
 }
 
+#[derive(Copy, Clone)]
+struct CsgExtractParams {
+    k: usize,
+    w: usize,
+    hash_bits: u32,
+    include_jnc_seeds: bool,
+}
+
+struct GeneExtractScratch {
+    min_buf: Vec<Minimizer>,
+    bridge_buf: Vec<u8>,
+}
+
+impl GeneExtractScratch {
+    fn new() -> Self {
+        Self {
+            min_buf: Vec::new(),
+            bridge_buf: Vec::new(),
+        }
+    }
+}
+
+fn extract_csg_postings_flat<P, F>(
+    graphs: &[BuiltSpliceGraph],
+    params: CsgExtractParams,
+    make_posting: F,
+) -> Vec<P>
+where
+    P: Copy + Send + Sync,
+    F: Fn(u64, u64, PackedSeedHit) -> P + Sync,
+{
+    let per_gene: Vec<Vec<P>> = graphs
+        .par_iter()
+        .enumerate()
+        .map_init(GeneExtractScratch::new, |scratch, (gene_idx, sg)| {
+            let mut out = Vec::new();
+            extract_one_gene_postings(gene_idx as u32, sg, params, scratch, |h, ck, hit| {
+                out.push(make_posting(h, ck, hit));
+            });
+            out
+        })
+        .collect();
+    let total: usize = per_gene.iter().map(Vec::len).sum();
+    let mut flat = Vec::with_capacity(total);
+    for mut v in per_gene {
+        flat.append(&mut v);
+    }
+    flat
+}
+
+fn extract_csg_postings_partitioned<P, F>(
+    graphs: &[BuiltSpliceGraph],
+    params: CsgExtractParams,
+    hash_shift: u32,
+    make_posting: F,
+) -> Vec<Vec<P>>
+where
+    P: Copy + Send + Sync,
+    F: Fn(u64, u64, PackedSeedHit) -> P + Sync,
+{
+    let total_csg_bases: usize = graphs.iter().map(|g| g.seq.len()).sum();
+    let total_anno_jncs: usize = if params.include_jnc_seeds && params.k > 1 {
+        graphs.iter().map(|g| g.anno_junctions.len()).sum()
+    } else {
+        0
+    };
+    let est_total = (total_csg_bases.saturating_mul(2)
+        + total_anno_jncs.saturating_mul(2 * params.k.saturating_sub(1)))
+        / (params.w + 1);
+    let init_part_cap = if graphs.len() >= 256 {
+        (est_total / NUM_RADIX_PARTS).saturating_mul(108) / 100
+    } else {
+        0
+    };
+    let mut parts: Vec<Vec<P>> = (0..NUM_RADIX_PARTS)
+        .map(|_| Vec::with_capacity(init_part_cap))
+        .collect();
+
+    let n_workers = rayon::current_num_threads()
+        .min(graphs.len().div_ceil(EXTRACT_WORK_GRAIN))
+        .clamp(1, 32);
+
+    if n_workers == 1 {
+        let mut scratch = GeneExtractScratch::new();
+        for (gene_idx, sg) in graphs.iter().enumerate() {
+            extract_one_gene_postings(gene_idx as u32, sg, params, &mut scratch, |h, ck, hit| {
+                let p = ((h >> hash_shift) as usize) & (NUM_RADIX_PARTS - 1);
+                parts[p].push(make_posting(h, ck, hit));
+            });
+        }
+        return parts;
+    }
+
+    struct WorkerState<P> {
+        scratch: GeneExtractScratch,
+        buckets: Vec<Vec<P>>,
+    }
+
+    let mut workers: Vec<WorkerState<P>> = (0..n_workers)
+        .map(|_| WorkerState {
+            scratch: GeneExtractScratch::new(),
+            buckets: (0..NUM_RADIX_PARTS).map(|_| Vec::new()).collect(),
+        })
+        .collect();
+
+    let num_batches = graphs.len().div_ceil(EXTRACT_BATCH_GENES);
+    for (batch_idx, batch) in graphs.chunks(EXTRACT_BATCH_GENES).enumerate() {
+        let base_gene_idx = batch_idx * EXTRACT_BATCH_GENES;
+        let next_local = AtomicUsize::new(0);
+        let batch_len = batch.len();
+
+        workers.par_iter_mut().for_each(|ws| {
+            for b in &mut ws.buckets {
+                b.clear();
+            }
+            loop {
+                let lo = next_local.fetch_add(EXTRACT_WORK_GRAIN, Ordering::Relaxed);
+                if lo >= batch_len {
+                    break;
+                }
+                let hi = (lo + EXTRACT_WORK_GRAIN).min(batch_len);
+                for (offset, sg) in batch[lo..hi].iter().enumerate() {
+                    let gene_id = (base_gene_idx + lo + offset) as u32;
+                    extract_one_gene_postings(
+                        gene_id,
+                        sg,
+                        params,
+                        &mut ws.scratch,
+                        |h, ck, hit| {
+                            let p = ((h >> hash_shift) as usize) & (NUM_RADIX_PARTS - 1);
+                            ws.buckets[p].push(make_posting(h, ck, hit));
+                        },
+                    );
+                }
+            }
+        });
+
+        let is_last_batch = batch_idx + 1 == num_batches;
+        parts.par_iter_mut().enumerate().for_each(|(p, dst)| {
+            let add: usize = workers.iter().map(|ws| ws.buckets[p].len()).sum();
+            if add == 0 {
+                return;
+            }
+            if dst.len() + add > dst.capacity() {
+                if is_last_batch {
+                    dst.reserve_exact(add);
+                } else {
+                    let extra = (dst.capacity() / 4).max(256);
+                    dst.reserve_exact(add.saturating_add(extra));
+                }
+            }
+            for ws in &workers {
+                dst.extend_from_slice(&ws.buckets[p]);
+            }
+        });
+    }
+
+    parts
+}
+
 /// Extract CSG node minimizers and (optionally) annotated junction-bridge minimizers
-/// across all splice graphs in parallel.
+/// across all splice graphs in bounded parallel batches scattered into 64 top-bit radix partitions.
 pub fn extract_csg_postings(
     graphs: &[BuiltSpliceGraph],
     k: usize,
@@ -296,62 +690,66 @@ pub fn extract_csg_postings(
     include_jnc_seeds: bool,
 ) -> PostingVec {
     let bijective = is_bijective_hash(k, hash_bits);
-    if bijective {
-        let per_gene: Vec<Vec<BijectivePosting>> = graphs
-            .par_iter()
-            .enumerate()
-            .map(|(gene_idx, sg)| {
-                let mut out = Vec::new();
-                extract_one_gene_postings(gene_idx as u32, sg, k, w, hash_bits, include_jnc_seeds, |h, _, hit| {
-                    out.push(BijectivePosting { hash: h, hit });
-                });
-                out
-            })
-            .collect();
-        let total: usize = per_gene.iter().map(Vec::len).sum();
-        let mut flat = Vec::with_capacity(total);
-        for mut v in per_gene {
-            flat.append(&mut v);
+    if graphs.is_empty() {
+        return PostingVec::empty(bijective);
+    }
+    let params = CsgExtractParams {
+        k,
+        w,
+        hash_bits,
+        include_jnc_seeds,
+    };
+    if hash_bits < 16 + RADIX_BITS {
+        if bijective {
+            PostingVec::Bijective(extract_csg_postings_flat(graphs, params, |h, _, hit| {
+                BijectivePosting { hash: h, hit }
+            }))
+        } else {
+            PostingVec::Colliding(extract_csg_postings_flat(graphs, params, |h, ck, hit| {
+                CollidingPosting {
+                    hash: h,
+                    canon_kmer: ck,
+                    hit,
+                }
+            }))
         }
-        PostingVec::Bijective(flat)
     } else {
-        let per_gene: Vec<Vec<CollidingPosting>> = graphs
-            .par_iter()
-            .enumerate()
-            .map(|(gene_idx, sg)| {
-                let mut out = Vec::new();
-                extract_one_gene_postings(gene_idx as u32, sg, k, w, hash_bits, include_jnc_seeds, |h, ck, hit| {
-                    out.push(CollidingPosting {
+        let hash_shift = hash_bits - RADIX_BITS;
+        if bijective {
+            let parts =
+                extract_csg_postings_partitioned(graphs, params, hash_shift, |h, _, hit| {
+                    BijectivePosting { hash: h, hit }
+                });
+            PostingVec::BijectivePartitioned { parts, hash_shift }
+        } else {
+            let parts =
+                extract_csg_postings_partitioned(graphs, params, hash_shift, |h, ck, hit| {
+                    CollidingPosting {
                         hash: h,
                         canon_kmer: ck,
                         hit,
-                    });
+                    }
                 });
-                out
-            })
-            .collect();
-        let total: usize = per_gene.iter().map(Vec::len).sum();
-        let mut flat = Vec::with_capacity(total);
-        for mut v in per_gene {
-            flat.append(&mut v);
+            PostingVec::CollidingPartitioned { parts, hash_shift }
         }
-        PostingVec::Colliding(flat)
     }
 }
 
 fn extract_one_gene_postings<F>(
     gene_id: u32,
     sg: &BuiltSpliceGraph,
-    k: usize,
-    w: usize,
-    hash_bits: u32,
-    include_jnc_seeds: bool,
+    params: CsgExtractParams,
+    scratch: &mut GeneExtractScratch,
     mut emit: F,
 ) where
     F: FnMut(u64, u64, PackedSeedHit),
 {
-    let mut min_buf: Vec<Minimizer> = Vec::new();
-    let mut bridge_buf: Vec<u8> = Vec::new();
+    let k = params.k;
+    let w = params.w;
+    let hash_bits = params.hash_bits;
+    let include_jnc_seeds = params.include_jnc_seeds;
+    let min_buf = &mut scratch.min_buf;
+    let bridge_buf = &mut scratch.bridge_buf;
 
     // 1. Extract minimizers across contiguous exonic runs so short AA/AD nodes don't miss boundary seeds.
     let mut run_start = 0usize;
@@ -372,9 +770,9 @@ fn extract_one_gene_postings<F>(
         let seq_end = (last_nd.gene_seq_offset + last_nd.len) as usize;
         let run_seq = &sg.seq[seq_start..seq_end];
 
-        extract_minimizers(run_seq, k, w, hash_bits, &mut min_buf);
+        extract_minimizers(run_seq, k, w, hash_bits, min_buf);
         let mut cur_node = run_start;
-        for m in &min_buf {
+        for m in min_buf.iter() {
             let gene_off = (seq_start as u32) + m.pos;
             while cur_node < run_end
                 && gene_off >= sg.nodes[cur_node].gene_seq_offset + sg.nodes[cur_node].len
@@ -438,9 +836,9 @@ fn extract_one_gene_postings<F>(
             bridge_buf.extend_from_slice(left_slice);
             bridge_buf.extend_from_slice(right_slice);
 
-            extract_minimizers(&bridge_buf, k, w, hash_bits, &mut min_buf);
+            extract_minimizers(bridge_buf, k, w, hash_bits, min_buf);
             let left_len = left_slice.len() as u32;
-            for m in &min_buf {
+            for m in min_buf.iter() {
                 if m.pos < left_len && m.pos + (k as u32) > left_len {
                     let left_overhang = (left_len - m.pos) as u8;
                     emit(
@@ -477,8 +875,10 @@ pub struct BuiltMinimizerTable {
 /// Per-partition exact layout computed during the parallel read-only count pass.
 #[derive(Copy, Clone, Debug)]
 pub struct MinimizerPartPlan {
+    c_part: usize,
     c_lo: usize,
     c_hi: usize,
+    d_part: usize,
     d_lo: usize,
     d_hi: usize,
     num_keys: usize,
@@ -518,6 +918,7 @@ fn count_minimizer_part(
     decoy_postings: &PostingVec,
     part_idx: usize,
     buckets_per_part: usize,
+    bucket_bits: u16,
     num_buckets: usize,
     key_lo_bits: u32,
     bijective: bool,
@@ -530,8 +931,10 @@ fn count_minimizer_part(
     let b_end = b_start + c_counts.len();
     if b_start >= b_end {
         return MinimizerPartPlan {
+            c_part: 0,
             c_lo: 0,
             c_hi: 0,
+            d_part: 0,
             d_lo: 0,
             d_hi: 0,
             num_keys: 0,
@@ -544,23 +947,20 @@ fn count_minimizer_part(
         };
     }
 
-    let c_lo = csg_postings.partition_point_bucket(b_start, key_lo_bits);
-    let c_hi = if b_end == num_buckets {
-        csg_postings.len()
+    let (c_part, c_lo, c_hi) = csg_postings.bucket_range_in_part(
+        b_start,
+        b_end,
+        bucket_bits,
+        num_buckets,
+        key_lo_bits,
+    );
+    let (d_part, d_lo, d_hi) = if d_counts.is_some() {
+        decoy_postings.bucket_range_in_part(b_start, b_end, bucket_bits, num_buckets, key_lo_bits)
     } else {
-        csg_postings.partition_point_bucket(b_end, key_lo_bits)
+        (0, 0, 0)
     };
-    let (d_lo, d_hi) = if d_counts.is_some() {
-        let lo = decoy_postings.partition_point_bucket(b_start, key_lo_bits);
-        let hi = if b_end == num_buckets {
-            decoy_postings.len()
-        } else {
-            decoy_postings.partition_point_bucket(b_end, key_lo_bits)
-        };
-        (lo, hi)
-    } else {
-        (0, 0)
-    };
+    let csg_slice = csg_postings.part_slice(c_part);
+    let decoy_slice = decoy_postings.part_slice(d_part);
 
     let mut num_keys = 0usize;
     let mut num_postings = 0usize;
@@ -571,29 +971,29 @@ fn count_minimizer_part(
     let mut di = d_lo;
 
     while ci < c_hi {
-        let bucket = (csg_postings.hash_at(ci) >> key_lo_bits) as usize;
+        let bucket = (csg_slice.hash_at(ci) >> key_lo_bits) as usize;
         let mut n = 0u32;
         let mut dn = 0u32;
 
-        while ci < c_hi && ((csg_postings.hash_at(ci) >> key_lo_bits) as usize) == bucket {
-            let cur_hash = csg_postings.hash_at(ci);
+        while ci < c_hi && ((csg_slice.hash_at(ci) >> key_lo_bits) as usize) == bucket {
+            let cur_hash = csg_slice.hash_at(ci);
             let c_start = ci;
-            let first_canon = csg_postings.canon_at(ci);
+            let first_canon = csg_slice.canon_at(ci);
             let mut saw_collision = false;
 
-            while ci < c_hi && csg_postings.hash_at(ci) == cur_hash {
-                if !bijective && csg_postings.canon_at(ci) != first_canon {
+            while ci < c_hi && csg_slice.hash_at(ci) == cur_hash {
+                if !bijective && csg_slice.canon_at(ci) != first_canon {
                     saw_collision = true;
                 }
                 ci += 1;
             }
 
-            while di < d_hi && decoy_postings.hash_at(di) < cur_hash {
+            while di < d_hi && decoy_slice.hash_at(di) < cur_hash {
                 di += 1;
             }
             let d_start = di;
-            while di < d_hi && decoy_postings.hash_at(di) == cur_hash {
-                if !bijective && decoy_postings.canon_at(di) != first_canon {
+            while di < d_hi && decoy_slice.hash_at(di) == cur_hash {
+                if !bijective && decoy_slice.canon_at(di) != first_canon {
                     saw_collision = true;
                 }
                 di += 1;
@@ -606,7 +1006,7 @@ fn count_minimizer_part(
             let mut c_trunc = false;
             let mut last_hit = u64::MAX;
             for i in c_start..ci {
-                let hit = csg_postings.hit_at(i).0;
+                let hit = csg_slice.hit_at(i).0;
                 if hit != last_hit {
                     last_hit = hit;
                     if c_cnt < max_csg_occ {
@@ -625,7 +1025,7 @@ fn count_minimizer_part(
             let mut d_trunc = false;
             last_hit = u64::MAX;
             for i in d_start..di {
-                let hit = decoy_postings.hit_at(i).0;
+                let hit = decoy_slice.hit_at(i).0;
                 if hit != last_hit {
                     last_hit = hit;
                     if d_cnt < max_decoy_occ {
@@ -658,8 +1058,10 @@ fn count_minimizer_part(
     }
 
     MinimizerPartPlan {
+        c_part,
         c_lo,
         c_hi,
+        d_part,
         d_lo,
         d_hi,
         num_keys,
@@ -708,13 +1110,15 @@ fn emit_minimizer_part(
     let mut d_keys_u32: Vec<u32> = Vec::with_capacity(16);
     let mut d_slots: Vec<u64> = Vec::with_capacity(16);
 
+    let csg_slice = csg_postings.part_slice(part.c_part);
+    let decoy_slice = decoy_postings.part_slice(part.d_part);
     let mut ci = part.c_lo;
     let mut di = part.d_lo;
     let c_hi = part.c_hi;
     let d_hi = part.d_hi;
 
     while ci < c_hi {
-        let bucket = (csg_postings.hash_at(ci) >> key_lo_bits) as usize;
+        let bucket = (csg_slice.hash_at(ci) >> key_lo_bits) as usize;
         b_keys_u16.clear();
         b_keys_u32.clear();
         b_slots.clear();
@@ -722,18 +1126,18 @@ fn emit_minimizer_part(
         d_keys_u32.clear();
         d_slots.clear();
 
-        while ci < c_hi && ((csg_postings.hash_at(ci) >> key_lo_bits) as usize) == bucket {
-            let cur_hash = csg_postings.hash_at(ci);
+        while ci < c_hi && ((csg_slice.hash_at(ci) >> key_lo_bits) as usize) == bucket {
+            let cur_hash = csg_slice.hash_at(ci);
             let c_start = ci;
-            while ci < c_hi && csg_postings.hash_at(ci) == cur_hash {
+            while ci < c_hi && csg_slice.hash_at(ci) == cur_hash {
                 ci += 1;
             }
 
-            while di < d_hi && decoy_postings.hash_at(di) < cur_hash {
+            while di < d_hi && decoy_slice.hash_at(di) < cur_hash {
                 di += 1;
             }
             let d_start = di;
-            while di < d_hi && decoy_postings.hash_at(di) == cur_hash {
+            while di < d_hi && decoy_slice.hash_at(di) == cur_hash {
                 di += 1;
             }
 
@@ -741,7 +1145,7 @@ fn emit_minimizer_part(
             let mut c_trunc = false;
             let mut last_hit = u64::MAX;
             for i in c_start..ci {
-                let hit = csg_postings.hit_at(i);
+                let hit = csg_slice.hit_at(i);
                 if hit.0 != last_hit {
                     last_hit = hit.0;
                     if c_uniq.len() < max_csg_occ {
@@ -757,7 +1161,7 @@ fn emit_minimizer_part(
             let mut d_trunc = false;
             last_hit = u64::MAX;
             for i in d_start..di {
-                let hit = decoy_postings.hit_at(i);
+                let hit = decoy_slice.hit_at(i);
                 if hit.0 != last_hit {
                     last_hit = hit.0;
                     if d_uniq.len() < max_decoy_occ {
@@ -860,7 +1264,18 @@ pub fn plan_minimizer_table(
     let num_buckets = 1usize << (bucket_bits as usize);
     let has_any_decoy_input = !decoy_postings.is_empty();
 
-    let n_parts = (num_buckets / 4096).clamp(1, 256);
+    let min_parts = if csg_postings
+        .radix_bucket_shift(bucket_bits, key_lo_bits)
+        .is_some()
+        || decoy_postings
+            .radix_bucket_shift(bucket_bits, key_lo_bits)
+            .is_some()
+    {
+        NUM_RADIX_PARTS
+    } else {
+        1
+    };
+    let n_parts = (num_buckets / 4096).clamp(min_parts, 256);
     let buckets_per_part = num_buckets.div_ceil(n_parts);
     let words_per_entry = if key_lo_u16 { 5usize } else { 6usize };
 
@@ -882,6 +1297,7 @@ pub fn plan_minimizer_table(
                     decoy_postings,
                     p,
                     buckets_per_part,
+                    bucket_bits,
                     num_buckets,
                     key_lo_bits,
                     bijective,
@@ -902,6 +1318,7 @@ pub fn plan_minimizer_table(
                     decoy_postings,
                     p,
                     buckets_per_part,
+                    bucket_bits,
                     num_buckets,
                     key_lo_bits,
                     bijective,
@@ -969,10 +1386,11 @@ pub fn plan_minimizer_table(
 }
 
 /// Emit the minimizer and decoy bucket/posting tables in bounded-memory parallel batches,
-/// taking `csg_postings` and `decoy_postings` by value so both are freed upon completion.
+/// taking `csg_postings` and `decoy_postings` by value and freeing finished radix partitions
+/// progressively after each batch.
 pub fn stream_minimizer_table_batches<F>(
-    csg_postings: PostingVec,
-    decoy_postings: PostingVec,
+    mut csg_postings: PostingVec,
+    mut decoy_postings: PostingVec,
     plan: &MinimizerTablePlan,
     max_csg_occ: usize,
     max_decoy_occ: usize,
@@ -982,7 +1400,10 @@ where
     F: FnMut(&[MinimizerPartEmit]) -> Result<()>,
 {
     let batch_size = rayon::current_num_threads().clamp(1, 32);
-    for chunk in plan.parts.chunks(batch_size) {
+    let mut chunk_start = 0usize;
+    while chunk_start < plan.parts.len() {
+        let chunk_end = (chunk_start + batch_size).min(plan.parts.len());
+        let chunk = &plan.parts[chunk_start..chunk_end];
         let batch: Vec<MinimizerPartEmit> = chunk
             .par_iter()
             .map(|part| {
@@ -997,6 +1418,11 @@ where
             })
             .collect();
         write_batch(&batch)?;
+        let next_c_part = plan.parts.get(chunk_end).map_or(usize::MAX, |p| p.c_part);
+        let next_d_part = plan.parts.get(chunk_end).map_or(usize::MAX, |p| p.d_part);
+        csg_postings.drop_partitions_before(next_c_part);
+        decoy_postings.drop_partitions_before(next_d_part);
+        chunk_start = chunk_end;
     }
     Ok(())
 }

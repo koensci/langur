@@ -295,8 +295,8 @@ fn build_index_from_files_impl(
     let hash_bits = (bucket_bits as u32) + key_lo_bits;
     let bijective = is_bijective_hash(cfg.minimizer_k, hash_bits);
 
-    // Extract and sort CSG (+ annotated junction bridge) minimizer postings once.
-    // Reusing sorted `csg_postings` eliminates the ~1.3 GB `FxHashMap` + `FxHashSet` decoy filter!
+    // Extract, radix-sort, and (in bijective mode) cap high-frequency CSG (+ annotated
+    // junction bridge) minimizer postings once before Pass 2.
     let mut csg_postings = extract_csg_postings(
         &all_graphs,
         cfg.minimizer_k,
@@ -304,7 +304,14 @@ fn build_index_from_files_impl(
         hash_bits,
         cfg.include_jnc_seeds,
     );
-    csg_postings.sort_parallel();
+    let min_raw_cap = if cfg.decoy_mode == DecoyMode::None {
+        cfg.max_csg_occ.saturating_add(1)
+    } else {
+        cfg.max_csg_occ
+            .max(cfg.decoy_max_csg_occ)
+            .saturating_add(1)
+    };
+    csg_postings.sort_and_cap_parallel(cfg.max_csg_occ, min_raw_cap);
 
     // Build selective decoys (Pass 2 over FASTA or external FASTA)
     let mut decoys: Vec<DecoyRecord> = Vec::new();
@@ -493,7 +500,14 @@ pub fn build_index_from_memory(
         hash_bits,
         cfg.include_jnc_seeds,
     );
-    csg_postings.sort_parallel();
+    let min_raw_cap = if cfg.decoy_mode == DecoyMode::None {
+        cfg.max_csg_occ.saturating_add(1)
+    } else {
+        cfg.max_csg_occ
+            .max(cfg.decoy_max_csg_occ)
+            .saturating_add(1)
+    };
+    csg_postings.sort_and_cap_parallel(cfg.max_csg_occ, min_raw_cap);
 
     let mut decoys: Vec<DecoyRecord> = Vec::new();
     let mut decoy_seq_2bit: Vec<u8> = Vec::new();
