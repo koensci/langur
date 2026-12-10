@@ -32,6 +32,7 @@ use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 
 const FASTA_READ_BUF_CAP: usize = 256 * 1024;
+const AUX_BUF_FLUSH_BYTES: usize = 256 * 1024;
 
 struct PrefixFile {
     prefix: [u8; 2],
@@ -837,7 +838,7 @@ fn write_graph_sections_and_extract_csg(
         flat.tx_nodes.len() as u64,
     )?;
 
-    // Write Whippet2-compatible `.exons.tsv.gz` and `.paths.tsv.gz` directly from flat tables
+    // Write Whippet2-compatible `.exons.tsv.gz` and `.paths.tsv.gz` concurrently from flat tables
     // before releasing string/transcript tables.
     if let Some((exons_path, paths_path)) = aux_paths {
         let aux = AuxTableView {
@@ -849,9 +850,14 @@ fn write_graph_sections_and_extract_csg(
             nodes: &flat.nodes,
             transcripts: &flat.transcripts,
             tx_nodes: &flat.tx_nodes,
+            node_tx_mask: &flat.node_tx_mask,
         };
-        write_exons_tsv_gz_from_tables(exons_path, &aux)?;
-        write_paths_tsv_gz_from_tables(paths_path, &aux)?;
+        let (exons_res, paths_res) = rayon::join(
+            || write_exons_tsv_gz_from_tables(exons_path, &aux),
+            || write_paths_tsv_gz_from_tables(paths_path, &aux),
+        );
+        exons_res?;
+        paths_res?;
     }
     drop(chrom_str_pool);
     drop(flat.gene_string_pool);
@@ -1581,6 +1587,7 @@ struct AuxTableView<'a> {
     nodes: &'a [NodeRecord],
     transcripts: &'a [TranscriptRecord],
     tx_nodes: &'a [u16],
+    node_tx_mask: &'a [u64],
 }
 
 impl<'a> AuxTableView<'a> {
@@ -1594,6 +1601,7 @@ impl<'a> AuxTableView<'a> {
             nodes: idx.nodes(),
             transcripts: idx.transcripts(),
             tx_nodes: idx.tx_nodes(),
+            node_tx_mask: idx.node_tx_mask(),
         }
     }
 
@@ -1614,6 +1622,11 @@ impl<'a> AuxTableView<'a> {
         &self.nodes[s..s + (gene.num_nodes as usize)]
     }
 
+    fn gene_node_tx_masks(&self, gene: &GeneRecord) -> &'a [u64] {
+        let s = gene.node_offset as usize;
+        &self.node_tx_mask[s..s + (gene.num_nodes as usize)]
+    }
+
     fn gene_transcripts(&self, gene: &GeneRecord) -> &'a [TranscriptRecord] {
         let s = gene.tx_offset as usize;
         &self.transcripts[s..s + (gene.num_tx as usize)]
@@ -1626,6 +1639,65 @@ impl<'a> AuxTableView<'a> {
     }
 }
 
+const DEC_DIGITS_LUT: &[u8; 200] = b"\
+0001020304050607080910111213141516171819\
+2021222324252627282930313233343536373839\
+4041424344454647484950515253545556575859\
+6061626364656667686970717273747576777879\
+8081828384858687888990919293949596979899";
+
+fn push_u32(buf: &mut Vec<u8>, mut n: u32) {
+    if n < 10 {
+        buf.push(b'0' + (n as u8));
+        return;
+    }
+    if n < 100 {
+        let rem = (n as usize) * 2;
+        buf.extend_from_slice(&DEC_DIGITS_LUT[rem..rem + 2]);
+        return;
+    }
+    let mut tmp = [0u8; 10];
+    let mut idx = 10usize;
+    while n >= 100 {
+        let rem = ((n % 100) as usize) * 2;
+        n /= 100;
+        idx -= 2;
+        tmp[idx] = DEC_DIGITS_LUT[rem];
+        tmp[idx + 1] = DEC_DIGITS_LUT[rem + 1];
+    }
+    if n < 10 {
+        idx -= 1;
+        tmp[idx] = b'0' + (n as u8);
+    } else {
+        let rem = (n as usize) * 2;
+        idx -= 2;
+        tmp[idx] = DEC_DIGITS_LUT[rem];
+        tmp[idx + 1] = DEC_DIGITS_LUT[rem + 1];
+    }
+    buf.extend_from_slice(&tmp[idx..]);
+}
+
+fn append_exon_line(
+    buf: &mut Vec<u8>,
+    gene_prefix: &[u8],
+    strand_suffix: &[u8],
+    coords: (u32, u32),
+    node_range: (usize, usize),
+    is_anno: bool,
+) {
+    buf.extend_from_slice(gene_prefix);
+    push_u32(buf, coords.0);
+    buf.push(b'-');
+    push_u32(buf, coords.1);
+    buf.extend_from_slice(strand_suffix);
+    push_u32(buf, (node_range.0 as u32) + 1); // 1-based node numbering for Whippet2 parity
+    for k in (node_range.0 + 1)..=node_range.1 {
+        buf.push(b',');
+        push_u32(buf, (k as u32) + 1);
+    }
+    buf.extend_from_slice(if is_anno { b"\tY\n" } else { b"\tN\n" });
+}
+
 /// Write Whippet2-compatible `<prefix>.exons.tsv.gz` directly from an open `MmapIndex`.
 pub fn write_exons_tsv_gz(path: &Path, idx: &MmapIndex) -> Result<()> {
     write_exons_tsv_gz_from_tables(path, &AuxTableView::from_mmap(idx))
@@ -1636,72 +1708,140 @@ fn write_exons_tsv_gz_from_tables(path: &Path, aux: &AuxTableView<'_>) -> Result
         path: path.to_path_buf(),
         source,
     })?;
-    let mut w = GzEncoder::new(BufWriter::with_capacity(512 * 1024, file), Compression::fast());
-    writeln!(w, "Gene\tPotential_Exon\tWhippet_Nodes\tIs_Annotated")?;
+    let out_buf_cap = aux.genes.len().saturating_mul(512).clamp(8 * 1024, 512 * 1024);
+    let stage_cap = aux
+        .genes
+        .len()
+        .saturating_mul(256)
+        .min(AUX_BUF_FLUSH_BYTES + 4096);
+    let mut w = GzEncoder::new(BufWriter::with_capacity(out_buf_cap, file), Compression::fast());
+    let mut buf: Vec<u8> = Vec::with_capacity(stage_cap);
+    buf.extend_from_slice(b"Gene\tPotential_Exon\tWhippet_Nodes\tIs_Annotated\n");
+
+    let mut gene_prefix: Vec<u8> = Vec::with_capacity(64);
+    let mut wide_masks: Vec<u64> = Vec::new();
+    let mut acc_wide: Vec<u64> = Vec::new();
 
     for gene in aux.genes {
         let gname = aux.get_gene_str(gene.gene_id);
         let chrom = aux.get_chrom_str(aux.chroms[gene.chrom_id as usize].name);
-        let strand_ch = if gene.is_pos_strand() { '+' } else { '-' };
+        let is_pos = gene.is_pos_strand();
+        let strand_suffix: &[u8] = if is_pos { b":+\t" } else { b":-\t" };
         let nodes = aux.gene_nodes(gene);
         let txs = aux.gene_transcripts(gene);
 
-        for i in 0..nodes.len() {
-            if nodes[i].left_edge().is_exon_start() {
-                for j in i..nodes.len() {
-                    if nodes[j].right_edge().is_exon_stop() {
-                        let is_anno = is_range_in_any_tx(
-                            aux,
-                            gene.tx_offset as usize,
-                            txs.len(),
-                            i as u16,
-                            j as u16,
-                        );
-                        let (coord_s, coord_e) = if gene.is_pos_strand() {
-                            (nodes[i].genomic_coord, nodes[j].genomic_coord + nodes[j].len.saturating_sub(1))
-                        } else {
-                            (nodes[j].genomic_coord, nodes[i].genomic_coord + nodes[i].len.saturating_sub(1))
-                        };
-                        write!(w, "{gname}\t{chrom}:{coord_s}-{coord_e}:{strand_ch}\t")?;
-                        for k in i..=j {
-                            if k > i {
-                                write!(w, ",")?;
+        gene_prefix.clear();
+        gene_prefix.extend_from_slice(gname.as_bytes());
+        gene_prefix.push(b'\t');
+        gene_prefix.extend_from_slice(chrom.as_bytes());
+        gene_prefix.push(b':');
+
+        if txs.len() <= 64 {
+            let node_masks = aux.gene_node_tx_masks(gene);
+            for i in 0..nodes.len() {
+                if nodes[i].left_edge().is_exon_start() {
+                    let mut acc_mask = node_masks[i];
+                    let coord_i_start = nodes[i].genomic_coord;
+                    let coord_i_end =
+                        nodes[i].genomic_coord + nodes[i].len.saturating_sub(1);
+                    for j in i..nodes.len() {
+                        acc_mask &= node_masks[j];
+                        if nodes[j].right_edge().is_exon_stop() {
+                            let coords = if is_pos {
+                                (
+                                    coord_i_start,
+                                    nodes[j].genomic_coord + nodes[j].len.saturating_sub(1),
+                                )
+                            } else {
+                                (nodes[j].genomic_coord, coord_i_end)
+                            };
+                            append_exon_line(
+                                &mut buf,
+                                &gene_prefix,
+                                strand_suffix,
+                                coords,
+                                (i, j),
+                                acc_mask != 0,
+                            );
+                            if buf.len() >= AUX_BUF_FLUSH_BYTES {
+                                w.write_all(&buf)?;
+                                buf.clear();
                             }
-                            write!(w, "{}", k + 1)?; // 1-based node numbering for Whippet2 parity
                         }
-                        writeln!(w, "\t{}", if is_anno { "Y" } else { "N" })?;
+                        if nodes[j].right_edge().is_hard_edge() {
+                            break;
+                        }
                     }
-                    if nodes[j].right_edge().is_hard_edge() {
-                        break;
+                }
+            }
+        } else {
+            let words = txs.len().div_ceil(64);
+            wide_masks.clear();
+            wide_masks.resize(nodes.len() * words, 0u64);
+            let tx_off = gene.tx_offset as usize;
+            for t in 0..txs.len() {
+                let word = t >> 6;
+                let bit = 1u64 << (t & 63);
+                for &nid in aux.transcript_nodes(tx_off + t) {
+                    wide_masks[(nid as usize) * words + word] |= bit;
+                }
+            }
+
+            for i in 0..nodes.len() {
+                if nodes[i].left_edge().is_exon_start() {
+                    let row_i = &wide_masks[i * words..(i + 1) * words];
+                    acc_wide.clear();
+                    acc_wide.extend_from_slice(row_i);
+                    let mut any_nz = acc_wide.iter().any(|&v| v != 0);
+                    let coord_i_start = nodes[i].genomic_coord;
+                    let coord_i_end =
+                        nodes[i].genomic_coord + nodes[i].len.saturating_sub(1);
+                    for j in i..nodes.len() {
+                        if j > i && any_nz {
+                            let row_j = &wide_masks[j * words..(j + 1) * words];
+                            let mut nz = 0u64;
+                            for (a, &r) in acc_wide.iter_mut().zip(row_j.iter()) {
+                                *a &= r;
+                                nz |= *a;
+                            }
+                            any_nz = nz != 0;
+                        }
+                        if nodes[j].right_edge().is_exon_stop() {
+                            let coords = if is_pos {
+                                (
+                                    coord_i_start,
+                                    nodes[j].genomic_coord + nodes[j].len.saturating_sub(1),
+                                )
+                            } else {
+                                (nodes[j].genomic_coord, coord_i_end)
+                            };
+                            append_exon_line(
+                                &mut buf,
+                                &gene_prefix,
+                                strand_suffix,
+                                coords,
+                                (i, j),
+                                any_nz,
+                            );
+                            if buf.len() >= AUX_BUF_FLUSH_BYTES {
+                                w.write_all(&buf)?;
+                                buf.clear();
+                            }
+                        }
+                        if nodes[j].right_edge().is_hard_edge() {
+                            break;
+                        }
                     }
                 }
             }
         }
     }
+    if !buf.is_empty() {
+        w.write_all(&buf)?;
+    }
     let mut bw = w.finish()?;
     bw.flush()?;
     Ok(())
-}
-
-fn is_range_in_any_tx(
-    aux: &AuxTableView<'_>,
-    tx_off: usize,
-    num_tx: usize,
-    lo: u16,
-    hi: u16,
-) -> bool {
-    for t in 0..num_tx {
-        let tnodes = aux.transcript_nodes(tx_off + t);
-        if let Ok(pos) = tnodes.binary_search(&lo) {
-            let span = (hi - lo + 1) as usize;
-            if pos + span <= tnodes.len()
-                && (0..span).all(|d| tnodes[pos + d] == lo + (d as u16))
-            {
-                return true;
-            }
-        }
-    }
-    false
 }
 
 /// Write Whippet2-compatible `<prefix>.paths.tsv.gz` directly from an open `MmapIndex`.
@@ -1714,31 +1854,55 @@ fn write_paths_tsv_gz_from_tables(path: &Path, aux: &AuxTableView<'_>) -> Result
         path: path.to_path_buf(),
         source,
     })?;
-    let mut w = GzEncoder::new(BufWriter::with_capacity(512 * 1024, file), Compression::fast());
-    writeln!(w, "Gene\tIsoform\tPath\tEdges")?;
+    let out_buf_cap = aux.genes.len().saturating_mul(512).clamp(8 * 1024, 512 * 1024);
+    let stage_cap = aux
+        .genes
+        .len()
+        .saturating_mul(256)
+        .min(AUX_BUF_FLUSH_BYTES + 4096);
+    let mut w = GzEncoder::new(BufWriter::with_capacity(out_buf_cap, file), Compression::fast());
+    let mut buf: Vec<u8> = Vec::with_capacity(stage_cap);
+    buf.extend_from_slice(b"Gene\tIsoform\tPath\tEdges\n");
 
     for gene in aux.genes {
-        let gname = aux.get_gene_str(gene.gene_id);
+        let gname = aux.get_gene_str(gene.gene_id).as_bytes();
         let txs = aux.gene_transcripts(gene);
+        let tx_off = gene.tx_offset as usize;
         for (rel, tx) in txs.iter().enumerate() {
-            let tx_name = aux.get_gene_str(tx.tx_id);
-            let tnodes = aux.transcript_nodes(gene.tx_offset as usize + rel);
-            write!(w, "{gname}\t{tx_name}\t")?;
-            for (k, &n) in tnodes.iter().enumerate() {
-                if k > 0 {
-                    write!(w, "-")?;
+            let tx_name = aux.get_gene_str(tx.tx_id).as_bytes();
+            let tnodes = aux.transcript_nodes(tx_off + rel);
+            buf.extend_from_slice(gname);
+            buf.push(b'\t');
+            buf.extend_from_slice(tx_name);
+            buf.push(b'\t');
+            if let Some((&first, rest)) = tnodes.split_first() {
+                push_u32(&mut buf, (first as u32) + 1);
+                for &n in rest {
+                    buf.push(b'-');
+                    push_u32(&mut buf, (n as u32) + 1);
                 }
-                write!(w, "{}", (n as u32) + 1)?;
             }
-            write!(w, "\t")?;
-            for (k, win) in tnodes.windows(2).enumerate() {
-                if k > 0 {
-                    write!(w, ",")?;
+            buf.push(b'\t');
+            if tnodes.len() >= 2 {
+                push_u32(&mut buf, (tnodes[0] as u32) + 1);
+                buf.push(b'-');
+                push_u32(&mut buf, (tnodes[1] as u32) + 1);
+                for win in tnodes[1..].windows(2) {
+                    buf.push(b',');
+                    push_u32(&mut buf, (win[0] as u32) + 1);
+                    buf.push(b'-');
+                    push_u32(&mut buf, (win[1] as u32) + 1);
                 }
-                write!(w, "{}-{}", (win[0] as u32) + 1, (win[1] as u32) + 1)?;
             }
-            writeln!(w)?;
+            buf.push(b'\n');
+            if buf.len() >= AUX_BUF_FLUSH_BYTES {
+                w.write_all(&buf)?;
+                buf.clear();
+            }
         }
+    }
+    if !buf.is_empty() {
+        w.write_all(&buf)?;
     }
     let mut bw = w.finish()?;
     bw.flush()?;
