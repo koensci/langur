@@ -25,35 +25,250 @@ use crate::seq::is_bijective_hash;
 use flate2::read::MultiGzDecoder;
 use flate2::write::GzEncoder;
 use flate2::Compression;
-use needletail::{parse_fastx_reader, FastxReader};
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 use std::fs::File;
-use std::io::{BufReader, BufWriter, Read, Write};
+use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
+
+const FASTA_READ_BUF_CAP: usize = 256 * 1024;
+
+struct PrefixFile {
+    prefix: [u8; 2],
+    pos: usize,
+    len: usize,
+    file: File,
+}
+
+impl Read for PrefixFile {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.pos < self.len {
+            let avail = self.len - self.pos;
+            let n = avail.min(buf.len());
+            buf[..n].copy_from_slice(&self.prefix[self.pos..self.pos + n]);
+            self.pos += n;
+            return Ok(n);
+        }
+        loop {
+            match self.file.read(buf) {
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                other => return other,
+            }
+        }
+    }
+}
+
+enum FastaSource {
+    Plain(BufReader<PrefixFile>),
+    Gzip(Box<BufReader<MultiGzDecoder<BufReader<PrefixFile>>>>),
+}
+
+impl FastaSource {
+    fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+        match self {
+            FastaSource::Plain(r) => r.fill_buf(),
+            FastaSource::Gzip(r) => r.fill_buf(),
+        }
+    }
+
+    fn consume(&mut self, amt: usize) {
+        match self {
+            FastaSource::Plain(r) => r.consume(amt),
+            FastaSource::Gzip(r) => r.consume(amt),
+        }
+    }
+}
+
+struct FastaRecord<'a> {
+    id: &'a [u8],
+    seq: &'a [u8],
+}
+
+/// Compact single-buffer streaming FASTA reader (plain and `MultiGzDecoder`) that strips
+/// `\r`/`\n` directly into one reusable `Vec<u8>` dropped at pass end.
+struct StreamingFastaReader {
+    source: FastaSource,
+    header: Vec<u8>,
+    seq: Vec<u8>,
+    eof: bool,
+}
+
+fn append_without_cr(dst: &mut Vec<u8>, mut chunk: &[u8]) {
+    while let Some(cr) = memchr::memchr(b'\r', chunk) {
+        dst.extend_from_slice(&chunk[..cr]);
+        chunk = &chunk[cr + 1..];
+    }
+    dst.extend_from_slice(chunk);
+}
+
+impl StreamingFastaReader {
+    fn next_record(&mut self) -> std::io::Result<Option<FastaRecord<'_>>> {
+        if self.eof {
+            return Ok(None);
+        }
+
+        self.header.clear();
+        self.seq.clear();
+
+        {
+            let buf = self.source.fill_buf()?;
+            if buf.is_empty() {
+                self.eof = true;
+                return Ok(None);
+            }
+            if buf[0] != b'>' {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!(
+                        "expected '>' at start of FASTA record, found byte 0x{:02x}",
+                        buf[0]
+                    ),
+                ));
+            }
+            self.source.consume(1);
+        }
+
+        loop {
+            let buf = self.source.fill_buf()?;
+            if buf.is_empty() {
+                self.eof = true;
+                break;
+            }
+            if let Some(nl) = memchr::memchr(b'\n', buf) {
+                self.header.extend_from_slice(&buf[..nl]);
+                self.source.consume(nl + 1);
+                break;
+            }
+            self.header.extend_from_slice(buf);
+            let n = buf.len();
+            self.source.consume(n);
+        }
+        if self.header.last() == Some(&b'\r') {
+            self.header.pop();
+        }
+
+        if !self.eof {
+            let mut at_line_start = true;
+            'seq: loop {
+                let buf = self.source.fill_buf()?;
+                if buf.is_empty() {
+                    self.eof = true;
+                    break;
+                }
+                let has_cr = memchr::memchr(b'\r', buf).is_some();
+                let mut pos = 0usize;
+                let len = buf.len();
+
+                if !has_cr {
+                    while pos < len {
+                        if at_line_start && buf[pos] == b'>' {
+                            self.source.consume(pos);
+                            break 'seq;
+                        }
+                        if let Some(rel_nl) = memchr::memchr(b'\n', &buf[pos..]) {
+                            self.seq.extend_from_slice(&buf[pos..pos + rel_nl]);
+                            pos += rel_nl + 1;
+                            at_line_start = true;
+                        } else {
+                            self.seq.extend_from_slice(&buf[pos..]);
+                            pos = len;
+                            at_line_start = false;
+                        }
+                    }
+                } else {
+                    while pos < len {
+                        if at_line_start && buf[pos] == b'>' {
+                            self.source.consume(pos);
+                            break 'seq;
+                        }
+                        if let Some(rel_nl) = memchr::memchr(b'\n', &buf[pos..]) {
+                            let mut line_end = pos + rel_nl;
+                            if line_end > pos && buf[line_end - 1] == b'\r' {
+                                line_end -= 1;
+                            }
+                            append_without_cr(&mut self.seq, &buf[pos..line_end]);
+                            pos += rel_nl + 1;
+                            at_line_start = true;
+                        } else {
+                            append_without_cr(&mut self.seq, &buf[pos..]);
+                            pos = len;
+                            at_line_start = false;
+                        }
+                    }
+                }
+                self.source.consume(len);
+            }
+        }
+
+        Ok(Some(FastaRecord {
+            id: &self.header,
+            seq: &self.seq,
+        }))
+    }
+}
 
 /// Open a plain or gzip/bgzip/multi-member-gzip FASTA file using explicit `MultiGzDecoder`
 /// so concatenated multi-member `.fa.gz` and `bgzip` streams never silently truncate after member 1.
-fn open_fasta_reader(path: &Path) -> Result<Box<dyn FastxReader>> {
+fn open_fasta_reader(path: &Path) -> Result<StreamingFastaReader> {
     let mut f = File::open(path).map_err(|source| LangurError::IoPath {
         path: path.to_path_buf(),
         source,
     })?;
     let mut magic = [0u8; 2];
-    let n = f.read(&mut magic)?;
-    drop(f);
+    let mut n = 0usize;
+    while n < magic.len() {
+        match f.read(&mut magic[n..]) {
+            Ok(0) => break,
+            Ok(k) => n += k,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(LangurError::Io(e)),
+        }
+    }
+    if n == 0 {
+        return Err(LangurError::Fasta(format!(
+            "failed to open FASTA {}: empty file",
+            path.display()
+        )));
+    }
 
-    let f = File::open(path).map_err(|source| LangurError::IoPath {
-        path: path.to_path_buf(),
-        source,
-    })?;
-    let stream: Box<dyn Read + Send> = if n == 2 && magic == [0x1F, 0x8B] {
-        Box::new(MultiGzDecoder::new(BufReader::with_capacity(256 * 1024, f)))
-    } else {
-        Box::new(BufReader::with_capacity(256 * 1024, f))
+    let prefix_file = PrefixFile {
+        prefix: magic,
+        pos: 0,
+        len: n,
+        file: f,
     };
-    parse_fastx_reader(stream)
-        .map_err(|e| LangurError::Fasta(format!("failed to open FASTA {}: {e}", path.display())))
+    let mut source = if n == 2 && magic == [0x1F, 0x8B] {
+        FastaSource::Gzip(Box::new(BufReader::with_capacity(
+            FASTA_READ_BUF_CAP,
+            MultiGzDecoder::new(BufReader::with_capacity(FASTA_READ_BUF_CAP, prefix_file)),
+        )))
+    } else {
+        FastaSource::Plain(BufReader::with_capacity(FASTA_READ_BUF_CAP, prefix_file))
+    };
+
+    let first = source
+        .fill_buf()
+        .map_err(|e| LangurError::Fasta(format!("failed to open FASTA {}: {e}", path.display())))?;
+    if first.is_empty() {
+        return Err(LangurError::Fasta(format!(
+            "failed to open FASTA {}: empty file",
+            path.display()
+        )));
+    }
+    if first[0] != b'>' {
+        return Err(LangurError::Fasta(format!(
+            "failed to open FASTA {}: expected '>' at start of FASTA, found byte 0x{:02x}",
+            path.display(),
+            first[0]
+        )));
+    }
+
+    Ok(StreamingFastaReader {
+        source,
+        header: Vec::with_capacity(256),
+        seq: Vec::new(),
+        eof: false,
+    })
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -750,10 +965,12 @@ fn build_index_from_files_impl(
     let mut flat = FlatGraphTables::new();
     {
         let mut fa_reader = open_fasta_reader(fasta_path)?;
-        while let Some(rec_res) = fa_reader.next() {
-            let rec = rec_res.map_err(|e| LangurError::Fasta(format!("FASTA record error: {e}")))?;
-            let chrom_name = extract_fasta_id(rec.id());
-            let seq = rec.seq();
+        while let Some(rec) = fa_reader
+            .next_record()
+            .map_err(|e| LangurError::Fasta(format!("FASTA record error: {e}")))?
+        {
+            let chrom_name = extract_fasta_id(rec.id);
+            let seq = rec.seq;
             let chrom_len = u32::try_from(seq.len()).map_err(|_| {
                 LangurError::InvalidParam(format!(
                     "chromosome '{chrom_name}' length {} exceeds u32::MAX",
@@ -767,7 +984,7 @@ fn build_index_from_files_impl(
 
             let built_res: Result<Vec<BuiltSpliceGraph>> = genes_on_chr
                 .par_iter()
-                .map(|gene| build_splice_graph(gene, seq.as_ref()))
+                .map(|gene| build_splice_graph(gene, seq))
                 .collect();
             let mut built = built_res?;
             // Sort genes deterministically on each chromosome by (genomic_start, genomic_end, gene_id)
@@ -819,15 +1036,16 @@ fn build_index_from_files_impl(
 
                 let mut fa_reader2 = open_fasta_reader(fasta_path)?;
 
-                while let Some(rec_res) = fa_reader2.next() {
-                    let rec = rec_res
-                        .map_err(|e| LangurError::Fasta(format!("FASTA record error: {e}")))?;
-                    let chrom_name = extract_fasta_id(rec.id());
-                    let seq = rec.seq();
+                while let Some(rec) = fa_reader2
+                    .next_record()
+                    .map_err(|e| LangurError::Fasta(format!("FASTA record error: {e}")))?
+                {
+                    let chrom_name = extract_fasta_id(rec.id);
+                    let seq = rec.seq;
 
                     if let Some(&cidx) = chrom_to_idx.get(chrom_name.as_str()) {
                         extract_chrom_decoys_with_masked(
-                            seq.as_ref(),
+                            seq,
                             &phase.chrom_masked_intervals[cidx],
                             &csg_filter,
                             cfg.minimizer_k,
@@ -849,7 +1067,7 @@ fn build_index_from_files_impl(
                             )));
                         }
                         extract_chrom_decoys_with_masked(
-                            seq.as_ref(),
+                            seq,
                             &[],
                             &csg_filter,
                             cfg.minimizer_k,
@@ -866,12 +1084,12 @@ fn build_index_from_files_impl(
             }
             DecoyMode::ExternalFasta(decoy_fa) => {
                 let mut d_reader = open_fasta_reader(decoy_fa)?;
-                while let Some(rec_res) = d_reader.next() {
-                    let rec = rec_res.map_err(|e| {
-                        LangurError::Fasta(format!("decoy FASTA record error: {e}"))
-                    })?;
+                while let Some(rec) = d_reader
+                    .next_record()
+                    .map_err(|e| LangurError::Fasta(format!("decoy FASTA record error: {e}")))?
+                {
                     extract_external_decoy_seq_with_compactor(
-                        rec.seq().as_ref(),
+                        rec.seq,
                         &csg_filter,
                         cfg.minimizer_k,
                         cfg.minimizer_w,
@@ -1061,11 +1279,12 @@ pub fn build_index_from_memory(
                 cfg.decoy_max_csg_occ,
             );
             let mut d_reader = open_fasta_reader(decoy_fa)?;
-            while let Some(rec_res) = d_reader.next() {
-                let rec = rec_res
-                    .map_err(|e| LangurError::Fasta(format!("decoy FASTA record error: {e}")))?;
+            while let Some(rec) = d_reader
+                .next_record()
+                .map_err(|e| LangurError::Fasta(format!("decoy FASTA record error: {e}")))?
+            {
                 extract_external_decoy_seq_with_compactor(
-                    rec.seq().as_ref(),
+                    rec.seq,
                     &csg_filter,
                     cfg.minimizer_k,
                     cfg.minimizer_w,
