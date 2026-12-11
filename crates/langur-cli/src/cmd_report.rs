@@ -1217,6 +1217,12 @@ def _(build_fmt_map, df_qc, has_qc, manifest, mo, pl):
                 .then(pl.lit("apa_unviable"))
                 .otherwise(pl.lit(""))
             )
+        if "Inferred_Sex" in df_qc.columns:
+            _flag_parts.append(
+                pl.when(pl.col("Inferred_Sex").cast(pl.Utf8) == "Mixed")
+                .then(pl.lit("mixed_sex"))
+                .otherwise(pl.lit(""))
+            )
         if _flag_parts:
             df_qc_flagged = df_qc.with_columns(
                 pl.concat_str(_flag_parts, separator=";")
@@ -1558,6 +1564,7 @@ def _(alt, df_qc_flagged, has_qc, html, inward_label_layers, manifest, mo, padde
         if "QC_Flags" in df_qc_flagged.columns:
             _n_jp = int(df_qc_flagged.filter(pl.col("QC_Flags").str.contains("pcr_jackpot")).height)
             _n_apa_bad = int(df_qc_flagged.filter(pl.col("QC_Flags").str.contains("apa_unviable")).height)
+            _n_mixed_sex = int(df_qc_flagged.filter(pl.col("QC_Flags").str.contains("mixed_sex")).height)
             if _n_jp > 0:
                 _qc_alerts.append(
                     f"**PCR jackpotting / low library complexity detected** in **{_n_jp}** sample(s) "
@@ -1568,6 +1575,12 @@ def _(alt, df_qc_flagged, has_qc, html, inward_label_layers, manifest, mo, padde
                 _qc_alerts.append(
                     f"**3'-UTR APA coverage depleted (`APA_Viable = false`)** in **{_n_apa_bad}** sample(s) "
                     "(e.g., exome-capture or degraded 3'-end library); splicing quantification remains unaffected."
+                )
+            if _n_mixed_sex > 0:
+                _qc_alerts.append(
+                    f"**Mixed sex-marker expression (`Inferred_Sex = Mixed`)** in **{_n_mixed_sex}** sample(s) "
+                    "(both `XIST` and non-PAR chrY MSY markers expressed above cohort hopping floor). "
+                    "Check for male/female sample cross-contamination or XXY karyotype."
                 )
         _qc_alert_box = (
             mo.callout(mo.md("\n\n".join(_qc_alerts)), kind="warn")

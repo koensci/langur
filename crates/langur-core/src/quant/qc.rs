@@ -30,10 +30,13 @@ pub struct SampleQcMetrics {
     pub median_ri_psi: Option<f64>,
     /// Summed TPM of `XIST`/`Xist` marker gene(s) if present in the `.lidx` index.
     pub xist_tpm: Option<f64>,
-    /// Summed TPM of chrY marker genes (`UTY`/`Uty`, `DDX3Y`/`Ddx3y`, `KDM5D`/`Kdm5d`,
-    /// `RPS4Y1`, `Eif2s3y`) if present in the `.lidx` index.
+    /// Summed TPM of non-PAR chrY MSY marker genes (`UTY`/`Uty`, `DDX3Y`/`Ddx3y`,
+    /// `KDM5D`/`Kdm5d`, `RPS4Y1`, `EIF2S3Y`/`Eif2s3y`, `ZFY`/`Zfy1`/`Zfy2`, `USP9Y`/`Usp9y`,
+    /// `EIF1AY`, `TXLNGY`, `TMSB4Y`, `NLGN4Y`) if present in the `.lidx` index.
     pub chry_tpm: Option<f64>,
-    /// Inferred biological sex: `"F"`, `"M"`, or `"NA"` (ambiguous, silenced/lost, or non-mammalian).
+    /// Inferred biological sex: `"F"`, `"M"`, `"Mixed"` (both `XIST` and chrY clearly expressed
+    /// within the 5x ambiguity band, flagging cross-sex contamination or XXY), or `"NA"`
+    /// (silenced/lost markers, low-level noise, or non-mammalian index).
     pub inferred_sex: &'static str,
     /// Percentage of Wave-0 probed reads/pairs exhibiting a known or auto-detected 3' adapter (`0..=100`).
     pub adapter_pct: Option<f64>,
@@ -156,6 +159,14 @@ fn is_chry_symbol(name: &str) -> bool {
         || name.eq_ignore_ascii_case("KDM5D")
         || name.eq_ignore_ascii_case("RPS4Y1")
         || name.eq_ignore_ascii_case("EIF2S3Y")
+        || name.eq_ignore_ascii_case("ZFY")
+        || name.eq_ignore_ascii_case("ZFY1")
+        || name.eq_ignore_ascii_case("ZFY2")
+        || name.eq_ignore_ascii_case("USP9Y")
+        || name.eq_ignore_ascii_case("EIF1AY")
+        || name.eq_ignore_ascii_case("TXLNGY")
+        || name.eq_ignore_ascii_case("TMSB4Y")
+        || name.eq_ignore_ascii_case("NLGN4Y")
 }
 
 /// Reserved column names emitted by `write_cohort_qc_tsv`; extra user metadata columns
@@ -396,9 +407,22 @@ pub fn sanitize_tsv_cell(raw: &str) -> String {
         .collect()
 }
 
-/// Classify biological sex from `XIST` TPM and chrY marker TPM sum with explicit
-/// expression floor (`>= 1.0` TPM) and `5x` disambiguation band.
-pub fn classify_inferred_sex(xist_tpm: Option<f64>, chry_tpm: Option<f64>) -> &'static str {
+/// Classify biological sex from `XIST` TPM and non-PAR chrY MSY marker TPM sum with explicit
+/// per-marker expression floors (`>= 1.0` TPM baseline, optionally elevated in `--batch` mode to
+/// guard against patterned-flowcell index hopping) and a `5x` disambiguation band.
+///
+/// Returns:
+/// - `"F"` if excess `XIST >= 1.0` and `>= 5x` excess chrY
+/// - `"M"` if excess chrY `>= 1.0` and `>= 5x` excess `XIST`
+/// - `"Mixed"` if both excess `XIST >= 1.0` and excess chrY `>= 1.0` within `5x` of each other
+///   (cross-sex contamination or XXY)
+/// - `"NA"` otherwise (silenced/lost markers, sub-threshold noise, or non-mammalian index).
+pub fn classify_inferred_sex_with_floors(
+    xist_tpm: Option<f64>,
+    chry_tpm: Option<f64>,
+    xist_floor: f64,
+    chry_floor: f64,
+) -> &'static str {
     if xist_tpm.is_none() && chry_tpm.is_none() {
         return "NA";
     }
@@ -410,13 +434,84 @@ pub fn classify_inferred_sex(xist_tpm: Option<f64>, chry_tpm: Option<f64>) -> &'
     const MIN_TPM: f64 = 1.0;
     const AMBIG_RATIO: f64 = 5.0;
 
-    let f_call = x >= MIN_TPM && x >= AMBIG_RATIO * y;
-    let m_call = y >= MIN_TPM && y >= AMBIG_RATIO * x;
+    let x_hop = if xist_floor.is_finite() {
+        (xist_floor - MIN_TPM).max(0.0)
+    } else {
+        0.0
+    };
+    let y_hop = if chry_floor.is_finite() {
+        (chry_floor - MIN_TPM).max(0.0)
+    } else {
+        0.0
+    };
+    let x_adj = (x - x_hop).max(0.0);
+    let y_adj = (y - y_hop).max(0.0);
+
+    let f_call = x_adj >= MIN_TPM && x_adj >= AMBIG_RATIO * y_adj;
+    let m_call = y_adj >= MIN_TPM && y_adj >= AMBIG_RATIO * x_adj;
     match (f_call, m_call) {
         (true, false) => "F",
         (false, true) => "M",
+        _ if x_adj >= MIN_TPM && y_adj >= MIN_TPM => "Mixed",
         _ => "NA",
     }
+}
+
+/// Classify biological sex from `XIST` TPM and non-PAR chrY MSY marker TPM sum with the default
+/// single-sample `1.0` TPM floor and `5x` disambiguation band.
+pub fn classify_inferred_sex(xist_tpm: Option<f64>, chry_tpm: Option<f64>) -> &'static str {
+    classify_inferred_sex_with_floors(xist_tpm, chry_tpm, 1.0, 1.0)
+}
+
+/// Deterministic linear-interpolated percentile on a non-empty slice (sorted via `f64::total_cmp`).
+fn linear_percentile(mut vals: Vec<f64>, q: f64) -> Option<f64> {
+    if vals.is_empty() {
+        return None;
+    }
+    vals.sort_by(f64::total_cmp);
+    let n = vals.len();
+    if n == 1 {
+        return Some(vals[0]);
+    }
+    let pos = q.clamp(0.0, 1.0) * ((n - 1) as f64);
+    let lo = pos.floor() as usize;
+    let hi = (lo + 1).min(n - 1);
+    let frac = pos - (lo as f64);
+    Some(vals[lo] + frac * (vals[hi] - vals[lo]))
+}
+
+/// Compute cohort-wide symmetric index-hopping floors `(xist_floor, chry_floor)` for `--batch` QC:
+/// `max(1.0, 0.02 * cohort_p90)` when at least 2 samples report finite non-negative marker TPMs.
+/// Guards patterned-flowcell cohorts (`0.5–1.5%` index hopping from 200–400 TPM samples) against
+/// false `"Mixed"` downgrades on females/males and false `"M"`/`"F"` calls on silenced/LOY lines,
+/// while staying at `1.0` TPM whenever cohort p90 <= `50` TPM or `n < 2`.
+fn cohort_sex_hopping_floors(rows: &[CohortQcRow]) -> (f64, f64) {
+    const MIN_TPM: f64 = 1.0;
+    const HOP_FRAC: f64 = 0.02;
+    if rows.len() < 2 {
+        return (MIN_TPM, MIN_TPM);
+    }
+    let x_vals: Vec<f64> = rows
+        .iter()
+        .filter_map(|r| r.qc.xist_tpm.filter(|v| v.is_finite() && *v >= 0.0))
+        .collect();
+    let y_vals: Vec<f64> = rows
+        .iter()
+        .filter_map(|r| r.qc.chry_tpm.filter(|v| v.is_finite() && *v >= 0.0))
+        .collect();
+    let x_floor = if x_vals.len() >= 2 {
+        linear_percentile(x_vals, 0.90)
+            .map_or(MIN_TPM, |p90| (HOP_FRAC * p90).max(MIN_TPM))
+    } else {
+        MIN_TPM
+    };
+    let y_floor = if y_vals.len() >= 2 {
+        linear_percentile(y_vals, 0.90)
+            .map_or(MIN_TPM, |p90| (HOP_FRAC * p90).max(MIN_TPM))
+    } else {
+        MIN_TPM
+    };
+    (x_floor, y_floor)
 }
 
 /// Compute exact empirical fragment-length mean and unbiased sample SD from `FragLenAccum`:
@@ -649,6 +744,7 @@ pub fn write_cohort_qc_tsv(
     hdr.push('\n');
     bw.write_all(hdr.as_bytes())?;
 
+    let (x_floor, y_floor) = cohort_sex_hopping_floors(rows);
     let mut line = String::with_capacity(256);
     for row in rows {
         line.clear();
@@ -657,6 +753,11 @@ pub fn write_cohort_qc_tsv(
         let decoy_pct = (row.decoy_filtered_reads as f64 / denom) * 100.0;
         let sample_clean = sanitize_tsv_cell(&row.sample);
         let prefix_clean = sanitize_tsv_cell(&row.out_prefix.to_string_lossy());
+        let cohort_sex = if row.qc.xist_tpm.is_some() || row.qc.chry_tpm.is_some() {
+            classify_inferred_sex_with_floors(row.qc.xist_tpm, row.qc.chry_tpm, x_floor, y_floor)
+        } else {
+            row.qc.inferred_sex
+        };
         let _ = write!(
             line,
             "{}\t{}\t{:.2}\t{:.2}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
@@ -670,7 +771,7 @@ pub fn write_cohort_qc_tsv(
             fmt_opt_f64(row.qc.fld_sd, 2),
             fmt_opt_f64(row.qc.decay_3p_5p, 4),
             fmt_opt_f64(row.qc.median_ri_psi, 4),
-            row.qc.inferred_sex,
+            cohort_sex,
             fmt_opt_f64(row.qc.adapter_pct, 2),
             fmt_opt_f64(row.qc.polyg_pct, 2),
             fmt_opt_f64(row.qc.adapter_rescued_pct, 2),
@@ -705,9 +806,10 @@ mod tests {
         // Silenced / lost markers (e.g. K562, HeLa)
         assert_eq!(classify_inferred_sex(Some(0.2), Some(0.1)), "NA");
         assert_eq!(classify_inferred_sex(Some(0.0), Some(0.0)), "NA");
-        // Ambiguous / mixed (including weaker marker < 1.0 TPM failing 5x ratio guard!)
-        assert_eq!(classify_inferred_sex(Some(12.0), Some(8.0)), "NA");
-        assert_eq!(classify_inferred_sex(Some(4.0), Some(1.0)), "NA"); // 4x < 5x ambiguity band
+        // Dual-positive ambiguous / cross-sex contamination / XXY -> "Mixed"
+        assert_eq!(classify_inferred_sex(Some(12.0), Some(8.0)), "Mixed");
+        assert_eq!(classify_inferred_sex(Some(4.0), Some(1.0)), "Mixed"); // both >= 1.0, 4x < 5x
+        // Sub-threshold weaker marker failing 5x ratio guard -> "NA" (low-level noise)
         assert_eq!(classify_inferred_sex(Some(1.05), Some(0.99)), "NA");
         assert_eq!(classify_inferred_sex(Some(0.99), Some(1.05)), "NA");
         // Negative / non-finite guard
@@ -717,6 +819,69 @@ mod tests {
         assert_eq!(classify_inferred_sex(Some(10.0), None), "F");
         assert_eq!(classify_inferred_sex(None, Some(10.0)), "M");
         assert_eq!(classify_inferred_sex(Some(0.5), None), "NA");
+    }
+
+    #[test]
+    fn test_sex_inference_expanded_msy_and_batch_index_hopping_guard() {
+        // Expanded non-PAR chrY MSY panel (human + mouse orthologs)
+        for sym in [
+            "UTY", "Uty", "DDX3Y", "Ddx3y", "KDM5D", "Kdm5d", "RPS4Y1", "EIF2S3Y", "Eif2s3y",
+            "ZFY", "Zfy1", "Zfy2", "USP9Y", "Usp9y", "EIF1AY", "TXLNGY", "TMSB4Y", "NLGN4Y",
+        ] {
+            assert!(is_chry_symbol(sym), "expected MSY marker {sym}");
+        }
+        for non_msy in ["XIST", "TMSB4X", "EIF1AX", "ZFX", "USP9X", "GAPDH"] {
+            assert!(!is_chry_symbol(non_msy), "unexpected chrY match {non_msy}");
+        }
+
+        // Batch index-hopping guard in `write_cohort_qc_tsv`:
+        // 2 high-chrY males (350, 400 TPM) -> p90 ~ 365 TPM -> y_floor ~ 7.3 TPM (y_hop ~ 6.3 TPM).
+        let mk_row = |name: &str, xist: f64, chry: f64| {
+            let qc = SampleQcMetrics {
+                xist_tpm: Some(xist),
+                chry_tpm: Some(chry),
+                inferred_sex: classify_inferred_sex(Some(xist), Some(chry)),
+                ..Default::default()
+            };
+            CohortQcRow {
+                sample: name.to_owned(),
+                total_reads: 1_000_000,
+                mapped_reads: 900_000,
+                decoy_filtered_reads: 10_000,
+                qc,
+                out_prefix: PathBuf::from(name),
+                extra_cols: Vec::new(),
+            }
+        };
+        let rows = vec![
+            mk_row("male_hi1", 0.01, 350.0),
+            mk_row("male_hi2", 0.02, 400.0),
+            // Female with moderate XIST (10 TPM) + ~1% index-hopped chrY (3.5 TPM):
+            // single-sample would call "Mixed", cohort hopping guard preserves "F".
+            mk_row("female_hopped", 10.0, 3.5),
+            // XIST-silenced female / LOY male with ~1% index-hopped chrY (3.5 TPM):
+            // single-sample would miscall "M", cohort hopping guard preserves "NA".
+            mk_row("silenced_hopped", 0.0, 3.5),
+            // Real male+female cross-contamination (40 XIST, 35 chrY): still "Mixed"!
+            mk_row("contaminated", 40.0, 35.0),
+        ];
+        assert_eq!(rows[2].qc.inferred_sex, "Mixed");
+        assert_eq!(rows[3].qc.inferred_sex, "M");
+
+        let dir = tempfile::tempdir().unwrap();
+        let qc_tsv = dir.path().join("cohort_qc.tsv");
+        write_cohort_qc_tsv(&qc_tsv, &rows, &[]).unwrap();
+        let text = std::fs::read_to_string(&qc_tsv).unwrap();
+        let mut by_sample: FxHashMap<String, String> = FxHashMap::default();
+        for ln in text.lines().skip(1) {
+            let cols: Vec<&str> = ln.split('\t').collect();
+            by_sample.insert(cols[0].to_owned(), cols[10].to_owned());
+        }
+        assert_eq!(by_sample["male_hi1"], "M");
+        assert_eq!(by_sample["male_hi2"], "M");
+        assert_eq!(by_sample["female_hopped"], "F");
+        assert_eq!(by_sample["silenced_hopped"], "NA");
+        assert_eq!(by_sample["contaminated"], "Mixed");
     }
 
     #[test]
