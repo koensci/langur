@@ -111,15 +111,29 @@ struct ComponentGraph {
     tx_ids: Vec<u32>,
     uniq_counts: Vec<f64>,
     /// Flat CSR array of local transcript indices across all multi-ECs in this component.
+    /// Unweighted ECs occupy `0..n_unweighted_ecs`; weighted ECs occupy `n_unweighted_ecs..ec_counts.len()`.
     ec_members: Vec<u32>,
+    /// Number of leading unweighted multi-ECs in `0..ec_counts.len()`.
+    n_unweighted_ecs: usize,
+    /// Starting offset in `ec_members` of the first weighted EC (`ec_offsets[n_unweighted_ecs]`).
+    weighted_member_base: usize,
+    /// Per-member auxiliary likelihood weights ONLY for weighted ECs (`ec_members[weighted_member_base..]`),
+    /// stored compactly as `f32` (half the DRAM bandwidth of `f64`, promoted via `as f64`).
+    ec_aux_weights: Vec<f32>,
     /// CSR offsets into `ec_members` (`len == ec_counts.len() + 1`).
     ec_offsets: Vec<usize>,
     /// Positive adjusted read counts for each multi-EC in exact input order.
     ec_counts: Vec<f64>,
     /// CSC transpose for parallel large components: for each local transcript `t`,
-    /// `tx_ecs[tx_ec_offsets[t]..tx_ec_offsets[t + 1]]` lists incident EC indices in exact ascending order.
+    /// `tx_ecs[tx_ec_offsets[t]..tx_ec_unweighted_end[t]]` lists incident unweighted ECs in ascending order,
+    /// and `tx_ecs[tx_ec_unweighted_end[t]..tx_ec_offsets[t + 1]]` lists incident weighted ECs in ascending order.
     tx_ecs: Vec<u32>,
     tx_ec_offsets: Vec<usize>,
+    tx_ec_unweighted_end: Vec<usize>,
+    /// Compact CSC `f32` auxiliary weights ONLY for weighted incident ECs
+    /// (`tx_ec_aux_weights[tx_w_offsets[t]..tx_w_offsets[t + 1]]`).
+    tx_ec_aux_weights: Vec<f32>,
+    tx_w_offsets: Vec<usize>,
 }
 
 impl ComponentGraph {
@@ -128,20 +142,35 @@ impl ComponentGraph {
             return;
         }
         let m = self.tx_ids.len();
-        let mut deg = vec![0usize; m];
-        for &t in &self.ec_members {
-            deg[t as usize] += 1;
+        let n_u = self.n_unweighted_ecs;
+        let w_base = self.weighted_member_base;
+        let mut deg_u = vec![0usize; m];
+        let mut deg_w = vec![0usize; m];
+        for &t in &self.ec_members[..w_base] {
+            deg_u[t as usize] += 1;
+        }
+        for &t in &self.ec_members[w_base..] {
+            deg_w[t as usize] += 1;
         }
         let mut offsets = Vec::with_capacity(m + 1);
+        let mut u_end = Vec::with_capacity(m);
+        let mut w_offsets = Vec::with_capacity(m + 1);
         let mut acc = 0usize;
+        let mut acc_w = 0usize;
         offsets.push(0);
-        for d in deg {
-            acc += d;
+        w_offsets.push(0);
+        for t in 0..m {
+            u_end.push(acc + deg_u[t]);
+            acc += deg_u[t] + deg_w[t];
+            acc_w += deg_w[t];
             offsets.push(acc);
+            w_offsets.push(acc_w);
         }
         let mut cursor = offsets[..m].to_vec();
+        let mut w_cursor = w_offsets[..m].to_vec();
         let mut tx_ecs = vec![0u32; acc];
-        for e in 0..self.ec_counts.len() {
+        let mut tx_ec_aux_weights = vec![0.0f32; acc_w];
+        for e in 0..n_u {
             let start = self.ec_offsets[e];
             let end = self.ec_offsets[e + 1];
             for &t in &self.ec_members[start..end] {
@@ -150,8 +179,24 @@ impl ComponentGraph {
                 cursor[t as usize] = p + 1;
             }
         }
+        for e in n_u..self.ec_counts.len() {
+            let start = self.ec_offsets[e];
+            let end = self.ec_offsets[e + 1];
+            for pos in start..end {
+                let t = self.ec_members[pos];
+                let p = cursor[t as usize];
+                tx_ecs[p] = e as u32;
+                cursor[t as usize] = p + 1;
+                let wp = w_cursor[t as usize];
+                tx_ec_aux_weights[wp] = self.ec_aux_weights[pos - w_base];
+                w_cursor[t as usize] = wp + 1;
+            }
+        }
         self.tx_ecs = tx_ecs;
         self.tx_ec_offsets = offsets;
+        self.tx_ec_unweighted_end = u_end;
+        self.tx_ec_aux_weights = tx_ec_aux_weights;
+        self.tx_w_offsets = w_offsets;
     }
 
     #[inline]
@@ -160,6 +205,9 @@ impl ComponentGraph {
             && (self.tx_ids.len() >= INTRA_PAR_MIN_TXS || self.ec_counts.len() >= INTRA_PAR_MIN_ECS)
     }
 }
+
+/// One resolved rich weighted equivalence class: `(sorted_tx_ids, aux_weights, count)`.
+pub(crate) type WeightedEc = (SmallVec<[u32; 4]>, SmallVec<[f64; 4]>, f64);
 
 /// Reusable connected-component graph built from deterministic equivalence classes.
 /// Built once before Pass 1 and reused directly in Pass 2 (GC-bias pass) without rebuilding Union-Find.
@@ -171,9 +219,17 @@ pub(crate) struct VbemCcGraph {
 
 impl VbemCcGraph {
     pub(crate) fn build(idx: &MmapIndex, ecs: &[(SmallVec<[u32; 4]>, f64)]) -> Self {
+        Self::build_with_weighted(idx, ecs, &[])
+    }
+
+    pub(crate) fn build_with_weighted(
+        idx: &MmapIndex,
+        ecs: &[(SmallVec<[u32; 4]>, f64)],
+        weighted_ecs: &[WeightedEc],
+    ) -> Self {
         let n_tx = idx.transcripts().len();
         let n_genes = idx.genes().len();
-        if n_tx == 0 || ecs.is_empty() {
+        if n_tx == 0 || (ecs.is_empty() && weighted_ecs.is_empty()) {
             return Self {
                 n_tx,
                 n_genes,
@@ -185,6 +241,14 @@ impl VbemCcGraph {
         //    (replaces FxHashMap + sort_unstable + re-insert).
         let mut tx_to_lid = vec![u32::MAX; n_tx];
         for (txs, cnt) in ecs {
+            if !cnt.is_finite() || *cnt <= 0.0 {
+                continue;
+            }
+            for &tid in txs {
+                tx_to_lid[tid as usize] = 0;
+            }
+        }
+        for (txs, _aux, cnt) in weighted_ecs {
             if !cnt.is_finite() || *cnt <= 0.0 {
                 continue;
             }
@@ -212,6 +276,7 @@ impl VbemCcGraph {
         let mut uf = UnionFind::new(m_active);
         let mut uniq_active = vec![0.0f64; m_active];
         let mut multi_ec_indices: Vec<usize> = Vec::new();
+        let mut multi_wec_indices: Vec<usize> = Vec::new();
 
         for (ec_idx, (txs, cnt)) in ecs.iter().enumerate() {
             if !cnt.is_finite() || *cnt <= 0.0 || txs.is_empty() {
@@ -226,6 +291,21 @@ impl VbemCcGraph {
                     uf.union(first, tx_to_lid[tid as usize]);
                 }
                 multi_ec_indices.push(ec_idx);
+            }
+        }
+        for (wec_idx, (txs, aux, cnt)) in weighted_ecs.iter().enumerate() {
+            if !cnt.is_finite() || *cnt <= 0.0 || txs.is_empty() || txs.len() != aux.len() {
+                continue;
+            }
+            if txs.len() == 1 {
+                let lid = tx_to_lid[txs[0] as usize] as usize;
+                uniq_active[lid] += *cnt;
+            } else {
+                let first = tx_to_lid[txs[0] as usize];
+                for &tid in &txs[1..] {
+                    uf.union(first, tx_to_lid[tid as usize]);
+                }
+                multi_wec_indices.push(wec_idx);
             }
         }
 
@@ -248,30 +328,46 @@ impl VbemCcGraph {
         }
 
         let num_components = comp_tx_counts.len();
-        let mut comp_ec_counts = vec![0usize; num_components];
-        let mut comp_ec_member_counts = vec![0usize; num_components];
+        let mut comp_u_ec_counts = vec![0usize; num_components];
+        let mut comp_w_ec_counts = vec![0usize; num_components];
+        let mut comp_u_member_counts = vec![0usize; num_components];
+        let mut comp_w_member_counts = vec![0usize; num_components];
         for &ec_idx in &multi_ec_indices {
             let txs = &ecs[ec_idx].0;
             let cidx = lid_to_comp[tx_to_lid[txs[0] as usize] as usize] as usize;
-            comp_ec_counts[cidx] += 1;
-            comp_ec_member_counts[cidx] += txs.len();
+            comp_u_ec_counts[cidx] += 1;
+            comp_u_member_counts[cidx] += txs.len();
+        }
+        for &wec_idx in &multi_wec_indices {
+            let txs = &weighted_ecs[wec_idx].0;
+            let cidx = lid_to_comp[tx_to_lid[txs[0] as usize] as usize] as usize;
+            comp_w_ec_counts[cidx] += 1;
+            comp_w_member_counts[cidx] += txs.len();
         }
 
         let mut components: Vec<ComponentGraph> = (0..num_components)
             .map(|cidx| {
                 let n_m = comp_tx_counts[cidx];
-                let n_ec = comp_ec_counts[cidx];
-                let n_mem = comp_ec_member_counts[cidx];
+                let n_u_ec = comp_u_ec_counts[cidx];
+                let n_ec = n_u_ec + comp_w_ec_counts[cidx];
+                let n_u_mem = comp_u_member_counts[cidx];
+                let n_w_mem = comp_w_member_counts[cidx];
                 let mut ec_offsets = Vec::with_capacity(n_ec + 1);
                 ec_offsets.push(0);
                 ComponentGraph {
                     tx_ids: Vec::with_capacity(n_m),
                     uniq_counts: Vec::with_capacity(n_m),
-                    ec_members: Vec::with_capacity(n_mem),
+                    ec_members: Vec::with_capacity(n_u_mem + n_w_mem),
+                    n_unweighted_ecs: n_u_ec,
+                    weighted_member_base: n_u_mem,
+                    ec_aux_weights: Vec::with_capacity(n_w_mem),
                     ec_offsets,
                     ec_counts: Vec::with_capacity(n_ec),
                     tx_ecs: Vec::new(),
                     tx_ec_offsets: Vec::new(),
+                    tx_ec_unweighted_end: Vec::new(),
+                    tx_ec_aux_weights: Vec::new(),
+                    tx_w_offsets: Vec::new(),
                 }
             })
             .collect();
@@ -292,6 +388,18 @@ impl VbemCcGraph {
             for &tid in txs {
                 let lid = tx_to_lid[tid as usize] as usize;
                 comp.ec_members.push(lid_to_pos[lid]);
+            }
+            comp.ec_offsets.push(comp.ec_members.len());
+            comp.ec_counts.push(cnt);
+        }
+        for &wec_idx in &multi_wec_indices {
+            let (ref txs, ref aux, cnt) = weighted_ecs[wec_idx];
+            let cidx = lid_to_comp[tx_to_lid[txs[0] as usize] as usize] as usize;
+            let comp = &mut components[cidx];
+            for (&tid, &aw) in txs.iter().zip(aux.iter()) {
+                let lid = tx_to_lid[tid as usize] as usize;
+                comp.ec_members.push(lid_to_pos[lid]);
+                comp.ec_aux_weights.push(aw as f32);
             }
             comp.ec_offsets.push(comp.ec_members.len());
             comp.ec_counts.push(cnt);
@@ -547,11 +655,34 @@ fn solve_single_component_serial(
         }
     } else {
         s.x[..m].copy_from_slice(&comp.uniq_counts);
-        for e in 0..n_ecs {
+        let n_u = comp.n_unweighted_ecs;
+        let w_base = comp.weighted_member_base;
+        for e in 0..n_u {
             let members = &comp.ec_members[comp.ec_offsets[e]..comp.ec_offsets[e + 1]];
             let share = comp.ec_counts[e] / (members.len() as f64);
             for &t in members {
                 s.x[t as usize] += share;
+            }
+        }
+        for e in n_u..n_ecs {
+            let start = comp.ec_offsets[e];
+            let end = comp.ec_offsets[e + 1];
+            let members = &comp.ec_members[start..end];
+            let aux = &comp.ec_aux_weights[start - w_base..end - w_base];
+            let mut aw_sum = 0.0f64;
+            for &aw in aux {
+                aw_sum += aw as f64;
+            }
+            if aw_sum > 0.0 {
+                let scale = comp.ec_counts[e] / aw_sum;
+                for (&t, &aw) in members.iter().zip(aux.iter()) {
+                    s.x[t as usize] += (aw as f64) * scale;
+                }
+            } else {
+                let share = comp.ec_counts[e] / (members.len() as f64);
+                for &t in members {
+                    s.x[t as usize] += share;
+                }
             }
         }
     }
@@ -721,7 +852,9 @@ fn em_step_serial(
 
     dst.copy_from_slice(&comp.uniq_counts);
     let n_ecs = comp.ec_counts.len();
-    for e in 0..n_ecs {
+    let n_u = comp.n_unweighted_ecs;
+    let w_base = comp.weighted_member_base;
+    for e in 0..n_u {
         let members = &comp.ec_members[comp.ec_offsets[e]..comp.ec_offsets[e + 1]];
         let cnt = comp.ec_counts[e];
         let mut denom = 0.0f64;
@@ -740,6 +873,39 @@ fn em_step_serial(
             }
         }
     }
+    for e in n_u..n_ecs {
+        let start = comp.ec_offsets[e];
+        let end = comp.ec_offsets[e + 1];
+        let members = &comp.ec_members[start..end];
+        let aux = &comp.ec_aux_weights[start - w_base..end - w_base];
+        let cnt = comp.ec_counts[e];
+        let mut denom = 0.0f64;
+        for (&t, &aw) in members.iter().zip(aux.iter()) {
+            denom += wbuf[t as usize] * (aw as f64);
+        }
+        if denom > 0.0 {
+            let scale = cnt / denom;
+            for (&t, &aw) in members.iter().zip(aux.iter()) {
+                dst[t as usize] += (wbuf[t as usize] * (aw as f64)) * scale;
+            }
+        } else {
+            let mut aw_sum = 0.0f64;
+            for &aw in aux {
+                aw_sum += aw as f64;
+            }
+            if aw_sum > 0.0 {
+                let scale = cnt / aw_sum;
+                for (&t, &aw) in members.iter().zip(aux.iter()) {
+                    dst[t as usize] += (aw as f64) * scale;
+                }
+            } else {
+                let share = cnt / (members.len() as f64);
+                for &t in members {
+                    dst[t as usize] += share;
+                }
+            }
+        }
+    }
 }
 
 #[inline]
@@ -754,6 +920,8 @@ fn eval_comp_objective_serial(
 ) -> (f64, bool) {
     let m = comp.tx_ids.len();
     let n_ecs = comp.ec_counts.len();
+    let n_u = comp.n_unweighted_ecs;
+    let w_base = comp.weighted_member_base;
     let mut obj = 0.0f64;
     if cfg.use_em {
         for i in 0..m {
@@ -767,12 +935,27 @@ fn eval_comp_objective_serial(
                 obj += u * w.ln();
             }
         }
-        for e in 0..n_ecs {
+        for e in 0..n_u {
             let cnt = comp.ec_counts[e];
             let members = &comp.ec_members[comp.ec_offsets[e]..comp.ec_offsets[e + 1]];
             let mut s = 0.0f64;
             for &t in members {
                 s += w_cache[t as usize];
+            }
+            if s <= 0.0 {
+                return (f64::NEG_INFINITY, false);
+            }
+            obj += cnt * s.ln();
+        }
+        for e in n_u..n_ecs {
+            let cnt = comp.ec_counts[e];
+            let start = comp.ec_offsets[e];
+            let end = comp.ec_offsets[e + 1];
+            let members = &comp.ec_members[start..end];
+            let aux = &comp.ec_aux_weights[start - w_base..end - w_base];
+            let mut s = 0.0f64;
+            for (&t, &aw) in members.iter().zip(aux.iter()) {
+                s += w_cache[t as usize] * (aw as f64);
             }
             if s <= 0.0 {
                 return (f64::NEG_INFINITY, false);
@@ -801,12 +984,27 @@ fn eval_comp_objective_serial(
                 w_cache[i] = 0.0;
             }
         }
-        for e in 0..n_ecs {
+        for e in 0..n_u {
             let cnt = comp.ec_counts[e];
             let members = &comp.ec_members[comp.ec_offsets[e]..comp.ec_offsets[e + 1]];
             let mut s = 0.0f64;
             for &t in members {
                 s += w_cache[t as usize];
+            }
+            if s <= 0.0 {
+                return (f64::NEG_INFINITY, true);
+            }
+            obj += cnt * s.ln();
+        }
+        for e in n_u..n_ecs {
+            let cnt = comp.ec_counts[e];
+            let start = comp.ec_offsets[e];
+            let end = comp.ec_offsets[e + 1];
+            let members = &comp.ec_members[start..end];
+            let aux = &comp.ec_aux_weights[start - w_base..end - w_base];
+            let mut s = 0.0f64;
+            for (&t, &aw) in members.iter().zip(aux.iter()) {
+                s += w_cache[t as usize] * (aw as f64);
             }
             if s <= 0.0 {
                 return (f64::NEG_INFINITY, true);
@@ -1003,11 +1201,34 @@ fn solve_single_component_par(
         comp.tx_ids.iter().map(|&tid| ws[tid as usize]).collect()
     } else {
         let mut init = comp.uniq_counts.clone();
-        for e in 0..n_ecs {
+        let n_u = comp.n_unweighted_ecs;
+        let w_base = comp.weighted_member_base;
+        for e in 0..n_u {
             let members = &comp.ec_members[comp.ec_offsets[e]..comp.ec_offsets[e + 1]];
             let share = comp.ec_counts[e] / (members.len() as f64);
             for &t in members {
                 init[t as usize] += share;
+            }
+        }
+        for e in n_u..n_ecs {
+            let start = comp.ec_offsets[e];
+            let end = comp.ec_offsets[e + 1];
+            let members = &comp.ec_members[start..end];
+            let aux = &comp.ec_aux_weights[start - w_base..end - w_base];
+            let mut aw_sum = 0.0f64;
+            for &aw in aux {
+                aw_sum += aw as f64;
+            }
+            if aw_sum > 0.0 {
+                let scale = comp.ec_counts[e] / aw_sum;
+                for (&t, &aw) in members.iter().zip(aux.iter()) {
+                    init[t as usize] += (aw as f64) * scale;
+                }
+            } else {
+                let share = comp.ec_counts[e] / (members.len() as f64);
+                for &t in members {
+                    init[t as usize] += share;
+                }
             }
         }
         init
@@ -1102,11 +1323,17 @@ fn solve_single_component_par(
     let run_worker = move |wid: usize| {
         let _abort_guard = BarrierAbortGuard(barrier_ref);
         let ec_members = &comp.ec_members;
+        let n_u_ecs = comp.n_unweighted_ecs;
+        let w_base = comp.weighted_member_base;
+        let ec_aux_weights = &comp.ec_aux_weights;
         let ec_offsets = &comp.ec_offsets;
         let ec_counts = &comp.ec_counts;
         let uniq_counts = &comp.uniq_counts;
         let tx_ecs = &comp.tx_ecs;
         let tx_ec_offsets = &comp.tx_ec_offsets;
+        let tx_ec_unweighted_end = &comp.tx_ec_unweighted_end;
+        let tx_ec_aux_weights = &comp.tx_ec_aux_weights;
+        let tx_w_offsets = &comp.tx_w_offsets;
         let use_em = cfg.use_em;
         let vb_prior = cfg.vb_prior;
         let rel_tol = cfg.rel_tol;
@@ -1160,7 +1387,8 @@ fn solve_single_component_par(
                     break;
                 }
                 let end = (start + ec_chunk).min(n_ecs);
-                for e in start..end {
+                let u_split = end.min(n_u_ecs);
+                for e in start..u_split {
                     let members = &ec_members[ec_offsets[e]..ec_offsets[e + 1]];
                     let cnt = ec_counts[e];
                     let mut denom = 0.0f64;
@@ -1171,6 +1399,31 @@ fn solve_single_component_par(
                         cnt / denom
                     } else {
                         -(cnt / (members.len() as f64))
+                    };
+                    store_f64(ec_scale_ref, e, sc);
+                }
+                for e in start.max(n_u_ecs)..end {
+                    let es = ec_offsets[e];
+                    let ee = ec_offsets[e + 1];
+                    let members = &ec_members[es..ee];
+                    let aux = &ec_aux_weights[es - w_base..ee - w_base];
+                    let cnt = ec_counts[e];
+                    let mut denom = 0.0f64;
+                    for (&t, &aw) in members.iter().zip(aux.iter()) {
+                        denom += load_f64(wbuf_ref, t as usize) * (aw as f64);
+                    }
+                    let sc = if denom > 0.0 {
+                        cnt / denom
+                    } else {
+                        let mut aw_sum = 0.0f64;
+                        for &aw in aux {
+                            aw_sum += aw as f64;
+                        }
+                        if aw_sum > 0.0 {
+                            -(cnt / aw_sum)
+                        } else {
+                            -(cnt / (members.len() as f64))
+                        }
                     };
                     store_f64(ec_scale_ref, e, sc);
                 }
@@ -1189,12 +1442,29 @@ fn solve_single_component_par(
                 for t in start..end {
                     let mut acc = uniq_counts[t];
                     let wt = load_f64(wbuf_ref, t);
-                    for &e in &tx_ecs[tx_ec_offsets[t]..tx_ec_offsets[t + 1]] {
+                    let ts = tx_ec_offsets[t];
+                    let tu = tx_ec_unweighted_end[t];
+                    let te = tx_ec_offsets[t + 1];
+                    for &e in &tx_ecs[ts..tu] {
                         let s = load_f64(ec_scale_ref, e as usize);
                         if s.is_sign_positive() {
                             acc += wt * s;
                         } else {
                             acc += -s;
+                        }
+                    }
+                    if tu < te {
+                        let ws = tx_w_offsets[t];
+                        let we = tx_w_offsets[t + 1];
+                        for (&e, &aw) in tx_ecs[tu..te].iter().zip(tx_ec_aux_weights[ws..we].iter())
+                        {
+                            let aw_f = aw as f64;
+                            let s = load_f64(ec_scale_ref, e as usize);
+                            if s.is_sign_positive() {
+                                acc += (wt * aw_f) * s;
+                            } else {
+                                acc += aw_f * (-s);
+                            }
                         }
                     }
                     store_f64(x1_ref, t, acc);
@@ -1222,7 +1492,8 @@ fn solve_single_component_par(
                     break;
                 }
                 let end = (start + ec_chunk).min(n_ecs);
-                for e in start..end {
+                let u_split = end.min(n_u_ecs);
+                for e in start..u_split {
                     let members = &ec_members[ec_offsets[e]..ec_offsets[e + 1]];
                     let cnt = ec_counts[e];
                     let mut denom = 0.0f64;
@@ -1233,6 +1504,31 @@ fn solve_single_component_par(
                         cnt / denom
                     } else {
                         -(cnt / (members.len() as f64))
+                    };
+                    store_f64(ec_scale_ref, e, sc);
+                }
+                for e in start.max(n_u_ecs)..end {
+                    let es = ec_offsets[e];
+                    let ee = ec_offsets[e + 1];
+                    let members = &ec_members[es..ee];
+                    let aux = &ec_aux_weights[es - w_base..ee - w_base];
+                    let cnt = ec_counts[e];
+                    let mut denom = 0.0f64;
+                    for (&t, &aw) in members.iter().zip(aux.iter()) {
+                        denom += load_f64(wbuf_ref, t as usize) * (aw as f64);
+                    }
+                    let sc = if denom > 0.0 {
+                        cnt / denom
+                    } else {
+                        let mut aw_sum = 0.0f64;
+                        for &aw in aux {
+                            aw_sum += aw as f64;
+                        }
+                        if aw_sum > 0.0 {
+                            -(cnt / aw_sum)
+                        } else {
+                            -(cnt / (members.len() as f64))
+                        }
                     };
                     store_f64(ec_scale_ref, e, sc);
                 }
@@ -1252,12 +1548,29 @@ fn solve_single_component_par(
                 for t in start..end {
                     let mut acc = uniq_counts[t];
                     let wt = load_f64(wbuf_ref, t);
-                    for &e in &tx_ecs[tx_ec_offsets[t]..tx_ec_offsets[t + 1]] {
+                    let ts = tx_ec_offsets[t];
+                    let tu = tx_ec_unweighted_end[t];
+                    let te = tx_ec_offsets[t + 1];
+                    for &e in &tx_ecs[ts..tu] {
                         let s = load_f64(ec_scale_ref, e as usize);
                         if s.is_sign_positive() {
                             acc += wt * s;
                         } else {
                             acc += -s;
+                        }
+                    }
+                    if tu < te {
+                        let ws = tx_w_offsets[t];
+                        let we = tx_w_offsets[t + 1];
+                        for (&e, &aw) in tx_ecs[tu..te].iter().zip(tx_ec_aux_weights[ws..we].iter())
+                        {
+                            let aw_f = aw as f64;
+                            let s = load_f64(ec_scale_ref, e as usize);
+                            if s.is_sign_positive() {
+                                acc += (wt * aw_f) * s;
+                            } else {
+                                acc += aw_f * (-s);
+                            }
                         }
                     }
                     store_f64(x2_arr, t, acc);
@@ -1445,7 +1758,8 @@ fn solve_single_component_par(
                     break;
                 }
                 let end = (start + ec_chunk).min(n_ecs);
-                for e in start..end {
+                let u_split = end.min(n_u_ecs);
+                for e in start..u_split {
                     let members = &ec_members[ec_offsets[e]..ec_offsets[e + 1]];
                     let cnt = ec_counts[e];
                     let mut denom = 0.0f64;
@@ -1456,6 +1770,31 @@ fn solve_single_component_par(
                         cnt / denom
                     } else {
                         -(cnt / (members.len() as f64))
+                    };
+                    store_f64(ec_scale_ref, e, sc);
+                }
+                for e in start.max(n_u_ecs)..end {
+                    let es = ec_offsets[e];
+                    let ee = ec_offsets[e + 1];
+                    let members = &ec_members[es..ee];
+                    let aux = &ec_aux_weights[es - w_base..ee - w_base];
+                    let cnt = ec_counts[e];
+                    let mut denom = 0.0f64;
+                    for (&t, &aw) in members.iter().zip(aux.iter()) {
+                        denom += load_f64(wbuf_ref, t as usize) * (aw as f64);
+                    }
+                    let sc = if denom > 0.0 {
+                        cnt / denom
+                    } else {
+                        let mut aw_sum = 0.0f64;
+                        for &aw in aux {
+                            aw_sum += aw as f64;
+                        }
+                        if aw_sum > 0.0 {
+                            -(cnt / aw_sum)
+                        } else {
+                            -(cnt / (members.len() as f64))
+                        }
                     };
                     store_f64(ec_scale_ref, e, sc);
                 }
@@ -1475,12 +1814,29 @@ fn solve_single_component_par(
                 for t in start..end {
                     let mut acc = uniq_counts[t];
                     let wt = load_f64(wbuf_ref, t);
-                    for &e in &tx_ecs[tx_ec_offsets[t]..tx_ec_offsets[t + 1]] {
+                    let ts = tx_ec_offsets[t];
+                    let tu = tx_ec_unweighted_end[t];
+                    let te = tx_ec_offsets[t + 1];
+                    for &e in &tx_ecs[ts..tu] {
                         let s = load_f64(ec_scale_ref, e as usize);
                         if s.is_sign_positive() {
                             acc += wt * s;
                         } else {
                             acc += -s;
+                        }
+                    }
+                    if tu < te {
+                        let ws = tx_w_offsets[t];
+                        let we = tx_w_offsets[t + 1];
+                        for (&e, &aw) in tx_ecs[tu..te].iter().zip(tx_ec_aux_weights[ws..we].iter())
+                        {
+                            let aw_f = aw as f64;
+                            let s = load_f64(ec_scale_ref, e as usize);
+                            if s.is_sign_positive() {
+                                acc += (wt * aw_f) * s;
+                            } else {
+                                acc += aw_f * (-s);
+                            }
                         }
                     }
                     store_f64(xnext_arr, t, acc);
@@ -1572,7 +1928,8 @@ fn solve_single_component_par(
                     break;
                 }
                 let end = (start + ec_chunk).min(n_ecs);
-                for e in start..end {
+                let u_split = end.min(n_u_ecs);
+                for e in start..u_split {
                     let members = &ec_members[ec_offsets[e]..ec_offsets[e + 1]];
                     let cnt = ec_counts[e];
                     let mut sa = 0.0f64;
@@ -1581,6 +1938,31 @@ fn solve_single_component_par(
                         let ti = t as usize;
                         sa += load_f64(w_cache_a_ref, ti);
                         sb += load_f64(w_cache_b_ref, ti);
+                    }
+                    store_f64(
+                        ec_term_a_ref,
+                        e,
+                        if sa <= 0.0 { f64::NEG_INFINITY } else { cnt * sa.ln() },
+                    );
+                    store_f64(
+                        ec_term_b_ref,
+                        e,
+                        if sb <= 0.0 { f64::NEG_INFINITY } else { cnt * sb.ln() },
+                    );
+                }
+                for e in start.max(n_u_ecs)..end {
+                    let es = ec_offsets[e];
+                    let ee = ec_offsets[e + 1];
+                    let members = &ec_members[es..ee];
+                    let aux = &ec_aux_weights[es - w_base..ee - w_base];
+                    let cnt = ec_counts[e];
+                    let mut sa = 0.0f64;
+                    let mut sb = 0.0f64;
+                    for (&t, &aw) in members.iter().zip(aux.iter()) {
+                        let ti = t as usize;
+                        let aw_f = aw as f64;
+                        sa += load_f64(w_cache_a_ref, ti) * aw_f;
+                        sb += load_f64(w_cache_b_ref, ti) * aw_f;
                     }
                     store_f64(
                         ec_term_a_ref,
@@ -2068,4 +2450,116 @@ pub fn route_multimappers_to_stage2(
     }
 
     (final_nodes, final_edges, final_double_jnc)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_weighted_ec_resolves_parent_over_shorter_paralog_and_serial_par_bit_identical() {
+        // 1. Longer parent (tx 0, effL = 2000) vs shorter 1-mismatch paralog (tx 1, effL = 1200):
+        //    Under unweighted ECs, shorter effL pulls counts to tx 1; with aux_w = [1.0, 0.05],
+        //    VBEM must assign essentially 100% of counts to tx 0.
+        let comp = ComponentGraph {
+            tx_ids: vec![0, 1],
+            uniq_counts: vec![0.0, 0.0],
+            ec_members: vec![0, 1],
+            n_unweighted_ecs: 0,
+            weighted_member_base: 0,
+            ec_aux_weights: vec![1.0f32, 0.05f32],
+            ec_offsets: vec![0, 2],
+            ec_counts: vec![1000.0],
+            tx_ecs: Vec::new(),
+            tx_ec_offsets: Vec::new(),
+            tx_ec_unweighted_end: Vec::new(),
+            tx_ec_aux_weights: Vec::new(),
+            tx_w_offsets: Vec::new(),
+        };
+        let eff_lens = vec![2000.0, 1200.0];
+        let cfg = VbemConfig::default();
+        let mut scratch = SerialCompScratch::default();
+        solve_single_component_serial(&comp, &eff_lens, &cfg, None, &mut scratch);
+        assert!(
+            scratch.x[0] > 999.0 && scratch.x[1] < 1.0,
+            "weighted EC must resolve longer 0-mm parent over shorter 1-mm paralog: got {:?}",
+            &scratch.x[..2]
+        );
+
+        // 2. Large mixed unweighted+weighted component (>= INTRA_PAR_MIN_TXS) must be 100% bit-identical
+        //    between serial CSR solver and parallel CSC solver across both VBEM and MLE EM.
+        let m = INTRA_PAR_MIN_TXS + 32;
+        let tx_ids: Vec<u32> = (0..m as u32).collect();
+        let mut uniq_counts = vec![0.0f64; m];
+        let mut ec_members = Vec::new();
+        let mut ec_aux_weights = Vec::new();
+        let mut ec_offsets = vec![0usize];
+        let mut ec_counts = Vec::new();
+        let mut large_eff_lens = Vec::with_capacity(m);
+        for (i, uniq_slot) in uniq_counts.iter_mut().enumerate() {
+            large_eff_lens.push(500.0 + ((i % 7) as f64) * 250.0);
+            if i % 5 == 0 {
+                *uniq_slot = 10.0 + (i % 13) as f64;
+            }
+        }
+        // Leading unweighted ECs (i % 3 == 2)
+        for i in 0..(m - 1) {
+            if i % 3 == 2 {
+                ec_members.push(i as u32);
+                ec_members.push((i + 1) as u32);
+                ec_offsets.push(ec_members.len());
+                ec_counts.push(25.0 + (i % 11) as f64);
+            }
+        }
+        let n_unweighted_ecs = ec_counts.len();
+        let weighted_member_base = ec_members.len();
+        // Trailing weighted ECs (i % 3 != 2)
+        for i in 0..(m - 1) {
+            if i % 3 != 2 {
+                ec_members.push(i as u32);
+                ec_members.push((i + 1) as u32);
+                let (w0, w1) = if i % 3 == 0 { (1.0f32, 0.05f32) } else { (0.35f32, 1.0f32) };
+                ec_aux_weights.push(w0);
+                ec_aux_weights.push(w1);
+                ec_offsets.push(ec_members.len());
+                ec_counts.push(25.0 + (i % 11) as f64);
+            }
+        }
+        let mut big = ComponentGraph {
+            tx_ids,
+            uniq_counts,
+            ec_members,
+            n_unweighted_ecs,
+            weighted_member_base,
+            ec_aux_weights,
+            ec_offsets,
+            ec_counts,
+            tx_ecs: Vec::new(),
+            tx_ec_offsets: Vec::new(),
+            tx_ec_unweighted_end: Vec::new(),
+            tx_ec_aux_weights: Vec::new(),
+            tx_w_offsets: Vec::new(),
+        };
+        big.build_csc();
+
+        for use_em in [false, true] {
+            let c = VbemConfig {
+                use_em,
+                ..VbemConfig::default()
+            };
+            let mut s = SerialCompScratch::default();
+            let it_ser = solve_single_component_serial(&big, &large_eff_lens, &c, None, &mut s);
+            let (x_par, it_par) = solve_single_component_par(&big, &large_eff_lens, &c, None, 4);
+            assert_eq!(it_ser, it_par, "iter mismatch (use_em={use_em})");
+            for i in 0..m {
+                assert_eq!(
+                    s.x[i].to_bits(),
+                    x_par[i].to_bits(),
+                    "bit mismatch at tx {i} (use_em={use_em}): ser={} par={}",
+                    s.x[i],
+                    x_par[i]
+                );
+            }
+        }
+    }
 }

@@ -6,7 +6,7 @@ use crate::align::{PairedAlignment, ReadAlignment};
 use crate::index::MmapIndex;
 use crate::quant::apa::ApaEndProfileAccum;
 use crate::quant::bias::{BiasAccum, BiasModel, FeatureBias};
-use crate::quant::fld::FragLenAccum;
+use crate::quant::fld::{quantize_frag_len_bin, FragLenAccum, FLD_EC_NONE_BIN};
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 
@@ -179,6 +179,12 @@ pub struct MultiGroupKey {
     pub candidates: SmallVec<[MultiAlignCandidate; 3]>,
 }
 
+/// Canonical sorted weighted equivalence-class key: `(tx_id, score_drop, fl_bin)` per transcript,
+/// where `score_drop = (best_score - cand_score).min(255)` (`0` = best) and `fl_bin` is the
+/// 20-bp quantized fragment-length bin (`FLD_EC_NONE_BIN` when FLD weighting does not differentiate
+/// members of this EC).
+pub type WeightedEcKey = SmallVec<[(u32, u8, u8); 4]>;
+
 /// Summary mapping counters emitted to `.map.gz`.
 #[derive(Clone, Debug, Default)]
 pub struct SampleMapStats {
@@ -237,6 +243,9 @@ pub struct QuantShard {
     pub node_double_jnc: FxHashMap<(u32, u16), FeatureCount>,
     /// Transcript-level equivalence classes (sorted global `tx_idx`s) -> count.
     pub ec_counts: FxHashMap<SmallVec<[u32; 4]>, FeatureCount>,
+    /// Rich weighted equivalence classes (only populated when alignment scores or per-transcript
+    /// fragment-length bins differ across compatible transcripts) -> count.
+    pub weighted_ec_counts: FxHashMap<WeightedEcKey, FeatureCount>,
     /// Multi-mapping read groups (resolved after Stage 1 VBEM and routed into Stage 2).
     pub multi_groups: FxHashMap<MultiGroupKey, FeatureCount>,
     /// Per-gene `(5'_quartile_reads, 3'_quartile_reads)` for expressed long (`>= 1000 bp`) genes.
@@ -272,6 +281,7 @@ impl QuantShard {
             edge_counts: FxHashMap::with_capacity_and_hasher(est, Default::default()),
             node_double_jnc: FxHashMap::with_capacity_and_hasher((est / 8).clamp(16, 2048), Default::default()),
             ec_counts: FxHashMap::with_capacity_and_hasher(est, Default::default()),
+            weighted_ec_counts: FxHashMap::with_capacity_and_hasher(est / 4, Default::default()),
             multi_groups: FxHashMap::with_capacity_and_hasher(est / 8, Default::default()),
             decay_quartiles: FxHashMap::with_capacity_and_hasher((est / 4).clamp(32, 4096), Default::default()),
             apa_counts: FxHashMap::default(),
@@ -287,6 +297,7 @@ impl QuantShard {
         self.edge_counts.clear();
         self.node_double_jnc.clear();
         self.ec_counts.clear();
+        self.weighted_ec_counts.clear();
         self.multi_groups.clear();
         self.decay_quartiles.clear();
         self.apa_counts.clear();
@@ -306,6 +317,9 @@ impl QuantShard {
             fc.bias.collapse_wave0(primer_weight);
         }
         for fc in self.ec_counts.values_mut() {
+            fc.bias.collapse_wave0(primer_weight);
+        }
+        for fc in self.weighted_ec_counts.values_mut() {
             fc.bias.collapse_wave0(primer_weight);
         }
         for fc in self.multi_groups.values_mut() {
@@ -364,7 +378,33 @@ impl QuantShard {
         );
 
         if !pa.compat_txs.is_empty() {
-            if let Some(entry) = self.ec_counts.get_mut(&pa.compat_txs) {
+            if !pa.compat_flens.is_empty()
+                && pa.compat_flens.len() == pa.compat_txs.len()
+                && pa.compat_txs.len() > 1
+            {
+                let first_bin = quantize_frag_len_bin(pa.compat_flens[0] as u32);
+                let mut any_diff = false;
+                let mut wkey: WeightedEcKey = SmallVec::with_capacity(pa.compat_txs.len());
+                for (&tid, &fl) in pa.compat_txs.iter().zip(pa.compat_flens.iter()) {
+                    let b = quantize_frag_len_bin(fl as u32);
+                    if b != first_bin {
+                        any_diff = true;
+                    }
+                    wkey.push((tid, 0, b));
+                }
+                if any_diff {
+                    self.weighted_ec_counts
+                        .entry(wkey)
+                        .or_default()
+                        .add(1.0, bias_obs);
+                } else if let Some(entry) = self.ec_counts.get_mut(&pa.compat_txs) {
+                    entry.add(1.0, bias_obs);
+                } else {
+                    let mut fc = FeatureCount::default();
+                    fc.add(1.0, bias_obs);
+                    self.ec_counts.insert(pa.compat_txs.clone(), fc);
+                }
+            } else if let Some(entry) = self.ec_counts.get_mut(&pa.compat_txs) {
                 entry.add(1.0, bias_obs);
             } else {
                 let mut fc = FeatureCount::default();
@@ -382,8 +422,9 @@ impl QuantShard {
         bias_obs: ReadBiasObs<'_>,
     ) {
         let mut cands: SmallVec<[MultiAlignCandidate; 3]> = SmallVec::with_capacity(alns.len());
-        let mut union_txs: SmallVec<[u32; 4]> = SmallVec::new();
+        let mut entries: WeightedEcKey = SmallVec::new();
         let mut all_have_anno = true;
+        let best_score = alns.iter().map(|a| a.score).max().unwrap_or(0);
 
         for a in alns {
             cands.push(MultiAlignCandidate {
@@ -395,7 +436,10 @@ impl QuantShard {
             if txs.is_empty() {
                 all_have_anno = false;
             } else {
-                union_txs.extend_from_slice(&txs);
+                let ds = best_score.saturating_sub(a.score).clamp(0, 255) as u8;
+                for tid in txs {
+                    entries.push((tid, ds, FLD_EC_NONE_BIN));
+                }
             }
         }
         cands.sort_unstable();
@@ -406,26 +450,42 @@ impl QuantShard {
             .or_default()
             .add(1.0, bias_obs);
 
-        if all_have_anno && !union_txs.is_empty() {
-            union_txs.sort_unstable();
-            union_txs.dedup();
-            self.ec_counts
-                .entry(union_txs)
-                .or_default()
-                .add(1.0, bias_obs);
+        if all_have_anno && !entries.is_empty() {
+            entries.sort_unstable();
+            entries.dedup_by_key(|e| e.0);
+            let min_ds = entries.iter().map(|e| e.1).min().unwrap_or(0);
+            if min_ds > 0 {
+                for e in &mut entries {
+                    e.1 -= min_ds;
+                }
+            }
+            let any_ds = entries.len() > 1 && entries.iter().any(|e| e.1 > 0);
+            if any_ds {
+                self.weighted_ec_counts
+                    .entry(entries)
+                    .or_default()
+                    .add(1.0, bias_obs);
+            } else {
+                let union_txs: SmallVec<[u32; 4]> = entries.iter().map(|e| e.0).collect();
+                self.ec_counts
+                    .entry(union_txs)
+                    .or_default()
+                    .add(1.0, bias_obs);
+            }
         }
     }
 
     /// Record a multi-mapping paired-end read pair (`pairs.len() >= 2`),
-    /// reusing precomputed `p.compat_txs` with zero redundant transcript scans.
+    /// reusing precomputed `p.compat_txs` and `p.compat_flens` with zero redundant transcript scans.
     pub fn record_paired_multi(
         &mut self,
         pairs: &[PairedAlignment],
         bias_obs: ReadBiasObs<'_>,
     ) {
         let mut cands: SmallVec<[MultiAlignCandidate; 3]> = SmallVec::with_capacity(pairs.len());
-        let mut union_txs: SmallVec<[u32; 4]> = SmallVec::new();
+        let mut entries: WeightedEcKey = SmallVec::new();
         let mut all_have_anno = true;
+        let best_score = pairs.iter().map(|p| p.score).max().unwrap_or(0);
 
         for p in pairs {
             cands.push(MultiAlignCandidate {
@@ -436,7 +496,19 @@ impl QuantShard {
             if p.compat_txs.is_empty() {
                 all_have_anno = false;
             } else {
-                union_txs.extend_from_slice(&p.compat_txs);
+                let ds = best_score.saturating_sub(p.score).clamp(0, 255) as u8;
+                if !p.compat_flens.is_empty() && p.compat_flens.len() == p.compat_txs.len() {
+                    for (&tid, &fl) in p.compat_txs.iter().zip(p.compat_flens.iter()) {
+                        entries.push((tid, ds, quantize_frag_len_bin(fl as u32)));
+                    }
+                } else {
+                    let uniform_bin = p
+                        .frag_len
+                        .map_or(FLD_EC_NONE_BIN, quantize_frag_len_bin);
+                    for &tid in &p.compat_txs {
+                        entries.push((tid, ds, uniform_bin));
+                    }
+                }
             }
         }
         cands.sort_unstable();
@@ -447,13 +519,37 @@ impl QuantShard {
             .or_default()
             .add(1.0, bias_obs);
 
-        if all_have_anno && !union_txs.is_empty() {
-            union_txs.sort_unstable();
-            union_txs.dedup();
-            self.ec_counts
-                .entry(union_txs)
-                .or_default()
-                .add(1.0, bias_obs);
+        if all_have_anno && !entries.is_empty() {
+            entries.sort_unstable();
+            entries.dedup_by_key(|e| e.0);
+            let min_ds = entries.iter().map(|e| e.1).min().unwrap_or(0);
+            if min_ds > 0 {
+                for e in &mut entries {
+                    e.1 -= min_ds;
+                }
+            }
+            let any_none_fl = entries.iter().any(|e| e.2 == FLD_EC_NONE_BIN);
+            let first_fl = entries[0].2;
+            let any_fl_diff =
+                !any_none_fl && entries.len() > 1 && entries.iter().any(|e| e.2 != first_fl);
+            if !any_fl_diff {
+                for e in &mut entries {
+                    e.2 = FLD_EC_NONE_BIN;
+                }
+            }
+            let any_ds = entries.len() > 1 && entries.iter().any(|e| e.1 > 0);
+            if any_ds || any_fl_diff {
+                self.weighted_ec_counts
+                    .entry(entries)
+                    .or_default()
+                    .add(1.0, bias_obs);
+            } else {
+                let union_txs: SmallVec<[u32; 4]> = entries.iter().map(|e| e.0).collect();
+                self.ec_counts
+                    .entry(union_txs)
+                    .or_default()
+                    .add(1.0, bias_obs);
+            }
         }
     }
 
@@ -499,6 +595,15 @@ impl QuantShard {
                 }
             }
         }
+        for (k, v) in other.weighted_ec_counts {
+            use std::collections::hash_map::Entry;
+            match self.weighted_ec_counts.entry(k) {
+                Entry::Occupied(mut e) => e.get_mut().merge_owned(v),
+                Entry::Vacant(e) => {
+                    e.insert(v);
+                }
+            }
+        }
         for (k, v) in other.multi_groups {
             use std::collections::hash_map::Entry;
             match self.multi_groups.entry(k) {
@@ -530,6 +635,7 @@ pub struct SampleCounts {
     pub edge_counts: FxHashMap<(u32, u16, u16), JunctionStats>,
     pub node_double_jnc: FxHashMap<(u32, u16), FeatureCount>,
     pub ec_counts: FxHashMap<SmallVec<[u32; 4]>, FeatureCount>,
+    pub weighted_ec_counts: FxHashMap<WeightedEcKey, FeatureCount>,
     pub multi_groups: FxHashMap<MultiGroupKey, FeatureCount>,
     pub decay_quartiles: FxHashMap<u32, (u32, u32)>,
     pub apa_counts: FxHashMap<(u32, u8), f64>,
@@ -554,6 +660,10 @@ impl SampleCounts {
                 Default::default(),
             ),
             ec_counts: FxHashMap::with_capacity_and_hasher(n_ecs, Default::default()),
+            weighted_ec_counts: FxHashMap::with_capacity_and_hasher(
+                (n_ecs / 4).clamp(64, 131_072),
+                Default::default(),
+            ),
             multi_groups: FxHashMap::with_capacity_and_hasher(
                 (n_nodes / 8).clamp(64, 65_536),
                 Default::default(),
@@ -601,6 +711,15 @@ impl SampleCounts {
         for (k, v) in shard.ec_counts {
             use std::collections::hash_map::Entry;
             match self.ec_counts.entry(k) {
+                Entry::Occupied(mut e) => e.get_mut().merge_owned(v),
+                Entry::Vacant(e) => {
+                    e.insert(v);
+                }
+            }
+        }
+        for (k, v) in shard.weighted_ec_counts {
+            use std::collections::hash_map::Entry;
+            match self.weighted_ec_counts.entry(k) {
                 Entry::Occupied(mut e) => e.get_mut().merge_owned(v),
                 Entry::Vacant(e) => {
                     e.insert(v);

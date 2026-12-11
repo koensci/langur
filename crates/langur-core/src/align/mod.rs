@@ -248,6 +248,10 @@ pub struct PairedAlignment {
     /// Sorted global `tx_idx` values of all annotated transcripts compatible with both mates
     /// (fused during `compute_pair_fragment_length` to avoid a second per-gene transcript scan).
     pub compat_txs: SmallVec<[u32; 4]>,
+    /// Per-transcript implied fragment lengths parallel to `compat_txs`, populated ONLY when
+    /// compatible transcripts disagree on implied fragment length (`min_flen != max_flen`).
+    /// Empty means every transcript in `compat_txs` shares the uniform `frag_len` (zero-cost fast path).
+    pub compat_flens: SmallVec<[u16; 4]>,
 }
 
 impl PairedAlignment {

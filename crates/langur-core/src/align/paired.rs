@@ -332,8 +332,8 @@ fn try_fast_inline_pair(
     } else {
         (aln2, aln1, false)
     };
-    let (frag_len, compat_txs) =
-        compute_pair_fragment_length(idx, gene_id, &mate_5p, &mate_3p, cfg.max_frag_len)?;
+    let (frag_len, compat_txs, compat_flens) =
+        compute_pair_fragment_length_with_flens(idx, gene_id, &mate_5p, &mate_3p, cfg.max_frag_len)?;
 
     let mut pairs: SmallVec<[PairedAlignment; 2]> = SmallVec::new();
     pairs.push(PairedAlignment {
@@ -344,6 +344,7 @@ fn try_fast_inline_pair(
         score: pair_score,
         frag_len: Some(frag_len),
         compat_txs,
+        compat_flens,
     });
     Some(PairedAlignOutcome::Mapped(pairs))
 }
@@ -773,9 +774,13 @@ pub fn align_paired_reads(
             (aln2, aln1, false)
         };
 
-        let Some((frag_len, compat_txs)) =
-            compute_pair_fragment_length(idx, c1_gene_id, &mate_5p, &mate_3p, cfg.max_frag_len)
-        else {
+        let Some((frag_len, compat_txs, compat_flens)) = compute_pair_fragment_length_with_flens(
+            idx,
+            c1_gene_id,
+            &mate_5p,
+            &mate_3p,
+            cfg.max_frag_len,
+        ) else {
             continue;
         };
 
@@ -793,6 +798,7 @@ pub fn align_paired_reads(
             score: pair_score,
             frag_len: Some(frag_len),
             compat_txs,
+            compat_flens,
         };
         push_scored_pair(
             &mut pairs,
@@ -1044,8 +1050,14 @@ pub fn align_paired_reads(
                         continue;
                     }
                 }
-                let Some((frag_len, compat_txs)) =
-                    compute_pair_fragment_length(idx, c1_gene_id, m5_ref, m3_ref, cfg.max_frag_len)
+                let Some((frag_len, compat_txs, compat_flens)) =
+                    compute_pair_fragment_length_with_flens(
+                        idx,
+                        c1_gene_id,
+                        m5_ref,
+                        m3_ref,
+                        cfg.max_frag_len,
+                    )
                 else {
                     continue;
                 };
@@ -1062,6 +1074,7 @@ pub fn align_paired_reads(
                     score: pair_score,
                     frag_len: Some(frag_len),
                     compat_txs,
+                    compat_flens,
                 };
                 used_rescue = true;
                 push_scored_pair(
@@ -1436,11 +1449,28 @@ pub fn compute_pair_fragment_length(
     mate_3p: &ReadAlignment,
     max_frag_len: u32,
 ) -> Option<(u32, SmallVec<[u32; 4]>)> {
+    compute_pair_fragment_length_with_flens(idx, gene_id, mate_5p, mate_3p, max_frag_len)
+        .map(|(fl, txs, _)| (fl, txs))
+}
+
+/// Same as [`compute_pair_fragment_length`], also returning per-transcript implied fragment lengths
+/// (`compat_flens`, parallel to `compat_txs`) when transcripts disagree (`min_fl != max_fl`).
+#[allow(clippy::type_complexity)]
+pub(crate) fn compute_pair_fragment_length_with_flens(
+    idx: &MmapIndex,
+    gene_id: u32,
+    mate_5p: &ReadAlignment,
+    mate_3p: &ReadAlignment,
+    max_frag_len: u32,
+) -> Option<(u32, SmallVec<[u32; 4]>, SmallVec<[u16; 4]>)> {
     let g = &idx.genes()[gene_id as usize];
     let tx_off = g.tx_offset as usize;
     let num_tx = g.num_tx as usize;
 
     let mut compat_txs: SmallVec<[u32; 4]> = SmallVec::new();
+    let mut compat_flens: SmallVec<[u16; 4]> = SmallVec::new();
+    let mut min_fl = u32::MAX;
+    let mut max_fl = 0u32;
     let mut sum: u64 = 0;
     let mut cnt: u64 = 0;
     let start_off_5p = mate_5p.start_offset_in_first_node();
@@ -1483,6 +1513,13 @@ pub fn compute_pair_fragment_length(
                     };
                     if flen <= max_frag_len {
                         compat_txs.push(tid as u32);
+                        compat_flens.push(flen.min(u16::MAX as u32) as u16);
+                        if flen < min_fl {
+                            min_fl = flen;
+                        }
+                        if flen > max_fl {
+                            max_fl = flen;
+                        }
                         sum += flen as u64;
                         cnt += 1;
                     }
@@ -1528,7 +1565,7 @@ pub fn compute_pair_fragment_length(
                                 m &= m - 1;
                                 compat_txs.push((tx_off + rel) as u32);
                             }
-                            return Some((flen, compat_txs));
+                            return Some((flen, compat_txs, SmallVec::new()));
                         }
                     }
                 }
@@ -1546,7 +1583,10 @@ pub fn compute_pair_fragment_length(
         }
     }
     if let Some(avg) = sum.checked_div(cnt) {
-        return Some((avg as u32, compat_txs));
+        if compat_txs.len() <= 1 || min_fl == max_fl {
+            compat_flens.clear();
+        }
+        return Some((avg as u32, compat_txs, compat_flens));
     }
 
     let len_5p: u32 = mate_5p.segs.iter().map(|s| s.ref_len).sum();
@@ -1578,7 +1618,7 @@ pub fn compute_pair_fragment_length(
             return None;
         }
         let flen = len_5p.saturating_add(len_3p).clamp(1, max_frag_len);
-        return Some((flen, compat_txs));
+        return Some((flen, compat_txs, SmallVec::new()));
     }
 
     let nodes = idx.gene_nodes(gene_id);
@@ -1676,7 +1716,7 @@ pub fn compute_pair_fragment_length(
     };
 
     if span_i64 > 0 && (span_i64 as u64) <= (max_frag_len as u64) {
-        Some((span_i64 as u32, compat_txs))
+        Some((span_i64 as u32, compat_txs, SmallVec::new()))
     } else {
         None
     }
@@ -2202,8 +2242,14 @@ fn try_rescue_unseeded_mate(
         } else {
             (aln2, aln1, false)
         };
-        if let Some((frag_len, compat_txs)) =
-            compute_pair_fragment_length(idx, c1_gene_id, &mate_5p, &mate_3p, cfg.max_frag_len)
+        if let Some((frag_len, compat_txs, compat_flens)) =
+            compute_pair_fragment_length_with_flens(
+                idx,
+                c1_gene_id,
+                &mate_5p,
+                &mate_3p,
+                cfg.max_frag_len,
+            )
         {
             let score = mate_5p.score + mate_3p.score;
             out.push(PairedAlignment {
@@ -2214,6 +2260,7 @@ fn try_rescue_unseeded_mate(
                 score,
                 frag_len: Some(frag_len),
                 compat_txs,
+                compat_flens,
             });
         }
     }
@@ -2316,8 +2363,14 @@ fn try_rescue_unseeded_mate(
         } else {
             (aln2, aln1, false)
         };
-        if let Some((frag_len, compat_txs)) =
-            compute_pair_fragment_length(idx, c2_gene_id, &mate_5p, &mate_3p, cfg.max_frag_len)
+        if let Some((frag_len, compat_txs, compat_flens)) =
+            compute_pair_fragment_length_with_flens(
+                idx,
+                c2_gene_id,
+                &mate_5p,
+                &mate_3p,
+                cfg.max_frag_len,
+            )
         {
             let score = mate_5p.score + mate_3p.score;
             out.push(PairedAlignment {
@@ -2328,6 +2381,7 @@ fn try_rescue_unseeded_mate(
                 score,
                 frag_len: Some(frag_len),
                 compat_txs,
+                compat_flens,
             });
         }
     }

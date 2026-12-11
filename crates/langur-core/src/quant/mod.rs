@@ -26,4 +26,4 @@ pub use shard::{
     JunctionStats, MultiAlignCandidate, MultiGroupKey, QuantShard, SampleCounts, SampleMapStats,
 };
 pub use vbem::{route_multimappers_to_stage2, solve_cc_vbem, VbemConfig, VbemResult};
-pub(crate) use vbem::VbemCcGraph;
+pub(crate) use vbem::{VbemCcGraph, WeightedEc};

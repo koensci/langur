@@ -18,15 +18,18 @@ use crate::io::writers::{
     write_psi_gz, write_sam_header,
 };
 use crate::quant::bias::{BiasAccum, BiasModel};
-use crate::quant::fld::single_end_effective_length;
-use crate::quant::shard::ReadBiasObs;
+use crate::quant::fld::{
+    single_end_effective_length, FLD_EC_MAX_BIN, FLD_EC_NONE_BIN,
+};
+use crate::quant::shard::{ReadBiasObs, WeightedEcKey};
 use crate::quant::{
     build_apa_index, compute_sample_qc, quantify_all_apa, record_paired_apa, record_single_apa,
     route_multimappers_to_stage2, sanitize_tsv_cell, write_apa_gz, write_cohort_qc_tsv, ApaConfig,
     ApaHexamerStrand, ApaIndex, ApaQcSignal, CohortQcRow, QuantShard, SampleCounts, SampleQcMetrics,
-    VbemCcGraph, VbemConfig, RESERVED_QC_HEADERS,
+    VbemCcGraph, VbemConfig, WeightedEc, RESERVED_QC_HEADERS,
 };
 use rayon::prelude::*;
+use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 use std::collections::{BTreeMap, VecDeque};
 use std::fs::File;
@@ -1489,8 +1492,9 @@ pub fn quantify_sample_with_apa(
     };
 
     // 4. Stage 1 Pass 1: Connected-Component Transcript VBEM + SQUAREM (primer-weighted).
-    //    Consume `sample_counts.ec_counts` directly (zero key cloning, single parallel sort)
-    //    and build the connected-component graph once for reuse in Pass 2.
+    //    Consume `sample_counts.ec_counts` and `sample_counts.weighted_ec_counts` directly
+    //    (zero key cloning, single parallel sort) and build the connected-component graph once
+    //    for reuse in Pass 2.
     let mut ecs_pass1: Vec<(SmallVec<[u32; 4]>, f64)> = std::mem::take(&mut sample_counts.ec_counts)
         .into_iter()
         .filter_map(|(k, fc)| {
@@ -1511,8 +1515,142 @@ pub fn quantify_sample_with_apa(
         ecs_pass1.sort_unstable_by(|a, b| a.0.cmp(&b.0));
     }
 
-    let cc_graph = VbemCcGraph::build(idx, &ecs_pass1);
+    // Resolve rich weighted ECs (alignment score drop + empirical FLD probability) into canonical order.
+    // Under default scoring (+2 match / -4 mismatch => 6 pts per mismatch), SCORE_LAMBDA = 0.5 yields
+    // exp(-3.0) ~= 0.05 (20x downweight) per mismatch and exp(-6.0) ~= 0.0025 (400x) per 2 mismatches,
+    // collapsing suboptimal processed-pseudogene / paralog hits while preserving SNP/error rescue.
+    const SCORE_LAMBDA: f64 = 0.5;
+    const MIN_AUX_WEIGHT: f64 = 1e-6;
+    let mut raw_wecs: Vec<(WeightedEcKey, f64)> =
+        std::mem::take(&mut sample_counts.weighted_ec_counts)
+            .into_iter()
+            .filter_map(|(k, fc)| {
+                if k.is_empty() {
+                    return None;
+                }
+                let w = fc.primer_adjusted(&bias_model, cfg.bias_correct);
+                if w > 0.0 {
+                    Some((k, w))
+                } else {
+                    None
+                }
+            })
+            .collect();
+    if rayon::current_num_threads() > 1 {
+        raw_wecs.par_sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    } else {
+        raw_wecs.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    }
+
+    let score_lut: [f64; 256] =
+        std::array::from_fn(|ds| (-SCORE_LAMBDA * (ds as f64)).exp());
+    let fl_lut: [f64; (FLD_EC_MAX_BIN as usize) + 1] = std::array::from_fn(|b| {
+        fld.as_ref()
+            .map_or(1.0, |f| f.frag_len_bin_prob(b as u8))
+    });
+    // Pure Salmon-style Rich Equivalence Classes (Patro et al., Nature Methods 2017):
+    // collapse all weighted ECs sharing the exact same transcript set `txs` (plus any overlapping
+    // unweighted EC with identical `txs`) into ONE single EC storing the count-weighted average
+    // auxiliary weight vector. Guarantees total EC count <= v1.6.0 unweighted EC count (zero EC
+    // blowup!) while iterating canonically sorted `raw_wecs` for 100% bit-for-bit determinism.
+    type TxKey = SmallVec<[u32; 4]>;
+    type AuxVec = SmallVec<[f64; 4]>;
+    let mut rich_collapsed: FxHashMap<TxKey, (f64, AuxVec)> =
+        FxHashMap::with_capacity_and_hasher(raw_wecs.len() / 4 + 16, Default::default());
+    let mut aux_buf: AuxVec = SmallVec::new();
+    for (k, cnt) in raw_wecs {
+        let mut txs: TxKey = SmallVec::with_capacity(k.len());
+        aux_buf.clear();
+        let mut max_w = 0.0f64;
+        for &(tid, ds, fl_bin) in &k {
+            txs.push(tid);
+            let sw = score_lut[ds as usize];
+            let fw = if fl_bin == FLD_EC_NONE_BIN {
+                1.0
+            } else {
+                fl_lut[(fl_bin as usize).min(FLD_EC_MAX_BIN as usize)]
+            };
+            let w = sw * fw;
+            if w > max_w {
+                max_w = w;
+            }
+            aux_buf.push(w);
+        }
+        if max_w > 0.0 {
+            let inv_max = 1.0 / max_w;
+            for v in &mut aux_buf {
+                *v = (*v * inv_max).max(MIN_AUX_WEIGHT);
+            }
+        } else {
+            aux_buf.fill(1.0);
+        }
+        match rich_collapsed.entry(txs) {
+            std::collections::hash_map::Entry::Occupied(mut e) => {
+                let (sum_c, sum_w) = e.get_mut();
+                *sum_c += cnt;
+                for (sw, &w) in sum_w.iter_mut().zip(aux_buf.iter()) {
+                    *sw += cnt * w;
+                }
+            }
+            std::collections::hash_map::Entry::Vacant(e) => {
+                let weighted: AuxVec = aux_buf.iter().map(|&w| cnt * w).collect();
+                e.insert((cnt, weighted));
+            }
+        }
+    }
+    // Fold any unweighted EC whose exact `txs` set also appears in `rich_collapsed` (weight 1.0
+    // on every member), so every unique `txs` set exists AT MOST ONCE across `ecs_pass1` + `weighted_ecs_pass1`!
+    if !rich_collapsed.is_empty() {
+        ecs_pass1.retain(|(txs, u_cnt)| {
+            if let Some((sum_c, sum_w)) = rich_collapsed.get_mut(txs) {
+                *sum_c += *u_cnt;
+                for sw in sum_w.iter_mut() {
+                    *sw += *u_cnt;
+                }
+                false
+            } else {
+                true
+            }
+        });
+    }
+    let mut collapsed_vec: Vec<WeightedEc> = rich_collapsed
+        .into_iter()
+        .map(|(txs, (sum_c, mut sum_w))| {
+            let inv_c = 1.0 / sum_c;
+            for w in &mut sum_w {
+                *w = (*w * inv_c).max(MIN_AUX_WEIGHT);
+            }
+            (txs, sum_w, sum_c)
+        })
+        .collect();
+    if rayon::current_num_threads() > 1 {
+        collapsed_vec.par_sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    } else {
+        collapsed_vec.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    }
+    let mut weighted_ecs_pass1: Vec<WeightedEc> = Vec::with_capacity(collapsed_vec.len());
+    let mut promoted_unweighted = false;
+    for (txs, aux, cnt) in collapsed_vec {
+        let min_w = aux.iter().copied().fold(f64::INFINITY, f64::min);
+        if min_w >= 0.92 {
+            // Near-uniform collapsed EC: move into unweighted fast path (zero aux storage/bandwidth).
+            ecs_pass1.push((txs, cnt));
+            promoted_unweighted = true;
+        } else {
+            weighted_ecs_pass1.push((txs, aux, cnt));
+        }
+    }
+    if promoted_unweighted {
+        if rayon::current_num_threads() > 1 {
+            ecs_pass1.par_sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        } else {
+            ecs_pass1.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        }
+    }
+
+    let cc_graph = VbemCcGraph::build_with_weighted(idx, &ecs_pass1, &weighted_ecs_pass1);
     drop(ecs_pass1);
+    drop(weighted_ecs_pass1);
 
     let vbem_pass1 = cc_graph.solve(idx, base_eff_lens.clone(), &cfg.vbem, None);
     let pass1_iters = vbem_pass1.total_iters;

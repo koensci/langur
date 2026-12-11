@@ -2,6 +2,17 @@
 //! and true transcript effective length computation.
 
 pub const FLD_MAX_LEN: usize = 1000;
+/// Quantization bin width (bp) for per-transcript fragment-length weighting in rich equivalence classes.
+pub const FLD_EC_BIN_BP: u32 = 40;
+/// Maximum quantized bin index (`50` covers fragment lengths up to `2000+` bp).
+pub const FLD_EC_MAX_BIN: u8 = 50;
+/// Sentinel bin value meaning "no fragment-length differential / single-end".
+pub const FLD_EC_NONE_BIN: u8 = u8::MAX;
+
+#[inline]
+pub fn quantize_frag_len_bin(flen: u32) -> u8 {
+    (flen / FLD_EC_BIN_BP).min(FLD_EC_MAX_BIN as u32) as u8
+}
 
 /// Thread-local / global histogram accumulator for observed concordant fragment lengths.
 #[derive(Clone, Debug)]
@@ -155,6 +166,32 @@ impl FragLenDist {
         } else {
             l as f64
         }
+    }
+
+    /// Smoothed empirical + Gaussian-tail probability density for a quantized fragment-length
+    /// bin (`fl_bin = flen / FLD_EC_BIN_BP`), used for rich equivalence-class weighting.
+    /// Guarantees smooth, strictly positive (`>= 1e-15`) decay beyond `FLD_MAX_LEN` and across
+    /// sparse empirical histogram tails.
+    #[inline]
+    pub fn frag_len_bin_prob(&self, fl_bin: u8) -> f64 {
+        let bin = fl_bin.min(FLD_EC_MAX_BIN) as usize;
+        let lo = (bin * (FLD_EC_BIN_BP as usize)).max(1);
+        let hi = (bin * (FLD_EC_BIN_BP as usize) + (FLD_EC_BIN_BP as usize) - 1).max(1);
+        let emp = if lo <= FLD_MAX_LEN {
+            let hi_c = hi.min(FLD_MAX_LEN);
+            let mut sum = 0.0f64;
+            for &p in &self.pmf[lo..=hi_c] {
+                sum += p;
+            }
+            sum / ((hi - lo + 1) as f64)
+        } else {
+            0.0
+        };
+        let center = (bin as f64) * (FLD_EC_BIN_BP as f64) + 0.5 * (FLD_EC_BIN_BP as f64);
+        let sd = self.sd.max(10.0);
+        let z = (center - self.mean) / sd;
+        let gauss = (-0.5 * z * z).exp() / (sd * (2.0 * std::f64::consts::PI).sqrt());
+        (emp + 1e-3 * gauss).max(1e-15)
     }
 }
 

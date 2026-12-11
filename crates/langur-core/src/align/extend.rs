@@ -493,7 +493,7 @@ where
         } else {
             cfg
         };
-        let aln_opt = match only_anchor {
+        let mut aln_opt = match only_anchor {
             GeneAnchor::CsgNode {
                 node_id,
                 node_offset,
@@ -539,6 +539,9 @@ where
                 )
             }
         };
+        if let Some(ref mut aln) = aln_opt {
+            credit_short_anno_overhang(aln, q, nodes, gene_seq, anno_jncs, anno_jncs_by_dst, cfg);
+        }
         return aln_opt.filter(|aln| aln.score >= min_req);
     }
 
@@ -657,7 +660,16 @@ where
             }
         };
 
-        if let Some(aln) = aln_opt {
+        if let Some(mut aln) = aln_opt {
+            credit_short_anno_overhang(
+                &mut aln,
+                q,
+                nodes,
+                gene_seq,
+                anno_jncs,
+                anno_jncs_by_dst,
+                cfg,
+            );
             // Register every ungapped segment diagonal and traversed splice junction from `aln`
             // so downstream anchors on the exact same spliced alignment path are skipped in O(1)
             // (eliminating 4-12x redundant re-extensions on 150 bp spliced reads with >= 1 SNP!).
@@ -706,6 +718,86 @@ where
     }
 
     best
+}
+
+/// Credit exact-matching `1..(min_anno_overhang)` bp terminal soft-clips that lie flush against an
+/// annotated splice donor/acceptor and match an adjacent annotated exon across an annotated junction.
+///
+/// `min_anno_overhang` (default 4 bp) prevents noisy 1–3 bp overhangs from entering Stage 2
+/// splice-junction `edge_counts`, but without this score credit single-exon processed pseudogenes
+/// (which have no introns) strictly outscore their multi-exon parent genes by +2..+6 pts on every
+/// 1–3 bp overhang read. Active only in quantification mode (`cfg.min_score_abs == 0`); never
+/// modifies `discover` Pass 1, `segs`, `soft_left`, `soft_right`, or Stage 2 junction counts.
+#[inline]
+fn credit_short_anno_overhang(
+    aln: &mut ReadAlignment,
+    q: &[u8],
+    nodes: &[NodeRecord],
+    gene_seq: &[u8],
+    anno_jncs: &[crate::index::AnnoJunctionRecord],
+    anno_jncs_by_dst: &[crate::index::AnnoJunctionRecord],
+    cfg: &AlignConfig,
+) {
+    if cfg.min_score_abs > 0 || cfg.min_anno_overhang <= 1 || aln.segs.is_empty() {
+        return;
+    }
+    let sl = aln.soft_left;
+    let sr = aln.soft_right;
+    if (sl == 0 || sl >= cfg.min_anno_overhang) && (sr == 0 || sr >= cfg.min_anno_overhang) {
+        return;
+    }
+    if sl > 0 && sl < cfg.min_anno_overhang && (sl as usize) <= q.len() {
+        let first = &aln.segs[0];
+        if first.node_offset == 0 {
+            let fnd = &nodes[first.node_id as usize];
+            if fnd.left_edge().is_acceptor() {
+                let clip = &q[..sl as usize];
+                let j_start = anno_jncs_by_dst.partition_point(|j| j.dst_node < first.node_id);
+                for j in &anno_jncs_by_dst[j_start..] {
+                    if j.dst_node != first.node_id {
+                        break;
+                    }
+                    if j.src_node >= first.node_id {
+                        continue;
+                    }
+                    let snd = &nodes[j.src_node as usize];
+                    if snd.len >= sl {
+                        let s_end = (snd.gene_seq_offset + snd.len) as usize;
+                        let s_start = s_end - (sl as usize);
+                        if &gene_seq[s_start..s_end] == clip {
+                            aln.score += (sl as i32) * cfg.match_score;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if sr > 0 && sr < cfg.min_anno_overhang && (sr as usize) <= q.len() {
+        let last = &aln.segs[aln.segs.len() - 1];
+        let lnd = &nodes[last.node_id as usize];
+        if last.node_offset + last.ref_len == lnd.len && lnd.right_edge().is_donor() {
+            let clip = &q[q.len() - (sr as usize)..];
+            let j_start = anno_jncs.partition_point(|j| j.src_node < last.node_id);
+            for j in &anno_jncs[j_start..] {
+                if j.src_node != last.node_id {
+                    break;
+                }
+                if j.dst_node <= last.node_id {
+                    continue;
+                }
+                let dnd = &nodes[j.dst_node as usize];
+                if dnd.len >= sr {
+                    let d_start = dnd.gene_seq_offset as usize;
+                    let d_end = d_start + (sr as usize);
+                    if &gene_seq[d_start..d_end] == clip {
+                        aln.score += (sr as i32) * cfg.match_score;
+                        break;
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[inline]
@@ -5670,5 +5762,75 @@ mod tests {
             vec![0, 1, 2],
             "AnnoJunction(0->2) must not poison seen_diags and suppress microexon path [0,1,2], got {path:?}"
         );
+    }
+
+    #[test]
+    fn test_credit_short_anno_overhang_scores_exact_boundary_only_in_quant_mode() {
+        let e1 = b"ACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGT";
+        let e2 = b"GCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTA";
+        let mut gene_seq = Vec::new();
+        gene_seq.extend_from_slice(e1);
+        gene_seq.extend_from_slice(e2);
+        let nodes = vec![
+            make_node(0, 100, e1.len() as u32, EdgeType::SL, EdgeType::LR),
+            make_node(
+                e1.len() as u32,
+                500,
+                e2.len() as u32,
+                EdgeType::LR,
+                EdgeType::RS,
+            ),
+        ];
+        let anno = vec![crate::index::AnnoJunctionRecord {
+            src_node: 0,
+            dst_node: 1,
+            flags: 0,
+            tx_support: 1,
+        }];
+        let mut q = e1[10..].to_vec();
+        q.extend_from_slice(&e2[..3]); // 3-bp exact annotated exon-2 overhang (< min_anno_overhang=4)
+        let mk_base = || ReadAlignment {
+            gene_id: 0,
+            read_is_sense: true,
+            soft_left: 0,
+            soft_right: 3,
+            score: ((e1.len() - 10) as i32) * 2,
+            segs: smallvec::smallvec![AlignedNodeSeg {
+                node_id: 0,
+                node_offset: 10,
+                ref_len: (e1.len() - 10) as u32,
+                read_len: (e1.len() - 10) as u32,
+                matches: (e1.len() - 10) as u32,
+                mismatches: 0,
+                indels: 0,
+            }],
+            has_circ: false,
+            adapter_rescued: false,
+        };
+
+        // Quant mode (`min_score_abs == 0`): exact 3-bp overhang gets +6 credit, segs & soft_right unchanged.
+        let cfg_quant = AlignConfig::default();
+        let mut aln = mk_base();
+        let base_score = aln.score;
+        credit_short_anno_overhang(&mut aln, &q, &nodes, &gene_seq, &anno, &anno, &cfg_quant);
+        assert_eq!(aln.score, base_score + 6);
+        assert_eq!(aln.soft_right, 3);
+        assert_eq!(aln.segs.len(), 1);
+
+        // Non-matching 3-bp tail gets 0 credit.
+        let mut q_bad = e1[10..].to_vec();
+        q_bad.extend_from_slice(b"TTT");
+        let mut aln_bad = mk_base();
+        credit_short_anno_overhang(&mut aln_bad, &q_bad, &nodes, &gene_seq, &anno, &anno, &cfg_quant);
+        assert_eq!(aln_bad.score, base_score);
+
+        // Discover mode (`min_score_abs > 0`): must never apply credit.
+        let cfg_disc = AlignConfig {
+            min_score_abs: 80,
+            ..AlignConfig::default()
+        };
+        let mut aln_disc = mk_base();
+        credit_short_anno_overhang(&mut aln_disc, &q, &nodes, &gene_seq, &anno, &anno, &cfg_disc);
+        assert_eq!(aln_disc.score, base_score);
     }
 }
