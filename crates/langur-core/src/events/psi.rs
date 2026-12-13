@@ -256,7 +256,7 @@ where
         return Ok(summary);
     }
 
-    let mut flush_events = |batch_events: Vec<EventRecord>,
+    let flush_events = |batch_events: Vec<EventRecord>,
                             summary: &mut PsiEventQcSummary,
                             on_batch: &mut F|
      -> std::result::Result<(), E> {

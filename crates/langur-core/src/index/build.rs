@@ -813,6 +813,9 @@ fn build_index_from_files_impl(
             flat.push_chrom(chrom_name, chrom_len, built, compute_masked, cfg.minimizer_k)?;
         }
     }
+    // Pass 1 is complete: drop GTF `RefSet` and per-chrom index before CSG extraction and Pass 2 decoys.
+    drop(chrom_genes);
+    drop(refset);
 
     let mut aux_guard = AuxCleanupGuard::new(aux_paths);
     let phase = write_graph_sections_and_extract_csg(
@@ -931,9 +934,7 @@ fn build_index_from_files_impl(
         }
     }
 
-    // Drop GTF `RefSet` and Pass 2 masked intervals before finalizing large output tables.
-    drop(chrom_genes);
-    drop(refset);
+    // Drop Pass 2 masked intervals before finalizing large output tables.
     let GraphPhaseOutput {
         writer,
         csg_postings,

@@ -15,6 +15,7 @@
 use crate::delta::manifest::{
     relative_path_string, resolve_manifest_member, strip_delta_output_suffix, DeltaManifest,
 };
+use crate::discover::{read_fai_raw_span, try_load_validated_fai};
 use crate::error::{LangurError, Result};
 use crate::io::StreamingFastaReader;
 use crate::seq::revcomp;
@@ -26,6 +27,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, BufWriter, Cursor, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Configuration for `langur annotate`.
 #[derive(Clone, Debug)]
@@ -1074,11 +1076,41 @@ fn is_stop_codon(c: &[u8]) -> bool {
     matches!(c, b"TAA" | b"TAG" | b"TGA")
 }
 
+/// Borrowed genomic sequence view supporting either a full chromosome slice (`offset0 = 0`)
+/// or a `.fai`-seeked gene-local window (`offset0 = win_start - 1`).
+#[derive(Clone, Copy)]
+struct ChromSeqView<'a> {
+    seq: &'a [u8],
+    offset0: u32,
+    chrom_len: u32,
+}
+
+impl<'a> ChromSeqView<'a> {
+    #[inline]
+    fn from_full(seq: &'a [u8]) -> Self {
+        Self {
+            seq,
+            offset0: 0,
+            chrom_len: seq.len() as u32,
+        }
+    }
+
+    #[inline]
+    fn slice_1based(self, s: u32, e: u32) -> Option<&'a [u8]> {
+        if s < 1 || e < s || e > self.chrom_len {
+            return None;
+        }
+        let rel_s = (s - 1).checked_sub(self.offset0)? as usize;
+        let rel_e = e.checked_sub(self.offset0)? as usize;
+        self.seq.get(rel_s..rel_e)
+    }
+}
+
 /// Splice `exons` in 5'->3' transcript sense from `chrom_seq`, locate the annotated
 /// `start_genomic` + `cds_start_phase`, translate to the first in-frame stop codon,
 /// and evaluate the `ejc_dist`-nt EJC NMD rule.
 fn evaluate_isoform_orf(
-    chrom_seq: &[u8],
+    chrom_seq: ChromSeqView<'_>,
     is_pos: bool,
     exons: &[(u32, u32)],
     start_genomic: u32,
@@ -1096,7 +1128,7 @@ fn evaluate_isoform_orf(
             is_ptc: false,
         });
     }
-    let chrom_len = chrom_seq.len() as u32;
+    let chrom_len = chrom_seq.chrom_len;
     let mut ordered: Vec<(u32, u32)> = Vec::with_capacity(exons.len());
     if is_pos {
         ordered.extend_from_slice(exons);
@@ -1127,7 +1159,7 @@ fn evaluate_isoform_orf(
             };
             start_tx_pos = Some(tx_off + local + (cds_start_phase as usize));
         }
-        let slice = &chrom_seq[(s - 1) as usize..e as usize];
+        let slice = chrom_seq.slice_1based(s, e)?;
         if is_pos {
             tx_seq.extend(slice.iter().map(|b| match b.to_ascii_uppercase() {
                 b'U' => b'T',
@@ -1436,7 +1468,7 @@ fn build_inc_exc_exons(tx: &GtfTx, ev_type: &str, ev: (u32, u32)) -> (ExonList, 
 #[allow(clippy::too_many_arguments)]
 fn annotate_single_event(
     gtf: &GtfAnnotIndex,
-    chrom_seq: Option<&[u8]>,
+    chrom_seq: Option<ChromSeqView<'_>>,
     ev_chrom: &str,
     gene_id: &str,
     ev_start: u32,
@@ -2177,11 +2209,6 @@ pub fn annotate_diff_file(
         }
     }
 
-    let dge_table: Option<LoadedDgeTable> = match cfg.dge_path.as_ref() {
-        Some(dp) => Some(load_dge_table(dp)?),
-        None => None,
-    };
-
     let hdr_cols: Vec<&str> = header_line.split('\t').collect();
     if hdr_cols
         .iter()
@@ -2306,60 +2333,237 @@ pub fn annotate_diff_file(
         .map(|r| gene_base_bytes(r.gene_id.as_bytes()).to_vec())
         .collect();
     let gtf = load_annotation_gtf_with_filter(gtf_path, Some(&needed_gene_bases))?;
+    drop(needed_gene_bases);
 
-    // 3. Stream FASTA one chromosome at a time, annotating rows on each chrom in parallel
+    // 3. Annotate events using validated `.fai` gene-window seeks when available (avoids loading
+    // whole 250 Mb chromosomes into RAM), falling back seamlessly to `StreamingFastaReader`.
     let mut results: Vec<Option<EventAnnotation>> = vec![None; rows.len()];
-    let mut matched_chroms = 0usize;
-    let mut seen_chroms: FxHashSet<String> = FxHashSet::default();
 
     if !by_chrom.is_empty() {
-        let mut fa = StreamingFastaReader::open(fasta_path)?;
-        while let Some(rec) = fa
-            .next_record()
-            .map_err(|e| LangurError::Fasta(format!("FASTA parse error: {e}")))?
-        {
-            let chrom_name = std::str::from_utf8(rec.id)
-                .unwrap_or("")
-                .split_whitespace()
-                .next()
-                .unwrap_or("");
-            if !seen_chroms.insert(chrom_name.to_owned()) {
-                continue;
-            }
-            let Some(row_indices) = by_chrom.get(chrom_name) else {
-                continue;
-            };
-            matched_chroms += 1;
-            let seq = rec.seq;
-            let annotated_chunk: Vec<(usize, EventAnnotation)> = row_indices
-                .par_iter()
-                .map(|&ri| {
-                    let r = &rows[ri];
-                    let ann = annotate_single_event(
-                        &gtf,
-                        Some(seq),
-                        chrom_name,
-                        &r.gene_id,
-                        r.ev_start,
-                        r.ev_end,
-                        r.is_pos,
-                        &r.ev_type,
-                        cfg.ejc_dist,
-                    );
-                    (ri, ann)
-                })
-                .collect();
-            for (ri, ann) in annotated_chunk {
-                results[ri] = Some(ann);
+        let mut used_fai = false;
+        if let Some(fai_map) = try_load_validated_fai(fasta_path, &by_chrom) {
+            let lengths_fit_u32 = by_chrom.keys().all(|chrom| {
+                fai_map
+                    .get(chrom.as_str())
+                    .is_none_or(|e| e.length <= u32::MAX as u64)
+            });
+            if lengths_fit_u32 {
+                // Group rows per (chrom, gene_id) so events in the same gene share one `.fai` seek.
+                let mut gene_groups: Vec<(&str, crate::discover::FaiEntry, Vec<usize>)> =
+                    Vec::new();
+                for (chrom_name, row_indices) in &by_chrom {
+                    let Some(&entry) = fai_map.get(chrom_name.as_str()) else {
+                        continue;
+                    };
+                    let mut by_gene: FxHashMap<&str, Vec<usize>> = FxHashMap::default();
+                    for &ri in row_indices {
+                        by_gene
+                            .entry(rows[ri].gene_id.as_str())
+                            .or_default()
+                            .push(ri);
+                    }
+                    for (_, grp) in by_gene {
+                        gene_groups.push((chrom_name.as_str(), entry, grp));
+                    }
+                }
+
+                const MAX_FAI_GENE_SPAN: usize = 16 * 1024 * 1024;
+                const WORKER_BUF_SHRINK_CAP: usize = 1024 * 1024;
+                let fai_failed = AtomicBool::new(false);
+
+                let group_results: Vec<Vec<(usize, EventAnnotation)>> = gene_groups
+                    .par_iter()
+                    .map_init(
+                        || {
+                            (
+                                File::open(fasta_path).ok(),
+                                Vec::<u8>::new(),
+                                Vec::<u8>::new(),
+                            )
+                        },
+                        |(fa_opt, raw_buf, seq_buf), (chrom_name, entry, grp)| {
+                            if fai_failed.load(Ordering::Relaxed) {
+                                return Vec::new();
+                            }
+                            let chrom_len = entry.length as u32;
+                            let mut win_s = u32::MAX;
+                            let mut win_e = 0u32;
+
+                            if chrom_len > 0 {
+                                for &ri in grp {
+                                    let r = &rows[ri];
+                                    if r.ev_type == "BS" {
+                                        continue;
+                                    }
+                                    let Some(tx) = select_reference_tx(
+                                        &gtf,
+                                        &r.gene_id,
+                                        chrom_name,
+                                        r.is_pos,
+                                        r.ev_start,
+                                        r.ev_end,
+                                    ) else {
+                                        continue;
+                                    };
+                                    let region = classify_region(tx, r.ev_start, r.ev_end);
+                                    if region == "ncRNA"
+                                        || (region == "5UTR"
+                                            && !matches!(r.ev_type.as_str(), "AL" | "IPA"))
+                                    {
+                                        continue;
+                                    }
+                                    if region == "3UTR"
+                                        && (!matches!(
+                                            r.ev_type.as_str(),
+                                            "RI" | "CE" | "AA" | "AD"
+                                        ) || (r.ev_type == "CE"
+                                            && tx
+                                                .exons
+                                                .iter()
+                                                .any(|&(s, e)| s < r.ev_start && r.ev_end < e)))
+                                    {
+                                        continue;
+                                    }
+                                    for &(s, e) in &tx.exons {
+                                        if s <= chrom_len && e >= 1 && s <= e {
+                                            win_s = win_s.min(s.max(1));
+                                            win_e = win_e.max(e.min(chrom_len));
+                                        }
+                                    }
+                                    if r.ev_start <= chrom_len
+                                        && r.ev_end >= 1
+                                        && r.ev_start <= r.ev_end
+                                    {
+                                        win_s = win_s.min(r.ev_start.max(1));
+                                        win_e = win_e.max(r.ev_end.min(chrom_len));
+                                    }
+                                }
+                            }
+
+                            let view = if win_s <= win_e {
+                                let span_len = (win_e - win_s + 1) as usize;
+                                if span_len > MAX_FAI_GENE_SPAN {
+                                    fai_failed.store(true, Ordering::Relaxed);
+                                    return Vec::new();
+                                }
+                                let Some(fa_file) = fa_opt.as_mut() else {
+                                    fai_failed.store(true, Ordering::Relaxed);
+                                    return Vec::new();
+                                };
+                                if read_fai_raw_span(
+                                    fa_file,
+                                    entry,
+                                    (win_s - 1) as usize,
+                                    win_e as usize,
+                                    raw_buf,
+                                    seq_buf,
+                                )
+                                .is_err()
+                                {
+                                    fai_failed.store(true, Ordering::Relaxed);
+                                    return Vec::new();
+                                }
+                                ChromSeqView {
+                                    seq: seq_buf.as_slice(),
+                                    offset0: win_s - 1,
+                                    chrom_len,
+                                }
+                            } else {
+                                ChromSeqView {
+                                    seq: &[],
+                                    offset0: 0,
+                                    chrom_len,
+                                }
+                            };
+
+                            let mut out = Vec::with_capacity(grp.len());
+                            for &ri in grp {
+                                let r = &rows[ri];
+                                let ann = annotate_single_event(
+                                    &gtf,
+                                    Some(view),
+                                    chrom_name,
+                                    &r.gene_id,
+                                    r.ev_start,
+                                    r.ev_end,
+                                    r.is_pos,
+                                    &r.ev_type,
+                                    cfg.ejc_dist,
+                                );
+                                out.push((ri, ann));
+                            }
+
+                            if raw_buf.capacity() > WORKER_BUF_SHRINK_CAP {
+                                *raw_buf = Vec::new();
+                                *seq_buf = Vec::new();
+                            }
+                            out
+                        },
+                    )
+                    .collect();
+
+                if !fai_failed.load(Ordering::Relaxed) {
+                    for chunk in group_results {
+                        for (ri, ann) in chunk {
+                            results[ri] = Some(ann);
+                        }
+                    }
+                    used_fai = true;
+                }
             }
         }
-        if matched_chroms == 0 {
-            eprintln!(
-                "langur annotate: WARNING — none of the {} chromosomes in '{}' matched any contig in '{}' (check chr-prefix naming, e.g. 'chr1' vs '1').",
-                by_chrom.len(),
-                diff_path.display(),
-                fasta_path.display()
-            );
+
+        if !used_fai {
+            let mut matched_chroms = 0usize;
+            let mut seen_chroms: FxHashSet<String> = FxHashSet::default();
+            let mut fa = StreamingFastaReader::open(fasta_path)?;
+            while let Some(rec) = fa
+                .next_record()
+                .map_err(|e| LangurError::Fasta(format!("FASTA parse error: {e}")))?
+            {
+                let chrom_name = std::str::from_utf8(rec.id)
+                    .unwrap_or("")
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or("");
+                if !seen_chroms.insert(chrom_name.to_owned()) {
+                    continue;
+                }
+                let Some(row_indices) = by_chrom.get(chrom_name) else {
+                    continue;
+                };
+                matched_chroms += 1;
+                let view = ChromSeqView::from_full(rec.seq);
+                let annotated_chunk: Vec<(usize, EventAnnotation)> = row_indices
+                    .par_iter()
+                    .map(|&ri| {
+                        let r = &rows[ri];
+                        let ann = annotate_single_event(
+                            &gtf,
+                            Some(view),
+                            chrom_name,
+                            &r.gene_id,
+                            r.ev_start,
+                            r.ev_end,
+                            r.is_pos,
+                            &r.ev_type,
+                            cfg.ejc_dist,
+                        );
+                        (ri, ann)
+                    })
+                    .collect();
+                for (ri, ann) in annotated_chunk {
+                    results[ri] = Some(ann);
+                }
+            }
+            if matched_chroms == 0 {
+                eprintln!(
+                    "langur annotate: WARNING — none of the {} chromosomes in '{}' matched any contig in '{}' (check chr-prefix naming, e.g. 'chr1' vs '1').",
+                    by_chrom.len(),
+                    diff_path.display(),
+                    fasta_path.display()
+                );
+            }
         }
     }
 
@@ -2385,8 +2589,15 @@ pub fn annotate_diff_file(
             *slot = Some(EventAnnotation::na(None));
         }
     }
+    // Release GTF annotations and chromosome grouping before loading DGE table and writing output.
+    drop(gtf);
+    drop(by_chrom);
 
-    // 4. Write output table (gzipped when ending with `.gz`, else plain TSV)
+    // 4. Load optional DGE table and write output table (gzipped when ending with `.gz`, else plain TSV)
+    let dge_table: Option<LoadedDgeTable> = match cfg.dge_path.as_ref() {
+        Some(dp) => Some(load_dge_table(dp)?),
+        None => None,
+    };
     if let Some(parent) = out_path.parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent).map_err(|source| LangurError::IoPath {
@@ -3354,5 +3565,116 @@ GPAR\t1\tchr2:150-158\t+\tCE\t0.5\t0.1\t0.4\t1e-3\t1e-2
         assert_eq!(tx_full.cds_start_phase, tx_filt.cds_start_phase);
         assert_eq!(tx_full.tag_rank, 0);
         assert_eq!(tx_full.biotype_rank, 0);
+    }
+
+    #[test]
+    fn test_annotate_fai_matches_streaming_byte_for_byte() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut seq1 = "GCCGCTGCA".repeat(300).into_bytes(); // 2700 bp
+        // G_POS (+): E1 101..250, E2 501..650 (ATG at 511..513), E3 1201..1450 (TAA at 1346..1348)
+        seq1[510..513].copy_from_slice(b"atg"); // lowercase to verify verbatim case handling
+        seq1[660..663].copy_from_slice(b"TAA");
+        seq1[1345..1348].copy_from_slice(b"UAA"); // RNA 'U' normalization parity
+        // G_NEG (-): E1 2401..2550, E2 1901..2050 (rc ATG=CAT at 2040..2042), E3 1501..1700 (rc TAA=TTA at 1599..1601)
+        seq1[2039..2042].copy_from_slice(b"cat");
+        seq1[1598..1601].copy_from_slice(b"TTA");
+
+        // Wrap chr1 at 60 bp/line with CRLF and chr2 at 50 bp/line with LF to exercise both line endings.
+        let mut fa_bytes = Vec::new();
+        fa_bytes.extend_from_slice(b">chr1 extra description\r\n");
+        let chr1_off = fa_bytes.len();
+        for chunk in seq1.chunks(60) {
+            fa_bytes.extend_from_slice(chunk);
+            fa_bytes.extend_from_slice(b"\r\n");
+        }
+        let seq2 = "ACTGACTGAC".repeat(40).into_bytes(); // 400 bp
+        fa_bytes.extend_from_slice(b">chr2\n");
+        let chr2_off = fa_bytes.len();
+        for chunk in seq2.chunks(50) {
+            fa_bytes.extend_from_slice(chunk);
+            fa_bytes.push(b'\n');
+        }
+
+        let fa_stream = dir.path().join("genome_stream.fa");
+        let fa_fai = dir.path().join("genome_fai.fa");
+        std::fs::write(&fa_stream, &fa_bytes).unwrap();
+        std::fs::write(&fa_fai, &fa_bytes).unwrap();
+        let fai_content = format!(
+            "chr1\t{}\t{}\t60\t62\nchr2\t{}\t{}\t50\t51\n",
+            seq1.len(),
+            chr1_off,
+            seq2.len(),
+            chr2_off
+        );
+        std::fs::write(dir.path().join("genome_fai.fa.fai"), &fai_content).unwrap();
+
+        let gtf = dir.path().join("test.gtf");
+        std::fs::write(
+            &gtf,
+            "chr1\tT\texon\t101\t250\t.\t+\t.\tgene_id \"G_POS\"; transcript_id \"TP1\";\n\
+             chr1\tT\texon\t501\t650\t.\t+\t.\tgene_id \"G_POS\"; transcript_id \"TP1\";\n\
+             chr1\tT\texon\t1201\t1450\t.\t+\t.\tgene_id \"G_POS\"; transcript_id \"TP1\";\n\
+             chr1\tT\tCDS\t511\t650\t.\t+\t0\tgene_id \"G_POS\"; transcript_id \"TP1\";\n\
+             chr1\tT\tCDS\t1201\t1345\t.\t+\t1\tgene_id \"G_POS\"; transcript_id \"TP1\";\n\
+             chr1\tT\tstop_codon\t1346\t1348\t.\t+\t0\tgene_id \"G_POS\"; transcript_id \"TP1\";\n\
+             chr1\tT\texon\t2401\t2550\t.\t-\t.\tgene_id \"G_NEG\"; transcript_id \"TN1\";\n\
+             chr1\tT\texon\t1901\t2050\t.\t-\t.\tgene_id \"G_NEG\"; transcript_id \"TN1\";\n\
+             chr1\tT\texon\t1501\t1700\t.\t-\t.\tgene_id \"G_NEG\"; transcript_id \"TN1\";\n\
+             chr1\tT\tCDS\t1901\t2042\t.\t-\t0\tgene_id \"G_NEG\"; transcript_id \"TN1\";\n\
+             chr1\tT\tCDS\t1602\t1700\t.\t-\t2\tgene_id \"G_NEG\"; transcript_id \"TN1\";\n\
+             chr1\tT\tstop_codon\t1599\t1601\t.\t-\t0\tgene_id \"G_NEG\"; transcript_id \"TN1\";\n\
+             chr2\tT\texon\t10\t200\t.\t+\t.\tgene_id \"G_NC\"; transcript_id \"TNC1\";\n",
+        )
+        .unwrap();
+
+        let diff = dir.path().join("events.diff");
+        std::fs::write(
+            &diff,
+            "Gene\tNode\tCoord\tStrand\tType\tPsi_A\tPsi_B\tDeltaPsi\tPvalue\tFDR\n\
+             G_POS\t1\tchr1:651-800\t+\tIPA\t0.1\t0.6\t0.5\t1e-6\t1e-5\n\
+             G_POS\t2\tchr1:301-420\t+\tAL\t0.1\t0.6\t0.5\t1e-6\t1e-5\n\
+             G_POS\t3\tchr1:700-750\t+\tCE\t0.1\t0.6\t0.5\t1e-6\t1e-5\n\
+             G_POS\t4\tchr1:1360-1420\t+\tIPA\t0.1\t0.6\t0.5\t1e-6\t1e-5\n\
+             G_POS\t5\tchr1:2600-2900\t+\tCE\t0.1\t0.6\t0.5\t1e-6\t1e-5\n\
+             G_NEG\t1\tchr1:2151-2280\t-\tAL\t0.1\t0.6\t0.5\t1e-6\t1e-5\n\
+             G_NEG\t2\tchr1:1750-1810\t-\tCE\t0.1\t0.6\t0.5\t1e-6\t1e-5\n\
+             G_NEG\t3\tchr1:1501-1700\t-\tBS\t0.1\t0.6\t0.5\t1e-6\t1e-5\n\
+             G_NC\t1\tchr2:50-100\t+\tCE\t0.1\t0.6\t0.5\t1e-6\t1e-5\n\
+             G_MISS\t1\tchrUn:10-50\t+\tCE\t0.1\t0.6\t0.5\t1e-6\t1e-5\n",
+        )
+        .unwrap();
+
+        let out_stream = dir.path().join("stream.annot.tsv");
+        let out_fai = dir.path().join("fai.annot.tsv");
+        let s1 = annotate_diff_file(&gtf, &fa_stream, &diff, &out_stream, &AnnotateConfig::default())
+            .unwrap();
+        let s2 =
+            annotate_diff_file(&gtf, &fa_fai, &diff, &out_fai, &AnnotateConfig::default()).unwrap();
+
+        let b1 = std::fs::read(&out_stream).unwrap();
+        let b2 = std::fs::read(&out_fai).unwrap();
+        assert_eq!(b1, b2, ".fai path must match streaming FASTA byte-for-byte");
+        assert_eq!(s1.total_events, s2.total_events);
+        assert_eq!(s1.annotated_coding, s2.annotated_coding);
+
+        // Corrupt `.fai` line_width mid-record and verify automatic fallback stays byte-identical.
+        let bad_fai = format!(
+            "chr1\t{}\t{}\t60\t61\nchr2\t{}\t{}\t50\t51\n",
+            seq1.len(),
+            chr1_off,
+            seq2.len(),
+            chr2_off
+        );
+        std::fs::write(dir.path().join("genome_fai.fa.fai"), bad_fai).unwrap();
+        let out_fallback = dir.path().join("fallback.annot.tsv");
+        annotate_diff_file(
+            &gtf,
+            &fa_fai,
+            &diff,
+            &out_fallback,
+            &AnnotateConfig::default(),
+        )
+        .unwrap();
+        assert_eq!(b1, std::fs::read(&out_fallback).unwrap());
     }
 }

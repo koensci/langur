@@ -37,7 +37,6 @@ use crate::seq::{
 };
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
-use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
@@ -287,33 +286,364 @@ impl ClipKind {
     fn is_donor(self) -> bool {
         matches!(self, ClipKind::BoundaryDonor | ClipKind::MidExonDonor)
     }
+
+    #[inline]
+    fn from_u8(v: u8) -> Self {
+        match v & 3 {
+            0 => ClipKind::BoundaryDonor,
+            1 => ClipKind::BoundaryAcceptor,
+            2 => ClipKind::MidExonDonor,
+            _ => ClipKind::MidExonAcceptor,
+        }
+    }
 }
 
-/// Compact key representing a collapsed boundary or mid-exon soft-clip (zero heap allocations).
-/// `seq_packed` holds up to 48 raw clip bases in 2-bit DNA (MSB-first: base `i` at bits `2*(len-1-i)..+2`).
-/// For `Boundary*`, `cut_or_off` records `end_rem` or `start_off` in `0..=4`.
-/// For `MidExon*`, `cut_or_off` records the 0-based cut offset inside `node_id` (`1..node.len`).
+/// Compact 20-byte (align 4) key representing a collapsed boundary or mid-exon soft-clip.
+/// `seq_packed` holds up to 48 raw clip bases in 96-bit 2-bit DNA (`[lo, mid, hi]`, MSB-first).
+/// `kind_and_len` packs `(kind << 6) | (seq_len & 0x3F)`.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
 struct ClipKey {
+    seq_packed: [u32; 3],
     node_id: u16,
-    kind: ClipKind,
     cut_or_off: u16,
-    seq_len: u8,
-    seq_packed: u128,
+    kind_and_len: u8,
 }
 
-#[derive(Clone, Debug, Default)]
+impl ClipKey {
+    #[inline]
+    fn new(node_id: u16, kind: ClipKind, cut_or_off: u16, seq_len: u8, packed: u128) -> Self {
+        debug_assert!(seq_len <= 63);
+        Self {
+            seq_packed: [
+                packed as u32,
+                (packed >> 32) as u32,
+                (packed >> 64) as u32,
+            ],
+            node_id,
+            cut_or_off,
+            kind_and_len: ((kind as u8) << 6) | (seq_len & 0x3F),
+        }
+    }
+
+    #[inline]
+    fn kind(self) -> ClipKind {
+        ClipKind::from_u8(self.kind_and_len >> 6)
+    }
+
+    #[inline]
+    fn seq_len(self) -> u8 {
+        self.kind_and_len & 0x3F
+    }
+
+    #[inline]
+    fn seq_packed_u128(self) -> u128 {
+        (self.seq_packed[0] as u128)
+            | ((self.seq_packed[1] as u128) << 32)
+            | ((self.seq_packed[2] as u128) << 64)
+    }
+}
+
+/// Flat 24-byte (align 4) worker-local key avoiding nested per-gene `FxHashMap` slabs.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
+struct FlatClipKey {
+    gene_id: u32,
+    key: ClipKey,
+}
+
+type SupportSideTable = Vec<Vec<(u32, u32)>>;
+
+const SUPPORT_MULTI_FLAG: u32 = 1 << 31;
+const SUPPORT_TOTAL_MASK: u32 = 0x7FFF_FFFF;
+const SUPPORT_NO_SAMPLE: u32 = u32::MAX;
+
+/// Compact 8-byte (align 4) clip/PAS cohort support counter:
+/// - Single-sample observations (90–95%+ of keys) live completely inline with ZERO heap allocation:
+///   `a = total` (bit 31 == 0), `b = sample_idx` (or `u32::MAX` when sample tracking is off).
+/// - Multi-sample observations (`>= 2` distinct samples) set bit 31 in `a` (`total = a & 0x7FFF_FFFF`)
+///   and store `side_idx = b` indexing a compact side-table `Vec<Vec<(u32, u32)>>`.
+#[derive(Copy, Clone, Debug)]
 struct ClipSupport {
-    total: u32,
-    per_sample: Vec<(u32, u32)>,
+    a: u32,
+    b: u32,
 }
 
-type GeneClipMap = FxHashMap<u32, FxHashMap<ClipKey, u32>>;
+impl Default for ClipSupport {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            a: 0,
+            b: SUPPORT_NO_SAMPLE,
+        }
+    }
+}
+
+enum SupportSamples<'a> {
+    Empty,
+    One([(u32, u32); 1]),
+    Many(&'a [(u32, u32)]),
+}
+
+impl<'a> SupportSamples<'a> {
+    #[inline]
+    fn as_slice(&self) -> &[(u32, u32)] {
+        match self {
+            Self::Empty => &[],
+            Self::One(arr) => arr,
+            Self::Many(s) => s,
+        }
+    }
+}
+
+impl ClipSupport {
+    #[inline]
+    fn total(self) -> u32 {
+        self.a & SUPPORT_TOTAL_MASK
+    }
+
+    #[inline]
+    fn add_sample(
+        &mut self,
+        s_idx: u32,
+        v: u32,
+        track_sample: bool,
+        side: &mut SupportSideTable,
+    ) {
+        if v == 0 {
+            return;
+        }
+        let prev_tot = self.a & SUPPORT_TOTAL_MASK;
+        let new_tot = prev_tot.saturating_add(v).min(SUPPORT_TOTAL_MASK);
+        if !track_sample {
+            self.a = new_tot;
+            return;
+        }
+        if (self.a & SUPPORT_MULTI_FLAG) == 0 {
+            if self.b == SUPPORT_NO_SAMPLE {
+                self.a = new_tot;
+                self.b = s_idx;
+            } else if self.b == s_idx {
+                self.a = new_tot;
+            } else {
+                let side_idx = side.len() as u32;
+                side.push(vec![(self.b, prev_tot), (s_idx, v)]);
+                self.a = SUPPORT_MULTI_FLAG | new_tot;
+                self.b = side_idx;
+            }
+        } else {
+            self.a = SUPPORT_MULTI_FLAG | new_tot;
+            let list = &mut side[self.b as usize];
+            if let Some(last) = list.last_mut() {
+                if last.0 == s_idx {
+                    last.1 = last.1.saturating_add(v);
+                    return;
+                }
+            }
+            list.push((s_idx, v));
+        }
+    }
+
+    #[inline]
+    fn samples<'a>(self, side: &'a [Vec<(u32, u32)>]) -> SupportSamples<'a> {
+        if (self.a & SUPPORT_MULTI_FLAG) != 0 {
+            SupportSamples::Many(&side[self.b as usize])
+        } else if self.b == SUPPORT_NO_SAMPLE || self.a == 0 {
+            SupportSamples::Empty
+        } else {
+            SupportSamples::One([(self.b, self.a)])
+        }
+    }
+}
+
+/// Per-worker flat clip map (`FlatClipKey` -> count), avoiding nested per-gene HashMap slabs.
+type GeneClipMap = FxHashMap<FlatClipKey, u32>;
 type GlobalGeneClipMap = FxHashMap<u32, FxHashMap<ClipKey, ClipSupport>>;
-/// Per-sample de novo poly(A)-clip counts: `gene_id -> 1-based genomic cleavage coord -> count`.
-type GenePasMap = FxHashMap<u32, FxHashMap<u32, u32>>;
+/// Per-worker flat de novo poly(A)-clip map: `(gene_id, 1-based cleavage coord) -> count`.
+type GenePasMap = FxHashMap<(u32, u32), u32>;
 /// Cohort-aggregated de novo poly(A)-clip support: `gene_id -> 1-based genomic cleavage coord -> support`.
 type GlobalGenePasMap = FxHashMap<u32, FxHashMap<u32, ClipSupport>>;
+
+const DISCOVER_SHARDS: usize = 64;
+const WORKER_CLIP_FLUSH_THRESHOLD: usize = 65_536;
+const WORKER_PAS_FLUSH_THRESHOLD: usize = 32_768;
+
+#[derive(Default)]
+struct DiscoverShard {
+    clips: GlobalGeneClipMap,
+    clip_side: SupportSideTable,
+    pas: GlobalGenePasMap,
+    pas_side: SupportSideTable,
+    /// Genes touched during the current sample (populated when `min_frac > 0.0` so `anchor_anno_map`
+    /// is updated identically once per sample without retaining a separate `sample_clips` copy).
+    sample_touched_genes: FxHashSet<u32>,
+    sample_touched_anchors: FxHashSet<(u32, u16, bool)>,
+}
+
+/// 64-way sharded global accumulator receiving bounded worker flushes directly, eliminating both
+/// per-worker nested `FxHashMap` slabs and the 3-way `worker_outs` + `sample_clips` + `global_clips`
+/// merge peak while remaining 100% bitwise-identical (integer addition in ascending `s_idx` order).
+struct ShardedGlobalDiscover {
+    shards: Vec<Mutex<DiscoverShard>>,
+    track_clip_sample: bool,
+    track_min_frac: bool,
+}
+
+impl ShardedGlobalDiscover {
+    fn new(track_clip_sample: bool, track_min_frac: bool) -> Self {
+        let mut shards = Vec::with_capacity(DISCOVER_SHARDS);
+        for _ in 0..DISCOVER_SHARDS {
+            shards.push(Mutex::new(DiscoverShard::default()));
+        }
+        Self {
+            shards,
+            track_clip_sample,
+            track_min_frac,
+        }
+    }
+
+    fn flush_clips(&self, s_idx: u32, local: &mut GeneClipMap) {
+        if local.is_empty() {
+            return;
+        }
+        let mut buckets: [Vec<(FlatClipKey, u32)>; DISCOVER_SHARDS] =
+            std::array::from_fn(|_| Vec::new());
+        for (fk, v) in local.drain() {
+            buckets[(fk.gene_id as usize) & (DISCOVER_SHARDS - 1)].push((fk, v));
+        }
+        for (si, entries) in buckets.into_iter().enumerate() {
+            if entries.is_empty() {
+                continue;
+            }
+            let mut sh = self.shards[si].lock().unwrap_or_else(|e| e.into_inner());
+            let DiscoverShard {
+                clips,
+                clip_side,
+                sample_touched_genes,
+                sample_touched_anchors,
+                ..
+            } = &mut *sh;
+            for (fk, v) in entries {
+                if self.track_min_frac {
+                    sample_touched_genes.insert(fk.gene_id);
+                    let knd = fk.key.kind();
+                    if matches!(knd, ClipKind::BoundaryDonor | ClipKind::BoundaryAcceptor) {
+                        sample_touched_anchors.insert((fk.gene_id, fk.key.node_id, knd.is_donor()));
+                    }
+                }
+                let g_dst = clips.entry(fk.gene_id).or_default();
+                let sup = g_dst.entry(fk.key).or_default();
+                sup.add_sample(s_idx, v, self.track_clip_sample, clip_side);
+            }
+        }
+    }
+
+    fn flush_pas(&self, s_idx: u32, local_pas: &mut GenePasMap) {
+        if local_pas.is_empty() {
+            return;
+        }
+        let mut buckets: [Vec<(u32, u32, u32)>; DISCOVER_SHARDS] =
+            std::array::from_fn(|_| Vec::new());
+        for ((gid, pos), v) in local_pas.drain() {
+            buckets[(gid as usize) & (DISCOVER_SHARDS - 1)].push((gid, pos, v));
+        }
+        for (si, entries) in buckets.into_iter().enumerate() {
+            if entries.is_empty() {
+                continue;
+            }
+            let mut sh = self.shards[si].lock().unwrap_or_else(|e| e.into_inner());
+            let DiscoverShard { pas, pas_side, .. } = &mut *sh;
+            for (gid, pos, v) in entries {
+                let g_dst = pas.entry(gid).or_default();
+                let sup = g_dst.entry(pos).or_default();
+                sup.add_sample(s_idx, v, true, pas_side);
+            }
+        }
+    }
+
+    fn finish_sample_anchors(
+        &self,
+        idx: &MmapIndex,
+        s_idx: u32,
+        anchor_counters: &AnchorCounters,
+        anchor_anno_map: &mut AnchorAnnoMap,
+    ) {
+        for shard_mu in &self.shards {
+            let mut sh = shard_mu.lock().unwrap_or_else(|e| e.into_inner());
+            if sh.sample_touched_genes.is_empty() && sh.sample_touched_anchors.is_empty() {
+                continue;
+            }
+            let touched_genes = std::mem::take(&mut sh.sample_touched_genes);
+            let mut touched_anchors = std::mem::take(&mut sh.sample_touched_anchors);
+            for gid in touched_genes {
+                let nodes = idx.gene_nodes(gid);
+                for (ni, n) in nodes.iter().enumerate() {
+                    if n.right_edge().is_donor() {
+                        touched_anchors.insert((gid, ni as u16, true));
+                    }
+                    if n.left_edge().is_acceptor() {
+                        touched_anchors.insert((gid, ni as u16, false));
+                    }
+                }
+            }
+            for (gid, nid, is_don) in touched_anchors {
+                let anno_cnt = anchor_counters.get(idx, gid, nid, is_don);
+                if anno_cnt > 0 {
+                    let entry = anchor_anno_map.entry((gid, nid, is_don)).or_default();
+                    if let Some(last) = entry.last_mut() {
+                        if last.0 == s_idx {
+                            last.1 = last.1.saturating_add(anno_cnt);
+                        } else {
+                            entry.push((s_idx, anno_cnt));
+                        }
+                    } else {
+                        entry.push((s_idx, anno_cnt));
+                    }
+                }
+            }
+        }
+    }
+
+    fn into_global(
+        self,
+    ) -> (
+        GlobalGeneClipMap,
+        SupportSideTable,
+        GlobalGenePasMap,
+        SupportSideTable,
+    ) {
+        let mut clips: GlobalGeneClipMap = FxHashMap::default();
+        let mut clip_side: SupportSideTable = Vec::new();
+        let mut pas: GlobalGenePasMap = FxHashMap::default();
+        let mut pas_side: SupportSideTable = Vec::new();
+        for shard_mu in self.shards {
+            let sh = shard_mu.into_inner().unwrap_or_else(|e| e.into_inner());
+            let c_base = clip_side.len() as u32;
+            clip_side.extend(sh.clip_side);
+            for (gid, mut cmap) in sh.clips {
+                if c_base > 0 {
+                    for sup in cmap.values_mut() {
+                        if (sup.a & SUPPORT_MULTI_FLAG) != 0 {
+                            sup.b += c_base;
+                        }
+                    }
+                }
+                clips.insert(gid, cmap);
+            }
+            let p_base = pas_side.len() as u32;
+            pas_side.extend(sh.pas_side);
+            for (gid, mut pmap) in sh.pas {
+                if p_base > 0 {
+                    for sup in pmap.values_mut() {
+                        if (sup.a & SUPPORT_MULTI_FLAG) != 0 {
+                            sup.b += p_base;
+                        }
+                    }
+                }
+                pas.insert(gid, pmap);
+            }
+        }
+        (clips, clip_side, pas, pas_side)
+    }
+}
 /// Maps `(gene_id, anchor_node_id, is_donor_side)` -> non-zero `(sample_idx, annotated_spliced_reads)`.
 type AnchorAnnoMap = FxHashMap<(u32, u16, bool), Vec<(u32, u32)>>;
 
@@ -615,14 +945,19 @@ fn extract_boundary_clips(
                         && !is_low_complexity_clip(&slice[b_off as usize..], false)
                     {
                         if let Some(packed) = pack_clip_2bit(slice) {
-                            let key = ClipKey {
-                                node_id: anchor_nid,
-                                kind: ClipKind::BoundaryDonor,
-                                cut_or_off: b_off as u16,
-                                seq_len: take as u8,
-                                seq_packed: packed,
-                            };
-                            let entry = out.entry(aln.gene_id).or_default().entry(key).or_insert(0);
+                            let key = ClipKey::new(
+                                anchor_nid,
+                                ClipKind::BoundaryDonor,
+                                b_off as u16,
+                                take as u8,
+                                packed,
+                            );
+                            let entry = out
+                                .entry(FlatClipKey {
+                                    gene_id: aln.gene_id,
+                                    key,
+                                })
+                                .or_insert(0);
                             *entry = entry.saturating_add(1);
                             added += 1;
                         }
@@ -649,14 +984,19 @@ fn extract_boundary_clips(
                         let slice = &rem[..take];
                         if !is_low_complexity_clip(slice, false) {
                             if let Some(packed) = pack_clip_2bit(slice) {
-                                let key = ClipKey {
-                                    node_id: last_seg.node_id,
-                                    kind: ClipKind::MidExonDonor,
-                                    cut_or_off: cut as u16,
-                                    seq_len: take as u8,
-                                    seq_packed: packed,
-                                };
-                                let entry = out.entry(aln.gene_id).or_default().entry(key).or_insert(0);
+                                let key = ClipKey::new(
+                                    last_seg.node_id,
+                                    ClipKind::MidExonDonor,
+                                    cut as u16,
+                                    take as u8,
+                                    packed,
+                                );
+                                let entry = out
+                                    .entry(FlatClipKey {
+                                        gene_id: aln.gene_id,
+                                        key,
+                                    })
+                                    .or_insert(0);
                                 *entry = entry.saturating_add(1);
                                 added += 1;
                             }
@@ -708,14 +1048,19 @@ fn extract_boundary_clips(
                     && !is_low_complexity_clip(&slice[..take - (b_off as usize)], true)
                 {
                     if let Some(packed) = pack_clip_2bit(slice) {
-                        let key = ClipKey {
-                            node_id: anchor_nid,
-                            kind: ClipKind::BoundaryAcceptor,
-                            cut_or_off: b_off as u16,
-                            seq_len: take as u8,
-                            seq_packed: packed,
-                        };
-                        let entry = out.entry(aln.gene_id).or_default().entry(key).or_insert(0);
+                        let key = ClipKey::new(
+                            anchor_nid,
+                            ClipKind::BoundaryAcceptor,
+                            b_off as u16,
+                            take as u8,
+                            packed,
+                        );
+                        let entry = out
+                            .entry(FlatClipKey {
+                                gene_id: aln.gene_id,
+                                key,
+                            })
+                            .or_insert(0);
                         *entry = entry.saturating_add(1);
                         added += 1;
                     }
@@ -739,14 +1084,19 @@ fn extract_boundary_clips(
                     let slice = &q_orient[clip_end - take..clip_end];
                     if !is_low_complexity_clip(slice, true) {
                         if let Some(packed) = pack_clip_2bit(slice) {
-                            let key = ClipKey {
-                                node_id: first_seg.node_id,
-                                kind: ClipKind::MidExonAcceptor,
-                                cut_or_off: cut as u16,
-                                seq_len: take as u8,
-                                seq_packed: packed,
-                            };
-                            let entry = out.entry(aln.gene_id).or_default().entry(key).or_insert(0);
+                            let key = ClipKey::new(
+                                first_seg.node_id,
+                                ClipKind::MidExonAcceptor,
+                                cut as u16,
+                                take as u8,
+                                packed,
+                            );
+                            let entry = out
+                                .entry(FlatClipKey {
+                                    gene_id: aln.gene_id,
+                                    key,
+                                })
+                                .or_insert(0);
                             *entry = entry.saturating_add(1);
                             added += 1;
                         }
@@ -934,7 +1284,7 @@ fn detect_polya_clip(
 
 #[inline]
 fn record_polya_hit(hit: (u32, u32), out: &mut GenePasMap) -> u64 {
-    let entry = out.entry(hit.0).or_default().entry(hit.1).or_insert(0);
+    let entry = out.entry(hit).or_insert(0);
     *entry = entry.saturating_add(1);
     1
 }
@@ -1965,14 +2315,15 @@ fn scan_paired_fastq_files(
     p2: &Path,
     mut strand_mode: StrandMode,
     cfg: &DiscoverConfig,
-    sample_clips: &mut GeneClipMap,
-    mut sample_pas: Option<&mut GenePasMap>,
+    s_idx: u32,
+    global: &ShardedGlobalDiscover,
+    collect_pas: bool,
     anchor_anno: Option<&AnchorCounters>,
 ) -> Result<(u64, u64, u64, u64, StrandMode)> {
     let chunk_size = cfg.chunk_size.max(1);
     let n_workers = rayon::current_num_threads().max(1);
-    let chan_cap = n_workers.clamp(4, cfg.chunks_per_wave.max(4));
-    let free_cap = chan_cap + n_workers + cfg.chunks_per_wave.max(4);
+    let chan_cap = (n_workers / 2).clamp(3, 6).min(cfg.chunks_per_wave.max(3));
+    let free_cap = chan_cap + 4;
 
     let (tx1, rx1) = mpsc::sync_channel::<Result<FastqChunk>>(chan_cap);
     let (tx2, rx2) = mpsc::sync_channel::<Result<FastqChunk>>(chan_cap);
@@ -2041,7 +2392,6 @@ fn scan_paired_fastq_files(
 
     let cfg1 = build_discover_align_cfg(strand_mode, cfg);
     let cfg2 = build_discover_align_cfg(mate2_strand_mode(strand_mode, cfg.pair_is_rc), cfg);
-    let collect_pas = sample_pas.is_some();
 
     struct PairStream {
         initial: VecDeque<(FastqChunk, FastqChunk)>,
@@ -2075,8 +2425,7 @@ fn scan_paired_fastq_files(
         }
     }
 
-    type PairWorkerOut = (GeneClipMap, Option<GenePasMap>, u64, u64, u64, u64);
-    let worker_outs: Vec<PairWorkerOut> = (0..n_workers)
+    let worker_outs: Vec<(u64, u64, u64, u64)> = (0..n_workers)
         .into_par_iter()
         .map(|_| {
             let _abort_guard = AbortPairOnPanic {
@@ -2156,9 +2505,21 @@ fn scan_paired_fastq_files(
                 np += pa;
                 let _ = tx_free1.try_send(c1);
                 let _ = tx_free2.try_send(c2);
+                if local.len() >= WORKER_CLIP_FLUSH_THRESHOLD {
+                    global.flush_clips(s_idx, &mut local);
+                }
+                if let Some(ref mut lp) = local_pas {
+                    if lp.len() >= WORKER_PAS_FLUSH_THRESHOLD {
+                        global.flush_pas(s_idx, lp);
+                    }
+                }
             }
 
-            (local, local_pas, nm, nc, nr, np)
+            global.flush_clips(s_idx, &mut local);
+            if let Some(ref mut lp) = local_pas {
+                global.flush_pas(s_idx, lp);
+            }
+            (nm, nc, nr, np)
         })
         .collect();
 
@@ -2180,11 +2541,7 @@ fn scan_paired_fastq_files(
     let mut total_clips = 0u64;
     let mut total_rescued = 0u64;
     let mut total_pas = 0u64;
-    for (local, local_pas, nm, nc, nr, np) in worker_outs {
-        merge_clip_maps(sample_clips, local);
-        if let (Some(dst_pas), Some(src_pas)) = (sample_pas.as_deref_mut(), local_pas) {
-            merge_pas_maps(dst_pas, src_pas);
-        }
+    for (nm, nc, nr, np) in worker_outs {
         total_mates += nm;
         total_clips += nc;
         total_rescued += nr;
@@ -2243,40 +2600,21 @@ fn probe_wave_strand_refs(idx: &MmapIndex, wave: &[&FastqChunk], cfg: &DiscoverC
     (classify_auto_strand(tot_s, tot_a), tot_s, tot_a)
 }
 
-fn merge_clip_maps(dst: &mut GeneClipMap, src: GeneClipMap) {
-    for (gid, cmap) in src {
-        let target = dst.entry(gid).or_default();
-        for (k, v) in cmap {
-            let e = target.entry(k).or_insert(0);
-            *e = e.saturating_add(v);
-        }
-    }
-}
-
-fn merge_pas_maps(dst: &mut GenePasMap, src: GenePasMap) {
-    for (gid, pmap) in src {
-        let target = dst.entry(gid).or_default();
-        for (pos, v) in pmap {
-            let e = target.entry(pos).or_insert(0);
-            *e = e.saturating_add(v);
-        }
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 fn scan_fastq_file(
     idx: &MmapIndex,
     path: &Path,
     mut strand_mode: StrandMode,
     cfg: &DiscoverConfig,
-    sample_clips: &mut GeneClipMap,
-    mut sample_pas: Option<&mut GenePasMap>,
+    s_idx: u32,
+    global: &ShardedGlobalDiscover,
+    collect_pas: bool,
     anchor_anno: Option<&AnchorCounters>,
 ) -> Result<(u64, u64, u64, StrandMode)> {
     let chunk_size = cfg.chunk_size.max(1);
     let n_workers = rayon::current_num_threads().max(1);
-    let chan_cap = n_workers.clamp(4, cfg.chunks_per_wave.max(4));
-    let free_cap = chan_cap + n_workers + cfg.chunks_per_wave.max(4);
+    let chan_cap = (n_workers / 2).clamp(3, 6).min(cfg.chunks_per_wave.max(3));
+    let free_cap = chan_cap + 4;
 
     let (tx, rx) = mpsc::sync_channel::<Result<FastqChunk>>(chan_cap);
     let (tx_free, rx_free) = mpsc::sync_channel::<FastqChunk>(free_cap);
@@ -2328,7 +2666,6 @@ fn scan_fastq_file(
     }
 
     let align_cfg = build_discover_align_cfg(strand_mode, cfg);
-    let collect_pas = sample_pas.is_some();
     struct SingleStream {
         initial: VecDeque<FastqChunk>,
         rx: Option<mpsc::Receiver<Result<FastqChunk>>>,
@@ -2358,8 +2695,7 @@ fn scan_fastq_file(
         }
     }
 
-    type SingleWorkerOut = (GeneClipMap, Option<GenePasMap>, u64, u64, u64);
-    let worker_outs: Vec<SingleWorkerOut> = (0..n_workers)
+    let worker_outs: Vec<(u64, u64, u64)> = (0..n_workers)
         .into_par_iter()
         .map(|_| {
             let _abort_guard = AbortSingleOnPanic {
@@ -2432,9 +2768,21 @@ fn scan_fastq_file(
                 nc += cl;
                 np += pa;
                 let _ = tx_free.try_send(chunk);
+                if local.len() >= WORKER_CLIP_FLUSH_THRESHOLD {
+                    global.flush_clips(s_idx, &mut local);
+                }
+                if let Some(ref mut lp) = local_pas {
+                    if lp.len() >= WORKER_PAS_FLUSH_THRESHOLD {
+                        global.flush_pas(s_idx, lp);
+                    }
+                }
             }
 
-            (local, local_pas, nr, nc, np)
+            global.flush_clips(s_idx, &mut local);
+            if let Some(ref mut lp) = local_pas {
+                global.flush_pas(s_idx, lp);
+            }
+            (nr, nc, np)
         })
         .collect();
 
@@ -2453,11 +2801,7 @@ fn scan_fastq_file(
     let mut total_reads = 0u64;
     let mut total_clips = 0u64;
     let mut total_pas = 0u64;
-    for (local, local_pas, nr, nc, np) in worker_outs {
-        merge_clip_maps(sample_clips, local);
-        if let (Some(dst_pas), Some(src_pas)) = (sample_pas.as_deref_mut(), local_pas) {
-            merge_pas_maps(dst_pas, src_pas);
-        }
+    for (nr, nc, np) in worker_outs {
         total_reads += nr;
         total_clips += nc;
         total_pas += np;
@@ -2513,8 +2857,8 @@ const FAI_RC_NORM_LUT: [u8; 256] = {
 };
 
 #[derive(Clone, Copy)]
-struct FaiEntry {
-    length: u64,
+pub(crate) struct FaiEntry {
+    pub(crate) length: u64,
     offset: u64,
     line_bases: u64,
     line_width: u64,
@@ -2564,9 +2908,9 @@ fn fai_span_byte_range(entry: &FaiEntry, start0: usize, end0: usize) -> Option<(
     Some((file_start, raw_len))
 }
 
-fn try_load_validated_fai(
+pub(crate) fn try_load_validated_fai<V>(
     fasta_path: &Path,
-    by_chrom: &FxHashMap<String, Vec<u32>>,
+    by_chrom: &FxHashMap<String, V>,
 ) -> Option<FxHashMap<String, FaiEntry>> {
     let mut fa_file = File::open(fasta_path).ok()?;
     let meta = fa_file.metadata().ok()?;
@@ -2856,6 +3200,68 @@ fn read_fai_tx_span(
         return Err(());
     }
     Ok((flags & 0x08) != 0)
+}
+
+/// Seek and read verbatim FASTA bases (stripping `\r`/`\n` without normalizing case or IUPAC codes)
+/// for 0-based half-open `[start0, end0)` into `dst_buf`, validating `.fai` line endings and
+/// rejecting unexpected structural bytes (`\n`, `\r`, `>`).
+pub(crate) fn read_fai_raw_span(
+    file: &mut File,
+    entry: &FaiEntry,
+    start0: usize,
+    end0: usize,
+    raw_buf: &mut Vec<u8>,
+    dst_buf: &mut Vec<u8>,
+) -> std::result::Result<(), ()> {
+    let (file_start, raw_len) = fai_span_byte_range(entry, start0, end0).ok_or(())?;
+    let n_bases = end0 - start0;
+    if raw_buf.len() < raw_len {
+        raw_buf.resize(raw_len, 0);
+    } else {
+        raw_buf.truncate(raw_len);
+    }
+    file.seek(SeekFrom::Start(file_start)).map_err(|_| ())?;
+    file.read_exact(raw_buf).map_err(|_| ())?;
+
+    dst_buf.clear();
+    dst_buf.reserve(n_bases);
+
+    let lb = entry.line_bases as usize;
+    let nl_len = (entry.line_width - entry.line_bases) as usize;
+    let start_col = (start0 as u64 % entry.line_bases) as usize;
+    let mut raw_pos = 0usize;
+    let mut rem = n_bases;
+    let mut max_chunk = lb - start_col;
+
+    while rem > 0 {
+        let clen = rem.min(max_chunk);
+        let src = &raw_buf[raw_pos..raw_pos + clen];
+        if src.iter().any(|&b| b == b'\n' || b == b'\r' || b == b'>') {
+            return Err(());
+        }
+        dst_buf.extend_from_slice(src);
+        raw_pos += clen;
+        rem -= clen;
+        if rem > 0 {
+            if nl_len == 1 {
+                if raw_buf[raw_pos] != b'\n' {
+                    return Err(());
+                }
+                raw_pos += 1;
+            } else if nl_len == 2 {
+                if raw_buf[raw_pos] != b'\r' || raw_buf[raw_pos + 1] != b'\n' {
+                    return Err(());
+                }
+                raw_pos += 2;
+            }
+            max_chunk = lb;
+        }
+    }
+
+    if raw_pos != raw_len || dst_buf.len() != n_bases {
+        return Err(());
+    }
+    Ok(())
 }
 
 /// Seek and append normalized genomic bases for 0-based half-open `[start0, end0)` into `dst_buf`,
@@ -3329,10 +3735,6 @@ impl KmerScanScratch {
     }
 }
 
-thread_local! {
-    static KMER_SCAN_SCRATCH: RefCell<KmerScanScratch> = RefCell::new(KmerScanScratch::new());
-}
-
 struct PreparedBoundaryClip<'a> {
     key: ClipKey,
     sup: &'a ClipSupport,
@@ -3584,12 +3986,14 @@ fn prefilter_gene_anchors(
     let mut total_don_clips = 0u32;
     let mut total_acc_clips = 0u32;
     for (k, sup) in clips {
-        let e = anchor_totals.entry((k.node_id, k.kind)).or_insert(0);
-        *e = e.saturating_add(sup.total);
-        if k.kind.is_donor() {
-            total_don_clips = total_don_clips.saturating_add(sup.total);
+        let tot = sup.total();
+        let knd = k.kind();
+        let e = anchor_totals.entry((k.node_id, knd)).or_insert(0);
+        *e = e.saturating_add(tot);
+        if knd.is_donor() {
+            total_don_clips = total_don_clips.saturating_add(tot);
         } else {
-            total_acc_clips = total_acc_clips.saturating_add(sup.total);
+            total_acc_clips = total_acc_clips.saturating_add(tot);
         }
     }
     if total_don_clips.saturating_add(total_acc_clips) < min_reads {
@@ -3618,9 +4022,11 @@ fn discover_gene_junctions_with_ablation(
     gene_id: u32,
     chrom_seq: &[u8],
     clips: &FxHashMap<ClipKey, ClipSupport>,
+    clip_side: &[Vec<(u32, u32)>],
     anchor_anno: &AnchorAnnoMap,
     cfg: &DiscoverConfig,
     tx_buf: &mut Vec<u8>,
+    scratch: &mut KmerScanScratch,
     ablation: MicroexonAblation,
 ) -> Vec<(u32, u32, &'static str, u32)> {
     let gene = &idx.genes()[gene_id as usize];
@@ -3653,9 +4059,11 @@ fn discover_gene_junctions_with_ablation(
         tx_buf,
         has_ambig,
         clips,
+        clip_side,
         &pf,
         anchor_anno,
         cfg,
+        scratch,
         ablation,
     )
 }
@@ -3669,9 +4077,11 @@ fn discover_gene_junctions_from_tx_seq_with_ablation(
     gene_tx_seq: &[u8],
     has_ambig: bool,
     clips: &FxHashMap<ClipKey, ClipSupport>,
+    clip_side: &[Vec<(u32, u32)>],
     pf: &GeneAnchorPrefilter,
     anchor_anno: &AnchorAnnoMap,
     cfg: &DiscoverConfig,
+    scratch: &mut KmerScanScratch,
     ablation: MicroexonAblation,
 ) -> Vec<(u32, u32, &'static str, u32)> {
     let gene = &idx.genes()[gene_id as usize];
@@ -3822,7 +4232,7 @@ fn discover_gene_junctions_from_tx_seq_with_ablation(
         });
         e.total_reads = e.total_reads.saturating_add(cnt);
         if track_sample {
-            for &(s_idx, s_cnt) in &sup.per_sample {
+            for &(s_idx, s_cnt) in sup.samples(clip_side).as_slice() {
                 let k = (anchor_nid, anchor_is_don, s_idx);
                 let se = e.by_anchor_sample.entry(k).or_insert(0);
                 *se = se.saturating_add(s_cnt);
@@ -3832,26 +4242,26 @@ fn discover_gene_junctions_from_tx_seq_with_ablation(
         }
     };
 
-    KMER_SCAN_SCRATCH.with(|cell| {
-        let mut scratch = cell.borrow_mut();
+    {
         if has_kmer_window {
             scratch.reset();
         }
         let mut prepared_clips: Vec<PreparedBoundaryClip<'_>> = Vec::new();
 
         for (key, sup) in clips {
-            let cnt = sup.total;
+            let cnt = sup.total();
+            let knd = key.kind();
             let a_tot = anchor_totals
-                .get(&(key.node_id, key.kind))
+                .get(&(key.node_id, knd))
                 .copied()
                 .unwrap_or(0);
-            if !anchor_can_reach_min(a_tot, key.kind) {
+            if !anchor_can_reach_min(a_tot, knd) {
                 continue;
             }
-            let clen = unpack_clip_2bit(key.seq_packed, key.seq_len, &mut clip_buf);
+            let clen = unpack_clip_2bit(key.seq_packed_u128(), key.seq_len(), &mut clip_buf);
             let (t5, t3) = node_t_bounds(key.node_id);
 
-            match key.kind {
+            match knd {
                 ClipKind::BoundaryDonor => {
                     if !has_kmer_window {
                         continue;
@@ -4227,13 +4637,13 @@ fn discover_gene_junctions_from_tx_seq_with_ablation(
         let mut recorded_clip_jncs: FxHashSet<(usize, usize, usize)> = FxHashSet::default();
 
         for (pc_idx, pc) in prepared_clips.iter().enumerate() {
-            let cnt = pc.sup.total;
-            let clen = unpack_clip_2bit(pc.key.seq_packed, pc.key.seq_len, &mut clip_buf);
+            let cnt = pc.sup.total();
+            let clen = unpack_clip_2bit(pc.key.seq_packed_u128(), pc.key.seq_len(), &mut clip_buf);
             let b_off = pc.key.cut_or_off as usize;
             let qlen = pc.qlen as usize;
             let max_mm = clip_max_mismatches(qlen);
 
-            match pc.key.kind {
+            match pc.key.kind() {
                 ClipKind::BoundaryDonor => {
                     let td = pc.anchor_pos;
                     let q_slice = &clip_buf[b_off..clen];
@@ -4940,7 +5350,7 @@ fn discover_gene_junctions_from_tx_seq_with_ablation(
 
             let mut clips_by_anchor: FxHashMap<(usize, bool), Vec<usize>> = FxHashMap::default();
             for (pi, pc) in prepared_clips.iter().enumerate() {
-                match pc.key.kind {
+                match pc.key.kind() {
                     ClipKind::BoundaryDonor => {
                         clips_by_anchor.entry((pc.anchor_pos, true)).or_default().push(pi);
                     }
@@ -5030,8 +5440,11 @@ fn discover_gene_junctions_from_tx_seq_with_ablation(
                             {
                                 continue;
                             }
-                            let clen =
-                                unpack_clip_2bit(pc.key.seq_packed, pc.key.seq_len, &mut clip_buf);
+                            let clen = unpack_clip_2bit(
+                                pc.key.seq_packed_u128(),
+                                pc.key.seq_len(),
+                                &mut clip_buf,
+                            );
                             let b_off = pc.key.cut_or_off as usize;
                             let q_slice = &clip_buf[b_off..clen];
                             if &q_slice[..me_len] != me_ref {
@@ -5047,9 +5460,9 @@ fn discover_gene_junctions_from_tx_seq_with_ablation(
                             {
                                 continue;
                             }
-                            p1_reads = p1_reads.saturating_add(pc.sup.total);
+                            p1_reads = p1_reads.saturating_add(pc.sup.total());
                             if track_sample {
-                                for &(si, sc) in &pc.sup.per_sample {
+                                for &(si, sc) in pc.sup.samples(clip_side).as_slice() {
                                     if sc > 0 {
                                         p1_samples.insert(si);
                                     }
@@ -5074,8 +5487,11 @@ fn discover_gene_junctions_from_tx_seq_with_ablation(
                             if pre_len < MICROEXON_MIN_EXON_SUF_LONG || td + 1 < pre_len {
                                 continue;
                             }
-                            let clen =
-                                unpack_clip_2bit(pc.key.seq_packed, pc.key.seq_len, &mut clip_buf);
+                            let clen = unpack_clip_2bit(
+                                pc.key.seq_packed_u128(),
+                                pc.key.seq_len(),
+                                &mut clip_buf,
+                            );
                             let b_off = pc.key.cut_or_off as usize;
                             let q_slice = &clip_buf[..clen - b_off];
                             if &q_slice[raw_pre..] != me_ref {
@@ -5088,9 +5504,9 @@ fn discover_gene_junctions_from_tx_seq_with_ablation(
                             if ms >= pre_len && pre == &gene_tx_seq[ms - pre_len..ms] {
                                 continue;
                             }
-                            p1_reads = p1_reads.saturating_add(pc.sup.total);
+                            p1_reads = p1_reads.saturating_add(pc.sup.total());
                             if track_sample {
-                                for &(si, sc) in &pc.sup.per_sample {
+                                for &(si, sc) in pc.sup.samples(clip_side).as_slice() {
                                     if sc > 0 {
                                         p1_samples.insert(si);
                                     }
@@ -5134,7 +5550,7 @@ fn discover_gene_junctions_from_tx_seq_with_ablation(
                                     me_end,
                                     ta_next,
                                     "GT-AG",
-                                    pc.sup.total,
+                                    pc.sup.total(),
                                     ta_nid,
                                     false,
                                     pc.sup,
@@ -5234,8 +5650,11 @@ fn discover_gene_junctions_from_tx_seq_with_ablation(
                             if pre_len < MICROEXON_MIN_EXON_SUF_LONG || td_prev + 1 < pre_len {
                                 continue;
                             }
-                            let clen =
-                                unpack_clip_2bit(pc.key.seq_packed, pc.key.seq_len, &mut clip_buf);
+                            let clen = unpack_clip_2bit(
+                                pc.key.seq_packed_u128(),
+                                pc.key.seq_len(),
+                                &mut clip_buf,
+                            );
                             let b_off = pc.key.cut_or_off as usize;
                             let q_slice = &clip_buf[..clen - b_off];
                             if &q_slice[raw_pre..] != me_ref {
@@ -5248,9 +5667,9 @@ fn discover_gene_junctions_from_tx_seq_with_ablation(
                             if ms >= pre_len && pre == &gene_tx_seq[ms - pre_len..ms] {
                                 continue;
                             }
-                            p1_reads = p1_reads.saturating_add(pc.sup.total);
+                            p1_reads = p1_reads.saturating_add(pc.sup.total());
                             if track_sample {
-                                for &(si, sc) in &pc.sup.per_sample {
+                                for &(si, sc) in pc.sup.samples(clip_side).as_slice() {
                                     if sc > 0 {
                                         p1_samples.insert(si);
                                     }
@@ -5274,8 +5693,11 @@ fn discover_gene_junctions_from_tx_seq_with_ablation(
                             if suf_len < MICROEXON_MIN_EXON_SUF_LONG || ta + suf_len > span_len {
                                 continue;
                             }
-                            let clen =
-                                unpack_clip_2bit(pc.key.seq_packed, pc.key.seq_len, &mut clip_buf);
+                            let clen = unpack_clip_2bit(
+                                pc.key.seq_packed_u128(),
+                                pc.key.seq_len(),
+                                &mut clip_buf,
+                            );
                             let b_off = pc.key.cut_or_off as usize;
                             let q_slice = &clip_buf[b_off..clen];
                             if &q_slice[..me_len] != me_ref {
@@ -5290,9 +5712,9 @@ fn discover_gene_junctions_from_tx_seq_with_ablation(
                             {
                                 continue;
                             }
-                            p1_reads = p1_reads.saturating_add(pc.sup.total);
+                            p1_reads = p1_reads.saturating_add(pc.sup.total());
                             if track_sample {
-                                for &(si, sc) in &pc.sup.per_sample {
+                                for &(si, sc) in pc.sup.samples(clip_side).as_slice() {
                                     if sc > 0 {
                                         p1_samples.insert(si);
                                     }
@@ -5333,7 +5755,7 @@ fn discover_gene_junctions_from_tx_seq_with_ablation(
                                     td_prev,
                                     ms,
                                     "GT-AG",
-                                    pc.sup.total,
+                                    pc.sup.total(),
                                     td_nid,
                                     true,
                                     pc.sup,
@@ -5351,7 +5773,7 @@ fn discover_gene_junctions_from_tx_seq_with_ablation(
             }
         }
     }
-    });
+    }
 
     // Convert surviving novel junctions back to 1-based closed genomic introns [intron_start, intron_end]
     let mut out = Vec::new();
@@ -5661,12 +6083,14 @@ struct RawPasCluster {
 /// Filter internal-priming artifacts and cluster remaining cleavage sites within
 /// `±PAS_CLUSTER_WINDOW` bp for one gene, retaining `per_sample` counts for exact cross-gene
 /// same-strand deduplication and cohort filtering.
+#[allow(clippy::too_many_arguments)]
 fn discover_gene_pas_sites_with<F, H>(
     idx: &MmapIndex,
     gene_id: u32,
     chrom_name: &str,
     chrom_len: usize,
     raw_sites: &FxHashMap<u32, ClipSupport>,
+    pas_side: &[Vec<(u32, u32)>],
     mut is_internal_priming: F,
     mut find_hexamer: H,
 ) -> Vec<RawPasCluster>
@@ -5676,8 +6100,8 @@ where
 {
     let gene = &idx.genes()[gene_id as usize];
     let is_pos = gene.is_pos_strand();
-    let mut valid: Vec<(u32, &ClipSupport)> = Vec::with_capacity(raw_sites.len());
-    for (&pos, sup) in raw_sites {
+    let mut valid: Vec<(u32, ClipSupport)> = Vec::with_capacity(raw_sites.len());
+    for (&pos, &sup) in raw_sites {
         if pos == 0 || (pos as usize) > chrom_len {
             continue;
         }
@@ -5691,7 +6115,7 @@ where
     }
 
     // Greedy peak-first clustering within ±PAS_CLUSTER_WINDOW bp (prevents single-linkage chaining)
-    valid.sort_by(|a, b| b.1.total.cmp(&a.1.total).then_with(|| a.0.cmp(&b.0)));
+    valid.sort_by(|a, b| b.1.total().cmp(&a.1.total()).then_with(|| a.0.cmp(&b.0)));
     struct PasCluster {
         peak: u32,
         peak_reads: u32,
@@ -5718,25 +6142,25 @@ where
         }
         if let Some((ci, _, _)) = best_ci {
             let cl = &mut clusters[ci];
-            cl.reads = cl.reads.saturating_add(sup.total);
+            cl.reads = cl.reads.saturating_add(sup.total());
             cl.cluster_start = cl.cluster_start.min(pos);
             cl.cluster_end = cl.cluster_end.max(pos);
-            for &(s_idx, cnt) in &sup.per_sample {
+            for &(s_idx, cnt) in sup.samples(pas_side).as_slice() {
                 let e = cl.per_sample.entry(s_idx).or_insert(0);
                 *e = e.saturating_add(cnt);
             }
         } else {
             let mut per_sample: FxHashMap<u32, u32> = FxHashMap::default();
-            for &(s_idx, cnt) in &sup.per_sample {
+            for &(s_idx, cnt) in sup.samples(pas_side).as_slice() {
                 let e = per_sample.entry(s_idx).or_insert(0);
                 *e = e.saturating_add(cnt);
             }
             clusters.push(PasCluster {
                 peak: pos,
-                peak_reads: sup.total,
+                peak_reads: sup.total(),
                 cluster_start: pos,
                 cluster_end: pos,
-                reads: sup.total,
+                reads: sup.total(),
                 per_sample,
             });
         }
@@ -5768,6 +6192,7 @@ fn discover_gene_pas_sites(
     chrom_name: &str,
     chrom_seq: &[u8],
     raw_sites: &FxHashMap<u32, ClipSupport>,
+    pas_side: &[Vec<(u32, u32)>],
 ) -> Vec<RawPasCluster> {
     let is_pos = idx.genes()[gene_id as usize].is_pos_strand();
     let chrom_len = chrom_seq.len();
@@ -5777,6 +6202,7 @@ fn discover_gene_pas_sites(
         chrom_name,
         chrom_len,
         raw_sites,
+        pas_side,
         |pos| is_genomic_polya_internal_priming_window(chrom_seq, 0, chrom_len, pos, is_pos),
         |peak| find_upstream_pas_hexamer_window(chrom_seq, 0, chrom_len, peak, is_pos),
     )
@@ -5789,6 +6215,7 @@ fn discover_gene_pas_sites_from_fai(
     chrom_name: &str,
     entry: &FaiEntry,
     raw_sites: &FxHashMap<u32, ClipSupport>,
+    pas_side: &[Vec<(u32, u32)>],
     loaded_tx: Option<(&[u8], usize, usize)>,
     file: &mut File,
     raw_buf: &mut Vec<u8>,
@@ -5815,6 +6242,7 @@ fn discover_gene_pas_sites_from_fai(
                 chrom_name,
                 chrom_len,
                 raw_sites,
+                pas_side,
                 |pos| {
                     is_genomic_polya_internal_priming_tx(tx_seq, win_lo, win_hi, chrom_len, pos, is_pos)
                 },
@@ -5873,6 +6301,7 @@ fn discover_gene_pas_sites_from_fai(
         chrom_name,
         chrom_len,
         raw_sites,
+        pas_side,
         |pos| {
             let (wseq, wlo) = lookup_win(pos);
             is_genomic_polya_internal_priming_window(wseq, wlo, chrom_len, pos, is_pos)
@@ -5935,8 +6364,7 @@ fn discover_novel_features_with_ablation(
     // lock-free per-sample annotated splice-anchor read counts.
     let t1 = Instant::now();
     let track_sample = cfg.min_frac > 0.0 || cfg.min_sample_reads > 0 || cfg.min_samples > 1;
-    let mut global_clips: GlobalGeneClipMap = FxHashMap::default();
-    let mut global_pas: GlobalGenePasMap = FxHashMap::default();
+    let sharded = ShardedGlobalDiscover::new(track_sample, cfg.min_frac > 0.0);
     let mut anchor_anno_map: AnchorAnnoMap = FxHashMap::default();
     let mut anchor_counters = if cfg.min_frac > 0.0 {
         Some(AnchorCounters::new(idx.nodes().len()))
@@ -5953,12 +6381,6 @@ fn discover_novel_features_with_ablation(
         if let Some(ref mut ac) = anchor_counters {
             ac.reset();
         }
-        let mut sample_clips: GeneClipMap = FxHashMap::default();
-        let mut sample_pas = if cfg.discover_pas {
-            Some(GenePasMap::default())
-        } else {
-            None
-        };
         if let Some(ref r2) = sample.r2 {
             let (nm, nc, nr, np, _) = scan_paired_fastq_files(
                 idx,
@@ -5966,8 +6388,9 @@ fn discover_novel_features_with_ablation(
                 r2,
                 cfg.strand_mode,
                 cfg,
-                &mut sample_clips,
-                sample_pas.as_mut(),
+                s_idx,
+                &sharded,
+                cfg.discover_pas,
                 anchor_counters.as_ref(),
             )?;
             total_mates += nm;
@@ -5980,8 +6403,9 @@ fn discover_novel_features_with_ablation(
                 &sample.r1,
                 cfg.strand_mode,
                 cfg,
-                &mut sample_clips,
-                sample_pas.as_mut(),
+                s_idx,
+                &sharded,
+                cfg.discover_pas,
                 anchor_counters.as_ref(),
             )?;
             total_mates += n1;
@@ -5989,90 +6413,11 @@ fn discover_novel_features_with_ablation(
             total_polya_clips += p1;
         }
 
-        // Merge sample clips into global map (preserving deterministic sample_idx ordering)
-        for (gid, cmap) in sample_clips {
-            let mut touched_anchors: FxHashSet<(u16, bool)> = FxHashSet::default();
-            let mut need_all_anno = false;
-            let g_dst = global_clips.entry(gid).or_default();
-            for (k, v) in cmap {
-                if cfg.min_frac > 0.0 {
-                    match k.kind {
-                        ClipKind::BoundaryDonor | ClipKind::BoundaryAcceptor => {
-                            touched_anchors.insert((k.node_id, k.kind.is_donor()));
-                            // Any boundary clip can participate in 2-step microexon rescue or P1
-                            // partner completion on the opposite annotated exon, so populate all
-                            // annotated splice anchors of `gid` once in O(|nodes|) when `--min-frac > 0`.
-                            need_all_anno = true;
-                        }
-                        ClipKind::MidExonDonor | ClipKind::MidExonAcceptor => {
-                            need_all_anno = true;
-                        }
-                    }
-                }
-                let sup = g_dst.entry(k).or_default();
-                sup.total = sup.total.saturating_add(v);
-                if track_sample {
-                    if let Some(last) = sup.per_sample.last_mut() {
-                        if last.0 == s_idx {
-                            last.1 = last.1.saturating_add(v);
-                        } else {
-                            sup.per_sample.push((s_idx, v));
-                        }
-                    } else {
-                        sup.per_sample.push((s_idx, v));
-                    }
-                }
-            }
-            if cfg.min_frac > 0.0 && need_all_anno {
-                let nodes = idx.gene_nodes(gid);
-                for (ni, n) in nodes.iter().enumerate() {
-                    if n.right_edge().is_donor() {
-                        touched_anchors.insert((ni as u16, true));
-                    }
-                    if n.left_edge().is_acceptor() {
-                        touched_anchors.insert((ni as u16, false));
-                    }
-                }
-            }
-            if let Some(ref ac) = anchor_counters {
-                for (nid, is_don) in touched_anchors {
-                    let anno_cnt = ac.get(idx, gid, nid, is_don);
-                    if anno_cnt > 0 {
-                        let entry = anchor_anno_map.entry((gid, nid, is_don)).or_default();
-                        if let Some(last) = entry.last_mut() {
-                            if last.0 == s_idx {
-                                last.1 = last.1.saturating_add(anno_cnt);
-                            } else {
-                                entry.push((s_idx, anno_cnt));
-                            }
-                        } else {
-                            entry.push((s_idx, anno_cnt));
-                        }
-                    }
-                }
-            }
-        }
-
-        // Merge sample poly(A) clips into global PAS map (always recording per_sample for BED `samples` col)
-        if let Some(spas) = sample_pas {
-            for (gid, pmap) in spas {
-                let g_dst = global_pas.entry(gid).or_default();
-                for (pos, v) in pmap {
-                    let sup = g_dst.entry(pos).or_default();
-                    sup.total = sup.total.saturating_add(v);
-                    if let Some(last) = sup.per_sample.last_mut() {
-                        if last.0 == s_idx {
-                            last.1 = last.1.saturating_add(v);
-                        } else {
-                            sup.per_sample.push((s_idx, v));
-                        }
-                    } else {
-                        sup.per_sample.push((s_idx, v));
-                    }
-                }
-            }
+        if let Some(ref ac) = anchor_counters {
+            sharded.finish_sample_anchors(idx, s_idx, ac, &mut anchor_anno_map);
         }
     }
+    let (mut global_clips, clip_side, mut global_pas, pas_side) = sharded.into_global();
     let pass1_secs = t1.elapsed().as_secs_f64();
     // Free per-node anchor scratch buffer before Pass 2 streams genome FASTA
     drop(anchor_counters);
@@ -6083,7 +6428,7 @@ fn discover_novel_features_with_ablation(
     let mut pas_cand_set: FxHashSet<u32> = FxHashSet::default();
     let mut cand_genes = 0usize;
     for (&gid, cmap) in &global_clips {
-        let sum: u32 = cmap.values().map(|s| s.total).fold(0u32, u32::saturating_add);
+        let sum: u32 = cmap.values().map(|s| s.total()).fold(0u32, u32::saturating_add);
         if sum < cfg.min_reads {
             continue;
         }
@@ -6093,6 +6438,8 @@ fn discover_novel_features_with_ablation(
         let chrom = idx.get_str(idx.chroms()[gene.chrom_id as usize].name);
         by_chrom.entry(chrom.to_owned()).or_default().push(gid);
     }
+    // Prune non-candidate `< min_reads` genes immediately before Pass 2 allocates FASTA buffers.
+    global_clips.retain(|gid, _| sj_cand_set.contains(gid));
     if cfg.discover_pas {
         for (&gid, pmap) in &global_pas {
             if pmap.is_empty() {
@@ -6177,6 +6524,7 @@ fn discover_novel_features_with_ablation(
                         })?;
                         let mut raw_buf: Vec<u8> = Vec::new();
                         let mut tx_buf: Vec<u8> = Vec::new();
+                        let mut kmer_scratch = KmerScanScratch::new();
                         let mut pas_seq_buf: Vec<u8> = Vec::new();
                         let mut pas_windows: Vec<(usize, usize, usize)> = Vec::new();
                         let mut pas_positions: Vec<u32> = Vec::new();
@@ -6233,9 +6581,11 @@ fn discover_novel_features_with_ablation(
                                             &tx_buf,
                                             has_ambig,
                                             cmap,
+                                            &clip_side,
                                             &pf,
                                             &anchor_anno_map,
                                             cfg,
+                                            &mut kmer_scratch,
                                             ablation,
                                         );
                                         if !hits.is_empty() {
@@ -6266,6 +6616,7 @@ fn discover_novel_features_with_ablation(
                                     task.chrom_name,
                                     entry,
                                     &global_pas[&gid],
+                                    &pas_side,
                                     loaded_slice,
                                     &mut file,
                                     &mut raw_buf,
@@ -6323,58 +6674,69 @@ fn discover_novel_features_with_ablation(
                 let seq = rec.seq;
                 let per_gene: Vec<(Vec<DiscoveredJunction>, Vec<RawPasCluster>)> = gids
                     .par_iter()
-                    .map_init(Vec::new, |tx_buf, &gid| {
-                        let jnc_vec = if sj_cand_set.contains(&gid) {
-                            let cmap = &global_clips[&gid];
-                            let hits = discover_gene_junctions_with_ablation(
-                                idx,
-                                gid,
-                                seq,
-                                cmap,
-                                &anchor_anno_map,
-                                cfg,
-                                tx_buf,
-                                ablation,
-                            );
-                            if hits.is_empty() {
-                                Vec::new()
+                    .map_init(
+                        || (Vec::new(), KmerScanScratch::new()),
+                        |(tx_buf, kmer_scratch), &gid| {
+                            let jnc_vec = if sj_cand_set.contains(&gid) {
+                                let cmap = &global_clips[&gid];
+                                let hits = discover_gene_junctions_with_ablation(
+                                    idx,
+                                    gid,
+                                    seq,
+                                    cmap,
+                                    &clip_side,
+                                    &anchor_anno_map,
+                                    cfg,
+                                    tx_buf,
+                                    kmer_scratch,
+                                    ablation,
+                                );
+                                if hits.is_empty() {
+                                    Vec::new()
+                                } else {
+                                    let gene = &idx.genes()[gid as usize];
+                                    let gstr = idx.get_str(gene.gene_id).to_owned();
+                                    let is_pos = gene.is_pos_strand();
+                                    hits.into_iter()
+                                        .map(|(s, e, motif, reads)| DiscoveredJunction {
+                                            chrom_id: gene.chrom_id,
+                                            chrom: chrom_name.to_owned(),
+                                            intron_start: s,
+                                            intron_end: e,
+                                            is_pos_strand: is_pos,
+                                            reads,
+                                            gene_id: gstr.clone(),
+                                            motif,
+                                        })
+                                        .collect()
+                                }
                             } else {
-                                let gene = &idx.genes()[gid as usize];
-                                let gstr = idx.get_str(gene.gene_id).to_owned();
-                                let is_pos = gene.is_pos_strand();
-                                hits.into_iter()
-                                    .map(|(s, e, motif, reads)| DiscoveredJunction {
-                                        chrom_id: gene.chrom_id,
-                                        chrom: chrom_name.to_owned(),
-                                        intron_start: s,
-                                        intron_end: e,
-                                        is_pos_strand: is_pos,
-                                        reads,
-                                        gene_id: gstr.clone(),
-                                        motif,
-                                    })
-                                    .collect()
-                            }
-                        } else {
-                            Vec::new()
-                        };
-                        let pas_vec = if pas_cand_set.contains(&gid) {
-                            discover_gene_pas_sites(
-                                idx,
-                                gid,
-                                chrom_name,
-                                seq,
-                                &global_pas[&gid],
-                            )
-                        } else {
-                            Vec::new()
-                        };
-                        (jnc_vec, pas_vec)
-                    })
+                                Vec::new()
+                            };
+                            let pas_vec = if pas_cand_set.contains(&gid) {
+                                discover_gene_pas_sites(
+                                    idx,
+                                    gid,
+                                    chrom_name,
+                                    seq,
+                                    &global_pas[&gid],
+                                    &pas_side,
+                                )
+                            } else {
+                                Vec::new()
+                            };
+                            (jnc_vec, pas_vec)
+                        },
+                    )
                     .collect();
                 for (jv, pv) in per_gene {
                     discovered.extend(jv);
                     discovered_pas_raw.extend(pv);
+                }
+                // Drop finished chromosome's clip and PAS maps immediately during streaming Pass 2.
+                for &gid in gids {
+                    global_clips.remove(&gid);
+                    global_pas.remove(&gid);
                 }
             }
             if matched_chroms == 0 {
@@ -8762,5 +9124,26 @@ chr1\ttest\texon\t1001\t1100\t.\t+\t.\tgene_id \"G1\"; transcript_id \"T1\";
             !jncs_mf.iter().any(|j| j.intron_start == 1237 && j.intron_end == 2300),
             "partial-sample min_frac=0.05 + min_samples=2 must reject G_ME36 right flank: {jncs_mf:?}"
         );
+    }
+
+    #[test]
+    fn test_discover_compact_clip_key_and_support_sizes() {
+        assert_eq!(std::mem::size_of::<ClipKey>(), 20);
+        assert_eq!(std::mem::size_of::<FlatClipKey>(), 24);
+        assert_eq!(std::mem::size_of::<ClipSupport>(), 8);
+
+        let mut side = SupportSideTable::new();
+        let mut sup = ClipSupport::default();
+        sup.add_sample(0, 3, true, &mut side);
+        sup.add_sample(0, 2, true, &mut side);
+        assert_eq!(sup.total(), 5);
+        assert!(side.is_empty(), "single-sample clip must not allocate side-table");
+        assert_eq!(sup.samples(&side).as_slice(), &[(0, 5)]);
+
+        sup.add_sample(2, 4, true, &mut side);
+        sup.add_sample(2, 1, true, &mut side);
+        assert_eq!(sup.total(), 10);
+        assert_eq!(side.len(), 1);
+        assert_eq!(sup.samples(&side).as_slice(), &[(0, 5), (2, 5)]);
     }
 }

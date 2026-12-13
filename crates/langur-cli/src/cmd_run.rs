@@ -335,6 +335,9 @@ pub fn run(args: RunArgs) -> Result<()> {
                 active_pas_bed = Some(pas_out);
             }
         }
+        // Release discovery results before rebuilding the augmented index.
+        drop(jncs);
+        drop(pas_sites);
 
         if dsum.novel_junctions > 0 {
             let index_dir = args.out_dir.join("index");
