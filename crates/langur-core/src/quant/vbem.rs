@@ -5,7 +5,7 @@
 use crate::index::MmapIndex;
 use crate::quant::bias::BiasModel;
 use crate::quant::shard::{
-    is_node_path_compatible, MultiAlignCandidate, MultiGroupKey, SampleCounts,
+    is_node_path_compatible, MultiCandView, MultiGroupKey, SampleCounts,
 };
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
@@ -2179,7 +2179,7 @@ pub type Stage2RoutedCounts = (
 #[inline]
 fn compatible_tx_tpm_sum(
     idx: &MmapIndex,
-    cand: &MultiAlignCandidate,
+    cand: MultiCandView<'_>,
     tx_tpm: &[f64],
 ) -> Option<f64> {
     let g = &idx.genes()[cand.gene_id as usize];
@@ -2190,8 +2190,8 @@ fn compatible_tx_tpm_sum(
     for rel in 0..num_tx {
         let tid = tx_off + rel;
         let tnodes = idx.transcript_nodes(tid);
-        let ok5 = is_node_path_compatible(&cand.path_5p, tnodes);
-        let ok3 = cand.path_3p.is_empty() || is_node_path_compatible(&cand.path_3p, tnodes);
+        let ok5 = is_node_path_compatible(cand.path_5p, tnodes);
+        let ok3 = cand.path_3p.is_empty() || is_node_path_compatible(cand.path_3p, tnodes);
         if ok5 && ok3 {
             found = true;
             w += tx_tpm[tid];
@@ -2211,12 +2211,12 @@ fn compute_group_shares(
     total_w: f64,
     vbem: &VbemResult,
 ) -> SmallVec<[f64; 3]> {
-    let n_cands = group.candidates.len();
+    let n_cands = group.len_candidates();
     let mut cand_weights: SmallVec<[f64; 3]> = SmallVec::with_capacity(n_cands);
 
     let mut all_tx_matched = true;
     let mut tx_w_sum = 0.0f64;
-    for cand in &group.candidates {
+    for cand in group.iter_candidates() {
         match compatible_tx_tpm_sum(idx, cand, &vbem.tx_tpm) {
             Some(w) => {
                 cand_weights.push(w);
@@ -2232,7 +2232,7 @@ fn compute_group_shares(
     if !all_tx_matched || tx_w_sum <= 0.0 {
         cand_weights.clear();
         let mut gene_w_sum = 0.0f64;
-        for cand in &group.candidates {
+        for cand in group.iter_candidates() {
             let gw = vbem.gene_tpm[cand.gene_id as usize];
             cand_weights.push(gw);
             gene_w_sum += gw;
@@ -2262,7 +2262,7 @@ fn build_initial_nodes(
     let mut final_nodes: FxHashMap<(u32, u16), f64> =
         FxHashMap::with_capacity_and_hasher(counts.node_counts.len(), Default::default());
     for (&k, fc) in &counts.node_counts {
-        let v = fc.joint_adjusted(bias_model, bias_correct);
+        let v = fc.joint_adjusted(&counts.gc_arena, bias_model, bias_correct);
         if v > 0.0 {
             final_nodes.insert(k, v);
         }
@@ -2278,9 +2278,18 @@ fn build_initial_edges(
     let mut final_edges: FxHashMap<(u32, u16, u16), (f64, u32, u32)> =
         FxHashMap::with_capacity_and_hasher(counts.edge_counts.len(), Default::default());
     for (&k, jst) in &counts.edge_counts {
-        let v = jst.count.joint_adjusted(bias_model, bias_correct);
+        let v = jst
+            .count
+            .joint_adjusted(&counts.gc_arena, bias_model, bias_correct);
         if v > 0.0 {
-            final_edges.insert(k, (v, jst.distinct_positions(), jst.max_stack()));
+            final_edges.insert(
+                k,
+                (
+                    v,
+                    jst.distinct_positions(&counts.pos_arena),
+                    jst.max_stack(&counts.pos_arena),
+                ),
+            );
         }
     }
     final_edges
@@ -2294,7 +2303,7 @@ fn build_initial_double_jnc(
     let mut final_dj: FxHashMap<(u32, u16), f64> =
         FxHashMap::with_capacity_and_hasher(counts.node_double_jnc.len(), Default::default());
     for (&k, fc) in &counts.node_double_jnc {
-        let v = fc.joint_adjusted(bias_model, bias_correct);
+        let v = fc.joint_adjusted(&counts.gc_arena, bias_model, bias_correct);
         if v > 0.0 {
             final_dj.insert(k, v);
         }
@@ -2302,12 +2311,12 @@ fn build_initial_double_jnc(
     final_dj
 }
 
-fn scatter_routed_nodes(
-    routed_groups: &[(&MultiGroupKey, SmallVec<[f64; 3]>)],
+fn scatter_routed_nodes<G: std::borrow::Borrow<MultiGroupKey>>(
+    routed_groups: &[(G, SmallVec<[f64; 3]>)],
     final_nodes: &mut FxHashMap<(u32, u16), f64>,
 ) {
     for (group, shares) in routed_groups {
-        for (cand, &share) in group.candidates.iter().zip(shares.iter()) {
+        for (cand, &share) in group.borrow().iter_candidates().zip(shares.iter()) {
             if share <= 1e-9 {
                 continue;
             }
@@ -2326,15 +2335,15 @@ fn scatter_routed_nodes(
     }
 }
 
-fn scatter_routed_edges(
-    routed_groups: &[(&MultiGroupKey, SmallVec<[f64; 3]>)],
+fn scatter_routed_edges<G: std::borrow::Borrow<MultiGroupKey>>(
+    routed_groups: &[(G, SmallVec<[f64; 3]>)],
     final_edges: &mut FxHashMap<(u32, u16, u16), (f64, u32, u32)>,
     final_double_jnc: &mut FxHashMap<(u32, u16), f64>,
 ) {
     let mut seen_edges: SmallVec<[(u16, u16); 4]> = SmallVec::new();
     let mut seen_double: SmallVec<[u16; 2]> = SmallVec::new();
     for (group, shares) in routed_groups {
-        for (cand, &share) in group.candidates.iter().zip(shares.iter()) {
+        for (cand, &share) in group.borrow().iter_candidates().zip(shares.iter()) {
             if share <= 1e-9 {
                 continue;
             }
@@ -2407,15 +2416,15 @@ pub fn route_multimappers_to_stage2(
                     .multi_groups
                     .par_iter()
                     .filter_map(|(group, fc)| {
-                        let total_w = fc.joint_adjusted(bias_model, bias_correct);
-                        if total_w <= 0.0 || group.candidates.is_empty() {
+                        let total_w = fc.joint_adjusted(&counts.gc_arena, bias_model, bias_correct);
+                        if total_w <= 0.0 || group.is_empty() {
                             return None;
                         }
                         let shares = compute_group_shares(idx, group, total_w, vbem);
                         Some((group, shares))
                     })
                     .collect();
-                routed.par_sort_unstable_by(|a, b| a.0.candidates.cmp(&b.0.candidates));
+                routed.par_sort_unstable_by(|a, b| a.0.cmp_canonical(b.0));
                 routed
             },
         )
@@ -2427,17 +2436,135 @@ pub fn route_multimappers_to_stage2(
             .multi_groups
             .iter()
             .filter_map(|(group, fc)| {
-                let total_w = fc.joint_adjusted(bias_model, bias_correct);
-                if total_w <= 0.0 || group.candidates.is_empty() {
+                let total_w = fc.joint_adjusted(&counts.gc_arena, bias_model, bias_correct);
+                if total_w <= 0.0 || group.is_empty() {
                     return None;
                 }
                 let shares = compute_group_shares(idx, group, total_w, vbem);
                 Some((group, shares))
             })
             .collect();
-        routed.sort_unstable_by(|a, b| a.0.candidates.cmp(&b.0.candidates));
+        routed.sort_unstable_by(|a, b| a.0.cmp_canonical(b.0));
         (((nodes, edges), dj), routed)
     };
+
+    if multi_thread && routed_groups.len() >= 256 {
+        rayon::join(
+            || scatter_routed_nodes(&routed_groups, &mut final_nodes),
+            || scatter_routed_edges(&routed_groups, &mut final_edges, &mut final_double_jnc),
+        );
+    } else {
+        scatter_routed_nodes(&routed_groups, &mut final_nodes);
+        scatter_routed_edges(&routed_groups, &mut final_edges, &mut final_double_jnc);
+    }
+
+    (final_nodes, final_edges, final_double_jnc)
+}
+
+/// By-value variant of [`route_multimappers_to_stage2`] that drains `node_counts`, `edge_counts`,
+/// `node_double_jnc`, `multi_groups`, `gc_arena`, and `pos_arena` out of `counts`, freeing all
+/// Stage-1 hash tables and arenas before Stage-2 event quantification begins. Bit-for-bit identical.
+pub fn route_multimappers_to_stage2_owned(
+    idx: &MmapIndex,
+    counts: &mut SampleCounts,
+    vbem: &VbemResult,
+    bias_model: &BiasModel,
+    bias_correct: bool,
+) -> Stage2RoutedCounts {
+    let node_counts = std::mem::take(&mut counts.node_counts);
+    let edge_counts = std::mem::take(&mut counts.edge_counts);
+    let node_double_jnc = std::mem::take(&mut counts.node_double_jnc);
+    let multi_groups = std::mem::take(&mut counts.multi_groups);
+    let gc_arena = std::mem::take(&mut counts.gc_arena);
+    let pos_arena = std::mem::take(&mut counts.pos_arena);
+    let multi_thread = rayon::current_num_threads() > 1;
+
+    let gc_ref = gc_arena.as_slice();
+    let pos_ref = pos_arena.as_slice();
+
+    let build_nodes = |nc: FxHashMap<(u32, u16), crate::quant::shard::FeatureCount>| {
+        let mut out: FxHashMap<(u32, u16), f64> =
+            FxHashMap::with_capacity_and_hasher(nc.len(), Default::default());
+        for (k, fc) in nc {
+            let v = fc.joint_adjusted(gc_ref, bias_model, bias_correct);
+            if v > 0.0 {
+                out.insert(k, v);
+            }
+        }
+        out
+    };
+    let build_edges = |ec: FxHashMap<(u32, u16, u16), crate::quant::shard::JunctionStats>| {
+        let mut out: FxHashMap<(u32, u16, u16), (f64, u32, u32)> =
+            FxHashMap::with_capacity_and_hasher(ec.len(), Default::default());
+        for (k, jst) in ec {
+            let v = jst.count.joint_adjusted(gc_ref, bias_model, bias_correct);
+            if v > 0.0 {
+                out.insert(k, (v, jst.distinct_positions(pos_ref), jst.max_stack(pos_ref)));
+            }
+        }
+        out
+    };
+    let build_dj = |dj: FxHashMap<(u32, u16), crate::quant::shard::FeatureCount>| {
+        let mut out: FxHashMap<(u32, u16), f64> =
+            FxHashMap::with_capacity_and_hasher(dj.len(), Default::default());
+        for (k, fc) in dj {
+            let v = fc.joint_adjusted(gc_ref, bias_model, bias_correct);
+            if v > 0.0 {
+                out.insert(k, v);
+            }
+        }
+        out
+    };
+
+    let (((mut final_nodes, mut final_edges), mut final_double_jnc), routed_groups) = if multi_thread {
+        rayon::join(
+            || {
+                rayon::join(
+                    || {
+                        rayon::join(
+                            || build_nodes(node_counts),
+                            || build_edges(edge_counts),
+                        )
+                    },
+                    || build_dj(node_double_jnc),
+                )
+            },
+            || {
+                let mut routed: Vec<(MultiGroupKey, SmallVec<[f64; 3]>)> = multi_groups
+                    .into_par_iter()
+                    .filter_map(|(group, fc)| {
+                        let total_w = fc.joint_adjusted(gc_ref, bias_model, bias_correct);
+                        if total_w <= 0.0 || group.is_empty() {
+                            return None;
+                        }
+                        let shares = compute_group_shares(idx, &group, total_w, vbem);
+                        Some((group, shares))
+                    })
+                    .collect();
+                routed.par_sort_unstable_by(|a, b| a.0.cmp_canonical(&b.0));
+                routed
+            },
+        )
+    } else {
+        let nodes = build_nodes(node_counts);
+        let edges = build_edges(edge_counts);
+        let dj = build_dj(node_double_jnc);
+        let mut routed: Vec<(MultiGroupKey, SmallVec<[f64; 3]>)> = multi_groups
+            .into_iter()
+            .filter_map(|(group, fc)| {
+                let total_w = fc.joint_adjusted(gc_ref, bias_model, bias_correct);
+                if total_w <= 0.0 || group.is_empty() {
+                    return None;
+                }
+                let shares = compute_group_shares(idx, &group, total_w, vbem);
+                Some((group, shares))
+            })
+            .collect();
+        routed.sort_unstable_by(|a, b| a.0.cmp_canonical(&b.0));
+        (((nodes, edges), dj), routed)
+    };
+    drop(gc_arena);
+    drop(pos_arena);
 
     if multi_thread && routed_groups.len() >= 256 {
         rayon::join(

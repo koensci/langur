@@ -15,85 +15,170 @@ use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::Path;
 
-/// Compress a sequence of raw byte blocks into valid concatenated RFC 1952 gzip members
-/// in parallel via `rayon`, writing them sequentially in deterministic order.
-fn write_parallel_gz(path: &Path, header: &[u8], blocks: Vec<Vec<u8>>) -> Result<()> {
-    let file = File::create(path).map_err(|source| LangurError::IoPath {
-        path: path.to_path_buf(),
-        source,
-    })?;
-    let mut out = BufWriter::with_capacity(2 * 1024 * 1024, file);
+/// Streaming multi-member RFC 1952 gzip writer that compresses bounded batches of pre-formatted
+/// blocks in parallel and immediately releases raw & compressed buffers after writing.
+pub struct StreamingParallelGzWriter {
+    out: BufWriter<File>,
+}
 
-    // Header member
-    let mut hdr_enc = GzEncoder::new(Vec::new(), Compression::fast());
-    hdr_enc.write_all(header)?;
-    let hdr_gz = hdr_enc.finish()?;
-    out.write_all(&hdr_gz)?;
-
-    // Parallel RFC 1952 body members
-    let compressed: Vec<std::io::Result<Vec<u8>>> = blocks
-        .into_par_iter()
-        .filter(|b| !b.is_empty())
-        .map(|raw| {
-            let mut enc = GzEncoder::new(Vec::with_capacity(raw.len() / 3), Compression::fast());
-            enc.write_all(&raw)?;
-            enc.finish()
-        })
-        .collect();
-
-    for res in compressed {
-        let gz_bytes = res?;
-        out.write_all(&gz_bytes)?;
+impl StreamingParallelGzWriter {
+    pub fn create(path: &Path, header: &[u8]) -> Result<Self> {
+        let file = File::create(path).map_err(|source| LangurError::IoPath {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        let mut out = BufWriter::with_capacity(512 * 1024, file);
+        let mut hdr_enc = GzEncoder::new(Vec::new(), Compression::fast());
+        hdr_enc.write_all(header)?;
+        let hdr_gz = hdr_enc.finish()?;
+        out.write_all(&hdr_gz)?;
+        Ok(Self { out })
     }
-    out.flush()?;
-    Ok(())
+
+    pub fn write_blocks_parallel<T: Sync, F>(&mut self, chunks: &[&[T]], fmt_chunk: F) -> Result<()>
+    where
+        F: Fn(&[T]) -> Vec<u8> + Sync,
+    {
+        if chunks.is_empty() {
+            return Ok(());
+        }
+        const BATCH_BLOCKS: usize = 16;
+        for batch in chunks.chunks(BATCH_BLOCKS) {
+            let compressed: Vec<std::io::Result<Vec<u8>>> = batch
+                .par_iter()
+                .map(|chunk| {
+                    let raw = fmt_chunk(chunk);
+                    if raw.is_empty() {
+                        return Ok(Vec::new());
+                    }
+                    let mut enc =
+                        GzEncoder::new(Vec::with_capacity(raw.len() / 3), Compression::fast());
+                    enc.write_all(&raw)?;
+                    enc.finish()
+                })
+                .collect();
+            for res in compressed {
+                let gz_bytes = res?;
+                if !gz_bytes.is_empty() {
+                    self.out.write_all(&gz_bytes)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn write_block_serial<T, F>(&mut self, chunk: &[T], fmt_chunk: F) -> Result<()>
+    where
+        F: Fn(&[T]) -> Vec<u8>,
+    {
+        if chunk.is_empty() {
+            return Ok(());
+        }
+        let raw = fmt_chunk(chunk);
+        if raw.is_empty() {
+            return Ok(());
+        }
+        let mut enc = GzEncoder::new(Vec::with_capacity(raw.len() / 3), Compression::fast());
+        enc.write_all(&raw)?;
+        let gz_bytes = enc.finish()?;
+        if !gz_bytes.is_empty() {
+            self.out.write_all(&gz_bytes)?;
+        }
+        Ok(())
+    }
+
+    pub fn finish(mut self) -> Result<()> {
+        self.out.flush()?;
+        Ok(())
+    }
+}
+
+pub const PSI_GZ_HEADER: &[u8] = b"Gene\tNode\tCoord\tStrand\tType\tPsi\tCI_Width\tCI_Lo,Hi\tTotal_Reads\tComplexity\tEntropy\tInc_Paths\tExc_Paths\tEdges\tInf_Var\n";
+pub const PSI_GZ_CHUNK_SIZE: usize = 2048;
+
+#[inline]
+fn format_psi_chunk(idx: &MmapIndex, chunk: &[EventRecord]) -> Vec<u8> {
+    let mut buf = String::with_capacity(chunk.len() * 128);
+    for ev in chunk {
+        let gname = idx.get_str(idx.genes()[ev.gene_id as usize].gene_id);
+        let chrom = idx.get_str(idx.chroms()[ev.chrom_id as usize].name);
+        let strand = if ev.is_pos_strand { '+' } else { '-' };
+
+        let _ = write!(
+            buf,
+            "{gname}\t{}\t{chrom}:{}-{}\t{strand}\t{}\t",
+            ev.node_1based, ev.coord_start, ev.coord_end, ev.event_type
+        );
+
+        match (ev.psi, ev.ci_lo, ev.ci_hi, ev.inf_var) {
+            (Some(psi), Some(lo), Some(hi), Some(iv)) => {
+                let width = (hi - lo).max(0.0);
+                let _ = write!(
+                    buf,
+                    "{psi:.4}\t{width:.4}\t{lo:.4},{hi:.4}\t{:.1}\tK{}\t{:.3}\t",
+                    ev.total_reads, ev.complexity, ev.entropy
+                );
+                write_path_list(&mut buf, &ev.inc_paths);
+                buf.push('\t');
+                write_path_list(&mut buf, &ev.exc_paths);
+                buf.push('\t');
+                write_edge_list(&mut buf, &ev.edges);
+                let _ = writeln!(buf, "\t{iv:.6e}");
+            }
+            _ => {
+                buf.push_str("NA\tNA\tNA\t0.0\tK0\t0.000\tNA\tNA\tNA\tNA\n");
+            }
+        }
+    }
+    buf.into_bytes()
+}
+
+/// Streaming `.psi.gz` writer accepting ordered batches of `EventRecord`s and flushing exact
+/// 2048-event RFC 1952 gzip members in parallel (bit-for-bit identical to [`write_psi_gz`]).
+pub struct StreamingPsiGzWriter {
+    gz: StreamingParallelGzWriter,
+    pending: Vec<EventRecord>,
+}
+
+impl StreamingPsiGzWriter {
+    pub fn create(path: &Path) -> Result<Self> {
+        Ok(Self {
+            gz: StreamingParallelGzWriter::create(path, PSI_GZ_HEADER)?,
+            pending: Vec::with_capacity(PSI_GZ_CHUNK_SIZE * 2),
+        })
+    }
+
+    pub fn push_batch(&mut self, idx: &MmapIndex, mut events: Vec<EventRecord>) -> Result<()> {
+        self.pending.append(&mut events);
+        let full_chunks = self.pending.len() / PSI_GZ_CHUNK_SIZE;
+        if full_chunks > 0 {
+            let flush_n = full_chunks * PSI_GZ_CHUNK_SIZE;
+            for chunk in self.pending[..flush_n].chunks_exact(PSI_GZ_CHUNK_SIZE) {
+                self.gz
+                    .write_block_serial(chunk, |c| format_psi_chunk(idx, c))?;
+            }
+            self.pending.drain(..flush_n);
+        }
+        Ok(())
+    }
+
+    pub fn finish(mut self, idx: &MmapIndex) -> Result<()> {
+        if !self.pending.is_empty() {
+            let slice: &[EventRecord] = &self.pending;
+            self.gz
+                .write_block_serial(slice, |c| format_psi_chunk(idx, c))?;
+            self.pending.clear();
+        }
+        self.gz.finish()
+    }
 }
 
 /// Write `.psi.gz` with exact 14 Whippet2 columns + column 15 `Inf_Var`.
 pub fn write_psi_gz(path: &Path, idx: &MmapIndex, events: &[EventRecord]) -> Result<()> {
-    let header = b"Gene\tNode\tCoord\tStrand\tType\tPsi\tCI_Width\tCI_Lo,Hi\tTotal_Reads\tComplexity\tEntropy\tInc_Paths\tExc_Paths\tEdges\tInf_Var\n";
-    let chunk_size = 2048usize;
-
-    let blocks: Vec<Vec<u8>> = events
-        .par_chunks(chunk_size)
-        .map(|chunk| {
-            let mut buf = String::with_capacity(chunk.len() * 128);
-            for ev in chunk {
-                let gname = idx.get_str(idx.genes()[ev.gene_id as usize].gene_id);
-                let chrom = idx.get_str(idx.chroms()[ev.chrom_id as usize].name);
-                let strand = if ev.is_pos_strand { '+' } else { '-' };
-
-                let _ = write!(
-                    buf,
-                    "{gname}\t{}\t{chrom}:{}-{}\t{strand}\t{}\t",
-                    ev.node_1based, ev.coord_start, ev.coord_end, ev.event_type
-                );
-
-                match (ev.psi, ev.ci_lo, ev.ci_hi, ev.inf_var) {
-                    (Some(psi), Some(lo), Some(hi), Some(iv)) => {
-                        let width = (hi - lo).max(0.0);
-                        let _ = write!(
-                            buf,
-                            "{psi:.4}\t{width:.4}\t{lo:.4},{hi:.4}\t{:.1}\tK{}\t{:.3}\t",
-                            ev.total_reads, ev.complexity, ev.entropy
-                        );
-                        write_path_list(&mut buf, &ev.inc_paths);
-                        buf.push('\t');
-                        write_path_list(&mut buf, &ev.exc_paths);
-                        buf.push('\t');
-                        write_edge_list(&mut buf, &ev.edges);
-                        let _ = writeln!(buf, "\t{iv:.6e}");
-                    }
-                    _ => {
-                        buf.push_str("NA\tNA\tNA\t0.0\tK0\t0.000\tNA\tNA\tNA\tNA\n");
-                    }
-                }
-            }
-            buf.into_bytes()
-        })
-        .collect();
-
-    write_parallel_gz(path, header, blocks)
+    let mut gz = StreamingParallelGzWriter::create(path, PSI_GZ_HEADER)?;
+    let slices: Vec<&[EventRecord]> = events.chunks(PSI_GZ_CHUNK_SIZE).collect();
+    gz.write_blocks_parallel(&slices, |c| format_psi_chunk(idx, c))?;
+    gz.finish()
 }
 
 fn write_path_list(buf: &mut String, paths: &[(Vec<u16>, f64)]) {
@@ -133,19 +218,22 @@ pub fn write_gene_tpm_gz(path: &Path, idx: &MmapIndex, vbem: &VbemResult) -> Res
     let header = b"Gene\tTpM\tRead_Counts\n";
     let genes = idx.genes();
     let chunk_size = 4096usize;
-    let blocks: Vec<Vec<u8>> = (0..genes.len())
-        .collect::<Vec<_>>()
-        .par_chunks(chunk_size)
-        .map(|chunk| {
-            let mut buf = String::with_capacity(chunk.len() * 48);
-            for &g in chunk {
-                let gname = idx.get_str(genes[g].gene_id);
-                let _ = writeln!(buf, "{gname}\t{:.4}\t{:.2}", vbem.gene_tpm[g], vbem.gene_counts[g]);
-            }
-            buf.into_bytes()
-        })
+    let ranges: Vec<std::ops::Range<usize>> = (0..genes.len())
+        .step_by(chunk_size)
+        .map(|s| s..(s + chunk_size).min(genes.len()))
         .collect();
-    write_parallel_gz(path, header, blocks)
+    let mut gz = StreamingParallelGzWriter::create(path, header)?;
+    let slices: Vec<&[std::ops::Range<usize>]> = ranges.chunks(1).collect();
+    gz.write_blocks_parallel(&slices, |rs| {
+        let r = rs[0].clone();
+        let mut buf = String::with_capacity(r.len() * 48);
+        for g in r {
+            let gname = idx.get_str(genes[g].gene_id);
+            let _ = writeln!(buf, "{gname}\t{:.4}\t{:.2}", vbem.gene_tpm[g], vbem.gene_counts[g]);
+        }
+        buf.into_bytes()
+    })?;
+    gz.finish()
 }
 
 /// Write `.isoform.tpm.gz` (`Isoform\tTpM\tRead_Counts\tLength\tEffectiveLength`),
@@ -156,30 +244,33 @@ pub fn write_isoform_tpm_gz(path: &Path, idx: &MmapIndex, vbem: &VbemResult) -> 
     let header = b"Isoform\tTpM\tRead_Counts\tLength\tEffectiveLength\n";
     let txs = idx.transcripts();
     let chunk_size = 8192usize;
-    let blocks: Vec<Vec<u8>> = (0..txs.len())
-        .collect::<Vec<_>>()
-        .par_chunks(chunk_size)
-        .map(|chunk| {
-            let mut buf = String::with_capacity(chunk.len() * 64);
-            for &t in chunk {
-                let tname = idx.get_str(txs[t].tx_id);
-                let raw_len = txs[t].seq_len;
-                let eff_len = vbem
-                    .tx_eff_len
-                    .get(t)
-                    .copied()
-                    .filter(|v| v.is_finite() && *v > 0.0)
-                    .unwrap_or_else(|| (raw_len as f64).max(1.0));
-                let _ = writeln!(
-                    buf,
-                    "{tname}\t{:.4}\t{:.2}\t{raw_len}\t{eff_len:.3}",
-                    vbem.tx_tpm[t], vbem.tx_counts[t]
-                );
-            }
-            buf.into_bytes()
-        })
+    let ranges: Vec<std::ops::Range<usize>> = (0..txs.len())
+        .step_by(chunk_size)
+        .map(|s| s..(s + chunk_size).min(txs.len()))
         .collect();
-    write_parallel_gz(path, header, blocks)
+    let mut gz = StreamingParallelGzWriter::create(path, header)?;
+    let slices: Vec<&[std::ops::Range<usize>]> = ranges.chunks(1).collect();
+    gz.write_blocks_parallel(&slices, |rs| {
+        let r = rs[0].clone();
+        let mut buf = String::with_capacity(r.len() * 64);
+        for t in r {
+            let tname = idx.get_str(txs[t].tx_id);
+            let raw_len = txs[t].seq_len;
+            let eff_len = vbem
+                .tx_eff_len
+                .get(t)
+                .copied()
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .unwrap_or_else(|| (raw_len as f64).max(1.0));
+            let _ = writeln!(
+                buf,
+                "{tname}\t{:.4}\t{:.2}\t{raw_len}\t{eff_len:.3}",
+                vbem.tx_tpm[t], vbem.tx_counts[t]
+            );
+        }
+        buf.into_bytes()
+    })?;
+    gz.finish()
 }
 
 /// Write `.jnc.gz` with Whippet2 core columns + `Distinct_Pos` and `Max_Stack` PCR-stack diversity columns.
@@ -198,65 +289,63 @@ pub fn write_jnc_gz(
     rows.sort_unstable_by_key(|&(gid, u, v, _, _, _)| (gid, u, v));
 
     let chunk_size = 4096usize;
-    let blocks: Vec<Vec<u8>> = rows
-        .par_chunks(chunk_size)
-        .map(|chunk| {
-            let mut buf = String::with_capacity(chunk.len() * 80);
-            for &(gid, u, v, cnt, dpos, mstack) in chunk {
-                let gene = &idx.genes()[gid as usize];
-                let nodes = idx.gene_nodes(gid);
-                if (u as usize) >= nodes.len() || (v as usize) >= nodes.len() {
-                    continue;
-                }
-                let u_nd = &nodes[u as usize];
-                let v_nd = &nodes[v as usize];
-                if !u_nd.right_edge().is_donor() || !v_nd.left_edge().is_acceptor() {
-                    continue;
-                }
-                // Skip contiguous non-intron node transitions (e.g. RI exon-intron boundary)
-                let contiguous = if gene.is_pos_strand() {
-                    u_nd.genomic_coord + u_nd.len == v_nd.genomic_coord
-                } else {
-                    v_nd.genomic_coord + v_nd.len == u_nd.genomic_coord
-                };
-                if contiguous && u < v {
-                    continue;
-                }
-
-                let (donor, acceptor) = if gene.is_pos_strand() {
-                    (u_nd.genomic_coord + u_nd.len.saturating_sub(1), v_nd.genomic_coord)
-                } else {
-                    (v_nd.genomic_coord + v_nd.len.saturating_sub(1), u_nd.genomic_coord)
-                };
-
-                let anno_jncs = idx.gene_anno_junctions(gid);
-                let jnc_type = if u >= v {
-                    "CIRC_BS"
-                } else if let Ok(jpos) = anno_jncs.binary_search_by_key(&(u, v), |j| (j.src_node, j.dst_node)) {
-                    if (anno_jncs[jpos].tx_support as u32) >= gene.num_tx && gene.num_tx > 0 {
-                        "CON_ANNO"
-                    } else {
-                        "ALT_ANNO"
-                    }
-                } else {
-                    "ALT_UNIQ"
-                };
-
-                let chrom = idx.get_str(idx.chroms()[gene.chrom_id as usize].name);
-                let gname = idx.get_str(gene.gene_id);
-                let strand = if gene.is_pos_strand() { '+' } else { '-' };
-                let _ = writeln!(
-                    buf,
-                    "{chrom}\t{donor}\t{acceptor}\t{gname}:{}-{}:{jnc_type}\t{cnt:.2}\t{strand}\t{dpos}\t{mstack}",
-                    (u as u32) + 1,
-                    (v as u32) + 1
-                );
+    let mut gz = StreamingParallelGzWriter::create(path, header)?;
+    let slices: Vec<&[(u32, u16, u16, f64, u32, u32)]> = rows.chunks(chunk_size).collect();
+    gz.write_blocks_parallel(&slices, |chunk| {
+        let mut buf = String::with_capacity(chunk.len() * 80);
+        for &(gid, u, v, cnt, dpos, mstack) in chunk {
+            let gene = &idx.genes()[gid as usize];
+            let nodes = idx.gene_nodes(gid);
+            if (u as usize) >= nodes.len() || (v as usize) >= nodes.len() {
+                continue;
             }
-            buf.into_bytes()
-        })
-        .collect();
+            let u_nd = &nodes[u as usize];
+            let v_nd = &nodes[v as usize];
+            if !u_nd.right_edge().is_donor() || !v_nd.left_edge().is_acceptor() {
+                continue;
+            }
+            // Skip contiguous non-intron node transitions (e.g. RI exon-intron boundary)
+            let contiguous = if gene.is_pos_strand() {
+                u_nd.genomic_coord + u_nd.len == v_nd.genomic_coord
+            } else {
+                v_nd.genomic_coord + v_nd.len == u_nd.genomic_coord
+            };
+            if contiguous && u < v {
+                continue;
+            }
 
-    write_parallel_gz(path, header, blocks)
+            let (donor, acceptor) = if gene.is_pos_strand() {
+                (u_nd.genomic_coord + u_nd.len.saturating_sub(1), v_nd.genomic_coord)
+            } else {
+                (v_nd.genomic_coord + v_nd.len.saturating_sub(1), u_nd.genomic_coord)
+            };
+
+            let anno_jncs = idx.gene_anno_junctions(gid);
+            let jnc_type = if u >= v {
+                "CIRC_BS"
+            } else if let Ok(jpos) = anno_jncs.binary_search_by_key(&(u, v), |j| (j.src_node, j.dst_node)) {
+                if (anno_jncs[jpos].tx_support as u32) >= gene.num_tx && gene.num_tx > 0 {
+                    "CON_ANNO"
+                } else {
+                    "ALT_ANNO"
+                }
+            } else {
+                "ALT_UNIQ"
+            };
+
+            let chrom = idx.get_str(idx.chroms()[gene.chrom_id as usize].name);
+            let gname = idx.get_str(gene.gene_id);
+            let strand = if gene.is_pos_strand() { '+' } else { '-' };
+            let _ = writeln!(
+                buf,
+                "{chrom}\t{donor}\t{acceptor}\t{gname}:{}-{}:{jnc_type}\t{cnt:.2}\t{strand}\t{dpos}\t{mstack}",
+                (u as u32) + 1,
+                (v as u32) + 1
+            );
+        }
+        buf.into_bytes()
+    })?;
+    gz.finish()
 }
 
 /// Write `.map.gz` summary mapping statistics (Whippet2 compatible + Langur QC metrics).

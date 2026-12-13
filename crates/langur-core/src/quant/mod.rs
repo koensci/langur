@@ -15,15 +15,20 @@ pub use apa::{
     solve_apa_em, write_apa_gz, ApaBlock, ApaConfig, ApaEndProfile, ApaEndProfileAccum, ApaGene,
     ApaHexamerStrand, ApaIndex, ApaQuantRow, ApaType,
 };
-pub use bias::{BiasAccum, BiasModel, FeatureBias};
+pub use bias::{BiasAccum, BiasModel, FeatureBias, GcArena, GcSlot};
 pub use fld::{FragLenAccum, FragLenDist};
 pub use qc::{
     classify_apa_viable, classify_inferred_sex, classify_inferred_sex_with_floors,
-    compute_binary_ce_frac, compute_junction_complexity, compute_sample_qc, sanitize_tsv_cell,
+    compute_binary_ce_frac, compute_junction_complexity, compute_sample_qc,
+    compute_sample_qc_precomputed, compute_sample_qc_with_jnc_complexity, sanitize_tsv_cell,
     write_cohort_qc_tsv, ApaQcSignal, CohortQcRow, SampleQcMetrics, RESERVED_QC_HEADERS,
 };
 pub use shard::{
-    JunctionStats, MultiAlignCandidate, MultiGroupKey, QuantShard, SampleCounts, SampleMapStats,
+    JunctionStats, MultiAlignCandidate, MultiCandView, MultiGroupKey, PosArena, PosSlice, PosSlot,
+    PrimerCount, QuantShard, SampleCounts, SampleMapStats,
 };
-pub use vbem::{route_multimappers_to_stage2, solve_cc_vbem, VbemConfig, VbemResult};
+pub use vbem::{
+    route_multimappers_to_stage2, route_multimappers_to_stage2_owned, solve_cc_vbem, VbemConfig,
+    VbemResult,
+};
 pub(crate) use vbem::{VbemCcGraph, WeightedEc};

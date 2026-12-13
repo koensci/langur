@@ -53,7 +53,7 @@ impl FastqChunk {
             (Vec::new(), Vec::new(), Vec::new(), Vec::new())
         };
         Self {
-            seqs: Vec::with_capacity(max_records * 160),
+            seqs: Vec::with_capacity(max_records * 108),
             seq_offsets,
             ids,
             id_offsets,

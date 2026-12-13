@@ -216,6 +216,7 @@ const QC_MIN_CE_READS: f64 = 20.0;
 pub fn compute_junction_complexity(
     idx: &MmapIndex,
     edge_counts: &FxHashMap<(u32, u16, u16), JunctionStats>,
+    pos_arena: &[Vec<(u16, u32)>],
     mean_read_len: f64,
     min_anno_overhang: u32,
     min_novel_overhang: u32,
@@ -229,7 +230,7 @@ pub fn compute_junction_complexity(
     let mut uniq_ratios: Vec<f64> = Vec::new();
 
     for (&(gid, u, v), st) in edge_counts {
-        if u >= v || (st.raw_reads as u64) < QC_MIN_JNC_READS || st.pos_counts.is_empty() {
+        if u >= v || (st.raw_reads as u64) < QC_MIN_JNC_READS || st.pos.is_empty() {
             continue;
         }
         let Some(gene) = genes.get(gid as usize) else {
@@ -242,7 +243,9 @@ pub fn compute_junction_complexity(
         if v == u + 1 && nodes_contiguous_qc(nu, nv, gene.is_pos_strand()) {
             continue;
         }
-        let n_u64: u64 = st.pos_counts.iter().map(|&(_, c)| c as u64).sum();
+        let pos_view = st.pos_slice(pos_arena);
+        let pos_counts = pos_view.as_slice();
+        let n_u64: u64 = pos_counts.iter().map(|&(_, c)| c as u64).sum();
         if n_u64 < QC_MIN_JNC_READS {
             continue;
         }
@@ -255,7 +258,7 @@ pub fn compute_junction_complexity(
         } else {
             min_novel_overhang
         };
-        let d_pos = st.pos_counts.iter().filter(|&&(_, c)| c > 0).count() as f64;
+        let d_pos = pos_counts.iter().filter(|&&(_, c)| c > 0).count() as f64;
         let m_geom = (r_int - 2.0 * (min_ov as f64) + 1.0).max(1.0);
         let m_eff = m_geom.max(d_pos);
         if m_eff < 2.0 {
@@ -264,7 +267,7 @@ pub fn compute_junction_complexity(
 
         let n_f = n_u64 as f64;
         let mut h = 0.0f64;
-        for &(_, c) in &st.pos_counts {
+        for &(_, c) in pos_counts {
             if c > 0 {
                 let p = (c as f64) / n_f;
                 h -= p * p.log2();
@@ -549,11 +552,91 @@ pub fn compute_sample_qc(
     fld_accum: Option<&FragLenAccum>,
     decay_quartiles: &FxHashMap<u32, (u32, u32)>,
     edge_counts: &FxHashMap<(u32, u16, u16), JunctionStats>,
+    pos_arena: &[Vec<(u16, u32)>],
     min_anno_overhang: u32,
     min_novel_overhang: u32,
     apa_signal: Option<ApaQcSignal>,
     vbem: &VbemResult,
     events: &[EventRecord],
+) -> SampleQcMetrics {
+    let jnc_complexity = compute_junction_complexity(
+        idx,
+        edge_counts,
+        pos_arena,
+        stats.mean_read_len(),
+        min_anno_overhang,
+        min_novel_overhang,
+    );
+    compute_sample_qc_with_jnc_complexity(
+        idx,
+        resolved_strand,
+        stats,
+        strand_probe_counts,
+        adapter_profile,
+        fld_accum,
+        decay_quartiles,
+        jnc_complexity,
+        apa_signal,
+        vbem,
+        events,
+    )
+}
+
+/// Same as [`compute_sample_qc`], taking precomputed `(Junction_Start_Entropy, Unique_Start_Ratio)`
+/// so `sample_counts.edge_counts` can be freed before Stage-2 event quantification.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_sample_qc_with_jnc_complexity(
+    idx: &MmapIndex,
+    resolved_strand: StrandMode,
+    stats: &SampleMapStats,
+    strand_probe_counts: Option<(u64, u64)>,
+    adapter_profile: Option<&AdapterProfile>,
+    fld_accum: Option<&FragLenAccum>,
+    decay_quartiles: &FxHashMap<u32, (u32, u32)>,
+    jnc_complexity: (Option<f64>, Option<f64>),
+    apa_signal: Option<ApaQcSignal>,
+    vbem: &VbemResult,
+    events: &[EventRecord],
+) -> SampleQcMetrics {
+    let ri_psis: Vec<f64> = events
+        .iter()
+        .filter(|ev| ev.event_type == "RI" && ev.total_reads >= 10.0)
+        .filter_map(|ev| ev.psi.filter(|p| p.is_finite()))
+        .collect();
+    let binary_ce_frac = compute_binary_ce_frac(events);
+    compute_sample_qc_precomputed(
+        idx,
+        resolved_strand,
+        stats,
+        strand_probe_counts,
+        adapter_profile,
+        fld_accum,
+        decay_quartiles,
+        jnc_complexity,
+        ri_psis,
+        binary_ce_frac,
+        apa_signal,
+        vbem,
+    )
+}
+
+/// Same as [`compute_sample_qc_with_jnc_complexity`], taking precomputed streaming event QC
+/// summaries (`ri_psis`, `binary_ce_frac`) so `.psi.gz` can stream out without holding all
+/// `EventRecord`s in memory.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_sample_qc_precomputed(
+    idx: &MmapIndex,
+    resolved_strand: StrandMode,
+    stats: &SampleMapStats,
+    strand_probe_counts: Option<(u64, u64)>,
+    adapter_profile: Option<&AdapterProfile>,
+    fld_accum: Option<&FragLenAccum>,
+    decay_quartiles: &FxHashMap<u32, (u32, u32)>,
+    jnc_complexity: (Option<f64>, Option<f64>),
+    ri_psis: Vec<f64>,
+    binary_ce_frac: Option<f64>,
+    apa_signal: Option<ApaQcSignal>,
+    vbem: &VbemResult,
 ) -> SampleQcMetrics {
     // Prefer unstranded Wave-0 probe counts when `--stranded auto` resolved to a stranded
     // protocol (FR/RF) so Strand_Sense_Pct reflects true library bias rather than post-filter
@@ -614,11 +697,6 @@ pub fn compute_sample_qc(
     };
 
     // 2. Median RI PSI across quantified (>= 10 total reads) RI events
-    let ri_psis: Vec<f64> = events
-        .iter()
-        .filter(|ev| ev.event_type == "RI" && ev.total_reads >= 10.0)
-        .filter_map(|ev| ev.psi.filter(|p| p.is_finite()))
-        .collect();
     let median_ri_psi = exact_median(ri_psis);
 
     // 3. Sex-marker TPM sum in deterministic gene order (case-insensitive human + mouse symbols;
@@ -663,14 +741,7 @@ pub fn compute_sample_qc(
     };
 
     // 4. Zero-BAM clinical / FFPE complexity & APA viability diagnostics
-    let (junction_start_entropy, unique_start_ratio) = compute_junction_complexity(
-        idx,
-        edge_counts,
-        stats.mean_read_len(),
-        min_anno_overhang,
-        min_novel_overhang,
-    );
-    let binary_ce_frac = compute_binary_ce_frac(events);
+    let (junction_start_entropy, unique_start_ratio) = jnc_complexity;
     let apa_viable = classify_apa_viable(decay_3p_5p, stats.mapped_reads, apa_signal);
 
     SampleQcMetrics {
@@ -939,29 +1010,31 @@ mod tests {
         // 1a. PCR-jackpotted junction: 100 reads all at overhang=40 on (1, 2); plus a contiguous
         //     edge (0, 1) with 100 uniform positions that MUST be ignored!
         let mut edges_jp: FxHashMap<(u32, u16, u16), JunctionStats> = FxHashMap::default();
+        let mut pos_arena = crate::quant::shard::PosArena::new();
         let mut st_jp = JunctionStats::default();
         for _ in 0..100 {
-            st_jp.record_overhang(40);
+            st_jp.record_overhang(40, &mut pos_arena);
         }
         edges_jp.insert((0, 1, 2), st_jp);
         let mut st_contig = JunctionStats::default();
         for p in 10..60 {
-            st_contig.record_overhang(p);
+            st_contig.record_overhang(p, &mut pos_arena);
         }
         edges_jp.insert((0, 0, 1), st_contig);
         // Sub-threshold spliced junction (19 reads) and circular BS edge (2, 1) must also be ignored
         let mut st_low = JunctionStats::default();
         for p in 10..29 {
-            st_low.record_overhang(p);
+            st_low.record_overhang(p, &mut pos_arena);
         }
         edges_jp.insert((0, 2, 3), st_low);
         let mut st_bs = JunctionStats::default();
         for p in 10..40 {
-            st_bs.record_overhang(p);
+            st_bs.record_overhang(p, &mut pos_arena);
         }
         edges_jp.insert((0, 2, 1), st_bs);
 
-        let (ent_jp, ratio_jp) = compute_junction_complexity(&idx, &edges_jp, 100.0, 8, 10);
+        let (ent_jp, ratio_jp) =
+            compute_junction_complexity(&idx, &edges_jp, &pos_arena, 100.0, 8, 10);
         assert_eq!(ent_jp.unwrap(), 0.0, "single-stack PCR jackpot must have entropy 0.0");
         assert!(
             ratio_jp.unwrap() < 0.03,
@@ -972,24 +1045,28 @@ mod tests {
         // 1b. Depth-invariance on high-complexity uniform libraries:
         //     N = 20 distinct positions vs N = 850 (10 reads at each of all 85 positions, M = 85 for R=100, min_ov=8)
         let mut edges_lo_d: FxHashMap<(u32, u16, u16), JunctionStats> = FxHashMap::default();
+        let mut pos_lo = crate::quant::shard::PosArena::new();
         let mut st_lo = JunctionStats::default();
         for p in 8..28 {
-            st_lo.record_overhang(p);
+            st_lo.record_overhang(p, &mut pos_lo);
         }
         edges_lo_d.insert((0, 1, 2), st_lo);
-        let (ent_lo, rat_lo) = compute_junction_complexity(&idx, &edges_lo_d, 100.0, 8, 10);
+        let (ent_lo, rat_lo) =
+            compute_junction_complexity(&idx, &edges_lo_d, &pos_lo, 100.0, 8, 10);
         assert!((ent_lo.unwrap() - 1.0).abs() < 1e-9);
         assert!((rat_lo.unwrap() - 1.0).abs() < 1e-9);
 
         let mut edges_hi_d: FxHashMap<(u32, u16, u16), JunctionStats> = FxHashMap::default();
+        let mut pos_hi = crate::quant::shard::PosArena::new();
         let mut st_hi = JunctionStats::default();
         for p in 8..=92 {
             for _ in 0..10 {
-                st_hi.record_overhang(p);
+                st_hi.record_overhang(p, &mut pos_hi);
             }
         }
         edges_hi_d.insert((0, 1, 2), st_hi);
-        let (ent_hi, rat_hi) = compute_junction_complexity(&idx, &edges_hi_d, 100.0, 8, 10);
+        let (ent_hi, rat_hi) =
+            compute_junction_complexity(&idx, &edges_hi_d, &pos_hi, 100.0, 8, 10);
         assert!((ent_hi.unwrap() - 1.0).abs() < 1e-9);
         assert!((rat_hi.unwrap() - 1.0).abs() < 1e-6);
 

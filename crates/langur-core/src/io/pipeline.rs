@@ -10,12 +10,12 @@ use crate::align::{
     SingleAlignOutcome, StrandMode,
 };
 use crate::error::{Result, LangurError};
-use crate::events::{quantify_all_events_with_double_jnc, EventConfig};
+use crate::events::{stream_all_events_with_double_jnc, EventConfig};
 use crate::index::MmapIndex;
 use crate::io::fastq::{FastqBatchReader, FastqChunk};
 use crate::io::writers::{
     format_sam_line, write_gene_tpm_gz, write_isoform_tpm_gz, write_jnc_gz, write_map_gz,
-    write_psi_gz, write_sam_header,
+    write_sam_header, StreamingPsiGzWriter,
 };
 use crate::quant::bias::{BiasAccum, BiasModel};
 use crate::quant::fld::{
@@ -23,8 +23,9 @@ use crate::quant::fld::{
 };
 use crate::quant::shard::{ReadBiasObs, WeightedEcKey};
 use crate::quant::{
-    build_apa_index, compute_sample_qc, quantify_all_apa, record_paired_apa, record_single_apa,
-    route_multimappers_to_stage2, sanitize_tsv_cell, write_apa_gz, write_cohort_qc_tsv, ApaConfig,
+    build_apa_index, compute_junction_complexity, compute_sample_qc_precomputed,
+    quantify_all_apa, record_paired_apa, record_single_apa, route_multimappers_to_stage2_owned,
+    sanitize_tsv_cell, write_apa_gz, write_cohort_qc_tsv, ApaConfig,
     ApaHexamerStrand, ApaIndex, ApaQcSignal, CohortQcRow, QuantShard, SampleCounts, SampleQcMetrics,
     VbemCcGraph, VbemConfig, WeightedEc, RESERVED_QC_HEADERS,
 };
@@ -1146,7 +1147,6 @@ where
                     );
                     scratch_pool_ref.lock().unwrap().push(scratch);
                     recycle_ref(item);
-                    guard.release_gate();
 
                     if let Some((ref pm, ref pcv)) = wctx_task.primer {
                         let finalized = pm.lock().unwrap().record_chunk(&res.0.bias);
@@ -1156,6 +1156,7 @@ where
                     }
                     let action = wctx_task.tree.lock().unwrap().insert(0, slot, res);
                     complete_tree_action(&wctx_task, action, &tx_m, merge_closed_ref);
+                    guard.release_gate();
                 });
                 wave_count += 1;
             }
@@ -1313,10 +1314,10 @@ pub fn quantify_sample_with_apa(
     let chunk_size = cfg.chunk_size.max(1);
     let chunks_per_wave = cfg.chunks_per_wave.max(1);
     let n_threads = rayon::current_num_threads().max(1);
-    let max_in_flight = n_threads + (n_threads / 2).max(2);
-    let chan_cap = n_threads.clamp(4, chunks_per_wave.max(4));
-    let free_cap = chan_cap + max_in_flight + chunks_per_wave;
-    const MAX_ACTIVE_WAVES: usize = 3;
+    let max_in_flight = n_threads + 1;
+    let chan_cap = (n_threads / 2).clamp(3, 6).min(chunks_per_wave.max(3));
+    let free_cap = chan_cap + 4;
+    const MAX_ACTIVE_WAVES: usize = 2;
 
     // 1. 3-stage streaming overlapped pipeline:
     //    - Stage A: Concurrent flat-buffer R1/R2 `zlib-ng` decompression streaming individual chunks
@@ -1557,7 +1558,7 @@ pub fn quantify_sample_with_apa(
         None
     };
 
-    let base_eff_lens: Vec<f64> = idx
+    let mut base_eff_lens: Vec<f64> = idx
         .transcripts()
         .iter()
         .map(|t| match fld {
@@ -1578,6 +1579,11 @@ pub fn quantify_sample_with_apa(
     } else {
         BiasModel::default()
     };
+    if cfg.bias_correct {
+        sample_counts.collapse_wave0_hexamers(&bias_model.primer_weight);
+    } else {
+        sample_counts.wave0_hex = None;
+    }
 
     // 4. Stage 1 Pass 1: Connected-Component Transcript VBEM + SQUAREM (primer-weighted).
     //    Consume `sample_counts.ec_counts` and `sample_counts.weighted_ec_counts` directly
@@ -1740,7 +1746,11 @@ pub fn quantify_sample_with_apa(
     drop(ecs_pass1);
     drop(weighted_ecs_pass1);
 
-    let vbem_pass1 = cc_graph.solve(idx, base_eff_lens.clone(), &cfg.vbem, None);
+    let vbem_pass1 = if cfg.bias_correct {
+        cc_graph.solve(idx, base_eff_lens.clone(), &cfg.vbem, None)
+    } else {
+        cc_graph.solve(idx, std::mem::take(&mut base_eff_lens), &cfg.vbem, None)
+    };
     let pass1_iters = vbem_pass1.total_iters;
 
     // 5. Stage 1 Pass 2 (when --biascorrect): fit 20-bin GC weights against tx_expected_gc
@@ -1762,6 +1772,7 @@ pub fn quantify_sample_with_apa(
                 .map(|(t, &l)| (l * bias_model.transcript_gc_capture_rate(idx, t)).max(1.0))
                 .collect()
         };
+        drop(base_eff_lens);
 
         // Under `--use-em`, 0.0 is an absorbing state so start Pass 2 fresh (no absorbing zeros from Pass 1).
         let warm_start = if cfg.vbem.use_em {
@@ -1770,23 +1781,39 @@ pub fn quantify_sample_with_apa(
             Some(vbem_pass1.tx_counts.as_slice())
         };
         let res2 = cc_graph.solve(idx, gc_eff_lens, &cfg.vbem, warm_start);
+        drop(vbem_pass1);
         let it2 = res2.total_iters;
         (res2, it2)
     } else {
+        drop(base_eff_lens);
         (vbem_pass1, 0)
     };
+    drop(cc_graph);
+
+    // 5b. Precompute splice-junction complexity QC from `sample_counts.edge_counts` before
+    //     consuming Stage-1 count maps by value in `route_multimappers_to_stage2_owned`.
+    let jnc_complexity = compute_junction_complexity(
+        idx,
+        &sample_counts.edge_counts,
+        &sample_counts.pos_arena,
+        sample_counts.stats.mean_read_len(),
+        active_cfg.align.min_anno_overhang,
+        active_cfg.align.min_novel_overhang,
+    );
 
     // 6. Stage 1 -> Stage 2 routing (converged transcript/gene posteriors -> per-gene nodes/edges/double-jnc)
-    let (final_nodes, final_edges, final_double_jnc) = route_multimappers_to_stage2(
+    let (final_nodes, final_edges, final_double_jnc) = route_multimappers_to_stage2_owned(
         idx,
-        &sample_counts,
+        &mut sample_counts,
         &vbem_final,
         &bias_model,
         cfg.bias_correct,
     );
     let vbem_secs = t_vbem0.elapsed().as_secs_f64();
 
-    // 7. Stage 2: Local splice-graph event PSI quantification (with PCR-stack soft-capping & Inf_Var)
+    // 7. Stage 2: Bounded-memory streaming local splice-graph event PSI quantification -> `.psi.gz`
+    //    (quantifies genes in 2048-gene batches and flushes exact 2048-event RFC 1952 gzip members
+    //    without ever materializing ~700k `EventRecord`s in memory at once).
     let t_ev0 = Instant::now();
     let mut ev_cfg = cfg.events.clone();
     ev_cfg.allow_circ = cfg.align.allow_circ;
@@ -1794,14 +1821,34 @@ pub fn quantify_sample_with_apa(
     ev_cfg.min_anno_overhang = cfg.align.min_anno_overhang;
     ev_cfg.min_overhang = cfg.align.min_novel_overhang;
 
-    let events = quantify_all_events_with_double_jnc(
+    let prefix = cfg.out_prefix.to_string_lossy();
+    let psi_path = PathBuf::from(format!("{prefix}.psi.gz"));
+    let mut psi_writer = StreamingPsiGzWriter::create(&psi_path)?;
+    let mut psi_write_secs = 0.0f64;
+    let ev_summary = stream_all_events_with_double_jnc(
         idx,
         &final_nodes,
         &final_edges,
         &final_double_jnc,
         &ev_cfg,
-    );
-    let events_secs = t_ev0.elapsed().as_secs_f64();
+        |batch| {
+            let tw = Instant::now();
+            psi_writer.push_batch(idx, batch)?;
+            psi_write_secs += tw.elapsed().as_secs_f64();
+            Ok::<(), LangurError>(())
+        },
+    )?;
+    let tw_fin = Instant::now();
+    psi_writer.finish(idx)?;
+    psi_write_secs += tw_fin.elapsed().as_secs_f64();
+    drop(final_double_jnc);
+    let events_secs = (t_ev0.elapsed().as_secs_f64() - psi_write_secs).max(0.0);
+    let num_events = ev_summary.num_events;
+    let binary_ce_frac = if ev_summary.qual_ce > 0 {
+        Some((ev_summary.binary_ce as f64) / (ev_summary.qual_ce as f64))
+    } else {
+        None
+    };
 
     // 7b. Compute deterministic per-sample library QC metrics
     let apa_qc_sig = apa_ref.map(|apa| {
@@ -1812,7 +1859,7 @@ pub fn quantify_sample_with_apa(
             sample_counts.apa_end_profile.total,
         )
     });
-    let qc = compute_sample_qc(
+    let qc = compute_sample_qc_precomputed(
         idx,
         active_cfg.align.strand_mode,
         &sample_counts.stats,
@@ -1828,12 +1875,11 @@ pub fn quantify_sample_with_apa(
             None
         },
         &sample_counts.decay_quartiles,
-        &sample_counts.edge_counts,
-        active_cfg.align.min_anno_overhang,
-        active_cfg.align.min_novel_overhang,
+        jnc_complexity,
+        ev_summary.ri_psis,
+        binary_ce_frac,
         apa_qc_sig,
         &vbem_final,
-        &events,
     );
 
     // 7c. Optional Stage 2b: PAS-anchored Alternative Polyadenylation (APA)
@@ -1876,16 +1922,13 @@ pub fn quantify_sample_with_apa(
         None
     };
 
-    // 8. Write all 5 parallel-gzip output files (plus optional .apa.gz)
+    // 8. Write remaining parallel-gzip output files (plus optional .apa.gz)
     let t_wr0 = Instant::now();
-    let prefix = cfg.out_prefix.to_string_lossy();
-    let psi_path = PathBuf::from(format!("{prefix}.psi.gz"));
     let g_tpm_path = PathBuf::from(format!("{prefix}.gene.tpm.gz"));
     let i_tpm_path = PathBuf::from(format!("{prefix}.isoform.tpm.gz"));
     let jnc_path = PathBuf::from(format!("{prefix}.jnc.gz"));
     let map_path = PathBuf::from(format!("{prefix}.map.gz"));
 
-    write_psi_gz(&psi_path, idx, &events)?;
     write_gene_tpm_gz(&g_tpm_path, idx, &vbem_final)?;
     write_isoform_tpm_gz(&i_tpm_path, idx, &vbem_final)?;
     write_jnc_gz(&jnc_path, idx, &final_edges)?;
@@ -1904,7 +1947,7 @@ pub fn quantify_sample_with_apa(
         let apa_path = PathBuf::from(format!("{prefix}.apa.gz"));
         write_apa_gz(idx, rows, &apa_path)?;
     }
-    let write_secs = t_wr0.elapsed().as_secs_f64();
+    let write_secs = psi_write_secs + t_wr0.elapsed().as_secs_f64();
 
     Ok(QuantSummary {
         total_reads: sample_counts.stats.total_reads,
@@ -1913,7 +1956,7 @@ pub fn quantify_sample_with_apa(
         decoy_filtered_reads: sample_counts.stats.decoy_filtered_reads,
         mean_read_len,
         mean_frag_len: qc.fld_mean,
-        num_events: events.len(),
+        num_events,
         num_apa_genes: apa_rows.as_ref().map_or(0, Vec::len),
         num_vbem_components: vbem_final.num_components,
         vbem_pass1_iters: pass1_iters,

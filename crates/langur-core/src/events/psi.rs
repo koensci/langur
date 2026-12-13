@@ -95,6 +95,64 @@ pub fn quantify_all_events(
     quantify_all_events_with_double_jnc(idx, final_nodes, final_edges, &empty_dj, cfg)
 }
 
+/// Compact QC summary collected on the fly while streaming Stage-2 PSI events directly to `.psi.gz`,
+/// avoiding materializing ~700k `EventRecord`s (~350 MB) in memory at once.
+#[derive(Clone, Debug, Default)]
+pub struct PsiEventQcSummary {
+    pub num_events: usize,
+    pub ri_psis: Vec<f64>,
+    pub qual_ce: usize,
+    pub binary_ce: usize,
+}
+
+/// Flat CSR grouping of sparse per-gene `(node_id, count)` or `(u, v, count, dpos, mstack)`
+/// records (zero per-gene `Vec` mallocs, contiguous L2/L3-friendly slices).
+struct GeneCsr<T> {
+    offsets: Vec<u32>,
+    data: Vec<T>,
+}
+
+impl<T: Copy + Default> GeneCsr<T> {
+    fn from_iter<I>(n_genes: usize, iter: I) -> Self
+    where
+        I: Iterator<Item = (u32, T)> + Clone,
+    {
+        let mut counts = vec![0u32; n_genes];
+        let mut total = 0usize;
+        for (gid, _) in iter.clone() {
+            if (gid as usize) < n_genes {
+                counts[gid as usize] += 1;
+                total += 1;
+            }
+        }
+        let mut offsets = Vec::with_capacity(n_genes + 1);
+        let mut acc = 0u32;
+        offsets.push(0);
+        for &c in &counts {
+            acc += c;
+            offsets.push(acc);
+        }
+        let mut data = vec![T::default(); total];
+        let mut cursor = offsets[..n_genes].to_vec();
+        for (gid, val) in iter {
+            let g = gid as usize;
+            if g < n_genes {
+                let pos = cursor[g] as usize;
+                data[pos] = val;
+                cursor[g] += 1;
+            }
+        }
+        Self { offsets, data }
+    }
+
+    #[inline]
+    fn get(&self, gid: usize) -> &[T] {
+        let s = self.offsets[gid] as usize;
+        let e = self.offsets[gid + 1] as usize;
+        &self.data[s..e]
+    }
+}
+
 /// Quantify all splice-graph events with per-node double-junction overlap counts so reads spanning
 /// both flanking junctions of a short microexon do not inflate `Total_Reads` or halve `Inf_Var`.
 pub fn quantify_all_events_with_double_jnc(
@@ -105,41 +163,40 @@ pub fn quantify_all_events_with_double_jnc(
     cfg: &EventConfig,
 ) -> Vec<EventRecord> {
     let n_genes = idx.genes().len();
-
-    // Group sparse node, edge, and double-junction counts per gene once in O(nnz)
-    let mut gene_nodes_map: FxHashMap<u32, Vec<(u16, f64)>> = FxHashMap::default();
-    for (&(gid, nid), &cnt) in final_nodes {
-        if cnt > 0.0 {
-            gene_nodes_map.entry(gid).or_default().push((nid, cnt));
-        }
-    }
-
-    type GeneEdgeMap = FxHashMap<u32, Vec<(u16, u16, f64, u32, u32)>>;
-    let mut gene_edges_map: GeneEdgeMap = FxHashMap::default();
-    for (&(gid, u, v), &(cnt, dpos, mstack)) in final_edges {
-        if cnt > 0.0 {
-            gene_edges_map
-                .entry(gid)
-                .or_default()
-                .push((u, v, cnt, dpos, mstack));
-        }
-    }
-
-    let mut gene_dj_map: FxHashMap<u32, Vec<(u16, f64)>> = FxHashMap::default();
-    for (&(gid, nid), &cnt) in final_double_jnc {
-        if cnt > 0.0 {
-            gene_dj_map.entry(gid).or_default().push((nid, cnt));
-        }
-    }
+    let gene_nodes = GeneCsr::from_iter(
+        n_genes,
+        final_nodes
+            .iter()
+            .filter(|(_, &cnt)| cnt > 0.0)
+            .map(|(&(gid, nid), &cnt)| (gid, (nid, cnt))),
+    );
+    let gene_edges = GeneCsr::from_iter(
+        n_genes,
+        final_edges
+            .iter()
+            .filter(|(_, &(cnt, _, _))| cnt > 0.0)
+            .map(|(&(gid, u, v), &(cnt, dpos, mstack))| (gid, (u, v, cnt, dpos, mstack))),
+    );
+    let gene_dj = GeneCsr::from_iter(
+        n_genes,
+        final_double_jnc
+            .iter()
+            .filter(|(_, &cnt)| cnt > 0.0)
+            .map(|(&(gid, nid), &cnt)| (gid, (nid, cnt))),
+    );
 
     let per_gene: Vec<Vec<EventRecord>> = (0..n_genes)
         .into_par_iter()
         .map(|gidx| {
             let gid = gidx as u32;
-            let n_cnts = gene_nodes_map.get(&gid).map(Vec::as_slice).unwrap_or(&[]);
-            let e_cnts = gene_edges_map.get(&gid).map(Vec::as_slice).unwrap_or(&[]);
-            let dj_cnts = gene_dj_map.get(&gid).map(Vec::as_slice).unwrap_or(&[]);
-            quantify_gene_events(idx, gid, n_cnts, e_cnts, dj_cnts, cfg)
+            quantify_gene_events(
+                idx,
+                gid,
+                gene_nodes.get(gidx),
+                gene_edges.get(gidx),
+                gene_dj.get(gidx),
+                cfg,
+            )
         })
         .collect();
 
@@ -149,6 +206,179 @@ pub fn quantify_all_events_with_double_jnc(
         out.append(&mut v);
     }
     out
+}
+
+/// Bounded-memory streaming Stage-2 event quantifier: schedules 64-gene units in ascending order
+/// across Rayon workers with zero batch barriers (preventing straggler genes like TTN from
+/// stalling other cores), reorders completed units in real time on the calling thread, invokes
+/// `on_batch` in exact `0..n_genes` order, and returns the exact QC summary without ever holding
+/// all ~700k `EventRecord`s in RAM.
+pub fn stream_all_events_with_double_jnc<E, F>(
+    idx: &MmapIndex,
+    final_nodes: &FxHashMap<(u32, u16), f64>,
+    final_edges: &FxHashMap<(u32, u16, u16), (f64, u32, u32)>,
+    final_double_jnc: &FxHashMap<(u32, u16), f64>,
+    cfg: &EventConfig,
+    mut on_batch: F,
+) -> std::result::Result<PsiEventQcSummary, E>
+where
+    F: FnMut(Vec<EventRecord>) -> std::result::Result<(), E>,
+{
+    use std::collections::BTreeMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::mpsc;
+
+    let n_genes = idx.genes().len();
+    let gene_nodes = GeneCsr::from_iter(
+        n_genes,
+        final_nodes
+            .iter()
+            .filter(|(_, &cnt)| cnt > 0.0)
+            .map(|(&(gid, nid), &cnt)| (gid, (nid, cnt))),
+    );
+    let gene_edges = GeneCsr::from_iter(
+        n_genes,
+        final_edges
+            .iter()
+            .filter(|(_, &(cnt, _, _))| cnt > 0.0)
+            .map(|(&(gid, u, v), &(cnt, dpos, mstack))| (gid, (u, v, cnt, dpos, mstack))),
+    );
+    let gene_dj = GeneCsr::from_iter(
+        n_genes,
+        final_double_jnc
+            .iter()
+            .filter(|(_, &cnt)| cnt > 0.0)
+            .map(|(&(gid, nid), &cnt)| (gid, (nid, cnt))),
+    );
+
+    let mut summary = PsiEventQcSummary::default();
+    if n_genes == 0 {
+        return Ok(summary);
+    }
+
+    let mut flush_events = |batch_events: Vec<EventRecord>,
+                            summary: &mut PsiEventQcSummary,
+                            on_batch: &mut F|
+     -> std::result::Result<(), E> {
+        for ev in &batch_events {
+            if ev.event_type == "RI" && ev.total_reads >= 10.0 {
+                if let Some(p) = ev.psi.filter(|v| v.is_finite()) {
+                    summary.ri_psis.push(p);
+                }
+            } else if ev.event_type == "CE"
+                && ev.total_reads.is_finite()
+                && ev.total_reads >= 20.0
+            {
+                if let Some(p) = ev.psi.filter(|v| v.is_finite()) {
+                    summary.qual_ce += 1;
+                    if p == 0.0 || p == 1.0 {
+                        summary.binary_ce += 1;
+                    }
+                }
+            }
+        }
+        summary.num_events += batch_events.len();
+        on_batch(batch_events)
+    };
+
+    const UNIT_GENES: usize = 64;
+    let n_workers = rayon::current_num_threads().max(1);
+    if n_workers <= 1 || n_genes <= UNIT_GENES {
+        let mut g_start = 0usize;
+        while g_start < n_genes {
+            let g_end = (g_start + UNIT_GENES).min(n_genes);
+            let mut batch_events = Vec::new();
+            for gidx in g_start..g_end {
+                let gid = gidx as u32;
+                batch_events.extend(quantify_gene_events(
+                    idx,
+                    gid,
+                    gene_nodes.get(gidx),
+                    gene_edges.get(gidx),
+                    gene_dj.get(gidx),
+                    cfg,
+                ));
+            }
+            flush_events(batch_events, &mut summary, &mut on_batch)?;
+            g_start = g_end;
+        }
+        return Ok(summary);
+    }
+
+    let num_units = n_genes.div_ceil(UNIT_GENES);
+    let next_unit = AtomicUsize::new(0);
+    let (tx, rx) = mpsc::channel::<(usize, Vec<EventRecord>)>();
+    let mut first_err: Option<E> = None;
+
+    let gn_ref = &gene_nodes;
+    let ge_ref = &gene_edges;
+    let dj_ref = &gene_dj;
+    let next_ref = &next_unit;
+
+    rayon::in_place_scope(|s| {
+        for _ in 0..n_workers {
+            let tx_w = tx.clone();
+            s.spawn(move |_| loop {
+                let u = next_ref.fetch_add(1, Ordering::Relaxed);
+                if u >= num_units {
+                    break;
+                }
+                let g_start = u * UNIT_GENES;
+                let g_end = (g_start + UNIT_GENES).min(n_genes);
+                let mut evs = Vec::new();
+                for gidx in g_start..g_end {
+                    let gid = gidx as u32;
+                    evs.extend(quantify_gene_events(
+                        idx,
+                        gid,
+                        gn_ref.get(gidx),
+                        ge_ref.get(gidx),
+                        dj_ref.get(gidx),
+                        cfg,
+                    ));
+                }
+                if tx_w.send((u, evs)).is_err() {
+                    break;
+                }
+            });
+        }
+        drop(tx);
+
+        let mut ready: BTreeMap<usize, Vec<EventRecord>> = BTreeMap::new();
+        let mut next_flush = 0usize;
+        let mut pending_batch: Vec<EventRecord> = Vec::with_capacity(4096);
+        while let Ok((u, evs)) = rx.recv() {
+            if first_err.is_some() {
+                continue;
+            }
+            if u == next_flush {
+                pending_batch.extend(evs);
+                next_flush += 1;
+                while let Some(more) = ready.remove(&next_flush) {
+                    pending_batch.extend(more);
+                    next_flush += 1;
+                }
+                if pending_batch.len() >= 2048 {
+                    let to_flush = std::mem::take(&mut pending_batch);
+                    if let Err(e) = flush_events(to_flush, &mut summary, &mut on_batch) {
+                        first_err = Some(e);
+                    }
+                }
+            } else {
+                ready.insert(u, evs);
+            }
+        }
+        if first_err.is_none() && !pending_batch.is_empty() {
+            if let Err(e) = flush_events(pending_batch, &mut summary, &mut on_batch) {
+                first_err = Some(e);
+            }
+        }
+    });
+
+    if let Some(e) = first_err {
+        return Err(e);
+    }
+    Ok(summary)
 }
 
 /// Apply MAJIQ-style single-position PCR-stack soft-capping ONLY to novel or RI/IPA-touching

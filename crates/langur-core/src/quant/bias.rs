@@ -10,165 +10,356 @@ use smallvec::SmallVec;
 pub const HEXAMER_K: usize = 6;
 pub const HEXAMER_SPACE: usize = 1 << (2 * HEXAMER_K); // 4096
 
-/// Inline compact bias observation summary for a single node, edge, or equivalence class.
+/// Arena storing full 20-bin `[f32; GC_BINS]` arrays for features that observe `>= 3`
+/// distinct GC bins (or non-unit weights / counts exceeding exact 24-bit `f32` integers).
+pub type GcArena = Vec<[f32; GC_BINS]>;
+
+const GC_TAG_SHIFT: u32 = 62;
+const GC_TAG_EMPTY: u64 = 0;
+const GC_TAG_ONE: u64 = 1;
+const GC_TAG_TWO: u64 = 2;
+const GC_TAG_ARENA: u64 = 3;
+const GC_BIN_MASK: u64 = 0x1F;
+const GC_CNT_MASK: u64 = 0xFF_FFFF; // 24-bit max = 16,777,215 (all exact in IEEE-754 f32)
+
+/// Compact 8-byte GC bin accumulator packed inline inside [`FeatureBias`]:
+/// - `0b00`: empty (0 bins — zero heap/arena allocation for `--no-biascorrect` and empty slots)
+/// - `0b01`: 1 distinct bin `(b0: 5b, c0: 24b)` inline
+/// - `0b10`: 2 distinct bins sorted `b0 < b1`: `(b0: 5b, c0: 24b, b1: 5b, c1: 24b)` inline
+/// - `0b11`: index into shard-local [`GcArena`] (`Vec<[f32; GC_BINS]>`) for `>= 3` distinct bins
 ///
-/// - During Wave 0 (`primer_weights == None`), accumulates exact `(hexamer, weight)` pairs in
-///   `wave0_hexamers` so small datasets (`<= 1` wave) match full-sample primer weighting exactly,
-///   then immediately collapses and drops `wave0_hexamers` at the end of Wave 0.
-/// - During Waves 1..N (`primer_weights == Some(pw)`), performs O(1) scalar accumulation directly
-///   into `(primer_weighted, primer_den)` plus inline `[f32; GC_BINS]` GC bins (zero `Box`,
-///   zero `SmallVec` scans, and 22 float adds per shard merge).
-#[derive(Clone, Debug)]
+/// All inline integer counts `<= 16,777,215` are 100% exact in IEEE-754 `f32` and evaluated in
+/// ascending bin order (`0..GC_BINS`), guaranteeing 0-ULP bitwise parity with `[f32; GC_BINS]`.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub struct GcSlot(u64);
+
+impl GcSlot {
+    #[inline]
+    fn tag(self) -> u64 {
+        self.0 >> GC_TAG_SHIFT
+    }
+
+    #[inline]
+    fn pack_one(b0: usize, c0: u32) -> Self {
+        Self((GC_TAG_ONE << GC_TAG_SHIFT) | ((b0 as u64) & GC_BIN_MASK) | (((c0 as u64) & GC_CNT_MASK) << 5))
+    }
+
+    #[inline]
+    fn pack_two(b0: usize, c0: u32, b1: usize, c1: u32) -> Self {
+        debug_assert!(b0 < b1);
+        Self(
+            (GC_TAG_TWO << GC_TAG_SHIFT)
+                | ((b0 as u64) & GC_BIN_MASK)
+                | (((c0 as u64) & GC_CNT_MASK) << 5)
+                | (((b1 as u64) & GC_BIN_MASK) << 29)
+                | (((c1 as u64) & GC_CNT_MASK) << 34),
+        )
+    }
+
+    #[inline]
+    fn pack_arena(idx: usize) -> Self {
+        Self((GC_TAG_ARENA << GC_TAG_SHIFT) | (idx as u64))
+    }
+
+    #[inline]
+    fn unpack_one(self) -> (usize, u32) {
+        let b0 = (self.0 & GC_BIN_MASK) as usize;
+        let c0 = ((self.0 >> 5) & GC_CNT_MASK) as u32;
+        (b0, c0)
+    }
+
+    #[inline]
+    fn unpack_two(self) -> (usize, u32, usize, u32) {
+        let b0 = (self.0 & GC_BIN_MASK) as usize;
+        let c0 = ((self.0 >> 5) & GC_CNT_MASK) as u32;
+        let b1 = ((self.0 >> 29) & GC_BIN_MASK) as usize;
+        let c1 = ((self.0 >> 34) & GC_CNT_MASK) as u32;
+        (b0, c0, b1, c1)
+    }
+
+    #[inline]
+    fn unpack_arena(self) -> usize {
+        (self.0 & 0xFFFF_FFFF) as usize
+    }
+
+    #[inline]
+    fn spill_to_arena(&mut self, arena: &mut GcArena) -> usize {
+        match self.tag() {
+            GC_TAG_ARENA => self.unpack_arena(),
+            GC_TAG_EMPTY => {
+                let idx = arena.len();
+                arena.push([0.0f32; GC_BINS]);
+                *self = Self::pack_arena(idx);
+                idx
+            }
+            GC_TAG_ONE => {
+                let (b0, c0) = self.unpack_one();
+                let mut arr = [0.0f32; GC_BINS];
+                arr[b0] = c0 as f32;
+                let idx = arena.len();
+                arena.push(arr);
+                *self = Self::pack_arena(idx);
+                idx
+            }
+            _ => {
+                let (b0, c0, b1, c1) = self.unpack_two();
+                let mut arr = [0.0f32; GC_BINS];
+                arr[b0] = c0 as f32;
+                arr[b1] = c1 as f32;
+                let idx = arena.len();
+                arena.push(arr);
+                *self = Self::pack_arena(idx);
+                idx
+            }
+        }
+    }
+
+    #[inline]
+    fn add_int(&mut self, bin: usize, cnt: u32, arena: &mut GcArena) {
+        if cnt == 0 {
+            return;
+        }
+        match self.tag() {
+            GC_TAG_EMPTY => {
+                if (cnt as u64) <= GC_CNT_MASK {
+                    *self = Self::pack_one(bin, cnt);
+                } else {
+                    let idx = self.spill_to_arena(arena);
+                    arena[idx][bin] += cnt as f32;
+                }
+            }
+            GC_TAG_ONE => {
+                let (b0, c0) = self.unpack_one();
+                if bin == b0 {
+                    let sum = (c0 as u64) + (cnt as u64);
+                    if sum <= GC_CNT_MASK {
+                        *self = Self::pack_one(b0, sum as u32);
+                    } else {
+                        let idx = self.spill_to_arena(arena);
+                        arena[idx][bin] += cnt as f32;
+                    }
+                } else if (cnt as u64) <= GC_CNT_MASK {
+                    if bin < b0 {
+                        *self = Self::pack_two(bin, cnt, b0, c0);
+                    } else {
+                        *self = Self::pack_two(b0, c0, bin, cnt);
+                    }
+                } else {
+                    let idx = self.spill_to_arena(arena);
+                    arena[idx][bin] += cnt as f32;
+                }
+            }
+            GC_TAG_TWO => {
+                let (b0, c0, b1, c1) = self.unpack_two();
+                if bin == b0 {
+                    let sum = (c0 as u64) + (cnt as u64);
+                    if sum <= GC_CNT_MASK {
+                        *self = Self::pack_two(b0, sum as u32, b1, c1);
+                    } else {
+                        let idx = self.spill_to_arena(arena);
+                        arena[idx][bin] += cnt as f32;
+                    }
+                } else if bin == b1 {
+                    let sum = (c1 as u64) + (cnt as u64);
+                    if sum <= GC_CNT_MASK {
+                        *self = Self::pack_two(b0, c0, b1, sum as u32);
+                    } else {
+                        let idx = self.spill_to_arena(arena);
+                        arena[idx][bin] += cnt as f32;
+                    }
+                } else {
+                    let idx = self.spill_to_arena(arena);
+                    arena[idx][bin] += cnt as f32;
+                }
+            }
+            _ => {
+                let idx = self.unpack_arena();
+                arena[idx][bin] += cnt as f32;
+            }
+        }
+    }
+
+    #[inline]
+    pub fn add(&mut self, bin: usize, weight: f32, arena: &mut GcArena) {
+        if weight == 1.0 {
+            self.add_int(bin, 1, arena);
+        } else {
+            let idx = self.spill_to_arena(arena);
+            arena[idx][bin] += weight;
+        }
+    }
+
+    /// Re-home `self` from `src_arena` into `dst_arena` when inserting a vacant entry during merge.
+    #[inline]
+    pub fn move_to_arena(self, dst_arena: &mut GcArena, src_arena: &[[f32; GC_BINS]]) -> Self {
+        if self.tag() == GC_TAG_ARENA {
+            let idx = dst_arena.len();
+            dst_arena.push(src_arena[self.unpack_arena()]);
+            Self::pack_arena(idx)
+        } else {
+            self
+        }
+    }
+
+    #[inline]
+    pub fn merge_from(
+        &mut self,
+        dst_arena: &mut GcArena,
+        other: Self,
+        src_arena: &[[f32; GC_BINS]],
+    ) {
+        match other.tag() {
+            GC_TAG_EMPTY => {}
+            GC_TAG_ONE => {
+                let (b0, c0) = other.unpack_one();
+                self.add_int(b0, c0, dst_arena);
+            }
+            GC_TAG_TWO => {
+                let (b0, c0, b1, c1) = other.unpack_two();
+                self.add_int(b0, c0, dst_arena);
+                self.add_int(b1, c1, dst_arena);
+            }
+            _ => {
+                let src = &src_arena[other.unpack_arena()];
+                if self.tag() == GC_TAG_EMPTY {
+                    let idx = dst_arena.len();
+                    dst_arena.push(*src);
+                    *self = Self::pack_arena(idx);
+                } else {
+                    let idx = self.spill_to_arena(dst_arena);
+                    let dst = &mut dst_arena[idx];
+                    for i in 0..GC_BINS {
+                        dst[i] += src[i];
+                    }
+                }
+            }
+        }
+    }
+
+    #[inline]
+    pub fn gc_factor(self, arena: &[[f32; GC_BINS]], model: &BiasModel) -> f64 {
+        match self.tag() {
+            GC_TAG_EMPTY => 1.0,
+            GC_TAG_ONE => {
+                let (b0, c0) = self.unpack_one();
+                let w = c0 as f64;
+                let num = w * model.gc_weight[b0];
+                (num / w).clamp(0.1, 10.0)
+            }
+            GC_TAG_TWO => {
+                let (b0, c0, b1, c1) = self.unpack_two();
+                let w0 = c0 as f64;
+                let w1 = c1 as f64;
+                let num = w0 * model.gc_weight[b0] + w1 * model.gc_weight[b1];
+                let den = w0 + w1;
+                (num / den).clamp(0.1, 10.0)
+            }
+            _ => {
+                let bins = &arena[self.unpack_arena()];
+                let mut num = 0.0f64;
+                let mut den = 0.0f64;
+                for b in 0..GC_BINS {
+                    let w = bins[b] as f64;
+                    if w > 0.0 {
+                        num += w * model.gc_weight[b];
+                        den += w;
+                    }
+                }
+                if den > 0.0 {
+                    (num / den).clamp(0.1, 10.0)
+                } else {
+                    1.0
+                }
+            }
+        }
+    }
+}
+
+/// Compact 24-byte bias observation summary for a single node, edge, or multi-mapping group.
+///
+/// - `primer_weighted` / `primer_den`: O(1) scalar primer accumulation on Waves 1..N (and filled
+///   by collapsing Wave 0's side hexamer store immediately after Wave 0 finishes).
+/// - `gc`: 8-byte [`GcSlot`] packing 0, 1, or 2 GC bins inline with overflow into a shard-local
+///   [`GcArena`] for `>= 3` bins (shrinking `FeatureBias` from 104 B to 24 B).
+#[derive(Clone, Debug, Default)]
 pub struct FeatureBias {
     /// Sum of `weight * primer_weight[h]` accumulated across reads supporting this feature.
     pub primer_weighted: f64,
     /// Sum of `weight` for reads with >= 1 valid 5'-hexamer supporting this feature.
     pub primer_den: f64,
-    /// 20-bin observed fragment GC distribution for reads supporting this feature.
-    pub gc_bins: [f32; GC_BINS],
-    /// Exact `(hexamer_idx, weight)` list used ONLY during Wave 0; collapsed and set to `None`
-    /// immediately after Wave 0 finishes.
-    pub wave0_hexamers: Option<Box<Vec<(u16, f32)>>>,
-}
-
-impl Default for FeatureBias {
-    fn default() -> Self {
-        Self {
-            primer_weighted: 0.0,
-            primer_den: 0.0,
-            gc_bins: [0.0f32; GC_BINS],
-            wave0_hexamers: None,
-        }
-    }
+    /// Compact 8-byte GC bin accumulator (inline for 0/1/2 bins, arena index for >= 3).
+    pub gc: GcSlot,
 }
 
 impl FeatureBias {
-    /// Record a Wave 0 observation with exact per-hexamer weights (collapsed immediately after Wave 0).
+    /// Record a Wave 0 GC observation (hexamers are stored in `QuantShard::wave0_hex`).
     #[inline]
-    pub fn record_wave0(&mut self, hexamers: &[u16], gc_bin: Option<usize>, weight: f32) {
-        if !hexamers.is_empty() {
-            let list = self.wave0_hexamers.get_or_insert_with(|| Box::new(Vec::with_capacity(4)));
-            let per_h = weight / (hexamers.len() as f32);
-            for &h in hexamers {
-                if let Some(entry) = list.iter_mut().find(|e| e.0 == h) {
-                    entry.1 += per_h;
-                } else {
-                    list.push((h, per_h));
-                }
-            }
-        }
+    pub fn record_wave0_gc(&mut self, gc_bin: Option<usize>, weight: f32, arena: &mut GcArena) {
         if let Some(b) = gc_bin {
-            self.gc_bins[b] += weight;
+            self.gc.add(b, weight, arena);
         }
     }
 
-    /// Record a Wave 1..N observation in O(1) time and zero heap allocations using locked primer weights.
+    /// Record a Wave 1..N observation in O(1) time using locked primer weights.
     #[inline]
-    pub fn record_fast(&mut self, primer_w: Option<f64>, gc_bin: Option<usize>, weight: f64) {
+    pub fn record_fast(
+        &mut self,
+        primer_w: Option<f64>,
+        gc_bin: Option<usize>,
+        weight: f64,
+        arena: &mut GcArena,
+    ) {
         if let Some(pw) = primer_w {
             self.primer_weighted += weight * pw;
             self.primer_den += weight;
         }
         if let Some(b) = gc_bin {
-            self.gc_bins[b] += weight as f32;
+            self.gc.add(b, weight as f32, arena);
         }
     }
 
-    /// Collapse Wave 0 exact hexamer counts into `(primer_weighted, primer_den)` and free heap memory.
+    /// Fold collapsed Wave 0 exact hexamer counts into `(primer_weighted, primer_den)`.
     #[inline]
-    pub fn collapse_wave0(&mut self, primer_weight: &[f64]) {
-        if let Some(hexes) = self.wave0_hexamers.take() {
-            for (h, w) in *hexes {
-                let wf = w as f64;
-                self.primer_weighted += wf * primer_weight[h as usize];
-                self.primer_den += wf;
-            }
+    pub fn fold_wave0_hexamers(&mut self, hexes: &[(u16, f32)], primer_weight: &[f64]) {
+        for &(h, w) in hexes {
+            let wf = w as f64;
+            self.primer_weighted += wf * primer_weight[h as usize];
+            self.primer_den += wf;
         }
     }
 
     #[inline]
-    pub fn merge_from(&mut self, other: &Self) {
+    pub fn merge_from(
+        &mut self,
+        dst_arena: &mut GcArena,
+        other: &Self,
+        src_arena: &[[f32; GC_BINS]],
+    ) {
         self.primer_weighted += other.primer_weighted;
         self.primer_den += other.primer_den;
-        for i in 0..GC_BINS {
-            self.gc_bins[i] += other.gc_bins[i];
-        }
-        if let Some(ref oh) = other.wave0_hexamers {
-            let list = self
-                .wave0_hexamers
-                .get_or_insert_with(|| Box::new(Vec::with_capacity(oh.len())));
-            for &(h, w) in oh.iter() {
-                if let Some(entry) = list.iter_mut().find(|e| e.0 == h) {
-                    entry.1 += w;
-                } else {
-                    list.push((h, w));
-                }
-            }
-        }
-    }
-
-    #[inline]
-    pub fn merge_owned(&mut self, other: Self) {
-        self.primer_weighted += other.primer_weighted;
-        self.primer_den += other.primer_den;
-        for i in 0..GC_BINS {
-            self.gc_bins[i] += other.gc_bins[i];
-        }
-        if let Some(oh) = other.wave0_hexamers {
-            if let Some(ref mut list) = self.wave0_hexamers {
-                for (h, w) in *oh {
-                    if let Some(entry) = list.iter_mut().find(|e| e.0 == h) {
-                        entry.1 += w;
-                    } else {
-                        list.push((h, w));
-                    }
-                }
-            } else {
-                self.wave0_hexamers = Some(oh);
-            }
-        }
+        self.gc.merge_from(dst_arena, other.gc, src_arena);
     }
 
     /// Compute primer-only adjusted count multiplier (relative to raw count).
-    pub fn primer_factor(&self, model: &BiasModel) -> f64 {
-        let mut num = self.primer_weighted;
-        let mut den = self.primer_den;
-        if let Some(ref hexes) = self.wave0_hexamers {
-            for &(h, w) in hexes.iter() {
-                let wf = w as f64;
-                num += wf * model.primer_weight[h as usize];
-                den += wf;
-            }
-        }
-        if den > 0.0 {
-            (num / den).clamp(0.1, 10.0)
+    #[inline]
+    pub fn primer_factor(&self) -> f64 {
+        if self.primer_den > 0.0 {
+            (self.primer_weighted / self.primer_den).clamp(0.1, 10.0)
         } else {
             1.0
         }
     }
 
     /// Compute GC-only adjusted count multiplier (relative to raw count).
-    pub fn gc_factor(&self, model: &BiasModel) -> f64 {
-        let mut num = 0.0f64;
-        let mut den = 0.0f64;
-        for b in 0..GC_BINS {
-            let w = self.gc_bins[b] as f64;
-            if w > 0.0 {
-                num += w * model.gc_weight[b];
-                den += w;
-            }
-        }
-        if den > 0.0 {
-            (num / den).clamp(0.1, 10.0)
-        } else {
-            1.0
-        }
+    #[inline]
+    pub fn gc_factor(&self, arena: &[[f32; GC_BINS]], model: &BiasModel) -> f64 {
+        self.gc.gc_factor(arena, model)
     }
 
     /// Combined primer * GC multiplier for unified bias correction.
     #[inline]
-    pub fn joint_factor(&self, model: &BiasModel) -> f64 {
-        (self.primer_factor(model) * self.gc_factor(model)).clamp(0.05, 20.0)
+    pub fn joint_factor(&self, arena: &[[f32; GC_BINS]], model: &BiasModel) -> f64 {
+        (self.primer_factor() * self.gc_factor(arena, model)).clamp(0.05, 20.0)
     }
 }
 
