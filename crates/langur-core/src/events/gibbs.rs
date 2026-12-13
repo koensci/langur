@@ -385,47 +385,415 @@ impl PriorGammaParams {
     }
 }
 
-/// Monotonic state for sequential conditional Binomial allocation (`c_g > 50.0`) across runs.
+/// Stride `B` of the compile-time 4-bit nibble GF(2) jump table `M^B` for `Xoshiro256++`.
 ///
-/// Tracks the one-way `rem_n > 50.0 -> rem_n <= 50.0` transition so `(n_int, frac, has_frac, steps)`
-/// are hoisted across zero-draw paths and across run boundaries.
-struct SeqBinomState {
-    inv: f64,
+/// A 4-bit nibble table is `16 * 4 * 16 * 32 = 32 KiB`, staying resident in private L1D on
+/// x86_64 (32-48 KiB), Graviton4 (64 KiB), and Apple Silicon (128 KiB).
+const XOSHIRO_JUMP_STRIDE: usize = 128;
+
+/// 32 KiB compile-time 4-bit nibble GF(2) transition table for advancing `Xoshiro256++` by
+/// [`XOSHIRO_JUMP_STRIDE`] steps in one table pass (`[16 nibbles][4 state words][16 values][4 u64]`).
+type XoshiroNibbleTable = [[[[u64; 4]; 16]; 4]; 16];
+
+const fn xoshiro_step_const(mut s: [u64; 4]) -> [u64; 4] {
+    let t = s[1] << 17;
+    s[2] ^= s[0];
+    s[3] ^= s[1];
+    s[1] ^= s[2];
+    s[0] ^= s[3];
+    s[2] ^= t;
+    s[3] = s[3].rotate_left(45);
+    s
+}
+
+const fn xor4_const(a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
+    [a[0] ^ b[0], a[1] ^ b[1], a[2] ^ b[2], a[3] ^ b[3]]
+}
+
+const fn build_xoshiro_nibble_table(steps: usize) -> XoshiroNibbleTable {
+    let mut basis = [[0u64; 4]; 256];
+    let mut k = 0;
+    while k < 256 {
+        let mut s = [0u64; 4];
+        s[k >> 6] = 1u64 << (k & 63);
+        let mut j = 0;
+        while j < steps {
+            s = xoshiro_step_const(s);
+            j += 1;
+        }
+        basis[k] = s;
+        k += 1;
+    }
+    let mut table = [[[[0u64; 4]; 16]; 4]; 16];
+    let mut w = 0;
+    while w < 4 {
+        let mut nib = 0;
+        while nib < 16 {
+            let base = (w * 16 + nib) * 4;
+            let b0 = basis[base];
+            let b1 = basis[base + 1];
+            let b2 = basis[base + 2];
+            let b3 = basis[base + 3];
+            let mut m = 0;
+            while m < 16 {
+                let mut acc = [0u64; 4];
+                if (m & 1) != 0 {
+                    acc = xor4_const(acc, b0);
+                }
+                if (m & 2) != 0 {
+                    acc = xor4_const(acc, b1);
+                }
+                if (m & 4) != 0 {
+                    acc = xor4_const(acc, b2);
+                }
+                if (m & 8) != 0 {
+                    acc = xor4_const(acc, b3);
+                }
+                table[nib][w][m] = acc;
+                m += 1;
+            }
+            nib += 1;
+        }
+        w += 1;
+    }
+    table
+}
+
+static XOSHIRO_JUMP_128: XoshiroNibbleTable = build_xoshiro_nibble_table(XOSHIRO_JUMP_STRIDE);
+
+/// Advance a `Xoshiro256++` state by exactly `128` transitions via the GF(2) 4-bit nibble table.
+#[inline(never)]
+fn xoshiro_jump_128(s: [u64; 4]) -> [u64; 4] {
+    let mut a = [0u64; 4];
+    let mut b = [0u64; 4];
+    let mut c = [0u64; 4];
+    let mut d = [0u64; 4];
+    let [mut w0, mut w1, mut w2, mut w3] = s;
+    for pair in 0..8 {
+        let r0 = &XOSHIRO_JUMP_128[pair * 2];
+        let r1 = &XOSHIRO_JUMP_128[pair * 2 + 1];
+        let e0 = r0[0][(w0 & 0xF) as usize];
+        let e1 = r0[1][(w1 & 0xF) as usize];
+        let e2 = r0[2][(w2 & 0xF) as usize];
+        let e3 = r0[3][(w3 & 0xF) as usize];
+        let f0 = r1[0][((w0 >> 4) & 0xF) as usize];
+        let f1 = r1[1][((w1 >> 4) & 0xF) as usize];
+        let f2 = r1[2][((w2 >> 4) & 0xF) as usize];
+        let f3 = r1[3][((w3 >> 4) & 0xF) as usize];
+        for j in 0..4 {
+            a[j] ^= e0[j] ^ f0[j];
+            b[j] ^= e1[j] ^ f1[j];
+            c[j] ^= e2[j] ^ f2[j];
+            d[j] ^= e3[j] ^ f3[j];
+        }
+        w0 >>= 8;
+        w1 >>= 8;
+        w2 >>= 8;
+        w3 >>= 8;
+    }
+    [
+        a[0] ^ b[0] ^ c[0] ^ d[0],
+        a[1] ^ b[1] ^ c[1] ^ d[1],
+        a[2] ^ b[2] ^ c[2] ^ d[2],
+        a[3] ^ b[3] ^ c[3] ^ d[3],
+    ]
+}
+
+/// Advance register-local `Xoshiro256++` state by `steps` scalar transitions (`steps < 128`).
+#[inline]
+fn advance_state_small(
+    mut s0: u64,
+    mut s1: u64,
+    mut s2: u64,
+    mut s3: u64,
+    steps: usize,
+) -> (u64, u64, u64, u64) {
+    for _ in 0..steps {
+        let t = s1 << 17;
+        s2 ^= s0;
+        s3 ^= s1;
+        s1 ^= s2;
+        s0 ^= s3;
+        s2 ^= t;
+        s3 = s3.rotate_left(45);
+    }
+    (s0, s1, s2, s3)
+}
+
+/// Cold multi-jump helper for `steps >= 128` in `advance_state` / Phase 1 `pending_adv`
+/// (kept out of line so Phase 1's hot loop keeps `s0..s3` in scalar GPRs).
+#[cold]
+#[inline(never)]
+fn advance_state_jump_128(mut s: [u64; 4], mut steps: usize) -> ([u64; 4], usize) {
+    while steps >= XOSHIRO_JUMP_STRIDE {
+        s = xoshiro_jump_128(s);
+        steps -= XOSHIRO_JUMP_STRIDE;
+    }
+    (s, steps)
+}
+
+/// Advance register-local `Xoshiro256++` state by `steps` transitions using `M^128` jumps
+/// when `steps >= 128` and a tight scalar loop for the remaining `< 128` steps.
+#[inline]
+fn advance_state_vals(
+    mut s0: u64,
+    mut s1: u64,
+    mut s2: u64,
+    mut s3: u64,
+    mut steps: usize,
+) -> (u64, u64, u64, u64) {
+    if steps >= XOSHIRO_JUMP_STRIDE {
+        let (arr, rem) = advance_state_jump_128([s0, s1, s2, s3], steps);
+        [s0, s1, s2, s3] = arr;
+        steps = rem;
+    }
+    advance_state_small(s0, s1, s2, s3, steps)
+}
+
+/// Count Bernoulli hits in register-local `Xoshiro256++` state `(s0, s1, s2, s3)` across `n_int`
+/// unit trials plus optional fractional trial `frac` where a hit is `next_u64() < thresh_u64`.
+#[inline]
+fn count_u64_below_vals(
+    mut s0: u64,
+    mut s1: u64,
+    mut s2: u64,
+    mut s3: u64,
+    n_int: usize,
+    frac: f64,
+    has_frac: bool,
+    thresh_u64: u64,
+) -> (u64, u64, u64, u64, f64) {
+    let mut hits_int = 0u64;
+    for _ in 0..n_int {
+        let res = s0.wrapping_add(s3).rotate_left(23).wrapping_add(s0);
+        let t = s1 << 17;
+        s2 ^= s0;
+        s3 ^= s1;
+        s1 ^= s2;
+        s0 ^= s3;
+        s2 ^= t;
+        s3 = s3.rotate_left(45);
+        hits_int += u64::from(res < thresh_u64);
+    }
+    let mut hits = hits_int as f64;
+    if has_frac {
+        let res = s0.wrapping_add(s3).rotate_left(23).wrapping_add(s0);
+        let t = s1 << 17;
+        s2 ^= s0;
+        s3 ^= s1;
+        s1 ^= s2;
+        s0 ^= s3;
+        s2 ^= t;
+        s3 = s3.rotate_left(45);
+        if res < thresh_u64 {
+            hits += frac;
+        }
+    }
+    (s0, s1, s2, s3, hits)
+}
+
+/// 1-lane 2-step unrolled scanner for `r < (1u64 << 11)` with zero-false-negative pairwise filter
+/// and branchless odd-step tail (avoids 50/50 branch misprediction on odd batch lengths).
+#[inline]
+fn scan_u11_1lane_pair(
+    mut s0: u64,
+    mut s1: u64,
+    mut s2: u64,
+    mut s3: u64,
+    steps: usize,
+) -> (u64, u64, u64, u64, bool) {
+    const THRESH: u64 = 1u64 << 11;
+    let mut hit = false;
+    for _ in 0..(steps >> 1) {
+        let r0 = s0.wrapping_add(s3).rotate_left(23).wrapping_add(s0);
+        let t = s1 << 17;
+        s2 ^= s0;
+        s3 ^= s1;
+        s1 ^= s2;
+        s0 ^= s3;
+        s2 ^= t;
+        s3 = s3.rotate_left(45);
+
+        let r1 = s0.wrapping_add(s3).rotate_left(23).wrapping_add(s0);
+        let t = s1 << 17;
+        s2 ^= s0;
+        s3 ^= s1;
+        s1 ^= s2;
+        s0 ^= s3;
+        s2 ^= t;
+        s3 = s3.rotate_left(45);
+
+        if (r0 & r1) < THRESH {
+            hit = true;
+        }
+    }
+    let r0 = s0.wrapping_add(s3).rotate_left(23).wrapping_add(s0);
+    let t = s1 << 17;
+    let n2_pre = s2 ^ s0;
+    let n3_pre = s3 ^ s1;
+    let n1 = s1 ^ n2_pre;
+    let n0 = s0 ^ n3_pre;
+    let n2 = n2_pre ^ t;
+    let n3 = n3_pre.rotate_left(45);
+    let odd = (steps & 1) != 0;
+    s0 = if odd { n0 } else { s0 };
+    s1 = if odd { n1 } else { s1 };
+    s2 = if odd { n2 } else { s2 };
+    s3 = if odd { n3 } else { s3 };
+    hit |= odd & (r0 < THRESH);
+    (s0, s1, s2, s3, hit)
+}
+
+#[inline]
+fn step_u11_2lane(
+    l0: [u64; 4],
+    l1: [u64; 4],
+    iters: usize,
+) -> ([u64; 4], [u64; 4], bool) {
+    const THRESH: u64 = 1u64 << 11;
+    let [mut a0, mut a1, mut a2, mut a3] = l0;
+    let [mut b0, mut b1, mut b2, mut b3] = l1;
+    let mut hit = false;
+    for _ in 0..iters {
+        let r0 = a0.wrapping_add(a3).rotate_left(23).wrapping_add(a0);
+        let t = a1 << 17;
+        a2 ^= a0;
+        a3 ^= a1;
+        a1 ^= a2;
+        a0 ^= a3;
+        a2 ^= t;
+        a3 = a3.rotate_left(45);
+
+        let r1 = b0.wrapping_add(b3).rotate_left(23).wrapping_add(b0);
+        let t = b1 << 17;
+        b2 ^= b0;
+        b3 ^= b1;
+        b1 ^= b2;
+        b0 ^= b3;
+        b2 ^= t;
+        b3 = b3.rotate_left(45);
+
+        if (r0 & r1) < THRESH {
+            hit = true;
+        }
+    }
+    ([a0, a1, a2, a3], [b0, b1, b2, b3], hit)
+}
+
+#[inline]
+fn step_u11_4lane(
+    l0: [u64; 4],
+    l1: [u64; 4],
+    l2: [u64; 4],
+    l3: [u64; 4],
+    iters: usize,
+) -> ([u64; 4], [u64; 4], [u64; 4], [u64; 4], bool) {
+    const THRESH: u64 = 1u64 << 11;
+    let [mut a0, mut a1, mut a2, mut a3] = l0;
+    let [mut b0, mut b1, mut b2, mut b3] = l1;
+    let [mut c0, mut c1, mut c2, mut c3] = l2;
+    let [mut d0, mut d1, mut d2, mut d3] = l3;
+    let mut hit = false;
+    for _ in 0..iters {
+        let r0 = a0.wrapping_add(a3).rotate_left(23).wrapping_add(a0);
+        let t = a1 << 17;
+        a2 ^= a0;
+        a3 ^= a1;
+        a1 ^= a2;
+        a0 ^= a3;
+        a2 ^= t;
+        a3 = a3.rotate_left(45);
+
+        let r1 = b0.wrapping_add(b3).rotate_left(23).wrapping_add(b0);
+        let t = b1 << 17;
+        b2 ^= b0;
+        b3 ^= b1;
+        b1 ^= b2;
+        b0 ^= b3;
+        b2 ^= t;
+        b3 = b3.rotate_left(45);
+
+        let r2 = c0.wrapping_add(c3).rotate_left(23).wrapping_add(c0);
+        let t = c1 << 17;
+        c2 ^= c0;
+        c3 ^= c1;
+        c1 ^= c2;
+        c0 ^= c3;
+        c2 ^= t;
+        c3 = c3.rotate_left(45);
+
+        let r3 = d0.wrapping_add(d3).rotate_left(23).wrapping_add(d0);
+        let t = d1 << 17;
+        d2 ^= d0;
+        d3 ^= d1;
+        d1 ^= d2;
+        d0 ^= d3;
+        d2 ^= t;
+        d3 = d3.rotate_left(45);
+
+        if (r0 & r1) < THRESH || (r2 & r3) < THRESH {
+            hit = true;
+        }
+    }
+    (
+        [a0, a1, a2, a3],
+        [b0, b1, b2, b3],
+        [c0, c1, c2, c3],
+        [d0, d1, d2, d3],
+        hit,
+    )
+}
+
+/// Multi-lane parallel `Xoshiro256++` scanner for `steps >= 166` consecutive `r < (1u64 << 11)`
+/// checks, updating `state` in place and returning `maybe_hit` (zero false negatives).
+#[inline(never)]
+fn scan_u11_multi_lane(state: &mut [u64; 4], mut steps: usize) -> bool {
+    const B: usize = XOSHIRO_JUMP_STRIDE;
+    let mut s = *state;
+    let mut any_hit = false;
+    while steps >= 4 * B {
+        let l1 = xoshiro_jump_128(s);
+        let l2 = xoshiro_jump_128(l1);
+        let l3 = xoshiro_jump_128(l2);
+        let (_, _, _, end_s, h) = step_u11_4lane(s, l1, l2, l3, B);
+        any_hit |= h;
+        s = end_s;
+        steps -= 4 * B;
+    }
+    if steps >= 2 * B {
+        let l1 = xoshiro_jump_128(s);
+        let (_, end_s, h) = step_u11_2lane(s, l1, B);
+        any_hit |= h;
+        s = end_s;
+        steps -= 2 * B;
+    }
+    if steps >= B + 38 {
+        let l1 = xoshiro_jump_128(s);
+        let rem = steps - B;
+        let (l0, end_s, h1) = step_u11_2lane(s, l1, rem);
+        let (_, _, _, _, h2) = scan_u11_1lane_pair(l0[0], l0[1], l0[2], l0[3], B - rem);
+        *state = end_s;
+        return any_hit | h1 | h2;
+    }
+    if steps > 0 {
+        let (e0, e1, e2, e3, h) = scan_u11_1lane_pair(s[0], s[1], s[2], s[3], steps);
+        any_hit |= h;
+        s = [e0, e1, e2, e3];
+    }
+    *state = s;
+    any_hit
+}
+
+/// Bundled state passed ONLY on the `< 1e-6` cold `replay_u11_*` path so hot Phase-2 loop
+/// variables (`rem_n`, `rem_p`, `n_int`, `frac`, `has_frac`, `steps`) stay in registers.
+struct U11ReplayCtx {
+    s: [u64; 4],
     rem_n: f64,
     rem_p: f64,
-    small_n: bool,
     n_int: usize,
     frac: f64,
     has_frac: bool,
     steps: usize,
-}
-
-impl SeqBinomState {
-    #[inline]
-    fn new(c_g: f64, inv: f64) -> Self {
-        Self {
-            inv,
-            rem_n: c_g,
-            rem_p: 1.0,
-            small_n: false,
-            n_int: 0,
-            frac: 0.0,
-            has_frac: false,
-            steps: 0,
-        }
-    }
-
-    #[inline]
-    fn update_small_n(&mut self) {
-        self.small_n = true;
-        let n_int = self.rem_n.floor() as usize;
-        let frac = self.rem_n - (n_int as f64);
-        let has_frac = frac > 1e-12;
-        self.n_int = n_int;
-        self.frac = frac;
-        self.has_frac = has_frac;
-        self.steps = n_int + usize::from(has_frac);
-    }
 }
 
 /// Fast deterministic `Xoshiro256++` PRNG seeded via `SplitMix64`.
@@ -481,16 +849,8 @@ impl EventRng {
     /// computing the output scrambler (`spare_normal` is preserved).
     #[inline]
     fn advance_state(&mut self, steps: usize) {
-        let [mut s0, mut s1, mut s2, mut s3] = self.s;
-        for _ in 0..steps {
-            let t = s1 << 17;
-            s2 ^= s0;
-            s3 ^= s1;
-            s1 ^= s2;
-            s0 ^= s3;
-            s2 ^= t;
-            s3 = s3.rotate_left(45);
-        }
+        let [s0, s1, s2, s3] = self.s;
+        let (s0, s1, s2, s3) = advance_state_vals(s0, s1, s2, s3, steps);
         self.s = [s0, s1, s2, s3];
     }
 
@@ -505,33 +865,9 @@ impl EventRng {
         has_frac: bool,
         thresh_u64: u64,
     ) -> f64 {
-        let [mut s0, mut s1, mut s2, mut s3] = self.s;
-        let mut hits_int = 0u64;
-        for _ in 0..n_int {
-            let res = s0.wrapping_add(s3).rotate_left(23).wrapping_add(s0);
-            let t = s1 << 17;
-            s2 ^= s0;
-            s3 ^= s1;
-            s1 ^= s2;
-            s0 ^= s3;
-            s2 ^= t;
-            s3 = s3.rotate_left(45);
-            hits_int += u64::from(res < thresh_u64);
-        }
-        let mut hits = hits_int as f64;
-        if has_frac {
-            let res = s0.wrapping_add(s3).rotate_left(23).wrapping_add(s0);
-            let t = s1 << 17;
-            s2 ^= s0;
-            s3 ^= s1;
-            s1 ^= s2;
-            s0 ^= s3;
-            s2 ^= t;
-            s3 = s3.rotate_left(45);
-            if res < thresh_u64 {
-                hits += frac;
-            }
-        }
+        let [s0, s1, s2, s3] = self.s;
+        let (s0, s1, s2, s3, hits) =
+            count_u64_below_vals(s0, s1, s2, s3, n_int, frac, has_frac, thresh_u64);
         self.s = [s0, s1, s2, s3];
         hits
     }
@@ -814,70 +1150,20 @@ impl EventRng {
         self.binomial_continuous_gt50(n, p)
     }
 
-    /// Two-phase sequential conditional Binomial loop over a contiguous path slice (`c_g > 50.0`).
-    /// Returns `true` when `rem_n` reaches `0.0` so the caller should stop processing runs.
-    fn alloc_seq_binom_slice(
-        &mut self,
+    /// Cold exact per-path replay of a batched Phase 2 `u11` slice on the `< 1e-6` hit or
+    /// pairwise false-positive path. Returns `true` if `rem_n` reached `0.0`.
+    #[cold]
+    fn replay_u11_slice(
+        ctx: &mut U11ReplayCtx,
         pi: &[f64],
         counts: &mut [f64],
-        state: &mut SeqBinomState,
+        inv: f64,
     ) -> bool {
         let len = pi.len().min(counts.len());
-        let inv = state.inv;
-        let mut rem_n = state.rem_n;
-        let mut rem_p = state.rem_p;
-        let mut idx = 0usize;
-
-        if !state.small_n {
-            while idx < len {
-                let pi_val = pi[idx];
-                if pi_val > 0.0 {
-                    let pj = pi_val * inv;
-                    if pj > 0.0 {
-                        if pj >= rem_p {
-                            counts[idx] += rem_n;
-                            state.rem_n = 0.0;
-                            return true;
-                        }
-                        if rem_n * pj <= 1.0e-16 * rem_p {
-                            self.advance_state(1);
-                        } else {
-                            let p_cond = pj / rem_p;
-                            let draw = self.binomial_continuous_gt50(rem_n, p_cond);
-                            if draw > 0.0 {
-                                counts[idx] += draw;
-                                rem_n = (rem_n - draw).max(0.0);
-                                if rem_n <= 0.0 {
-                                    state.rem_n = 0.0;
-                                    return true;
-                                }
-                                if rem_n <= 50.0 {
-                                    rem_p -= pj;
-                                    state.rem_n = rem_n;
-                                    state.rem_p = rem_p;
-                                    state.update_small_n();
-                                    idx += 1;
-                                    break;
-                                }
-                            }
-                            rem_p -= pj;
-                        }
-                    }
-                }
-                idx += 1;
-            }
-            if idx == len {
-                state.rem_n = rem_n;
-                state.rem_p = rem_p;
-                return false;
-            }
-        }
-
-        let mut n_int = state.n_int;
-        let mut frac = state.frac;
-        let mut has_frac = state.has_frac;
-        let mut steps = state.steps;
-        for i in idx..len {
+        let [mut s0, mut s1, mut s2, mut s3] = ctx.s;
+        let mut u11_lo = 2.0 * f64::MIN_POSITIVE * ctx.rem_p;
+        let mut sub_hi = 0.5 * f64::MIN_POSITIVE * ctx.rem_p;
+        for i in 0..len {
             let pi_val = pi[i];
             if !(pi_val > 0.0) {
                 continue;
@@ -886,120 +1172,150 @@ impl EventRng {
             if !(pj > 0.0) {
                 continue;
             }
-            if pj >= rem_p {
-                counts[i] += rem_n;
-                state.rem_n = 0.0;
-                return true;
-            }
-            let draw = if pj <= 5.5e-17 * rem_p {
-                if pj > 2.0 * f64::MIN_POSITIVE * rem_p {
-                    self.count_u64_below(n_int, frac, has_frac, 1u64 << 11)
-                } else if pj <= 0.5 * f64::MIN_POSITIVE * rem_p {
-                    self.advance_state(steps);
-                    continue;
-                } else {
-                    let p_cond = pj / rem_p;
-                    if p_cond <= f64::MIN_POSITIVE {
-                        self.advance_state(steps);
-                        rem_p -= pj;
-                        continue;
-                    }
-                    self.count_u64_below(n_int, frac, has_frac, 1u64 << 11)
-                }
+            let draw = if pj > u11_lo {
+                let (n0, n1, n2, n3, h) = count_u64_below_vals(
+                    s0, s1, s2, s3, ctx.n_int, ctx.frac, ctx.has_frac, 1u64 << 11,
+                );
+                s0 = n0;
+                s1 = n1;
+                s2 = n2;
+                s3 = n3;
+                h
+            } else if pj <= sub_hi {
+                (s0, s1, s2, s3) = advance_state_small(s0, s1, s2, s3, ctx.steps);
+                continue;
             } else {
-                let p_cond = pj / rem_p;
-                if p_cond > 1.0 - f64::EPSILON {
-                    self.advance_state(steps);
-                    (n_int as f64) + if has_frac { frac } else { 0.0 }
-                } else {
-                    let thresh_u64 = ((p_cond * ((1u64 << 53) as f64)).ceil() as u64) << 11;
-                    self.count_u64_below(n_int, frac, has_frac, thresh_u64)
+                let p_cond = pj / ctx.rem_p;
+                if p_cond <= f64::MIN_POSITIVE {
+                    (s0, s1, s2, s3) = advance_state_small(s0, s1, s2, s3, ctx.steps);
+                    ctx.rem_p -= pj;
+                    u11_lo = 2.0 * f64::MIN_POSITIVE * ctx.rem_p;
+                    sub_hi = 0.5 * f64::MIN_POSITIVE * ctx.rem_p;
+                    continue;
                 }
+                let (n0, n1, n2, n3, h) = count_u64_below_vals(
+                    s0, s1, s2, s3, ctx.n_int, ctx.frac, ctx.has_frac, 1u64 << 11,
+                );
+                s0 = n0;
+                s1 = n1;
+                s2 = n2;
+                s3 = n3;
+                h
             };
             if draw > 0.0 {
-                let draw = draw.min(rem_n);
+                let draw = draw.min(ctx.rem_n);
                 counts[i] += draw;
-                rem_n = (rem_n - draw).max(0.0);
-                if rem_n <= 0.0 {
-                    state.rem_n = 0.0;
+                ctx.rem_n = (ctx.rem_n - draw).max(0.0);
+                if ctx.rem_n <= 0.0 {
+                    ctx.s = [s0, s1, s2, s3];
                     return true;
                 }
-                n_int = rem_n.floor() as usize;
-                frac = rem_n - (n_int as f64);
-                has_frac = frac > 1e-12;
-                steps = n_int + usize::from(has_frac);
+                ctx.n_int = ctx.rem_n.floor() as usize;
+                ctx.frac = ctx.rem_n - (ctx.n_int as f64);
+                ctx.has_frac = ctx.frac > 1e-12;
+                ctx.steps = ctx.n_int + usize::from(ctx.has_frac);
             }
-            rem_p -= pj;
+            ctx.rem_p -= pj;
+            u11_lo = 2.0 * f64::MIN_POSITIVE * ctx.rem_p;
+            sub_hi = 0.5 * f64::MIN_POSITIVE * ctx.rem_p;
         }
-        state.rem_n = rem_n;
-        state.rem_p = rem_p;
-        state.n_int = n_int;
-        state.frac = frac;
-        state.has_frac = has_frac;
-        state.steps = steps;
+        ctx.s = [s0, s1, s2, s3];
         false
     }
 
-    /// Two-phase sequential conditional Binomial loop over explicit `u16` path IDs (`c_g > 50.0`).
-    fn alloc_seq_binom_ids(
-        &mut self,
-        ids: &[u16],
+    /// Cold exact per-path replay of `batch_paths` consecutive Phase 2 `u11` paths ending before
+    /// `(end_ri, end_pid)` across `runs`. Reconstructs the batch start on the cold path so the
+    /// hot loop needs zero batch-start tracking variables.
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn replay_u11_runs(
+        ctx: &mut U11ReplayCtx,
+        runs: &[(u16, u16)],
+        end_ri: usize,
+        end_pid: usize,
+        batch_paths: usize,
         pi: &[f64],
         counts: &mut [f64],
-        state: &mut SeqBinomState,
-    ) {
-        let len = ids.len();
-        let inv = state.inv;
-        let mut rem_n = state.rem_n;
-        let mut rem_p = state.rem_p;
-        let mut idx = 0usize;
-
-        while idx < len {
-            let pid = ids[idx] as usize;
-            let pi_val = pi[pid];
-            if pi_val > 0.0 {
-                let pj = pi_val * inv;
-                if pj > 0.0 {
-                    if pj >= rem_p {
-                        counts[pid] += rem_n;
-                        state.rem_n = 0.0;
-                        return;
-                    }
-                    if rem_n * pj <= 1.0e-16 * rem_p {
-                        self.advance_state(1);
-                    } else {
-                        let p_cond = pj / rem_p;
-                        let draw = self.binomial_continuous_gt50(rem_n, p_cond);
-                        if draw > 0.0 {
-                            counts[pid] += draw;
-                            rem_n = (rem_n - draw).max(0.0);
-                            if rem_n <= 0.0 {
-                                state.rem_n = 0.0;
-                                return;
-                            }
-                            if rem_n <= 50.0 {
-                                rem_p -= pj;
-                                idx += 1;
-                                break;
-                            }
-                        }
-                        rem_p -= pj;
-                    }
+        inv: f64,
+    ) -> bool {
+        let last_ri = runs.len() - 1;
+        let mut remaining = batch_paths;
+        let mut start_ri = if end_ri < runs.len() { end_ri } else { last_ri };
+        let start_pid;
+        let mut ri = start_ri;
+        loop {
+            let (rlo, rhi) = runs[ri];
+            let lo = rlo as usize;
+            let run_hi = (rhi as usize) - usize::from(ri == last_ri);
+            let hi = if ri == end_ri { end_pid } else { run_hi };
+            let mut pid = hi;
+            while pid > lo && remaining > 0 {
+                pid -= 1;
+                let pi_val = pi[pid];
+                if pi_val > 0.0 && pi_val * inv > 0.0 {
+                    remaining -= 1;
                 }
             }
-            idx += 1;
+            if remaining == 0 {
+                start_ri = ri;
+                start_pid = pid;
+                break;
+            }
+            if ri == 0 {
+                start_ri = 0;
+                start_pid = lo;
+                break;
+            }
+            ri -= 1;
         }
-        if idx == len {
-            state.rem_n = rem_n;
-            state.rem_p = rem_p;
-            return;
+        let limit_ri = if end_ri < runs.len() {
+            end_ri + 1
+        } else {
+            runs.len()
+        };
+        for ri in start_ri..limit_ri {
+            let (rlo, rhi) = runs[ri];
+            let run_hi = (rhi as usize) - usize::from(ri == last_ri);
+            let lo = if ri == start_ri {
+                start_pid
+            } else {
+                rlo as usize
+            };
+            let hi = if ri == end_ri { end_pid } else { run_hi };
+            if lo < hi && Self::replay_u11_slice(ctx, &pi[lo..hi], &mut counts[lo..hi], inv) {
+                return true;
+            }
         }
+        false
+    }
 
-        let mut n_int = rem_n.floor() as usize;
-        let mut frac = rem_n - (n_int as f64);
-        let mut has_frac = frac > 1e-12;
-        let mut steps = n_int + usize::from(has_frac);
-        for &pid16 in &ids[idx..] {
+    /// Cold exact per-path replay of `batch_paths` consecutive Phase 2 `u11` paths ending before
+    /// `end_i` in `ids`.
+    #[cold]
+    #[inline(never)]
+    fn replay_u11_ids(
+        ctx: &mut U11ReplayCtx,
+        ids: &[u16],
+        end_i: usize,
+        batch_paths: usize,
+        pi: &[f64],
+        counts: &mut [f64],
+        inv: f64,
+    ) -> bool {
+        let mut remaining = batch_paths;
+        let mut start_i = end_i;
+        while remaining > 0 && start_i > 0 {
+            start_i -= 1;
+            let pi_val = pi[ids[start_i] as usize];
+            if pi_val > 0.0 && pi_val * inv > 0.0 {
+                remaining -= 1;
+            }
+        }
+        let [mut s0, mut s1, mut s2, mut s3] = ctx.s;
+        let mut u11_lo = 2.0 * f64::MIN_POSITIVE * ctx.rem_p;
+        let mut sub_hi = 0.5 * f64::MIN_POSITIVE * ctx.rem_p;
+        for &pid16 in &ids[start_i..end_i] {
             let pid = pid16 as usize;
             let pi_val = pi[pid];
             if !(pi_val > 0.0) {
@@ -1009,34 +1325,523 @@ impl EventRng {
             if !(pj > 0.0) {
                 continue;
             }
-            if pj >= rem_p {
-                counts[pid] += rem_n;
-                state.rem_n = 0.0;
-                return;
-            }
-            let draw = if pj <= 5.5e-17 * rem_p {
-                if pj > 2.0 * f64::MIN_POSITIVE * rem_p {
-                    self.count_u64_below(n_int, frac, has_frac, 1u64 << 11)
-                } else if pj <= 0.5 * f64::MIN_POSITIVE * rem_p {
-                    self.advance_state(steps);
+            let draw = if pj > u11_lo {
+                let (n0, n1, n2, n3, h) = count_u64_below_vals(
+                    s0, s1, s2, s3, ctx.n_int, ctx.frac, ctx.has_frac, 1u64 << 11,
+                );
+                s0 = n0;
+                s1 = n1;
+                s2 = n2;
+                s3 = n3;
+                h
+            } else if pj <= sub_hi {
+                (s0, s1, s2, s3) = advance_state_small(s0, s1, s2, s3, ctx.steps);
+                continue;
+            } else {
+                let p_cond = pj / ctx.rem_p;
+                if p_cond <= f64::MIN_POSITIVE {
+                    (s0, s1, s2, s3) = advance_state_small(s0, s1, s2, s3, ctx.steps);
+                    ctx.rem_p -= pj;
+                    u11_lo = 2.0 * f64::MIN_POSITIVE * ctx.rem_p;
+                    sub_hi = 0.5 * f64::MIN_POSITIVE * ctx.rem_p;
                     continue;
-                } else {
-                    let p_cond = pj / rem_p;
-                    if p_cond <= f64::MIN_POSITIVE {
-                        self.advance_state(steps);
+                }
+                let (n0, n1, n2, n3, h) = count_u64_below_vals(
+                    s0, s1, s2, s3, ctx.n_int, ctx.frac, ctx.has_frac, 1u64 << 11,
+                );
+                s0 = n0;
+                s1 = n1;
+                s2 = n2;
+                s3 = n3;
+                h
+            };
+            if draw > 0.0 {
+                let draw = draw.min(ctx.rem_n);
+                counts[pid] += draw;
+                ctx.rem_n = (ctx.rem_n - draw).max(0.0);
+                if ctx.rem_n <= 0.0 {
+                    ctx.s = [s0, s1, s2, s3];
+                    return true;
+                }
+                ctx.n_int = ctx.rem_n.floor() as usize;
+                ctx.frac = ctx.rem_n - (ctx.n_int as f64);
+                ctx.has_frac = ctx.frac > 1e-12;
+                ctx.steps = ctx.n_int + usize::from(ctx.has_frac);
+            }
+            ctx.rem_p -= pj;
+            u11_lo = 2.0 * f64::MIN_POSITIVE * ctx.rem_p;
+            sub_hi = 0.5 * f64::MIN_POSITIVE * ctx.rem_p;
+        }
+        ctx.s = [s0, s1, s2, s3];
+        false
+    }
+
+    /// Cold fallback for the 6 subnormal-product `rem_p` values near `1e-307` where
+    /// `rem_p - 5.5e-17 * rem_p != rem_p` so `u11_batch_hi == 0.0`.
+    #[cold]
+    #[allow(clippy::too_many_arguments)]
+    fn draw_u11_unbatched_cold(
+        s: &mut [u64; 4],
+        pj: f64,
+        rem_p: &mut f64,
+        n_int: usize,
+        frac: f64,
+        has_frac: bool,
+        steps: usize,
+    ) -> (f64, bool) {
+        let [mut s0, mut s1, mut s2, mut s3] = *s;
+        let u11_lo = 2.0 * f64::MIN_POSITIVE * *rem_p;
+        let sub_hi = 0.5 * f64::MIN_POSITIVE * *rem_p;
+        if pj > u11_lo {
+            let (n0, n1, n2, n3, h) =
+                count_u64_below_vals(s0, s1, s2, s3, n_int, frac, has_frac, 1u64 << 11);
+            *s = [n0, n1, n2, n3];
+            (h, false)
+        } else if pj <= sub_hi {
+            (s0, s1, s2, s3) = advance_state_small(s0, s1, s2, s3, steps);
+            *s = [s0, s1, s2, s3];
+            (0.0, true)
+        } else {
+            let p_cond = pj / *rem_p;
+            if p_cond <= f64::MIN_POSITIVE {
+                (s0, s1, s2, s3) = advance_state_small(s0, s1, s2, s3, steps);
+                *s = [s0, s1, s2, s3];
+                *rem_p -= pj;
+                return (0.0, true);
+            }
+            let (n0, n1, n2, n3, h) =
+                count_u64_below_vals(s0, s1, s2, s3, n_int, frac, has_frac, 1u64 << 11);
+            *s = [n0, n1, n2, n3];
+            (h, false)
+        }
+    }
+
+    /// Two-phase sequential conditional Binomial loop over one or more run intervals (`c_g > 50.0`),
+    /// hoisting invariant `rem_p` bounds, keeping `[s0, s1, s2, s3]` in registers, and batching
+    /// Phase 1 tiny-`pj` advances and Phase 2 `u11` paths across run boundaries.
+    /// Returns remaining unallocated mass `rem_n` for `last_pid`.
+    fn alloc_seq_binom_runs(
+        &mut self,
+        runs: &[(u16, u16)],
+        pi: &[f64],
+        counts: &mut [f64],
+        c_g: f64,
+        inv: f64,
+    ) -> f64 {
+        let num_runs = runs.len();
+        let last_ri = num_runs - 1;
+        let mut rem_n = c_g;
+        let mut rem_p = 1.0f64;
+        let mut p1_rhs = 1.0e-16 * rem_p;
+        let [mut s0, mut s1, mut s2, mut s3] = self.s;
+        let mut pending_adv = 0usize;
+        let mut p2_start_ri = num_runs;
+        let mut p2_start_pid = 0usize;
+
+        'phase1: for (ri, &(rlo, rhi)) in runs.iter().enumerate() {
+            let lo = rlo as usize;
+            let hi = (rhi as usize) - usize::from(ri == last_ri);
+            if lo >= hi {
+                continue;
+            }
+            let pi_run = &pi[lo..hi];
+            let counts_run = &mut counts[lo..hi];
+            let rlen = pi_run.len().min(counts_run.len());
+            for off in 0..rlen {
+                let pj = pi_run[off] * inv;
+                if rem_n * pj <= p1_rhs {
+                    pending_adv += usize::from(pj > 0.0);
+                    continue;
+                }
+                if !(pj > 0.0) {
+                    continue;
+                }
+                if pj >= rem_p {
+                    if pending_adv > 0 {
+                        (s0, s1, s2, s3) = advance_state_vals(s0, s1, s2, s3, pending_adv);
+                    }
+                    self.s = [s0, s1, s2, s3];
+                    counts_run[off] += rem_n;
+                    return 0.0;
+                }
+                if pending_adv > 0 {
+                    (s0, s1, s2, s3) = advance_state_vals(s0, s1, s2, s3, pending_adv);
+                    pending_adv = 0;
+                }
+                self.s = [s0, s1, s2, s3];
+                let p_cond = pj / rem_p;
+                let draw = self.binomial_continuous_gt50(rem_n, p_cond);
+                [s0, s1, s2, s3] = self.s;
+                if draw > 0.0 {
+                    counts_run[off] += draw;
+                    rem_n = (rem_n - draw).max(0.0);
+                    if rem_n <= 0.0 {
+                        return 0.0;
+                    }
+                    if rem_n <= 50.0 {
                         rem_p -= pj;
+                        p2_start_ri = ri;
+                        p2_start_pid = lo + off + 1;
+                        break 'phase1;
+                    }
+                }
+                rem_p -= pj;
+                p1_rhs = 1.0e-16 * rem_p;
+            }
+        }
+        if pending_adv > 0 {
+            (s0, s1, s2, s3) = advance_state_vals(s0, s1, s2, s3, pending_adv);
+        }
+        if p2_start_ri == num_runs {
+            self.s = [s0, s1, s2, s3];
+            return rem_n;
+        }
+
+        let mut n_int = rem_n.floor() as usize;
+        let mut frac = rem_n - (n_int as f64);
+        let mut has_frac = frac > 1e-12;
+        let mut steps = n_int + usize::from(has_frac);
+        let mut u11_hi = 5.5e-17 * rem_p;
+        let mut u11_batch_hi = if rem_p - u11_hi == rem_p { u11_hi } else { 0.0 };
+        let mut batch_paths = 0usize;
+
+        for ri in p2_start_ri..num_runs {
+            let (rlo, rhi) = runs[ri];
+            let lo = if ri == p2_start_ri {
+                p2_start_pid
+            } else {
+                rlo as usize
+            };
+            let hi = (rhi as usize) - usize::from(ri == last_ri);
+            if lo >= hi {
+                continue;
+            }
+            let pi_run = &pi[lo..hi];
+            let rlen = pi_run.len();
+            for off in 0..rlen {
+                let pj = pi_run[off] * inv;
+                if pj <= u11_batch_hi {
+                    batch_paths += usize::from(pj > 0.0);
+                    continue;
+                }
+                if !(pj > 0.0) {
+                    continue;
+                }
+                let pid = lo + off;
+                if batch_paths > 0 {
+                    let total_steps = batch_paths * steps;
+                    let (sv0, sv1, sv2, sv3) = (s0, s1, s2, s3);
+                    let maybe_hit = if total_steps >= XOSHIRO_JUMP_STRIDE + 38 {
+                        let mut arr = [s0, s1, s2, s3];
+                        let h = scan_u11_multi_lane(&mut arr, total_steps);
+                        [s0, s1, s2, s3] = arr;
+                        h
+                    } else {
+                        let (n0, n1, n2, n3, h) =
+                            scan_u11_1lane_pair(s0, s1, s2, s3, total_steps);
+                        s0 = n0;
+                        s1 = n1;
+                        s2 = n2;
+                        s3 = n3;
+                        h
+                    };
+                    if maybe_hit {
+                        let mut ctx = U11ReplayCtx {
+                            s: [sv0, sv1, sv2, sv3],
+                            rem_n,
+                            rem_p,
+                            n_int,
+                            frac,
+                            has_frac,
+                            steps,
+                        };
+                        if Self::replay_u11_runs(
+                            &mut ctx,
+                            runs,
+                            ri,
+                            pid,
+                            batch_paths,
+                            pi,
+                            counts,
+                            inv,
+                        ) {
+                            self.s = ctx.s;
+                            return 0.0;
+                        }
+                        [s0, s1, s2, s3] = ctx.s;
+                        rem_n = ctx.rem_n;
+                        rem_p = ctx.rem_p;
+                        n_int = ctx.n_int;
+                        frac = ctx.frac;
+                        has_frac = ctx.has_frac;
+                        steps = ctx.steps;
+                        u11_hi = 5.5e-17 * rem_p;
+                        u11_batch_hi = if rem_p - u11_hi == rem_p { u11_hi } else { 0.0 };
+                    }
+                    batch_paths = 0;
+                }
+                if pj >= rem_p {
+                    counts[pid] += rem_n;
+                    self.s = [s0, s1, s2, s3];
+                    return 0.0;
+                }
+                let draw = if pj <= u11_hi {
+                    let mut arr = [s0, s1, s2, s3];
+                    let (d, skip_sub) = Self::draw_u11_unbatched_cold(
+                        &mut arr, pj, &mut rem_p, n_int, frac, has_frac, steps,
+                    );
+                    [s0, s1, s2, s3] = arr;
+                    if skip_sub {
+                        u11_hi = 5.5e-17 * rem_p;
+                        u11_batch_hi = if rem_p - u11_hi == rem_p { u11_hi } else { 0.0 };
                         continue;
                     }
-                    self.count_u64_below(n_int, frac, has_frac, 1u64 << 11)
+                    d
+                } else {
+                    let p_cond = pj / rem_p;
+                    if p_cond > 1.0 - f64::EPSILON {
+                        (s0, s1, s2, s3) = advance_state_small(s0, s1, s2, s3, steps);
+                        (n_int as f64) + if has_frac { frac } else { 0.0 }
+                    } else {
+                        let thresh_u64 = ((p_cond * ((1u64 << 53) as f64)).ceil() as u64) << 11;
+                        let (n0, n1, n2, n3, h) = count_u64_below_vals(
+                            s0, s1, s2, s3, n_int, frac, has_frac, thresh_u64,
+                        );
+                        s0 = n0;
+                        s1 = n1;
+                        s2 = n2;
+                        s3 = n3;
+                        h
+                    }
+                };
+                if draw > 0.0 {
+                    let draw = draw.min(rem_n);
+                    counts[pid] += draw;
+                    rem_n = (rem_n - draw).max(0.0);
+                    if rem_n <= 0.0 {
+                        self.s = [s0, s1, s2, s3];
+                        return 0.0;
+                    }
+                    n_int = rem_n.floor() as usize;
+                    frac = rem_n - (n_int as f64);
+                    has_frac = frac > 1e-12;
+                    steps = n_int + usize::from(has_frac);
                 }
+                rem_p -= pj;
+                u11_hi = 5.5e-17 * rem_p;
+                u11_batch_hi = if rem_p - u11_hi == rem_p { u11_hi } else { 0.0 };
+            }
+        }
+
+        if batch_paths > 0 {
+            let total_steps = batch_paths * steps;
+            let (sv0, sv1, sv2, sv3) = (s0, s1, s2, s3);
+            let maybe_hit = if total_steps >= XOSHIRO_JUMP_STRIDE + 38 {
+                let mut arr = [s0, s1, s2, s3];
+                let h = scan_u11_multi_lane(&mut arr, total_steps);
+                [s0, s1, s2, s3] = arr;
+                h
+            } else {
+                let (n0, n1, n2, n3, h) = scan_u11_1lane_pair(s0, s1, s2, s3, total_steps);
+                s0 = n0;
+                s1 = n1;
+                s2 = n2;
+                s3 = n3;
+                h
+            };
+            if maybe_hit {
+                let mut ctx = U11ReplayCtx {
+                    s: [sv0, sv1, sv2, sv3],
+                    rem_n,
+                    rem_p,
+                    n_int,
+                    frac,
+                    has_frac,
+                    steps,
+                };
+                if Self::replay_u11_runs(
+                    &mut ctx,
+                    runs,
+                    num_runs,
+                    0,
+                    batch_paths,
+                    pi,
+                    counts,
+                    inv,
+                ) {
+                    self.s = ctx.s;
+                    return 0.0;
+                }
+                [s0, s1, s2, s3] = ctx.s;
+                rem_n = ctx.rem_n;
+            }
+        }
+        self.s = [s0, s1, s2, s3];
+        rem_n
+    }
+
+    /// Two-phase sequential conditional Binomial loop over explicit `u16` path IDs (`c_g > 50.0`).
+    /// Returns remaining unallocated mass `rem_n` for `last_pid`.
+    fn alloc_seq_binom_ids(
+        &mut self,
+        ids: &[u16],
+        pi: &[f64],
+        counts: &mut [f64],
+        c_g: f64,
+        inv: f64,
+    ) -> f64 {
+        let len = ids.len();
+        let mut rem_n = c_g;
+        let mut rem_p = 1.0f64;
+        let mut p1_rhs = 1.0e-16 * rem_p;
+        let [mut s0, mut s1, mut s2, mut s3] = self.s;
+        let mut pending_adv = 0usize;
+        let mut idx = 0usize;
+
+        while idx < len {
+            let pid = ids[idx] as usize;
+            let pj = pi[pid] * inv;
+            if rem_n * pj <= p1_rhs {
+                pending_adv += usize::from(pj > 0.0);
+                idx += 1;
+                continue;
+            }
+            if !(pj > 0.0) {
+                idx += 1;
+                continue;
+            }
+            if pj >= rem_p {
+                if pending_adv > 0 {
+                    (s0, s1, s2, s3) = advance_state_vals(s0, s1, s2, s3, pending_adv);
+                }
+                self.s = [s0, s1, s2, s3];
+                counts[pid] += rem_n;
+                return 0.0;
+            }
+            if pending_adv > 0 {
+                (s0, s1, s2, s3) = advance_state_vals(s0, s1, s2, s3, pending_adv);
+                pending_adv = 0;
+            }
+            self.s = [s0, s1, s2, s3];
+            let p_cond = pj / rem_p;
+            let draw = self.binomial_continuous_gt50(rem_n, p_cond);
+            [s0, s1, s2, s3] = self.s;
+            if draw > 0.0 {
+                counts[pid] += draw;
+                rem_n = (rem_n - draw).max(0.0);
+                if rem_n <= 0.0 {
+                    return 0.0;
+                }
+                if rem_n <= 50.0 {
+                    rem_p -= pj;
+                    idx += 1;
+                    break;
+                }
+            }
+            rem_p -= pj;
+            p1_rhs = 1.0e-16 * rem_p;
+            idx += 1;
+        }
+        if pending_adv > 0 {
+            (s0, s1, s2, s3) = advance_state_vals(s0, s1, s2, s3, pending_adv);
+        }
+        if idx == len {
+            self.s = [s0, s1, s2, s3];
+            return rem_n;
+        }
+
+        let mut n_int = rem_n.floor() as usize;
+        let mut frac = rem_n - (n_int as f64);
+        let mut has_frac = frac > 1e-12;
+        let mut steps = n_int + usize::from(has_frac);
+        let mut u11_hi = 5.5e-17 * rem_p;
+        let mut u11_batch_hi = if rem_p - u11_hi == rem_p { u11_hi } else { 0.0 };
+        let mut batch_paths = 0usize;
+
+        for i in idx..len {
+            let pid = ids[i] as usize;
+            let pj = pi[pid] * inv;
+            if pj <= u11_batch_hi {
+                batch_paths += usize::from(pj > 0.0);
+                continue;
+            }
+            if !(pj > 0.0) {
+                continue;
+            }
+            if batch_paths > 0 {
+                let total_steps = batch_paths * steps;
+                let (sv0, sv1, sv2, sv3) = (s0, s1, s2, s3);
+                let maybe_hit = if total_steps >= XOSHIRO_JUMP_STRIDE + 38 {
+                    let mut arr = [s0, s1, s2, s3];
+                    let h = scan_u11_multi_lane(&mut arr, total_steps);
+                    [s0, s1, s2, s3] = arr;
+                    h
+                } else {
+                    let (n0, n1, n2, n3, h) = scan_u11_1lane_pair(s0, s1, s2, s3, total_steps);
+                    s0 = n0;
+                    s1 = n1;
+                    s2 = n2;
+                    s3 = n3;
+                    h
+                };
+                if maybe_hit {
+                    let mut ctx = U11ReplayCtx {
+                        s: [sv0, sv1, sv2, sv3],
+                        rem_n,
+                        rem_p,
+                        n_int,
+                        frac,
+                        has_frac,
+                        steps,
+                    };
+                    if Self::replay_u11_ids(&mut ctx, ids, i, batch_paths, pi, counts, inv) {
+                        self.s = ctx.s;
+                        return 0.0;
+                    }
+                    [s0, s1, s2, s3] = ctx.s;
+                    rem_n = ctx.rem_n;
+                    rem_p = ctx.rem_p;
+                    n_int = ctx.n_int;
+                    frac = ctx.frac;
+                    has_frac = ctx.has_frac;
+                    steps = ctx.steps;
+                    u11_hi = 5.5e-17 * rem_p;
+                    u11_batch_hi = if rem_p - u11_hi == rem_p { u11_hi } else { 0.0 };
+                }
+                batch_paths = 0;
+            }
+            if pj >= rem_p {
+                counts[pid] += rem_n;
+                self.s = [s0, s1, s2, s3];
+                return 0.0;
+            }
+            let draw = if pj <= u11_hi {
+                let mut arr = [s0, s1, s2, s3];
+                let (d, skip_sub) = Self::draw_u11_unbatched_cold(
+                    &mut arr, pj, &mut rem_p, n_int, frac, has_frac, steps,
+                );
+                [s0, s1, s2, s3] = arr;
+                if skip_sub {
+                    u11_hi = 5.5e-17 * rem_p;
+                    u11_batch_hi = if rem_p - u11_hi == rem_p { u11_hi } else { 0.0 };
+                    continue;
+                }
+                d
             } else {
                 let p_cond = pj / rem_p;
                 if p_cond > 1.0 - f64::EPSILON {
-                    self.advance_state(steps);
+                    (s0, s1, s2, s3) = advance_state_small(s0, s1, s2, s3, steps);
                     (n_int as f64) + if has_frac { frac } else { 0.0 }
                 } else {
                     let thresh_u64 = ((p_cond * ((1u64 << 53) as f64)).ceil() as u64) << 11;
-                    self.count_u64_below(n_int, frac, has_frac, thresh_u64)
+                    let (n0, n1, n2, n3, h) = count_u64_below_vals(
+                        s0, s1, s2, s3, n_int, frac, has_frac, thresh_u64,
+                    );
+                    s0 = n0;
+                    s1 = n1;
+                    s2 = n2;
+                    s3 = n3;
+                    h
                 }
             };
             if draw > 0.0 {
@@ -1044,8 +1849,8 @@ impl EventRng {
                 counts[pid] += draw;
                 rem_n = (rem_n - draw).max(0.0);
                 if rem_n <= 0.0 {
-                    state.rem_n = 0.0;
-                    return;
+                    self.s = [s0, s1, s2, s3];
+                    return 0.0;
                 }
                 n_int = rem_n.floor() as usize;
                 frac = rem_n - (n_int as f64);
@@ -1053,8 +1858,46 @@ impl EventRng {
                 steps = n_int + usize::from(has_frac);
             }
             rem_p -= pj;
+            u11_hi = 5.5e-17 * rem_p;
+            u11_batch_hi = if rem_p - u11_hi == rem_p { u11_hi } else { 0.0 };
         }
-        state.rem_n = rem_n;
+
+        if batch_paths > 0 {
+            let total_steps = batch_paths * steps;
+            let (sv0, sv1, sv2, sv3) = (s0, s1, s2, s3);
+            let maybe_hit = if total_steps >= XOSHIRO_JUMP_STRIDE + 38 {
+                let mut arr = [s0, s1, s2, s3];
+                let h = scan_u11_multi_lane(&mut arr, total_steps);
+                [s0, s1, s2, s3] = arr;
+                h
+            } else {
+                let (n0, n1, n2, n3, h) = scan_u11_1lane_pair(s0, s1, s2, s3, total_steps);
+                s0 = n0;
+                s1 = n1;
+                s2 = n2;
+                s3 = n3;
+                h
+            };
+            if maybe_hit {
+                let mut ctx = U11ReplayCtx {
+                    s: [sv0, sv1, sv2, sv3],
+                    rem_n,
+                    rem_p,
+                    n_int,
+                    frac,
+                    has_frac,
+                    steps,
+                };
+                if Self::replay_u11_ids(&mut ctx, ids, len, batch_paths, pi, counts, inv) {
+                    self.s = ctx.s;
+                    return 0.0;
+                }
+                [s0, s1, s2, s3] = ctx.s;
+                rem_n = ctx.rem_n;
+            }
+        }
+        self.s = [s0, s1, s2, s3];
+        rem_n
     }
 
     /// Draw `n_int` unit trials plus optional fractional trial `frac` from a strictly-increasing
@@ -1521,34 +2364,21 @@ impl EventRng {
                 self.multinomial_allocate_ambig_dense_fallback(ambig, g, inv, pi, counts);
                 return;
             }
-            let mut state = SeqBinomState::new(c_g, inv);
-            match g.kind {
+            let rem_n = match g.kind {
                 GroupKind::SingleRun => {
-                    self.alloc_seq_binom_slice(
-                        &pi[start..end - 1],
-                        &mut counts[start..end - 1],
-                        &mut state,
-                    );
+                    let single = [(start as u16, end as u16)];
+                    self.alloc_seq_binom_runs(&single, pi, counts, c_g, inv)
                 }
                 GroupKind::Runs => {
-                    let run_slice = &ambig.runs[start..end];
-                    let last_ri = run_slice.len() - 1;
-                    for (ri, &(rlo, rhi)) in run_slice.iter().enumerate() {
-                        let lo = rlo as usize;
-                        let hi = (rhi as usize) - usize::from(ri == last_ri);
-                        if self.alloc_seq_binom_slice(&pi[lo..hi], &mut counts[lo..hi], &mut state)
-                        {
-                            break;
-                        }
-                    }
+                    self.alloc_seq_binom_runs(&ambig.runs[start..end], pi, counts, c_g, inv)
                 }
                 GroupKind::Ids => {
                     let id_slice = &ambig.ids[start..end];
-                    self.alloc_seq_binom_ids(&id_slice[..k - 1], pi, counts, &mut state);
+                    self.alloc_seq_binom_ids(&id_slice[..k - 1], pi, counts, c_g, inv)
                 }
-            }
-            if state.rem_n > 0.0 {
-                counts[last_pid] += state.rem_n;
+            };
+            if rem_n > 0.0 {
+                counts[last_pid] += rem_n;
             }
         } else {
             let pj = 1.0 / (k as f64);
