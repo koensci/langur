@@ -35,11 +35,16 @@ pub(crate) enum GroupKind {
 #[derive(Copy, Clone, Debug)]
 pub(crate) struct AmbigGroup {
     pub(crate) kind: GroupKind,
+    /// Optional index of an earlier group in `AmbigRuns::groups` with identical path membership
+    /// whose `denom` can be reused bit-identically in `local_em_e_step` (`u16::MAX` = none).
+    pub(crate) denom_src: u16,
     pub(crate) start: u32,
     pub(crate) end: u32,
     pub(crate) num_paths: u32,
     pub(crate) weight: f64,
 }
+
+const _: () = assert!(std::mem::size_of::<AmbigGroup>() == 24);
 
 /// Flat contiguous CSR storage for ambiguous compatible-path groups shared between
 /// `solve_local_path_em` and `sample_complex_event_gibbs_runs`.
@@ -70,9 +75,23 @@ impl AmbigRuns {
     /// for tandem UTR EM groups).
     #[inline]
     pub(crate) fn push_single_run(&mut self, lo: u32, hi: u32, weight: f64) {
+        self.push_single_run_with_denom_src(lo, hi, weight, u16::MAX);
+    }
+
+    /// Push a single contiguous `[lo, hi)` group with an optional `denom_src` link to an earlier
+    /// identical group (`u16::MAX` = none).
+    #[inline]
+    pub(crate) fn push_single_run_with_denom_src(
+        &mut self,
+        lo: u32,
+        hi: u32,
+        weight: f64,
+        denom_src: u16,
+    ) {
         debug_assert!(lo < hi);
         self.groups.push(AmbigGroup {
             kind: GroupKind::SingleRun,
+            denom_src,
             start: lo,
             end: hi,
             num_paths: hi - lo,
@@ -92,6 +111,7 @@ impl AmbigRuns {
         }
         self.groups.push(AmbigGroup {
             kind: GroupKind::SingleRun,
+            denom_src: u16::MAX,
             start: lo32,
             end: hi32,
             num_paths: hi32 - lo32,
@@ -131,6 +151,7 @@ impl AmbigRuns {
             let end = self.ids.len() as u32;
             self.groups.push(AmbigGroup {
                 kind: GroupKind::Ids,
+                denom_src: u16::MAX,
                 start,
                 end,
                 num_paths: num_paths32,
@@ -151,6 +172,7 @@ impl AmbigRuns {
             let end = self.runs.len() as u32;
             self.groups.push(AmbigGroup {
                 kind: GroupKind::Runs,
+                denom_src: u16::MAX,
                 start,
                 end,
                 num_paths: num_paths32,
@@ -209,6 +231,7 @@ impl AmbigRuns {
                         let end = out.ids.len() as u32;
                         out.groups.push(AmbigGroup {
                             kind: GroupKind::Ids,
+                            denom_src: u16::MAX,
                             start,
                             end,
                             num_paths: k as u32,
@@ -220,6 +243,7 @@ impl AmbigRuns {
                         let end = out.runs.len() as u32;
                         out.groups.push(AmbigGroup {
                             kind: GroupKind::Runs,
+                            denom_src: u16::MAX,
                             start,
                             end,
                             num_paths: k as u32,
@@ -233,6 +257,7 @@ impl AmbigRuns {
                 let end = out.ids.len() as u32;
                 out.groups.push(AmbigGroup {
                     kind: GroupKind::Ids,
+                    denom_src: u16::MAX,
                     start,
                     end,
                     num_paths: k as u32,
