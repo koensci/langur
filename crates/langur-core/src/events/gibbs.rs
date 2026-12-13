@@ -669,19 +669,82 @@ impl EventRng {
         theta_sum
     }
 
-    /// Exact Knuth Poisson sampler for small rate `lambda` (used only when `lambda < 10.0`).
-    fn poisson_small(&mut self, lambda: f64) -> u64 {
-        if lambda <= 0.0 {
-            return 0;
-        }
+    /// Strict `[lb, ub]` bracket around `(-lambda).exp()` for finite `0.0 < lambda <= 500.0`,
+    /// using Cody-Waite `ln(2)` range reduction and a degree-7 Estrin Taylor polynomial on
+    /// `|r| <= ln(2)/2`, scaled by exact `2^-n` with a `1e-7` relative safety margin (>14x the
+    /// worst-case truncation, rounding, and libm error).
+    #[inline]
+    fn exp_neg_bracket(lambda: f64) -> (f64, f64) {
+        const INV_LN2: f64 = std::f64::consts::LOG2_E;
+        const LN2_HI: f64 = 0.6931471803691238;
+        const LN2_LO: f64 = 1.9082149292705877e-10;
+        let n_f = (lambda * INV_LN2).round();
+        let n = n_f as i32;
+        let r = (lambda - n_f * LN2_HI) - n_f * LN2_LO;
+        let r2 = r * r;
+        let r4 = r2 * r2;
+        let a = 1.0 - r;
+        let b = 0.5 - (1.0 / 6.0) * r;
+        let c = (1.0 / 24.0) - (1.0 / 120.0) * r;
+        let d = (1.0 / 720.0) - (1.0 / 5040.0) * r;
+        let poly = (a + r2 * b) + r4 * (c + r2 * d);
+        let scale = f64::from_bits(((1023 - n) as u64) << 52);
+        let approx = poly * scale;
+        (approx * (1.0 - 1e-7), approx * (1.0 + 1e-7))
+    }
+
+    /// Cold exact-libm tie-breaker for `poisson_small` when `lambda > 500.0` (or `NaN`) or a
+    /// Knuth product `p` falls inside the narrow `2e-7` uncertainty band `(lb, ub]`.
+    #[cold]
+    fn poisson_small_exact_tail(&mut self, lambda: f64, mut k: u64, mut p: f64) -> u64 {
         let l = (-lambda).exp();
-        let mut k = 0u64;
-        let mut p = 1.0f64;
+        if p <= l {
+            return k - 1;
+        }
         loop {
             k += 1;
             p *= self.uniform_open();
             if p <= l {
                 return k - 1;
+            }
+        }
+    }
+
+    /// Exact Knuth Poisson sampler for small rate `lambda` (used only when `lambda < 10.0`).
+    fn poisson_small(&mut self, lambda: f64) -> u64 {
+        if lambda <= 0.0 {
+            return 0;
+        }
+        const INV_2P53: f64 = 1.0 / ((1u64 << 53) as f64);
+        let u_raw = (self.next_u64() >> 11) as f64 * INV_2P53;
+        if lambda <= 1.0 {
+            const ONE_MINUS_GUARD: f64 = 1.0 - 1e-14;
+            let lb = (ONE_MINUS_GUARD - lambda) + lambda * lambda * (0.5 - 0.17 * lambda);
+            if u_raw <= lb {
+                return 0;
+            }
+        }
+        let u = u_raw.clamp(f64::MIN_POSITIVE, 1.0 - f64::EPSILON);
+        if !(lambda <= 500.0) {
+            return self.poisson_small_exact_tail(lambda, 1, u);
+        }
+        let (lb, ub) = Self::exp_neg_bracket(lambda);
+        if u <= ub {
+            if u <= lb {
+                return 0;
+            }
+            return self.poisson_small_exact_tail(lambda, 1, u);
+        }
+        let mut k = 1u64;
+        let mut p = u;
+        loop {
+            k += 1;
+            p *= self.uniform_open();
+            if p <= ub {
+                if p <= lb {
+                    return k - 1;
+                }
+                return self.poisson_small_exact_tail(lambda, k, p);
             }
         }
     }
