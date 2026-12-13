@@ -324,6 +324,49 @@ impl PriorGammaParams {
     }
 }
 
+/// Monotonic state for sequential conditional Binomial allocation (`c_g > 50.0`) across runs.
+///
+/// Tracks the one-way `rem_n > 50.0 -> rem_n <= 50.0` transition so `(n_int, frac, has_frac, steps)`
+/// are hoisted across zero-draw paths and across run boundaries.
+struct SeqBinomState {
+    inv: f64,
+    rem_n: f64,
+    rem_p: f64,
+    small_n: bool,
+    n_int: usize,
+    frac: f64,
+    has_frac: bool,
+    steps: usize,
+}
+
+impl SeqBinomState {
+    #[inline]
+    fn new(c_g: f64, inv: f64) -> Self {
+        Self {
+            inv,
+            rem_n: c_g,
+            rem_p: 1.0,
+            small_n: false,
+            n_int: 0,
+            frac: 0.0,
+            has_frac: false,
+            steps: 0,
+        }
+    }
+
+    #[inline]
+    fn update_small_n(&mut self) {
+        self.small_n = true;
+        let n_int = self.rem_n.floor() as usize;
+        let frac = self.rem_n - (n_int as f64);
+        let has_frac = frac > 1e-12;
+        self.n_int = n_int;
+        self.frac = frac;
+        self.has_frac = has_frac;
+        self.steps = n_int + usize::from(has_frac);
+    }
+}
+
 /// Fast deterministic `Xoshiro256++` PRNG seeded via `SplitMix64`.
 struct EventRng {
     s: [u64; 4],
@@ -371,6 +414,65 @@ impl EventRng {
         self.s[2] ^= t;
         self.s[3] = self.s[3].rotate_left(45);
         res
+    }
+
+    /// Advance the `Xoshiro256++` state by `steps` transitions in register-local variables without
+    /// computing the output scrambler (`spare_normal` is preserved).
+    #[inline]
+    fn advance_state(&mut self, steps: usize) {
+        let [mut s0, mut s1, mut s2, mut s3] = self.s;
+        for _ in 0..steps {
+            let t = s1 << 17;
+            s2 ^= s0;
+            s3 ^= s1;
+            s1 ^= s2;
+            s0 ^= s3;
+            s2 ^= t;
+            s3 = s3.rotate_left(45);
+        }
+        self.s = [s0, s1, s2, s3];
+    }
+
+    /// Count Bernoulli hits across `n_int` unit trials plus optional fractional trial `frac`
+    /// where a hit is `next_u64() < thresh_u64` (exact integer equivalent of
+    /// `uniform_open() < p` for `f64::MIN_POSITIVE < p <= 1.0 - f64::EPSILON`).
+    #[inline]
+    fn count_u64_below(
+        &mut self,
+        n_int: usize,
+        frac: f64,
+        has_frac: bool,
+        thresh_u64: u64,
+    ) -> f64 {
+        let [mut s0, mut s1, mut s2, mut s3] = self.s;
+        let mut hits_int = 0u64;
+        for _ in 0..n_int {
+            let res = s0.wrapping_add(s3).rotate_left(23).wrapping_add(s0);
+            let t = s1 << 17;
+            s2 ^= s0;
+            s3 ^= s1;
+            s1 ^= s2;
+            s0 ^= s3;
+            s2 ^= t;
+            s3 = s3.rotate_left(45);
+            hits_int += u64::from(res < thresh_u64);
+        }
+        let mut hits = hits_int as f64;
+        if has_frac {
+            let res = s0.wrapping_add(s3).rotate_left(23).wrapping_add(s0);
+            let t = s1 << 17;
+            s2 ^= s0;
+            s3 ^= s1;
+            s1 ^= s2;
+            s0 ^= s3;
+            s2 ^= t;
+            s3 = s3.rotate_left(45);
+            if res < thresh_u64 {
+                hits += frac;
+            }
+        }
+        self.s = [s0, s1, s2, s3];
+        hits
     }
 
     /// Uniform float strictly in `(0.0, 1.0)`.
@@ -537,6 +639,23 @@ impl EventRng {
         probs.len() - 1
     }
 
+    /// Draw from `Binomial(n, p)` for `n > 50.0` and `0.0 < p < 1.0`.
+    #[inline]
+    fn binomial_continuous_gt50(&mut self, n: f64, p: f64) -> f64 {
+        let mu = n * p;
+        let q = 1.0 - p;
+        let mu_comp = n * q;
+        if mu >= 10.0 && mu_comp >= 10.0 {
+            let sd = (mu * q).sqrt();
+            (mu + sd * self.normal()).clamp(0.0, n)
+        } else if mu < 10.0 {
+            (self.poisson_small(mu) as f64).min(n)
+        } else {
+            let comp = (self.poisson_small(mu_comp) as f64).min(n);
+            (n - comp).max(0.0)
+        }
+    }
+
     /// Draw from `Binomial(n, p)` (allowing non-negative fractional `n`) in `O(1)` time for `n > 50`.
     ///
     /// - For `n <= 50`: exact Bernoulli sum over `floor(n)` plus fractional residual `frac` via Bernoulli(`p`).
@@ -552,30 +671,266 @@ impl EventRng {
         if n <= 50.0 {
             let n_int = n.floor() as usize;
             let frac = n - (n_int as f64);
-            let mut hits = 0.0;
-            for _ in 0..n_int {
-                if self.uniform_open() < p {
-                    hits += 1.0;
-                }
+            let has_frac = frac > 1e-12;
+            if p <= f64::MIN_POSITIVE {
+                self.advance_state(n_int + usize::from(has_frac));
+                return 0.0;
             }
-            if frac > 1e-12 && self.uniform_open() < p {
-                hits += frac;
+            if p > 1.0 - f64::EPSILON {
+                self.advance_state(n_int + usize::from(has_frac));
+                let hits = (n_int as f64) + if has_frac { frac } else { 0.0 };
+                return hits.clamp(0.0, n);
             }
-            return hits.clamp(0.0, n);
+            let thresh_u64 = ((p * ((1u64 << 53) as f64)).ceil() as u64) << 11;
+            return self
+                .count_u64_below(n_int, frac, has_frac, thresh_u64)
+                .clamp(0.0, n);
         }
 
-        let mu = n * p;
-        let q = 1.0 - p;
-        let mu_comp = n * q;
-        if mu >= 10.0 && mu_comp >= 10.0 {
-            let sd = (mu * q).sqrt();
-            (mu + sd * self.normal()).clamp(0.0, n)
-        } else if mu < 10.0 {
-            (self.poisson_small(mu) as f64).min(n)
-        } else {
-            let comp = (self.poisson_small(mu_comp) as f64).min(n);
-            (n - comp).max(0.0)
+        self.binomial_continuous_gt50(n, p)
+    }
+
+    /// Two-phase sequential conditional Binomial loop over a contiguous path slice (`c_g > 50.0`).
+    /// Returns `true` when `rem_n` reaches `0.0` so the caller should stop processing runs.
+    fn alloc_seq_binom_slice(
+        &mut self,
+        pi: &[f64],
+        counts: &mut [f64],
+        state: &mut SeqBinomState,
+    ) -> bool {
+        let len = pi.len().min(counts.len());
+        let inv = state.inv;
+        let mut rem_n = state.rem_n;
+        let mut rem_p = state.rem_p;
+        let mut idx = 0usize;
+
+        if !state.small_n {
+            while idx < len {
+                let pi_val = pi[idx];
+                if pi_val > 0.0 {
+                    let pj = pi_val * inv;
+                    if pj > 0.0 {
+                        if pj >= rem_p {
+                            counts[idx] += rem_n;
+                            state.rem_n = 0.0;
+                            return true;
+                        }
+                        if rem_n * pj <= 1.0e-16 * rem_p {
+                            self.advance_state(1);
+                        } else {
+                            let p_cond = pj / rem_p;
+                            let draw = self.binomial_continuous_gt50(rem_n, p_cond);
+                            if draw > 0.0 {
+                                counts[idx] += draw;
+                                rem_n = (rem_n - draw).max(0.0);
+                                if rem_n <= 0.0 {
+                                    state.rem_n = 0.0;
+                                    return true;
+                                }
+                                if rem_n <= 50.0 {
+                                    rem_p -= pj;
+                                    state.rem_n = rem_n;
+                                    state.rem_p = rem_p;
+                                    state.update_small_n();
+                                    idx += 1;
+                                    break;
+                                }
+                            }
+                            rem_p -= pj;
+                        }
+                    }
+                }
+                idx += 1;
+            }
+            if idx == len {
+                state.rem_n = rem_n;
+                state.rem_p = rem_p;
+                return false;
+            }
         }
+
+        let mut n_int = state.n_int;
+        let mut frac = state.frac;
+        let mut has_frac = state.has_frac;
+        let mut steps = state.steps;
+        for i in idx..len {
+            let pi_val = pi[i];
+            if !(pi_val > 0.0) {
+                continue;
+            }
+            let pj = pi_val * inv;
+            if !(pj > 0.0) {
+                continue;
+            }
+            if pj >= rem_p {
+                counts[i] += rem_n;
+                state.rem_n = 0.0;
+                return true;
+            }
+            let draw = if pj <= 5.5e-17 * rem_p {
+                if pj > 2.0 * f64::MIN_POSITIVE * rem_p {
+                    self.count_u64_below(n_int, frac, has_frac, 1u64 << 11)
+                } else if pj <= 0.5 * f64::MIN_POSITIVE * rem_p {
+                    self.advance_state(steps);
+                    continue;
+                } else {
+                    let p_cond = pj / rem_p;
+                    if p_cond <= f64::MIN_POSITIVE {
+                        self.advance_state(steps);
+                        rem_p -= pj;
+                        continue;
+                    }
+                    self.count_u64_below(n_int, frac, has_frac, 1u64 << 11)
+                }
+            } else {
+                let p_cond = pj / rem_p;
+                if p_cond > 1.0 - f64::EPSILON {
+                    self.advance_state(steps);
+                    (n_int as f64) + if has_frac { frac } else { 0.0 }
+                } else {
+                    let thresh_u64 = ((p_cond * ((1u64 << 53) as f64)).ceil() as u64) << 11;
+                    self.count_u64_below(n_int, frac, has_frac, thresh_u64)
+                }
+            };
+            if draw > 0.0 {
+                let draw = draw.min(rem_n);
+                counts[i] += draw;
+                rem_n = (rem_n - draw).max(0.0);
+                if rem_n <= 0.0 {
+                    state.rem_n = 0.0;
+                    return true;
+                }
+                n_int = rem_n.floor() as usize;
+                frac = rem_n - (n_int as f64);
+                has_frac = frac > 1e-12;
+                steps = n_int + usize::from(has_frac);
+            }
+            rem_p -= pj;
+        }
+        state.rem_n = rem_n;
+        state.rem_p = rem_p;
+        state.n_int = n_int;
+        state.frac = frac;
+        state.has_frac = has_frac;
+        state.steps = steps;
+        false
+    }
+
+    /// Two-phase sequential conditional Binomial loop over explicit `u16` path IDs (`c_g > 50.0`).
+    fn alloc_seq_binom_ids(
+        &mut self,
+        ids: &[u16],
+        pi: &[f64],
+        counts: &mut [f64],
+        state: &mut SeqBinomState,
+    ) {
+        let len = ids.len();
+        let inv = state.inv;
+        let mut rem_n = state.rem_n;
+        let mut rem_p = state.rem_p;
+        let mut idx = 0usize;
+
+        while idx < len {
+            let pid = ids[idx] as usize;
+            let pi_val = pi[pid];
+            if pi_val > 0.0 {
+                let pj = pi_val * inv;
+                if pj > 0.0 {
+                    if pj >= rem_p {
+                        counts[pid] += rem_n;
+                        state.rem_n = 0.0;
+                        return;
+                    }
+                    if rem_n * pj <= 1.0e-16 * rem_p {
+                        self.advance_state(1);
+                    } else {
+                        let p_cond = pj / rem_p;
+                        let draw = self.binomial_continuous_gt50(rem_n, p_cond);
+                        if draw > 0.0 {
+                            counts[pid] += draw;
+                            rem_n = (rem_n - draw).max(0.0);
+                            if rem_n <= 0.0 {
+                                state.rem_n = 0.0;
+                                return;
+                            }
+                            if rem_n <= 50.0 {
+                                rem_p -= pj;
+                                idx += 1;
+                                break;
+                            }
+                        }
+                        rem_p -= pj;
+                    }
+                }
+            }
+            idx += 1;
+        }
+        if idx == len {
+            state.rem_n = rem_n;
+            state.rem_p = rem_p;
+            return;
+        }
+
+        let mut n_int = rem_n.floor() as usize;
+        let mut frac = rem_n - (n_int as f64);
+        let mut has_frac = frac > 1e-12;
+        let mut steps = n_int + usize::from(has_frac);
+        for &pid16 in &ids[idx..] {
+            let pid = pid16 as usize;
+            let pi_val = pi[pid];
+            if !(pi_val > 0.0) {
+                continue;
+            }
+            let pj = pi_val * inv;
+            if !(pj > 0.0) {
+                continue;
+            }
+            if pj >= rem_p {
+                counts[pid] += rem_n;
+                state.rem_n = 0.0;
+                return;
+            }
+            let draw = if pj <= 5.5e-17 * rem_p {
+                if pj > 2.0 * f64::MIN_POSITIVE * rem_p {
+                    self.count_u64_below(n_int, frac, has_frac, 1u64 << 11)
+                } else if pj <= 0.5 * f64::MIN_POSITIVE * rem_p {
+                    self.advance_state(steps);
+                    continue;
+                } else {
+                    let p_cond = pj / rem_p;
+                    if p_cond <= f64::MIN_POSITIVE {
+                        self.advance_state(steps);
+                        rem_p -= pj;
+                        continue;
+                    }
+                    self.count_u64_below(n_int, frac, has_frac, 1u64 << 11)
+                }
+            } else {
+                let p_cond = pj / rem_p;
+                if p_cond > 1.0 - f64::EPSILON {
+                    self.advance_state(steps);
+                    (n_int as f64) + if has_frac { frac } else { 0.0 }
+                } else {
+                    let thresh_u64 = ((p_cond * ((1u64 << 53) as f64)).ceil() as u64) << 11;
+                    self.count_u64_below(n_int, frac, has_frac, thresh_u64)
+                }
+            };
+            if draw > 0.0 {
+                let draw = draw.min(rem_n);
+                counts[pid] += draw;
+                rem_n = (rem_n - draw).max(0.0);
+                if rem_n <= 0.0 {
+                    state.rem_n = 0.0;
+                    return;
+                }
+                n_int = rem_n.floor() as usize;
+                frac = rem_n - (n_int as f64);
+                has_frac = frac > 1e-12;
+                steps = n_int + usize::from(has_frac);
+            }
+            rem_p -= pj;
+        }
+        state.rem_n = rem_n;
     }
 
     /// Allocate mass `c_g` (integer or fractional) across one flat [`AmbigGroup`] using
@@ -860,82 +1215,34 @@ impl EventRng {
                 );
                 return;
             }
-            let mut rem_n = c_g;
-            let mut rem_p = 1.0f64;
+            let mut state = SeqBinomState::new(c_g, inv);
             match g.kind {
                 GroupKind::SingleRun => {
-                    for (c_slot, &pi_val) in
-                        counts[start..end - 1].iter_mut().zip(&pi[start..end - 1])
-                    {
-                        if rem_n <= 0.0 {
-                            break;
-                        }
-                        let pj = pi_val.max(0.0) * inv;
-                        if pj <= 0.0 {
-                            continue;
-                        }
-                        let p_cond = if rem_p > 0.0 {
-                            (pj / rem_p).clamp(0.0, 1.0)
-                        } else {
-                            1.0
-                        };
-                        let draw = self.binomial_continuous(rem_n, p_cond);
-                        *c_slot += draw;
-                        rem_n = (rem_n - draw).max(0.0);
-                        rem_p = (rem_p - pj).max(0.0);
-                    }
+                    self.alloc_seq_binom_slice(
+                        &pi[start..end - 1],
+                        &mut counts[start..end - 1],
+                        &mut state,
+                    );
                 }
                 GroupKind::Runs => {
                     let run_slice = &ambig.runs[start..end];
                     let last_ri = run_slice.len() - 1;
-                    'outer: for (ri, &(rlo, rhi)) in run_slice.iter().enumerate() {
+                    for (ri, &(rlo, rhi)) in run_slice.iter().enumerate() {
                         let lo = rlo as usize;
                         let hi = (rhi as usize) - usize::from(ri == last_ri);
-                        for (c_slot, &pi_val) in counts[lo..hi].iter_mut().zip(&pi[lo..hi]) {
-                            if rem_n <= 0.0 {
-                                break 'outer;
-                            }
-                            let pj = pi_val.max(0.0) * inv;
-                            if pj <= 0.0 {
-                                continue;
-                            }
-                            let p_cond = if rem_p > 0.0 {
-                                (pj / rem_p).clamp(0.0, 1.0)
-                            } else {
-                                1.0
-                            };
-                            let draw = self.binomial_continuous(rem_n, p_cond);
-                            *c_slot += draw;
-                            rem_n = (rem_n - draw).max(0.0);
-                            rem_p = (rem_p - pj).max(0.0);
+                        if self.alloc_seq_binom_slice(&pi[lo..hi], &mut counts[lo..hi], &mut state)
+                        {
+                            break;
                         }
                     }
                 }
                 GroupKind::Ids => {
                     let id_slice = &ambig.ids[start..end];
-                    for &pid in &id_slice[..k - 1] {
-                        if rem_n <= 0.0 {
-                            break;
-                        }
-                        let pid = pid as usize;
-                        let pj = pi[pid].max(0.0) * inv;
-                        if pj <= 0.0 {
-                            continue;
-                        }
-                        let p_cond = if rem_p > 0.0 {
-                            (pj / rem_p).clamp(0.0, 1.0)
-                        } else {
-                            1.0
-                        };
-                        let draw = self.binomial_continuous(rem_n, p_cond);
-                        counts[pid] += draw;
-                        rem_n = (rem_n - draw).max(0.0);
-                        rem_p = (rem_p - pj).max(0.0);
-                    }
+                    self.alloc_seq_binom_ids(&id_slice[..k - 1], pi, counts, &mut state);
                 }
             }
-            if rem_n > 0.0 {
-                counts[last_pid] += rem_n;
+            if state.rem_n > 0.0 {
+                counts[last_pid] += state.rem_n;
             }
         } else {
             let pj = 1.0 / (k as f64);
