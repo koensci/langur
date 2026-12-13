@@ -281,6 +281,42 @@ fn nth_in_runs(runs: &[(u16, u16)], mut idx: usize) -> usize {
     (runs[runs.len() - 1].1 as usize) - 1
 }
 
+/// Exact 64-bit integer threshold `T` such that for any `r = next_u64()`:
+/// `uniform_open(r) <= c`  <=>  `r < T`  (equivalently `c < uniform_open(r)`  <=>  `T <= r`).
+///
+/// Valid for all finite `0.0 <= c < 1.0 - f64::EPSILON`.
+#[inline]
+fn cdf_to_u64_thresh(c: f64) -> u64 {
+    const SCALE: f64 = (1u64 << 53) as f64;
+    const INV_SCALE: f64 = 1.0 / SCALE; // exact 2^-53
+    if c >= INV_SCALE {
+        (((c * SCALE) as u64) + 1) << 11
+    } else if c >= f64::MIN_POSITIVE {
+        1u64 << 11
+    } else {
+        0
+    }
+}
+
+/// Add `n_int` unit draws plus optional fractional draw `frac` to `counts[pid]`, preserving
+/// exact IEEE-754 left-to-right addition rounding when `counts[pid]` is non-integer or `> 2^52`.
+#[inline]
+fn add_unit_draws(counts: &mut [f64], pid: usize, n_int: usize, frac: f64, has_frac: bool) {
+    let cur = counts[pid];
+    if cur <= 4_503_599_627_370_496.0 && cur == cur.trunc() {
+        counts[pid] = cur + (n_int as f64);
+    } else {
+        let mut c = cur;
+        for _ in 0..n_int {
+            c += 1.0;
+        }
+        counts[pid] = c;
+    }
+    if has_frac {
+        counts[pid] += frac;
+    }
+}
+
 /// Summary returned by the local-event two-block data-augmented Gibbs sampler.
 #[derive(Copy, Clone, Debug)]
 pub struct GibbsPosteriorSummary {
@@ -958,8 +994,178 @@ impl EventRng {
         state.rem_n = rem_n;
     }
 
+    /// Draw `n_int` unit trials plus optional fractional trial `frac` from a strictly-increasing
+    /// 64-bit integer threshold CDF `cdf_u64` with corresponding `u16` path IDs in `cdf_pids`
+    /// and saturated/tail fallback `fallback_pid`.
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    fn draw_sparse_cdf_u64(
+        &mut self,
+        cdf_u64: &[u64],
+        cdf_pids: &mut Vec<u16>,
+        fallback_pid: usize,
+        n_int: usize,
+        frac: f64,
+        has_frac: bool,
+        counts: &mut [f64],
+    ) {
+        let m = cdf_u64.len();
+        if m == 0 {
+            self.advance_state(n_int + usize::from(has_frac));
+            add_unit_draws(counts, fallback_pid, n_int, frac, has_frac);
+            return;
+        }
+        if m == 1 {
+            let pid0 = cdf_pids[0] as usize;
+            if pid0 == fallback_pid {
+                self.advance_state(n_int + usize::from(has_frac));
+                add_unit_draws(counts, fallback_pid, n_int, frac, has_frac);
+                return;
+            }
+            let t0 = cdf_u64[0];
+            let c0 = counts[pid0];
+            let c1 = counts[fallback_pid];
+            let [mut s0, mut s1, mut s2, mut s3] = self.s;
+            if c0 <= 4_503_599_627_370_496.0
+                && c1 <= 4_503_599_627_370_496.0
+                && c0 == c0.trunc()
+                && c1 == c1.trunc()
+            {
+                let mut hits0 = 0u64;
+                for _ in 0..n_int {
+                    let r = s0.wrapping_add(s3).rotate_left(23).wrapping_add(s0);
+                    let t = s1 << 17;
+                    s2 ^= s0;
+                    s3 ^= s1;
+                    s1 ^= s2;
+                    s0 ^= s3;
+                    s2 ^= t;
+                    s3 = s3.rotate_left(45);
+                    hits0 += u64::from(r < t0);
+                }
+                let hits1 = (n_int as u64) - hits0;
+                let mut c0_new = c0 + (hits0 as f64);
+                let mut c1_new = c1 + (hits1 as f64);
+                if has_frac {
+                    let r = s0.wrapping_add(s3).rotate_left(23).wrapping_add(s0);
+                    let t = s1 << 17;
+                    s2 ^= s0;
+                    s3 ^= s1;
+                    s1 ^= s2;
+                    s0 ^= s3;
+                    s2 ^= t;
+                    s3 = s3.rotate_left(45);
+                    if r < t0 {
+                        c0_new += frac;
+                    } else {
+                        c1_new += frac;
+                    }
+                }
+                counts[pid0] = c0_new;
+                counts[fallback_pid] = c1_new;
+            } else {
+                let mut c0_acc = c0;
+                let mut c1_acc = c1;
+                for _ in 0..n_int {
+                    let r = s0.wrapping_add(s3).rotate_left(23).wrapping_add(s0);
+                    let t = s1 << 17;
+                    s2 ^= s0;
+                    s3 ^= s1;
+                    s1 ^= s2;
+                    s0 ^= s3;
+                    s2 ^= t;
+                    s3 = s3.rotate_left(45);
+                    let hit = r < t0;
+                    c0_acc += if hit { 1.0 } else { 0.0 };
+                    c1_acc += if hit { 0.0 } else { 1.0 };
+                }
+                if has_frac {
+                    let r = s0.wrapping_add(s3).rotate_left(23).wrapping_add(s0);
+                    let t = s1 << 17;
+                    s2 ^= s0;
+                    s3 ^= s1;
+                    s1 ^= s2;
+                    s0 ^= s3;
+                    s2 ^= t;
+                    s3 = s3.rotate_left(45);
+                    if r < t0 {
+                        c0_acc += frac;
+                    } else {
+                        c1_acc += frac;
+                    }
+                }
+                counts[pid0] = c0_acc;
+                counts[fallback_pid] = c1_acc;
+            }
+            self.s = [s0, s1, s2, s3];
+            return;
+        }
+
+        cdf_pids.push(fallback_pid as u16);
+        let pids = &cdf_pids[..=m];
+        let [mut s0, mut s1, mut s2, mut s3] = self.s;
+        if m <= 7 {
+            for _ in 0..n_int {
+                let r = s0.wrapping_add(s3).rotate_left(23).wrapping_add(s0);
+                let t = s1 << 17;
+                s2 ^= s0;
+                s3 ^= s1;
+                s1 ^= s2;
+                s0 ^= s3;
+                s2 ^= t;
+                s3 = s3.rotate_left(45);
+                let mut pos = 0usize;
+                for &th in cdf_u64 {
+                    pos += usize::from(th <= r);
+                }
+                counts[pids[pos] as usize] += 1.0;
+            }
+            if has_frac {
+                let r = s0.wrapping_add(s3).rotate_left(23).wrapping_add(s0);
+                let t = s1 << 17;
+                s2 ^= s0;
+                s3 ^= s1;
+                s1 ^= s2;
+                s0 ^= s3;
+                s2 ^= t;
+                s3 = s3.rotate_left(45);
+                let mut pos = 0usize;
+                for &th in cdf_u64 {
+                    pos += usize::from(th <= r);
+                }
+                counts[pids[pos] as usize] += frac;
+            }
+        } else {
+            for _ in 0..n_int {
+                let r = s0.wrapping_add(s3).rotate_left(23).wrapping_add(s0);
+                let t = s1 << 17;
+                s2 ^= s0;
+                s3 ^= s1;
+                s1 ^= s2;
+                s0 ^= s3;
+                s2 ^= t;
+                s3 = s3.rotate_left(45);
+                let pos = cdf_u64.partition_point(|&th| th <= r);
+                counts[pids[pos] as usize] += 1.0;
+            }
+            if has_frac {
+                let r = s0.wrapping_add(s3).rotate_left(23).wrapping_add(s0);
+                let t = s1 << 17;
+                s2 ^= s0;
+                s3 ^= s1;
+                s1 ^= s2;
+                s0 ^= s3;
+                s2 ^= t;
+                s3 = s3.rotate_left(45);
+                let pos = cdf_u64.partition_point(|&th| th <= r);
+                counts[pids[pos] as usize] += frac;
+            }
+        }
+        self.s = [s0, s1, s2, s3];
+    }
+
     /// Allocate mass `c_g` (integer or fractional) across one flat [`AmbigGroup`] using
-    /// unnormalized weights `pi[pid]`.
+    /// unnormalized non-negative weights `pi[pid]`.
     ///
     /// Preserves exact total mass `sum(alloc) == c_g` and bit-identical RNG/draw sequence to
     /// dense normalization + linear categorical / sequential Binomial allocation, while scanning
@@ -970,9 +1176,10 @@ impl EventRng {
         g: &AmbigGroup,
         pi: &[f64],
         counts: &mut [f64],
-        cdf_vals: &mut Vec<f64>,
-        cdf_pids: &mut Vec<usize>,
+        cdf_u64: &mut Vec<u64>,
+        cdf_pids: &mut Vec<u16>,
     ) {
+        const ONE_MINUS_EPS: f64 = 1.0 - f64::EPSILON;
         let c_g = g.weight;
         let k = g.num_paths as usize;
         if c_g <= 0.0 || k == 0 {
@@ -995,7 +1202,7 @@ impl EventRng {
         let last_pid = match g.kind {
             GroupKind::SingleRun => {
                 for &p in &pi[start..end] {
-                    denom += p.max(0.0);
+                    denom += p;
                 }
                 end - 1
             }
@@ -1003,7 +1210,7 @@ impl EventRng {
                 let run_slice = &ambig.runs[start..end];
                 for &(lo, hi) in run_slice {
                     for &p in &pi[lo as usize..hi as usize] {
-                        denom += p.max(0.0);
+                        denom += p;
                     }
                 }
                 (run_slice[run_slice.len() - 1].1 as usize) - 1
@@ -1011,7 +1218,7 @@ impl EventRng {
             GroupKind::Ids => {
                 let id_slice = &ambig.ids[start..end];
                 for &pid in id_slice {
-                    denom += pi[pid as usize].max(0.0);
+                    denom += pi[pid as usize];
                 }
                 id_slice[id_slice.len() - 1] as usize
             }
@@ -1029,9 +1236,7 @@ impl EventRng {
             if denom > 0.0 {
                 let inv = 1.0 / denom;
                 if !inv.is_finite() {
-                    self.multinomial_allocate_ambig_dense_fallback(
-                        ambig, g, inv, pi, counts, cdf_vals, cdf_pids,
-                    );
+                    self.multinomial_allocate_ambig_dense_fallback(ambig, g, inv, pi, counts);
                     return;
                 }
                 if total_draws == 1 {
@@ -1041,7 +1246,7 @@ impl EventRng {
                     match g.kind {
                         GroupKind::SingleRun => {
                             for (off, &p) in pi[start..end].iter().enumerate() {
-                                acc += p.max(0.0) * inv;
+                                acc += p * inv;
                                 if u <= acc {
                                     chosen = start + off;
                                     break;
@@ -1052,7 +1257,7 @@ impl EventRng {
                             'outer: for &(rlo, rhi) in &ambig.runs[start..end] {
                                 let base = rlo as usize;
                                 for (off, &p) in pi[base..rhi as usize].iter().enumerate() {
-                                    acc += p.max(0.0) * inv;
+                                    acc += p * inv;
                                     if u <= acc {
                                         chosen = base + off;
                                         break 'outer;
@@ -1063,7 +1268,7 @@ impl EventRng {
                         GroupKind::Ids => {
                             for &pid in &ambig.ids[start..end] {
                                 let pid = pid as usize;
-                                acc += pi[pid].max(0.0) * inv;
+                                acc += pi[pid] * inv;
                                 if u <= acc {
                                     chosen = pid;
                                     break;
@@ -1073,73 +1278,85 @@ impl EventRng {
                     }
                     counts[chosen] += if n_int == 1 { 1.0 } else { frac };
                 } else {
-                    cdf_vals.clear();
+                    cdf_u64.clear();
                     cdf_pids.clear();
                     let mut acc = 0.0;
+                    let mut last_thresh = 0u64;
+                    let mut fallback_pid = last_pid;
                     match g.kind {
                         GroupKind::SingleRun => {
                             for (off, &p) in pi[start..end].iter().enumerate() {
-                                let prob = p.max(0.0) * inv;
+                                let prob = p * inv;
                                 let next = acc + prob;
                                 if next > acc {
                                     acc = next;
-                                    cdf_vals.push(acc);
-                                    cdf_pids.push(start + off);
+                                    let cur_pid = start + off;
+                                    if acc >= ONE_MINUS_EPS {
+                                        fallback_pid = cur_pid;
+                                        break;
+                                    }
+                                    let t = cdf_to_u64_thresh(acc);
+                                    if t > last_thresh {
+                                        last_thresh = t;
+                                        cdf_u64.push(t);
+                                        cdf_pids.push(cur_pid as u16);
+                                    }
                                 }
                             }
                         }
                         GroupKind::Runs => {
-                            for &(rlo, rhi) in &ambig.runs[start..end] {
+                            'cdf_runs: for &(rlo, rhi) in &ambig.runs[start..end] {
                                 let base = rlo as usize;
                                 for (off, &p) in pi[base..rhi as usize].iter().enumerate() {
-                                    let prob = p.max(0.0) * inv;
+                                    let prob = p * inv;
                                     let next = acc + prob;
                                     if next > acc {
                                         acc = next;
-                                        cdf_vals.push(acc);
-                                        cdf_pids.push(base + off);
+                                        let cur_pid = base + off;
+                                        if acc >= ONE_MINUS_EPS {
+                                            fallback_pid = cur_pid;
+                                            break 'cdf_runs;
+                                        }
+                                        let t = cdf_to_u64_thresh(acc);
+                                        if t > last_thresh {
+                                            last_thresh = t;
+                                            cdf_u64.push(t);
+                                            cdf_pids.push(cur_pid as u16);
+                                        }
                                     }
                                 }
                             }
                         }
                         GroupKind::Ids => {
-                            for &pid in &ambig.ids[start..end] {
-                                let pid = pid as usize;
-                                let prob = pi[pid].max(0.0) * inv;
+                            for &pid16 in &ambig.ids[start..end] {
+                                let pid = pid16 as usize;
+                                let prob = pi[pid] * inv;
                                 let next = acc + prob;
                                 if next > acc {
                                     acc = next;
-                                    cdf_vals.push(acc);
-                                    cdf_pids.push(pid);
+                                    if acc >= ONE_MINUS_EPS {
+                                        fallback_pid = pid;
+                                        break;
+                                    }
+                                    let t = cdf_to_u64_thresh(acc);
+                                    if t > last_thresh {
+                                        last_thresh = t;
+                                        cdf_u64.push(t);
+                                        cdf_pids.push(pid16);
+                                    }
                                 }
                             }
                         }
                     }
-                    let m = cdf_vals.len();
-                    if m == 1 && cdf_vals[0] >= 1.0 - f64::EPSILON {
-                        let pid = cdf_pids[0];
-                        for _ in 0..n_int {
-                            let _ = self.next_u64();
-                            counts[pid] += 1.0;
-                        }
-                        if has_frac {
-                            let _ = self.next_u64();
-                            counts[pid] += frac;
-                        }
-                    } else {
-                        for _ in 0..n_int {
-                            let u = self.uniform_open();
-                            let pos = cdf_vals.partition_point(|&c| c < u);
-                            let pid = if pos < m { cdf_pids[pos] } else { last_pid };
-                            counts[pid] += 1.0;
-                        }
-                        if has_frac {
-                            let u = self.uniform_open();
-                            let pos = cdf_vals.partition_point(|&c| c < u);
-                            let pid = if pos < m { cdf_pids[pos] } else { last_pid };
-                            counts[pid] += frac;
-                        }
-                    }
+                    self.draw_sparse_cdf_u64(
+                        cdf_u64,
+                        cdf_pids,
+                        fallback_pid,
+                        n_int,
+                        frac,
+                        has_frac,
+                        counts,
+                    );
                 }
             } else {
                 let unif = 1.0 / (k as f64);
@@ -1180,48 +1397,51 @@ impl EventRng {
                     }
                     counts[chosen] += if n_int == 1 { 1.0 } else { frac };
                 } else {
-                    cdf_vals.clear();
+                    cdf_u64.clear();
                     let mut acc = 0.0;
                     for _ in 0..k {
                         acc += unif;
-                        cdf_vals.push(acc);
+                        if acc >= ONE_MINUS_EPS {
+                            break;
+                        }
+                        cdf_u64.push(cdf_to_u64_thresh(acc));
                     }
                     match g.kind {
                         GroupKind::SingleRun => {
                             for _ in 0..n_int {
-                                let u = self.uniform_open();
-                                let pos = cdf_vals.partition_point(|&c| c < u);
+                                let r = self.next_u64();
+                                let pos = cdf_u64.partition_point(|&th| th <= r);
                                 counts[start + pos.min(k - 1)] += 1.0;
                             }
                             if has_frac {
-                                let u = self.uniform_open();
-                                let pos = cdf_vals.partition_point(|&c| c < u);
+                                let r = self.next_u64();
+                                let pos = cdf_u64.partition_point(|&th| th <= r);
                                 counts[start + pos.min(k - 1)] += frac;
                             }
                         }
                         GroupKind::Runs => {
                             let run_slice = &ambig.runs[start..end];
                             for _ in 0..n_int {
-                                let u = self.uniform_open();
-                                let pos = cdf_vals.partition_point(|&c| c < u);
+                                let r = self.next_u64();
+                                let pos = cdf_u64.partition_point(|&th| th <= r);
                                 counts[nth_in_runs(run_slice, pos.min(k - 1))] += 1.0;
                             }
                             if has_frac {
-                                let u = self.uniform_open();
-                                let pos = cdf_vals.partition_point(|&c| c < u);
+                                let r = self.next_u64();
+                                let pos = cdf_u64.partition_point(|&th| th <= r);
                                 counts[nth_in_runs(run_slice, pos.min(k - 1))] += frac;
                             }
                         }
                         GroupKind::Ids => {
                             let id_slice = &ambig.ids[start..end];
                             for _ in 0..n_int {
-                                let u = self.uniform_open();
-                                let pos = cdf_vals.partition_point(|&c| c < u);
+                                let r = self.next_u64();
+                                let pos = cdf_u64.partition_point(|&th| th <= r);
                                 counts[id_slice[pos.min(k - 1)] as usize] += 1.0;
                             }
                             if has_frac {
-                                let u = self.uniform_open();
-                                let pos = cdf_vals.partition_point(|&c| c < u);
+                                let r = self.next_u64();
+                                let pos = cdf_u64.partition_point(|&th| th <= r);
                                 counts[id_slice[pos.min(k - 1)] as usize] += frac;
                             }
                         }
@@ -1235,9 +1455,7 @@ impl EventRng {
         if denom > 0.0 {
             let inv = 1.0 / denom;
             if !inv.is_finite() {
-                self.multinomial_allocate_ambig_dense_fallback(
-                    ambig, g, inv, pi, counts, cdf_vals, cdf_pids,
-                );
+                self.multinomial_allocate_ambig_dense_fallback(ambig, g, inv, pi, counts);
                 return;
             }
             let mut state = SeqBinomState::new(c_g, inv);
@@ -1337,7 +1555,6 @@ impl EventRng {
     }
 
     /// Cold fallback for non-finite `1.0 / denom` (subnormal denominator) on an [`AmbigGroup`].
-    #[allow(clippy::too_many_arguments)]
     fn multinomial_allocate_ambig_dense_fallback(
         &mut self,
         ambig: &AmbigRuns,
@@ -1345,37 +1562,36 @@ impl EventRng {
         inv: f64,
         pi: &[f64],
         counts: &mut [f64],
-        cdf_vals: &mut Vec<f64>,
-        cdf_pids: &mut Vec<usize>,
     ) {
-        cdf_vals.clear();
-        cdf_pids.clear();
+        let k = g.num_paths as usize;
+        let mut probs = Vec::with_capacity(k);
+        let mut paths = Vec::with_capacity(k);
         let start = g.start as usize;
         let end = g.end as usize;
         match g.kind {
             GroupKind::SingleRun => {
                 for pid in start..end {
-                    cdf_pids.push(pid);
-                    cdf_vals.push(pi[pid].max(0.0) * inv);
+                    paths.push(pid);
+                    probs.push(pi[pid].max(0.0) * inv);
                 }
             }
             GroupKind::Runs => {
                 for &(rlo, rhi) in &ambig.runs[start..end] {
                     for pid in (rlo as usize)..(rhi as usize) {
-                        cdf_pids.push(pid);
-                        cdf_vals.push(pi[pid].max(0.0) * inv);
+                        paths.push(pid);
+                        probs.push(pi[pid].max(0.0) * inv);
                     }
                 }
             }
             GroupKind::Ids => {
                 for &pid in &ambig.ids[start..end] {
                     let pid = pid as usize;
-                    cdf_pids.push(pid);
-                    cdf_vals.push(pi[pid].max(0.0) * inv);
+                    paths.push(pid);
+                    probs.push(pi[pid].max(0.0) * inv);
                 }
             }
         }
-        self.multinomial_allocate_dense(g.weight, cdf_vals, cdf_pids, counts);
+        self.multinomial_allocate_dense(g.weight, &probs, &paths, counts);
     }
 
     /// Fallback for non-finite `1.0 / denom` (subnormal denominator): matches dense normalization.
@@ -1551,8 +1767,8 @@ pub(crate) fn sample_complex_event_gibbs_runs(
 
     let mut counts = vec![0.0f64; n_tot];
     let mut theta = vec![0.0f64; n_tot];
-    let mut cdf_vals = Vec::with_capacity(n_tot);
-    let mut cdf_pids = Vec::with_capacity(n_tot);
+    let mut cdf_u64 = Vec::with_capacity(n_tot);
+    let mut cdf_pids: Vec<u16> = Vec::with_capacity(n_tot + 1);
     let mut psi_draws = Vec::with_capacity(num_samples);
 
     let thin_step = thin.max(1);
@@ -1567,7 +1783,7 @@ pub(crate) fn sample_complex_event_gibbs_runs(
                 g,
                 &pi,
                 &mut counts,
-                &mut cdf_vals,
+                &mut cdf_u64,
                 &mut cdf_pids,
             );
         }
@@ -1589,11 +1805,13 @@ pub(crate) fn sample_complex_event_gibbs_runs(
             theta_sum,
         );
 
+        let mut pi_needs_sanitize = false;
         if theta_sum > 0.0 && theta_sum.is_finite() {
             let inv = 1.0 / theta_sum;
             for p in 0..n_tot {
                 pi[p] = theta[p] * inv;
             }
+            pi_needs_sanitize = !inv.is_finite();
         } else {
             let unif = 1.0 / (n_tot as f64);
             pi.fill(unif);
@@ -1602,6 +1820,11 @@ pub(crate) fn sample_complex_event_gibbs_runs(
         if sweep >= burn_in && (sweep - burn_in).is_multiple_of(thin_step) {
             let psi_b: f64 = pi[..n_inc].iter().sum::<f64>().clamp(0.0, 1.0);
             psi_draws.push(psi_b);
+        }
+        if pi_needs_sanitize {
+            for v in &mut pi {
+                *v = (*v).max(0.0);
+            }
         }
     }
 
