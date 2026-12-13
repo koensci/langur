@@ -817,9 +817,10 @@ fn pass1_count<const BOTH_STRANDS: bool>(
     (active_cap, shift)
 }
 
-/// Pass 2 fast path for a single selected candidate (zero hash-table probing).
+/// Pass 2 fast path for a single candidate when Pass 1 saw only 1 distinct key (`n == 1`):
+/// zero hash-table probing and zero key check.
 #[allow(clippy::too_many_arguments)]
-fn pass2_fill_single<const BOTH_STRANDS: bool, const CHECK_KEY: bool>(
+fn pass2_fill_single_unchecked<const BOTH_STRANDS: bool>(
     entries: &[PrefetchedCsgEntry<'_>],
     k32: u32,
     read_len: u32,
@@ -837,58 +838,119 @@ fn pass2_fill_single<const BOTH_STRANDS: bool, const CHECK_KEY: bool>(
     let req_not_sense = (!allow_sense) as u32;
     let target_is_sense = (target_key & 1) == 0;
 
+    macro_rules! fill_hit {
+        ($lbl:lifetime, $hit:expr, $m_rc_bit:expr, $req_hit_rc:expr, $fwd_pos:expr, $rc_pos:expr, $target_csg_pos:expr) => {{
+            let raw = $hit.0;
+            if (raw >> 61) == 0 {
+                let hit_rc = (raw >> 60) as u32;
+                if BOTH_STRANDS || hit_rc == $req_hit_rc {
+                    pool[wp] = PackedAnchor(
+                        ((raw >> 20) & 0xFF_FFFF_FFFF)
+                            | ((($target_csg_pos & 0x7F_FFFF) as u64) << 40),
+                    );
+                    wp += 1;
+                    if wp == alen {
+                        break $lbl;
+                    }
+                }
+            } else if ((raw >> 61) & 0x03) == 1 {
+                let (_gene_id, local_jnc_idx, left_overhang, hit_rc) = $hit.unpack_anno_junction();
+                let read_is_sense = ($m_rc_bit != 0) == hit_rc;
+                if BOTH_STRANDS
+                    || !((read_is_sense && !allow_sense) || (!read_is_sense && !allow_antisense))
+                {
+                    let oriented_pos = if read_is_sense { $fwd_pos } else { $rc_pos };
+                    let oriented_jnc_pos = oriented_pos + (left_overhang as u32);
+                    if oriented_jnc_pos > 0 && oriented_jnc_pos < read_len {
+                        pool[wp] = PackedAnchor::anno_junction(local_jnc_idx, oriented_jnc_pos);
+                        wp += 1;
+                        if wp == alen {
+                            break $lbl;
+                        }
+                    }
+                }
+            }
+        }};
+    }
+
     'pass2: for entry in entries {
         let m_rc_bit = entry.is_rc_u32;
         let req_hit_rc = m_rc_bit ^ req_not_sense;
         let fwd_pos = entry.pos;
         let rc_pos = read_len - (fwd_pos + k32);
         let target_csg_pos = if target_is_sense { fwd_pos } else { rc_pos };
-        for &hit in std::iter::once(&entry.first).chain(entry.rest.iter()) {
-            let raw = hit.0;
-            if (raw >> 61) == 0 {
-                let hit_rc = (raw >> 60) as u32;
-                if !BOTH_STRANDS && hit_rc != req_hit_rc {
-                    continue;
-                }
-                if CHECK_KEY {
-                    let key = if BOTH_STRANDS {
-                        (((raw as u32) << 1) & 0x1F_FFFE) | (hit_rc ^ m_rc_bit)
-                    } else {
-                        (((raw as u32) << 1) & 0x1F_FFFE) | req_not_sense
-                    };
-                    if key != target_key {
-                        continue;
+        fill_hit!('pass2, entry.first, m_rc_bit, req_hit_rc, fwd_pos, rc_pos, target_csg_pos);
+        for &hit in entry.rest {
+            fill_hit!('pass2, hit, m_rc_bit, req_hit_rc, fwd_pos, rc_pos, target_csg_pos);
+        }
+    }
+    debug_assert_eq!(wp, alen);
+}
+
+/// Pass 2 fast path for a single selected candidate out of `n > 1` Pass-1 keys (zero hash-table
+/// probing): matches `(CsgNode | AnnoJunction, target_gene_id, target_strand)` with one bitmask.
+#[allow(clippy::too_many_arguments)]
+fn pass2_fill_single_checked(
+    entries: &[PrefetchedCsgEntry<'_>],
+    k32: u32,
+    read_len: u32,
+    target_key: u32,
+    alen: usize,
+    anchor_pool: &mut Vec<PackedAnchor>,
+) {
+    if anchor_pool.len() < alen {
+        anchor_pool.resize(alen, PackedAnchor(0));
+    }
+    let pool = &mut anchor_pool[..alen];
+    let mut wp = 0usize;
+    let target_gene_id = (target_key >> 1) as u64;
+    let target_not_sense = target_key & 1;
+    let target_is_sense = target_not_sense == 0;
+    // Bits 63..62 = 00 (excludes Decoy/SKIP_HIT), bit 61 = don't-care (0=CsgNode, 1=AnnoJunction),
+    // bit 60 = hit_rc, bits 19..0 = gene_id.
+    const TARGET_MATCH_MASK: u64 = 0xD000_0000_000F_FFFF;
+
+    macro_rules! fill_hit {
+        ($lbl:lifetime, $hit:expr, $target_pat:expr, $target_csg_pos:expr) => {{
+            let raw = $hit.0;
+            if (raw & TARGET_MATCH_MASK) == $target_pat {
+                if (raw & (1u64 << 61)) == 0 {
+                    pool[wp] = PackedAnchor(
+                        ((raw >> 20) & 0xFF_FFFF_FFFF)
+                            | ((($target_csg_pos & 0x7F_FFFF) as u64) << 40),
+                    );
+                    wp += 1;
+                    if wp == alen {
+                        break $lbl;
+                    }
+                } else {
+                    let left_overhang = ((raw >> 40) & 0xFF) as u32;
+                    let oriented_jnc_pos = $target_csg_pos + left_overhang;
+                    if oriented_jnc_pos > 0 && oriented_jnc_pos < read_len {
+                        let local_jnc_idx = ((raw >> 20) & 0xF_FFFF) as u32;
+                        pool[wp] = PackedAnchor::anno_junction(local_jnc_idx, oriented_jnc_pos);
+                        wp += 1;
+                        if wp == alen {
+                            break $lbl;
+                        }
                     }
                 }
-                pool[wp] = PackedAnchor(
-                    ((raw >> 20) & 0xFF_FFFF_FFFF) | (((target_csg_pos & 0x7F_FFFF) as u64) << 40),
-                );
-                wp += 1;
-                if wp == alen {
-                    break 'pass2;
-                }
-            } else if ((raw >> 61) & 0x03) == 1 {
-                let (gene_id, local_jnc_idx, left_overhang, hit_rc) = hit.unpack_anno_junction();
-                let read_is_sense = (m_rc_bit != 0) == hit_rc;
-                if !BOTH_STRANDS
-                    && ((read_is_sense && !allow_sense) || (!read_is_sense && !allow_antisense))
-                {
-                    continue;
-                }
-                let oriented_pos = if read_is_sense { fwd_pos } else { rc_pos };
-                let oriented_jnc_pos = oriented_pos + (left_overhang as u32);
-                if oriented_jnc_pos == 0 || oriented_jnc_pos >= read_len {
-                    continue;
-                }
-                if CHECK_KEY && pack_gene_key(gene_id, read_is_sense) != target_key {
-                    continue;
-                }
-                pool[wp] = PackedAnchor::anno_junction(local_jnc_idx, oriented_jnc_pos);
-                wp += 1;
-                if wp == alen {
-                    break 'pass2;
-                }
             }
+        }};
+    }
+
+    'pass2: for entry in entries {
+        let req_hit_rc = entry.is_rc_u32 ^ target_not_sense;
+        let target_pat = target_gene_id | ((req_hit_rc as u64) << 60);
+        let fwd_pos = entry.pos;
+        let target_csg_pos = if target_is_sense {
+            fwd_pos
+        } else {
+            read_len - (fwd_pos + k32)
+        };
+        fill_hit!('pass2, entry.first, target_pat, target_csg_pos);
+        for &hit in entry.rest {
+            fill_hit!('pass2, hit, target_pat, target_csg_pos);
         }
     }
     debug_assert_eq!(wp, alen);
@@ -920,82 +982,89 @@ fn pass2_fill_table<const BOTH_STRANDS: bool>(
     let mut remaining = total_anchors;
     let req_not_sense = (!allow_sense) as u32;
 
+    macro_rules! fill_hit {
+        ($lbl:lifetime, $hit:expr, $m_rc_bit:expr, $req_hit_rc:expr, $fwd_pos:expr, $rc_pos:expr) => {{
+            let raw = $hit.0;
+            if (raw >> 61) == 0 {
+                let hit_rc = (raw >> 60) as u32;
+                if BOTH_STRANDS || hit_rc == $req_hit_rc {
+                    let key = if BOTH_STRANDS {
+                        (((raw as u32) << 1) & 0x1F_FFFE) | (hit_rc ^ $m_rc_bit)
+                    } else {
+                        (((raw as u32) << 1) & 0x1F_FFFE) | req_not_sense
+                    };
+                    let mut slot = ((key.wrapping_mul(FIB_HASH_U32) >> p2_shift) as usize) & p2_mask;
+                    loop {
+                        let te = table[slot];
+                        if te == 0 {
+                            break;
+                        }
+                        if (te as u32) == key {
+                            if (te >> 59) != 0 {
+                                let wp = ((te >> 32) & 0x07FF_FFFF) as usize;
+                                let oriented_read_pos =
+                                    if (key & 1) == 0 { $fwd_pos } else { $rc_pos };
+                                pool[wp] = PackedAnchor(
+                                    ((raw >> 20) & 0xFF_FFFF_FFFF)
+                                        | (((oriented_read_pos & 0x7F_FFFF) as u64) << 40),
+                                );
+                                table[slot] = te - PASS2_STEP;
+                                remaining -= 1;
+                                if remaining == 0 {
+                                    break $lbl;
+                                }
+                            }
+                            break;
+                        }
+                        slot = (slot + 1) & p2_mask;
+                    }
+                }
+            } else if ((raw >> 61) & 0x03) == 1 {
+                let (gene_id, local_jnc_idx, left_overhang, hit_rc) = $hit.unpack_anno_junction();
+                let read_is_sense = ($m_rc_bit != 0) == hit_rc;
+                if BOTH_STRANDS
+                    || !((read_is_sense && !allow_sense) || (!read_is_sense && !allow_antisense))
+                {
+                    let oriented_pos = if read_is_sense { $fwd_pos } else { $rc_pos };
+                    let oriented_jnc_pos = oriented_pos + (left_overhang as u32);
+                    if oriented_jnc_pos > 0 && oriented_jnc_pos < read_len {
+                        let key = pack_gene_key(gene_id, read_is_sense);
+                        let mut slot =
+                            ((key.wrapping_mul(FIB_HASH_U32) >> p2_shift) as usize) & p2_mask;
+                        loop {
+                            let te = table[slot];
+                            if te == 0 {
+                                break;
+                            }
+                            if (te as u32) == key {
+                                if (te >> 59) != 0 {
+                                    let wp = ((te >> 32) & 0x07FF_FFFF) as usize;
+                                    pool[wp] =
+                                        PackedAnchor::anno_junction(local_jnc_idx, oriented_jnc_pos);
+                                    table[slot] = te - PASS2_STEP;
+                                    remaining -= 1;
+                                    if remaining == 0 {
+                                        break $lbl;
+                                    }
+                                }
+                                break;
+                            }
+                            slot = (slot + 1) & p2_mask;
+                        }
+                    }
+                }
+            }
+        }};
+    }
+
     'pass2: for entry in entries {
         let m_rc_bit = entry.is_rc_u32;
         let req_hit_rc = m_rc_bit ^ req_not_sense;
         let fwd_pos = entry.pos;
         let rc_pos = read_len - (fwd_pos + k32);
-        for &hit in std::iter::once(&entry.first).chain(entry.rest.iter()) {
-            let raw = hit.0;
-            if (raw >> 61) == 0 {
-                let hit_rc = (raw >> 60) as u32;
-                let key = if BOTH_STRANDS {
-                    (((raw as u32) << 1) & 0x1F_FFFE) | (hit_rc ^ m_rc_bit)
-                } else {
-                    if hit_rc != req_hit_rc {
-                        continue;
-                    }
-                    (((raw as u32) << 1) & 0x1F_FFFE) | req_not_sense
-                };
-                let mut slot = ((key.wrapping_mul(FIB_HASH_U32) >> p2_shift) as usize) & p2_mask;
-                loop {
-                    let te = table[slot];
-                    if te == 0 {
-                        break;
-                    }
-                    if (te as u32) == key {
-                        if (te >> 59) != 0 {
-                            let wp = ((te >> 32) & 0x07FF_FFFF) as usize;
-                            let oriented_read_pos = if (key & 1) == 0 { fwd_pos } else { rc_pos };
-                            pool[wp] = PackedAnchor(
-                                ((raw >> 20) & 0xFF_FFFF_FFFF)
-                                    | (((oriented_read_pos & 0x7F_FFFF) as u64) << 40),
-                            );
-                            table[slot] = te - PASS2_STEP;
-                            remaining -= 1;
-                            if remaining == 0 {
-                                break 'pass2;
-                            }
-                        }
-                        break;
-                    }
-                    slot = (slot + 1) & p2_mask;
-                }
-            } else if ((raw >> 61) & 0x03) == 1 {
-                let (gene_id, local_jnc_idx, left_overhang, hit_rc) = hit.unpack_anno_junction();
-                let read_is_sense = (m_rc_bit != 0) == hit_rc;
-                if !BOTH_STRANDS
-                    && ((read_is_sense && !allow_sense) || (!read_is_sense && !allow_antisense))
-                {
-                    continue;
-                }
-                let oriented_pos = if read_is_sense { fwd_pos } else { rc_pos };
-                let oriented_jnc_pos = oriented_pos + (left_overhang as u32);
-                if oriented_jnc_pos == 0 || oriented_jnc_pos >= read_len {
-                    continue;
-                }
-                let key = pack_gene_key(gene_id, read_is_sense);
-                let mut slot = ((key.wrapping_mul(FIB_HASH_U32) >> p2_shift) as usize) & p2_mask;
-                loop {
-                    let te = table[slot];
-                    if te == 0 {
-                        break;
-                    }
-                    if (te as u32) == key {
-                        if (te >> 59) != 0 {
-                            let wp = ((te >> 32) & 0x07FF_FFFF) as usize;
-                            pool[wp] = PackedAnchor::anno_junction(local_jnc_idx, oriented_jnc_pos);
-                            table[slot] = te - PASS2_STEP;
-                            remaining -= 1;
-                            if remaining == 0 {
-                                break 'pass2;
-                            }
-                        }
-                        break;
-                    }
-                    slot = (slot + 1) & p2_mask;
-                }
-            }
+        fill_hit!('pass2, entry.first, m_rc_bit, req_hit_rc, fwd_pos, rc_pos);
+        for &hit in entry.rest {
+            fill_hit!('pass2, hit, m_rc_bit, req_hit_rc, fwd_pos, rc_pos);
         }
     }
     debug_assert_eq!(remaining, 0);
@@ -1069,7 +1138,7 @@ fn finish_gene_candidates(
             anchor_len: alen,
         });
         if both_strands {
-            pass2_fill_single::<true, false>(
+            pass2_fill_single_unchecked::<true>(
                 entries,
                 k32,
                 read_len,
@@ -1080,7 +1149,7 @@ fn finish_gene_candidates(
                 &mut scratch.anchor_pool,
             );
         } else {
-            pass2_fill_single::<false, false>(
+            pass2_fill_single_unchecked::<false>(
                 entries,
                 k32,
                 read_len,
@@ -1142,29 +1211,14 @@ fn finish_gene_candidates(
                 anchor_start: 0,
                 anchor_len: alen,
             });
-            if both_strands {
-                pass2_fill_single::<true, true>(
-                    entries,
-                    k32,
-                    read_len,
-                    allow_sense,
-                    allow_antisense,
-                    key,
-                    alen as usize,
-                    &mut scratch.anchor_pool,
-                );
-            } else {
-                pass2_fill_single::<false, true>(
-                    entries,
-                    k32,
-                    read_len,
-                    allow_sense,
-                    allow_antisense,
-                    key,
-                    alen as usize,
-                    &mut scratch.anchor_pool,
-                );
-            }
+            pass2_fill_single_checked(
+                entries,
+                k32,
+                read_len,
+                key,
+                alen as usize,
+                &mut scratch.anchor_pool,
+            );
             return;
         }
 
@@ -1237,23 +1291,759 @@ fn finish_gene_candidates(
     scratch.touched_slots.clear();
 }
 
-/// Same as `collect_seeds`, reusing `scratch.mins` already populated by the caller.
-pub fn collect_seeds_from_mins(
-    idx: &MmapIndex,
+#[inline]
+fn probe_gene_table(table: &[u64], shift: u32, key: u32) -> Option<u64> {
+    let mask = table.len() - 1;
+    let mut slot = ((key.wrapping_mul(FIB_HASH_U32) >> shift) as usize) & mask;
+    loop {
+        let te = table[slot];
+        if te == 0 {
+            return None;
+        }
+        if (te as u32) == key {
+            return Some(te);
+        }
+        slot = (slot + 1) & mask;
+    }
+}
+
+/// Fused extract + clear of Pass-1 `gene_table` into `sort_buf`, selecting the exact sorted
+/// top-`max_k` `sort_key`s (`((!hit_count) << 32) | key`).
+fn extract_top_k_from_table(scratch: &mut SeedScratch, max_k: usize) {
+    let n = scratch.touched_slots.len();
+    scratch.sort_buf.clear();
+    scratch.sort_buf.reserve(n);
+    for &slot in &scratch.touched_slots {
+        let idx = slot as usize;
+        let entry = scratch.gene_table[idx];
+        scratch.gene_table[idx] = 0;
+        scratch.sort_buf.push(entry ^ 0xFFFF_FFFF_0000_0000u64);
+    }
+    scratch.touched_slots.clear();
+
+    if max_k == 1 {
+        let best = *scratch.sort_buf.iter().min().unwrap();
+        scratch.sort_buf.clear();
+        scratch.sort_buf.push(best);
+    } else {
+        scratch.sort_buf.select_nth_unstable(max_k - 1);
+        scratch.sort_buf.truncate(max_k);
+        scratch.sort_buf[..max_k - 1].sort_unstable();
+    }
+}
+
+/// Extract the exact `min(touched.len(), k_keep)` smallest `sort_key`s (`k_keep <= 4`) in
+/// ascending order without allocating or sorting all `n` entries.
+#[inline]
+fn top_k_small_from_table(table: &[u64], touched: &[u32], k_keep: usize) -> ([u64; 4], usize) {
+    debug_assert!(k_keep <= 4);
+    let mut top = [u64::MAX; 4];
+    let mut len = 0usize;
+    for &slot in touched {
+        let sk = table[slot as usize] ^ 0xFFFF_FFFF_0000_0000u64;
+        if len < k_keep {
+            let mut pos = len;
+            while pos > 0 && sk < top[pos - 1] {
+                top[pos] = top[pos - 1];
+                pos -= 1;
+            }
+            top[pos] = sk;
+            len += 1;
+        } else if k_keep > 0 && sk < top[k_keep - 1] {
+            let mut pos = k_keep - 1;
+            while pos > 0 && sk < top[pos - 1] {
+                top[pos] = top[pos - 1];
+                pos -= 1;
+            }
+            top[pos] = sk;
+        }
+    }
+    (top, len)
+}
+
+/// Populate `scratch.gene_candidates` and fill Pass-2 anchors ONLY for `selected_sort_keys`
+/// (which must have distinct keys and a zeroed `scratch.gene_table`).
+#[allow(clippy::too_many_arguments)]
+fn fill_selected_candidates(
+    entries: &[PrefetchedCsgEntry<'_>],
+    k32: u32,
     read_len: u32,
     allow_sense: bool,
     allow_antisense: bool,
-    max_gene_candidates: usize,
+    n_pass1: usize,
+    selected_sort_keys: &[u64],
     scratch: &mut SeedScratch,
 ) {
-    scratch.clear_gene_state();
-    let total_mins = scratch.mins.len();
-    if total_mins == 0 {
+    let m = selected_sort_keys.len();
+    if m == 0 {
         return;
     }
-    let k = idx.header().minimizer_k as usize;
-    let table = idx.minimizer_table();
-    let mut entries: SmallVec<[PrefetchedCsgEntry<'_>; 64]> = SmallVec::new();
+    let both_strands = allow_sense && allow_antisense;
+    if m == 1 {
+        let sk = selected_sort_keys[0];
+        let hit_count = !((sk >> 32) as u32);
+        let key = sk as u32;
+        let alen = hit_count.min(MAX_ANCHORS_PER_CAND);
+        scratch.gene_candidates.push(GeneCandidate {
+            sort_key: sk,
+            anchor_start: 0,
+            anchor_len: alen,
+        });
+        if n_pass1 == 1 {
+            if both_strands {
+                pass2_fill_single_unchecked::<true>(
+                    entries,
+                    k32,
+                    read_len,
+                    allow_sense,
+                    allow_antisense,
+                    key,
+                    alen as usize,
+                    &mut scratch.anchor_pool,
+                );
+            } else {
+                pass2_fill_single_unchecked::<false>(
+                    entries,
+                    k32,
+                    read_len,
+                    allow_sense,
+                    allow_antisense,
+                    key,
+                    alen as usize,
+                    &mut scratch.anchor_pool,
+                );
+            }
+        } else {
+            pass2_fill_single_checked(
+                entries,
+                k32,
+                read_len,
+                key,
+                alen as usize,
+                &mut scratch.anchor_pool,
+            );
+        }
+        return;
+    }
+
+    let p2_cap = (m * 2 + 1).next_power_of_two().max(INIT_GENE_TABLE_CAP);
+    if scratch.gene_table.len() < p2_cap {
+        scratch.gene_table.resize(p2_cap, 0);
+    }
+    let p2_shift = 32 - p2_cap.trailing_zeros();
+    let table = &mut scratch.gene_table[..p2_cap];
+    let p2_mask = table.len() - 1;
+    let mut offset = 0u32;
+    scratch.gene_candidates.reserve(m);
+    for &sk in selected_sort_keys {
+        let hit_count = !((sk >> 32) as u32);
+        let alen = hit_count.min(MAX_ANCHORS_PER_CAND);
+        let key = sk as u32;
+        scratch.gene_candidates.push(GeneCandidate {
+            sort_key: sk,
+            anchor_start: offset,
+            anchor_len: alen,
+        });
+        let mut slot = ((key.wrapping_mul(FIB_HASH_U32) >> p2_shift) as usize) & p2_mask;
+        while table[slot] != 0 {
+            slot = (slot + 1) & p2_mask;
+        }
+        table[slot] = ((alen as u64) << 59) | ((offset as u64) << 32) | (key as u64);
+        scratch.touched_slots.push(slot as u32);
+        offset += alen;
+    }
+
+    if both_strands {
+        pass2_fill_table::<true>(
+            entries,
+            k32,
+            read_len,
+            allow_sense,
+            allow_antisense,
+            p2_cap,
+            p2_shift,
+            offset,
+            &mut scratch.gene_table,
+            &mut scratch.anchor_pool,
+        );
+    } else {
+        pass2_fill_table::<false>(
+            entries,
+            k32,
+            read_len,
+            allow_sense,
+            allow_antisense,
+            p2_cap,
+            p2_shift,
+            offset,
+            &mut scratch.gene_table,
+            &mut scratch.anchor_pool,
+        );
+    }
+
+    for &slot in &scratch.touched_slots {
+        scratch.gene_table[slot as usize] = 0;
+    }
+    scratch.touched_slots.clear();
+}
+
+/// Paired Pass 1 + top-K intersection + selective Pass 2:
+/// Runs Pass 1 hit counting for R1 and R2, intersects their exact top-`max_gene_candidates` sets
+/// (plus the `<= 4` unseeded-mate rescue candidates when `top_h2 < 4` or `top_h1 < 4`), and runs
+/// Pass 2 anchor construction ONLY for those candidates.
+///
+/// Layout written into `scratch1.gene_candidates` / `scratch2.gene_candidates`:
+/// - `[0..n_matched]`: concordant `(c1, c2)` pairs in ascending `c1.sort_key` order (aligned by index).
+/// - `scratch1.gene_candidates[n_matched..]`: rescue-eligible R1 candidates (Direction A).
+/// - `scratch2.gene_candidates[n_matched..]`: rescue-eligible R2 candidates (Direction B).
+///
+/// Returns `n_matched`.
+#[allow(clippy::too_many_arguments)]
+fn finish_paired_gene_candidates(
+    entries1: &[PrefetchedCsgEntry<'_>],
+    entries2: &[PrefetchedCsgEntry<'_>],
+    k: usize,
+    r1_len: u32,
+    r1_allow_sense: bool,
+    r1_allow_antisense: bool,
+    r2_len: u32,
+    r2_allow_sense: bool,
+    r2_allow_antisense: bool,
+    pair_is_rc: bool,
+    max_gene_candidates: usize,
+    scratch1: &mut SeedScratch,
+    scratch2: &mut SeedScratch,
+) -> usize {
+    if max_gene_candidates == 0 || (entries1.is_empty() && entries2.is_empty()) {
+        return 0;
+    }
+
+    let k32 = k as u32;
+    let r1_both = r1_allow_sense && r1_allow_antisense;
+    let r2_both = r2_allow_sense && r2_allow_antisense;
+
+    // Pass 1 for R1
+    let (cap1, shift1) = if !entries1.is_empty() && (r1_allow_sense || r1_allow_antisense) {
+        if scratch1.gene_table.len() < INIT_GENE_TABLE_CAP {
+            scratch1.gene_table.resize(INIT_GENE_TABLE_CAP, 0);
+        }
+        if r1_both {
+            pass1_count::<true>(
+                entries1,
+                k32,
+                r1_len,
+                r1_allow_sense,
+                r1_allow_antisense,
+                &mut scratch1.gene_table,
+                &mut scratch1.touched_slots,
+                &mut scratch1.rehash_buf,
+            )
+        } else {
+            pass1_count::<false>(
+                entries1,
+                k32,
+                r1_len,
+                r1_allow_sense,
+                r1_allow_antisense,
+                &mut scratch1.gene_table,
+                &mut scratch1.touched_slots,
+                &mut scratch1.rehash_buf,
+            )
+        }
+    } else {
+        (0, 0)
+    };
+    let n1 = scratch1.touched_slots.len();
+
+    // Pass 1 for R2
+    let (mut cap2, mut shift2) = if !entries2.is_empty() && (r2_allow_sense || r2_allow_antisense) {
+        if scratch2.gene_table.len() < INIT_GENE_TABLE_CAP {
+            scratch2.gene_table.resize(INIT_GENE_TABLE_CAP, 0);
+        }
+        if r2_both {
+            pass1_count::<true>(
+                entries2,
+                k32,
+                r2_len,
+                r2_allow_sense,
+                r2_allow_antisense,
+                &mut scratch2.gene_table,
+                &mut scratch2.touched_slots,
+                &mut scratch2.rehash_buf,
+            )
+        } else {
+            pass1_count::<false>(
+                entries2,
+                k32,
+                r2_len,
+                r2_allow_sense,
+                r2_allow_antisense,
+                &mut scratch2.gene_table,
+                &mut scratch2.touched_slots,
+                &mut scratch2.rehash_buf,
+            )
+        }
+    } else {
+        (0, 0)
+    };
+    let n2 = scratch2.touched_slots.len();
+
+    if n1 == 0 && n2 == 0 {
+        return 0;
+    }
+
+    let xor_mask = pair_is_rc as u32;
+
+    // Fast path: single Pass-1 candidate on both R1 and R2 (no hash probing, no sorting).
+    if n1 == 1 && n2 == 1 {
+        let s1 = scratch1.touched_slots[0] as usize;
+        let e1 = scratch1.gene_table[s1];
+        scratch1.gene_table[s1] = 0;
+        scratch1.touched_slots.clear();
+
+        let s2 = scratch2.touched_slots[0] as usize;
+        let e2 = scratch2.gene_table[s2];
+        scratch2.gene_table[s2] = 0;
+        scratch2.touched_slots.clear();
+
+        let k1 = e1 as u32;
+        let k2 = e2 as u32;
+        let sk1 = e1 ^ 0xFFFF_FFFF_0000_0000u64;
+        let sk2 = e2 ^ 0xFFFF_FFFF_0000_0000u64;
+
+        if (k1 ^ xor_mask) == k2 {
+            fill_selected_candidates(
+                entries1,
+                k32,
+                r1_len,
+                r1_allow_sense,
+                r1_allow_antisense,
+                1,
+                &[sk1],
+                scratch1,
+            );
+            fill_selected_candidates(
+                entries2,
+                k32,
+                r2_len,
+                r2_allow_sense,
+                r2_allow_antisense,
+                1,
+                &[sk2],
+                scratch2,
+            );
+            return 1;
+        }
+
+        let h1 = (e1 >> 32) as u32;
+        let h2 = (e2 >> 32) as u32;
+        if h2 < 4 && h1 >= 2 {
+            let c1_is_sense = (k1 & 1) == 0;
+            let exp_r2_sense = if pair_is_rc { !c1_is_sense } else { c1_is_sense };
+            if (exp_r2_sense && r2_allow_sense) || (!exp_r2_sense && r2_allow_antisense) {
+                fill_selected_candidates(
+                    entries1,
+                    k32,
+                    r1_len,
+                    r1_allow_sense,
+                    r1_allow_antisense,
+                    1,
+                    &[sk1],
+                    scratch1,
+                );
+            }
+        }
+        if h1 < 4 && h2 >= 2 {
+            let c2_is_sense = (k2 & 1) == 0;
+            let exp_r1_sense = if pair_is_rc { !c2_is_sense } else { c2_is_sense };
+            if (exp_r1_sense && r1_allow_sense) || (!exp_r1_sense && r1_allow_antisense) {
+                fill_selected_candidates(
+                    entries2,
+                    k32,
+                    r2_len,
+                    r2_allow_sense,
+                    r2_allow_antisense,
+                    1,
+                    &[sk2],
+                    scratch2,
+                );
+            }
+        }
+        return 0;
+    }
+
+    // Trim either mate to its exact top-`max_gene_candidates` if Pass 1 exceeded the cap.
+    let r1_trimmed = n1 > max_gene_candidates;
+    if r1_trimmed {
+        extract_top_k_from_table(scratch1, max_gene_candidates);
+    }
+    let r2_trimmed = n2 > max_gene_candidates;
+    if r2_trimmed {
+        extract_top_k_from_table(scratch2, max_gene_candidates);
+        if n1 > 0 {
+            let new_cap = (max_gene_candidates * 2 + 1)
+                .next_power_of_two()
+                .max(INIT_GENE_TABLE_CAP);
+            if scratch2.gene_table.len() < new_cap {
+                scratch2.gene_table.resize(new_cap, 0);
+            }
+            let new_shift = 32 - new_cap.trailing_zeros();
+            let table2 = &mut scratch2.gene_table[..new_cap];
+            let mask2 = table2.len() - 1;
+            for &sk2 in &scratch2.sort_buf {
+                let entry2 = sk2 ^ 0xFFFF_FFFF_0000_0000u64;
+                let k2 = entry2 as u32;
+                let mut slot = ((k2.wrapping_mul(FIB_HASH_U32) >> new_shift) as usize) & mask2;
+                while table2[slot] != 0 {
+                    slot = (slot + 1) & mask2;
+                }
+                table2[slot] = entry2;
+                scratch2.touched_slots.push(slot as u32);
+            }
+            cap2 = new_cap;
+            shift2 = new_shift;
+        }
+    }
+
+    // Intersect exact top-K sets of R1 and R2 and determine `top_h1`, `top_h2`.
+    let mut matched: SmallVec<[(u64, u64); 8]> = SmallVec::new();
+    let top_h1: u32;
+    let top_h2: u32;
+
+    if n1 == 0 {
+        top_h1 = 0;
+        top_h2 = if r2_trimmed {
+            !((scratch2.sort_buf[0] >> 32) as u32)
+        } else {
+            let mut mx = 0u32;
+            for &s2 in &scratch2.touched_slots {
+                let h = (scratch2.gene_table[s2 as usize] >> 32) as u32;
+                if h > mx {
+                    mx = h;
+                }
+            }
+            mx
+        };
+    } else if n2 == 0 {
+        top_h2 = 0;
+        top_h1 = if r1_trimmed {
+            !((scratch1.sort_buf[0] >> 32) as u32)
+        } else {
+            let mut mx = 0u32;
+            for &s1 in &scratch1.touched_slots {
+                let h = (scratch1.gene_table[s1 as usize] >> 32) as u32;
+                if h > mx {
+                    mx = h;
+                }
+            }
+            mx
+        };
+    } else if r1_trimmed {
+        top_h1 = !((scratch1.sort_buf[0] >> 32) as u32);
+        let table2 = &scratch2.gene_table[..cap2];
+        for &sk1 in &scratch1.sort_buf {
+            let exp_k2 = (sk1 as u32) ^ xor_mask;
+            if let Some(e2) = probe_gene_table(table2, shift2, exp_k2) {
+                matched.push((sk1, e2 ^ 0xFFFF_FFFF_0000_0000u64));
+            }
+        }
+        top_h2 = if r2_trimmed {
+            !((scratch2.sort_buf[0] >> 32) as u32)
+        } else {
+            let mut mx = 0u32;
+            if top_h1 >= 4 {
+                for &s2 in &scratch2.touched_slots {
+                    let idx = s2 as usize;
+                    let h = (scratch2.gene_table[idx] >> 32) as u32;
+                    scratch2.gene_table[idx] = 0;
+                    if h > mx {
+                        mx = h;
+                    }
+                }
+                scratch2.touched_slots.clear();
+            } else {
+                for &s2 in &scratch2.touched_slots {
+                    let h = (scratch2.gene_table[s2 as usize] >> 32) as u32;
+                    if h > mx {
+                        mx = h;
+                    }
+                }
+            }
+            mx
+        };
+    } else if !r2_trimmed && n2 < n1 {
+        let table1 = &scratch1.gene_table[..cap1];
+        let table2 = &scratch2.gene_table[..cap2];
+        let mut mx2 = 0u32;
+        for &s2 in &scratch2.touched_slots {
+            let e2 = table2[s2 as usize];
+            let h2 = (e2 >> 32) as u32;
+            if h2 > mx2 {
+                mx2 = h2;
+            }
+            let exp_k1 = (e2 as u32) ^ xor_mask;
+            if let Some(e1) = probe_gene_table(table1, shift1, exp_k1) {
+                matched.push((
+                    e1 ^ 0xFFFF_FFFF_0000_0000u64,
+                    e2 ^ 0xFFFF_FFFF_0000_0000u64,
+                ));
+            }
+        }
+        if matched.len() > 1 {
+            matched.sort_unstable_by_key(|&(sk1, _)| sk1);
+        }
+        top_h2 = mx2;
+        let mut mx1 = 0u32;
+        if top_h2 >= 4 {
+            for &s1 in &scratch1.touched_slots {
+                let idx = s1 as usize;
+                let h = (scratch1.gene_table[idx] >> 32) as u32;
+                scratch1.gene_table[idx] = 0;
+                if h > mx1 {
+                    mx1 = h;
+                }
+            }
+            scratch1.touched_slots.clear();
+        } else {
+            for &s1 in &scratch1.touched_slots {
+                let h = (scratch1.gene_table[s1 as usize] >> 32) as u32;
+                if h > mx1 {
+                    mx1 = h;
+                }
+            }
+        }
+        top_h1 = mx1;
+    } else {
+        let table1 = &scratch1.gene_table[..cap1];
+        let table2 = &scratch2.gene_table[..cap2];
+        let mut mx1 = 0u32;
+        for &s1 in &scratch1.touched_slots {
+            let e1 = table1[s1 as usize];
+            let h1 = (e1 >> 32) as u32;
+            if h1 > mx1 {
+                mx1 = h1;
+            }
+            let exp_k2 = (e1 as u32) ^ xor_mask;
+            if let Some(e2) = probe_gene_table(table2, shift2, exp_k2) {
+                matched.push((
+                    e1 ^ 0xFFFF_FFFF_0000_0000u64,
+                    e2 ^ 0xFFFF_FFFF_0000_0000u64,
+                ));
+            }
+        }
+        if matched.len() > 1 {
+            matched.sort_unstable_by_key(|&(sk1, _)| sk1);
+        }
+        top_h1 = mx1;
+        top_h2 = if r2_trimmed {
+            !((scratch2.sort_buf[0] >> 32) as u32)
+        } else {
+            let mut mx = 0u32;
+            if top_h1 >= 4 {
+                for &s2 in &scratch2.touched_slots {
+                    let idx = s2 as usize;
+                    let h = (scratch2.gene_table[idx] >> 32) as u32;
+                    scratch2.gene_table[idx] = 0;
+                    if h > mx {
+                        mx = h;
+                    }
+                }
+                scratch2.touched_slots.clear();
+            } else {
+                for &s2 in &scratch2.touched_slots {
+                    let h = (scratch2.gene_table[s2 as usize] >> 32) as u32;
+                    if h > mx {
+                        mx = h;
+                    }
+                }
+            }
+            mx
+        };
+    }
+
+    let n_matched = matched.len();
+
+    // Common case (`top_h1 >= 4 && top_h2 >= 4`): unseeded-mate rescue cannot run for either mate.
+    if top_h1 >= 4 && top_h2 >= 4 {
+        for &slot in &scratch1.touched_slots {
+            scratch1.gene_table[slot as usize] = 0;
+        }
+        scratch1.touched_slots.clear();
+        for &slot in &scratch2.touched_slots {
+            scratch2.gene_table[slot as usize] = 0;
+        }
+        scratch2.touched_slots.clear();
+
+        if n_matched == 0 {
+            return 0;
+        }
+        if n_matched == 1 {
+            let (sk1, sk2) = matched[0];
+            fill_selected_candidates(
+                entries1,
+                k32,
+                r1_len,
+                r1_allow_sense,
+                r1_allow_antisense,
+                n1,
+                &[sk1],
+                scratch1,
+            );
+            fill_selected_candidates(
+                entries2,
+                k32,
+                r2_len,
+                r2_allow_sense,
+                r2_allow_antisense,
+                n2,
+                &[sk2],
+                scratch2,
+            );
+            return 1;
+        }
+        let mut r1_keys: SmallVec<[u64; 8]> = SmallVec::with_capacity(n_matched);
+        let mut r2_keys: SmallVec<[u64; 8]> = SmallVec::with_capacity(n_matched);
+        for &(sk1, sk2) in &matched {
+            r1_keys.push(sk1);
+            r2_keys.push(sk2);
+        }
+        fill_selected_candidates(
+            entries1,
+            k32,
+            r1_len,
+            r1_allow_sense,
+            r1_allow_antisense,
+            n1,
+            &r1_keys,
+            scratch1,
+        );
+        fill_selected_candidates(
+            entries2,
+            k32,
+            r2_len,
+            r2_allow_sense,
+            r2_allow_antisense,
+            n2,
+            &r2_keys,
+            scratch2,
+        );
+        return n_matched;
+    }
+
+    let max_rescue = max_gene_candidates.min(4);
+
+    // Build exact R1 and R2 selected candidate lists (matched pairs first, then rescue-eligible).
+    let mut r1_selected: SmallVec<[u64; 8]> = SmallVec::with_capacity(n_matched);
+    for &(sk1, _) in &matched {
+        r1_selected.push(sk1);
+    }
+    if top_h2 < 4 && top_h1 >= 2 && n1 > 0 {
+        let top_arr: [u64; 4];
+        let top_slice: &[u64] = if r1_trimmed {
+            &scratch1.sort_buf[..scratch1.sort_buf.len().min(max_rescue)]
+        } else {
+            let (arr, len) =
+                top_k_small_from_table(&scratch1.gene_table, &scratch1.touched_slots, max_rescue);
+            top_arr = arr;
+            &top_arr[..len]
+        };
+        for &sk1 in top_slice {
+            let h1 = !((sk1 >> 32) as u32);
+            if h1 < 2 || h1 * 2 < top_h1 {
+                break;
+            }
+            let c1_is_sense = (sk1 & 1) == 0;
+            let exp_r2_sense = if pair_is_rc { !c1_is_sense } else { c1_is_sense };
+            if (exp_r2_sense && !r2_allow_sense) || (!exp_r2_sense && !r2_allow_antisense) {
+                continue;
+            }
+            if matched.iter().any(|&(m_sk1, _)| m_sk1 == sk1) {
+                continue;
+            }
+            r1_selected.push(sk1);
+        }
+    }
+
+    let mut r2_selected: SmallVec<[u64; 8]> = SmallVec::with_capacity(n_matched);
+    for &(_, sk2) in &matched {
+        r2_selected.push(sk2);
+    }
+    if top_h1 < 4 && top_h2 >= 2 && n2 > 0 {
+        let top_arr: [u64; 4];
+        let top_slice: &[u64] = if r2_trimmed {
+            &scratch2.sort_buf[..scratch2.sort_buf.len().min(max_rescue)]
+        } else {
+            let (arr, len) =
+                top_k_small_from_table(&scratch2.gene_table, &scratch2.touched_slots, max_rescue);
+            top_arr = arr;
+            &top_arr[..len]
+        };
+        for &sk2 in top_slice {
+            let h2 = !((sk2 >> 32) as u32);
+            if h2 < 2 || h2 * 2 < top_h2 {
+                break;
+            }
+            let c2_is_sense = (sk2 & 1) == 0;
+            let exp_r1_sense = if pair_is_rc { !c2_is_sense } else { c2_is_sense };
+            if (exp_r1_sense && !r1_allow_sense) || (!exp_r1_sense && !r1_allow_antisense) {
+                continue;
+            }
+            if matched.iter().any(|&(_, m_sk2)| m_sk2 == sk2) {
+                continue;
+            }
+            r2_selected.push(sk2);
+        }
+    }
+
+    // Clear both Pass-1 tables before Pass 2.
+    for &slot in &scratch1.touched_slots {
+        scratch1.gene_table[slot as usize] = 0;
+    }
+    scratch1.touched_slots.clear();
+    for &slot in &scratch2.touched_slots {
+        scratch2.gene_table[slot as usize] = 0;
+    }
+    scratch2.touched_slots.clear();
+
+    // Pass 2 ONLY for the intersecting + rescue-eligible candidates.
+    fill_selected_candidates(
+        entries1,
+        k32,
+        r1_len,
+        r1_allow_sense,
+        r1_allow_antisense,
+        n1,
+        &r1_selected,
+        scratch1,
+    );
+    fill_selected_candidates(
+        entries2,
+        k32,
+        r2_len,
+        r2_allow_sense,
+        r2_allow_antisense,
+        n2,
+        &r2_selected,
+        scratch2,
+    );
+
+    debug_assert!(scratch1.touched_slots.is_empty());
+    debug_assert!(scratch2.touched_slots.is_empty());
+    n_matched
+}
+
+/// Chunked lookup + repetitive-minimizer screening + Pass-4 prefetch for a single mate's `mins`.
+fn collect_screened_entries_single<'a>(
+    table: &MinimizerTable<'a>,
+    allow_sense: bool,
+    allow_antisense: bool,
+    scratch: &mut SeedScratch,
+) -> SmallVec<[PrefetchedCsgEntry<'a>; 64]> {
+    let mut entries: SmallVec<[PrefetchedCsgEntry<'a>; 64]> = SmallVec::new();
+    let total_mins = scratch.mins.len();
+    if total_mins == 0 {
+        return entries;
+    }
     let mut multi_entries: SmallVec<[(u32, u32); 64]> = SmallVec::new();
     let mut n_very_low_csg = 0usize;
     let mut n_low_occ_csg = 0usize;
@@ -1264,7 +2054,7 @@ pub fn collect_seeds_from_mins(
     while chunk_start < total_mins {
         let n = (total_mins - chunk_start).min(LOOKUP_BATCH);
         let (n_hits, _) = lookup_minimizer_batch(
-            &table,
+            table,
             &scratch.mins[chunk_start..chunk_start + n],
             &[],
             &mut raw_slots,
@@ -1289,7 +2079,7 @@ pub fn collect_seeds_from_mins(
     }
 
     if entries.is_empty() {
-        return;
+        return entries;
     }
 
     let max_csg_occ = compute_max_csg_occ(n_very_low_csg, n_low_occ_csg);
@@ -1316,6 +2106,28 @@ pub fn collect_seeds_from_mins(
     if any_filtered {
         entries.retain(|e| e.first.0 != SKIP_HIT.0);
     }
+    entries
+}
+
+/// Same as `collect_seeds`, reusing `scratch.mins` already populated by the caller.
+pub fn collect_seeds_from_mins(
+    idx: &MmapIndex,
+    read_len: u32,
+    allow_sense: bool,
+    allow_antisense: bool,
+    max_gene_candidates: usize,
+    scratch: &mut SeedScratch,
+) {
+    scratch.clear_gene_state();
+    if scratch.mins.is_empty() {
+        return;
+    }
+    let k = idx.header().minimizer_k as usize;
+    let table = idx.minimizer_table();
+    let entries = collect_screened_entries_single(&table, allow_sense, allow_antisense, scratch);
+    if entries.is_empty() {
+        return;
+    }
 
     finish_gene_candidates(
         &entries,
@@ -1326,6 +2138,194 @@ pub fn collect_seeds_from_mins(
         max_gene_candidates,
         scratch,
     );
+}
+
+/// Paired-end seeding with pre-Pass-2 intersection: overlaps minimizer lookups across R1 and R2,
+/// runs Pass 1 counting and exact top-K intersection (plus `<= 4` rescue-eligible candidates when
+/// the partner has `top_hits < 4`), and runs Pass 2 anchor filling ONLY for needed candidates.
+///
+/// Returns `n_matched`: indices `0..n_matched` in `scratch1.gene_candidates` and
+/// `scratch2.gene_candidates` are aligned concordant pairs in ascending `c1.sort_key` order;
+/// indices `n_matched..` hold pre-filtered rescue-eligible candidates for each mate.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn collect_paired_seeds_from_mins(
+    idx: &MmapIndex,
+    r1_len: u32,
+    r1_allow_sense: bool,
+    r1_allow_antisense: bool,
+    r2_len: u32,
+    r2_allow_sense: bool,
+    r2_allow_antisense: bool,
+    pair_is_rc: bool,
+    max_gene_candidates: usize,
+    scratch1: &mut SeedScratch,
+    scratch2: &mut SeedScratch,
+) -> usize {
+    scratch1.clear_gene_state();
+    scratch2.clear_gene_state();
+    let n1 = scratch1.mins.len();
+    let n2 = scratch2.mins.len();
+    if n1 == 0 && n2 == 0 {
+        return 0;
+    }
+    let k = idx.header().minimizer_k as usize;
+    let table = idx.minimizer_table();
+
+    if n1 == 0 || n2 == 0 || n1 + n2 > LOOKUP_BATCH {
+        let entries1 = if n1 > 0 {
+            collect_screened_entries_single(&table, r1_allow_sense, r1_allow_antisense, scratch1)
+        } else {
+            SmallVec::new()
+        };
+        let entries2 = if n2 > 0 {
+            collect_screened_entries_single(&table, r2_allow_sense, r2_allow_antisense, scratch2)
+        } else {
+            SmallVec::new()
+        };
+        return finish_paired_gene_candidates(
+            &entries1,
+            &entries2,
+            k,
+            r1_len,
+            r1_allow_sense,
+            r1_allow_antisense,
+            r2_len,
+            r2_allow_sense,
+            r2_allow_antisense,
+            pair_is_rc,
+            max_gene_candidates,
+            scratch1,
+            scratch2,
+        );
+    }
+
+    let mut raw_slots = [0u64; LOOKUP_BATCH];
+    let mut hit_orig = [0u8; LOOKUP_BATCH];
+    let (n_hits1, n_hits_total) = lookup_minimizer_batch(
+        &table,
+        &scratch1.mins,
+        &scratch2.mins,
+        &mut raw_slots,
+        &mut hit_orig,
+    );
+    if n_hits_total == 0 {
+        return 0;
+    }
+
+    let mut entries: SmallVec<[PrefetchedCsgEntry<'_>; 64]> = SmallVec::new();
+    let mut multi_entries: SmallVec<[(u32, u32); 64]> = SmallVec::new();
+
+    let mut n_very_low1 = 0usize;
+    let mut n_low1 = 0usize;
+    if n_hits1 > 0 {
+        screen_batch_slots(
+            table.postings,
+            0,
+            &raw_slots[..n_hits1],
+            &hit_orig[..n_hits1],
+            r1_allow_sense,
+            r1_allow_antisense,
+            scratch1,
+            &mut entries,
+            &mut multi_entries,
+            &mut n_very_low1,
+            &mut n_low1,
+        );
+    }
+    let mut e1_end = entries.len();
+    let m1_end = multi_entries.len();
+
+    let mut n_very_low2 = 0usize;
+    let mut n_low2 = 0usize;
+    if n_hits_total > n_hits1 {
+        screen_batch_slots(
+            table.postings,
+            0,
+            &raw_slots[n_hits1..n_hits_total],
+            &hit_orig[n_hits1..n_hits_total],
+            r2_allow_sense,
+            r2_allow_antisense,
+            scratch2,
+            &mut entries,
+            &mut multi_entries,
+            &mut n_very_low2,
+            &mut n_low2,
+        );
+    }
+    if entries.is_empty() {
+        return 0;
+    }
+
+    let max1_u32 = compute_max_csg_occ(n_very_low1, n_low1).min(u32::MAX as usize) as u32;
+    let max2_u32 = compute_max_csg_occ(n_very_low2, n_low2).min(u32::MAX as usize) as u32;
+    let mut surv_idx = [0u8; LOOKUP_BATCH];
+    let mut n_surv = 0usize;
+    let mut any_filtered = false;
+
+    for &(eidx, compat) in &multi_entries[..m1_end] {
+        if compat <= max1_u32 {
+            surv_idx[n_surv] = eidx as u8;
+            n_surv += 1;
+        } else {
+            entries[eidx as usize].rest = &[];
+            any_filtered = true;
+        }
+    }
+    for &(eidx, compat) in &multi_entries[m1_end..] {
+        if compat <= max2_u32 {
+            surv_idx[n_surv] = eidx as u8;
+            n_surv += 1;
+        } else {
+            entries[eidx as usize].rest = &[];
+            any_filtered = true;
+        }
+    }
+
+    let es = entries.as_mut_slice();
+    for &idx_u8 in &surv_idx[..n_surv] {
+        let e = &mut es[idx_u8 as usize];
+        let csg = e.rest;
+        e.first = csg[0];
+        e.rest = &csg[1..];
+    }
+
+    if any_filtered {
+        let mut wp = 0usize;
+        for rp in 0..e1_end {
+            let e = entries[rp];
+            if e.first.0 != SKIP_HIT.0 {
+                entries[wp] = e;
+                wp += 1;
+            }
+        }
+        let new_e1_end = wp;
+        let tot = entries.len();
+        for rp in e1_end..tot {
+            let e = entries[rp];
+            if e.first.0 != SKIP_HIT.0 {
+                entries[wp] = e;
+                wp += 1;
+            }
+        }
+        entries.truncate(wp);
+        e1_end = new_e1_end;
+    }
+
+    finish_paired_gene_candidates(
+        &entries[..e1_end],
+        &entries[e1_end..],
+        k,
+        r1_len,
+        r1_allow_sense,
+        r1_allow_antisense,
+        r2_len,
+        r2_allow_sense,
+        r2_allow_antisense,
+        pair_is_rc,
+        max_gene_candidates,
+        scratch1,
+        scratch2,
+    )
 }
 
 /// Batched pair-level variant of `collect_seeds_from_mins`: overlaps index cache misses

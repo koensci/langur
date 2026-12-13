@@ -12,8 +12,7 @@ use crate::align::extend::{
     score_single_decoy_min_score, score_tolerance, AlignScratch,
 };
 use crate::align::seed::{
-    collect_decoy_seeds, collect_decoy_seeds_pair, collect_seeds_from_mins_pair,
-    collect_seeds_normalized, GeneAnchor,
+    collect_decoy_seeds, collect_decoy_seeds_pair, collect_paired_seeds_from_mins, GeneAnchor,
 };
 use crate::align::{
     AlignConfig, PairedAlignOutcome, PairedAlignment, ReadAlignment, StrandMode,
@@ -401,7 +400,7 @@ pub fn align_paired_reads(
     };
 
     let probed = r1_len >= 80 && r2_len >= 80;
-    if probed {
+    let n_matched = if probed {
         if let Some(fast) = try_fast_inline_pair(
             idx,
             r1_raw,
@@ -419,7 +418,7 @@ pub fn align_paired_reads(
         ) {
             return fast;
         }
-        collect_seeds_from_mins_pair(
+        collect_paired_seeds_from_mins(
             idx,
             r1_len as u32,
             r1_allow_sense,
@@ -427,91 +426,46 @@ pub fn align_paired_reads(
             r2_len as u32,
             r2_allow_sense,
             r2_allow_anti,
+            cfg.pair_is_rc,
             cfg.max_gene_candidates,
             &mut scratch.seed,
             &mut scratch.seed_r2,
-        );
+        )
     } else {
         let w = idx.header().minimizer_w as usize;
         let hash_bits = idx.hash_bits();
-        if r1_len >= k && r2_len >= k {
+        if r1_len >= k {
             let r1_seq = if r1_clean { r1_raw } else { &scratch.fwd_norm };
-            let r2_seq = if r2_clean { r2_raw } else { &scratch.r2_fwd_norm };
             scratch
                 .seed
                 .extract_minimizers(r1_seq, k, w, hash_bits, r1_has_n);
+        } else {
+            scratch.seed.mins.clear();
+        }
+        if r2_len >= k {
+            let r2_seq = if r2_clean { r2_raw } else { &scratch.r2_fwd_norm };
             scratch
                 .seed_r2
                 .extract_minimizers(r2_seq, k, w, hash_bits, r2_has_n);
-            collect_seeds_from_mins_pair(
-                idx,
-                r1_len as u32,
-                r1_allow_sense,
-                r1_allow_anti,
-                r2_len as u32,
-                r2_allow_sense,
-                r2_allow_anti,
-                cfg.max_gene_candidates,
-                &mut scratch.seed,
-                &mut scratch.seed_r2,
-            );
         } else {
-            if r1_len >= k {
-                let r1_seq = if r1_clean { r1_raw } else { &scratch.fwd_norm };
-                collect_seeds_normalized(
-                    idx,
-                    r1_seq,
-                    r1_has_n,
-                    r1_allow_sense,
-                    r1_allow_anti,
-                    cfg.max_gene_candidates,
-                    &mut scratch.seed,
-                );
-            } else {
-                scratch.seed.clear();
-            }
-            if r2_len >= k {
-                let r2_seq = if r2_clean { r2_raw } else { &scratch.r2_fwd_norm };
-                collect_seeds_normalized(
-                    idx,
-                    r2_seq,
-                    r2_has_n,
-                    r2_allow_sense,
-                    r2_allow_anti,
-                    cfg.max_gene_candidates,
-                    &mut scratch.seed_r2,
-                );
-            } else {
-                scratch.seed_r2.clear();
-            }
+            scratch.seed_r2.mins.clear();
         }
-    }
+        collect_paired_seeds_from_mins(
+            idx,
+            r1_len as u32,
+            r1_allow_sense,
+            r1_allow_anti,
+            r2_len as u32,
+            r2_allow_sense,
+            r2_allow_anti,
+            cfg.pair_is_rc,
+            cfg.max_gene_candidates,
+            &mut scratch.seed,
+            &mut scratch.seed_r2,
+        )
+    };
     if scratch.seed.gene_candidates.is_empty() && scratch.seed_r2.gene_candidates.is_empty() {
         return PairedAlignOutcome::Unmapped;
-    }
-
-    // Lookup R2 candidate index by packed key:
-    // - <= 12 candidates: linear scan in L1 cache
-    // - 13..=32 candidates: 256-byte stack-allocated 64-slot open-addressing table (zero FxHashMap!)
-    // - > 32 candidates: fallback to `scratch.r2_lookup` FxHashMap
-    let n_r2 = scratch.seed_r2.gene_candidates.len();
-    let mut r2_stack = [0u64; 64];
-    let use_r2_stack = n_r2 > 12 && n_r2 <= 32;
-    let use_r2_map = n_r2 > 32;
-    if use_r2_stack {
-        for (i, c) in scratch.seed_r2.gene_candidates.iter().enumerate() {
-            let key = c.key();
-            let mut slot = ((key.wrapping_mul(0x9E37_79B1) >> 26) as usize) & 63;
-            while r2_stack[slot] != 0 {
-                slot = (slot + 1) & 63;
-            }
-            r2_stack[slot] = (((i as u64) + 1) << 32) | (key as u64);
-        }
-    } else if use_r2_map {
-        scratch.r2_lookup.clear();
-        for (i, c) in scratch.seed_r2.gene_candidates.iter().enumerate() {
-            scratch.r2_lookup.insert(c.key(), i);
-        }
     }
 
     let std_bounds = has_standard_score_bounds(cfg);
@@ -528,50 +482,15 @@ pub fn align_paired_reads(
     let mut r1_rc_ready = false;
     let mut r2_rc_ready = false;
 
-    for c1 in &scratch.seed.gene_candidates {
+    for i in 0..n_matched {
+        let c1 = &scratch.seed.gene_candidates[i];
         let c1_hits = c1.hit_count();
         // Once a multi-hit (>= 4 minimizers on R1) candidate achieved the maximum possible pair score,
         // single-minimizer noise R1 candidates (hit_count == 1) cannot be exact-match paralogs.
         if best_pair_score >= max_possible_pair && best_c1_hits >= 4 && c1_hits <= 1 {
             break;
         }
-        let c1_key = c1.key();
-        let expected_r2_key = if cfg.pair_is_rc { c1_key ^ 1 } else { c1_key };
-        let i2 = if use_r2_stack {
-            let mut slot = ((expected_r2_key.wrapping_mul(0x9E37_79B1) >> 26) as usize) & 63;
-            let mut found = None;
-            loop {
-                let te = r2_stack[slot];
-                if te == 0 {
-                    break;
-                }
-                if (te as u32) == expected_r2_key {
-                    found = Some(((te >> 32) as usize) - 1);
-                    break;
-                }
-                slot = (slot + 1) & 63;
-            }
-            let Some(idx2) = found else {
-                continue;
-            };
-            idx2
-        } else if use_r2_map {
-            let Some(&idx2) = scratch.r2_lookup.get(&expected_r2_key) else {
-                continue;
-            };
-            idx2
-        } else {
-            let Some(idx2) = scratch
-                .seed_r2
-                .gene_candidates
-                .iter()
-                .position(|c| c.key() == expected_r2_key)
-            else {
-                continue;
-            };
-            idx2
-        };
-        let c2 = &scratch.seed_r2.gene_candidates[i2];
+        let c2 = &scratch.seed_r2.gene_candidates[i];
         let c2_hits = c2.hit_count();
         // If we already have a near-exact pair (<= 2 mismatches across 200 bp) supported by >= 5 R1
         // minimizers, skip trailing noise candidates where BOTH mates have only 1 minimizer hit.
@@ -814,7 +733,10 @@ pub fn align_paired_reads(
     // (trimmed < k, SNP-dense, or short microexon mate), run a fast local k=9 CSG window search
     // restricted to the anchored gene (`<= max_frag_len` window) and extend via `extend_gene_candidate`.
     let mut used_rescue = false;
-    if pairs.is_empty() {
+    if pairs.is_empty()
+        && (scratch.seed.gene_candidates.len() > n_matched
+            || scratch.seed_r2.gene_candidates.len() > n_matched)
+    {
         let rescued = try_rescue_unseeded_mate(
             idx,
             r1_raw,
@@ -823,10 +745,7 @@ pub fn align_paired_reads(
             r2_clean,
             r1_has_n,
             r2_has_n,
-            r1_allow_sense,
-            r1_allow_anti,
-            r2_allow_sense,
-            r2_allow_anti,
+            n_matched,
             &mut r1_rc_ready,
             &mut r2_rc_ready,
             cfg,
@@ -849,14 +768,10 @@ pub fn align_paired_reads(
     // Deferred Paired-End Raw-3' Soft-Clip Rescue (adapter / poly-G / exact paired dovetail):
     // Runs ONLY when normal dual-seeded pairing AND unseeded-mate rescue both left `pairs.is_empty()`
     // (zero overhead on clean/already-passing pairs). Selective decoy validation still runs below.
-    if pairs.is_empty() && cfg.adapter_rescue && cfg.match_score > 0 && std_bounds {
+    if pairs.is_empty() && cfg.adapter_rescue && cfg.match_score > 0 && std_bounds && n_matched > 0 {
         let min_rescue_score = (MIN_RESCUE_ALIGNED_BP as i32) * cfg.match_score;
-        if (min_r1 > min_rescue_score || min_r2 > min_rescue_score)
-            && !scratch.seed.gene_candidates.is_empty()
-            && !scratch.seed_r2.gene_candidates.is_empty()
-        {
+        if min_r1 > min_rescue_score || min_r2 > min_rescue_score {
             const MAX_RESCUE_PAIRS: usize = 16;
-            let mut evaluated_pairs = 0usize;
 
             let check_mate_core =
                 |aln: &ReadAlignment, r_len: usize, normal_min: i32| -> Option<(bool, u32)> {
@@ -887,49 +802,9 @@ pub fn align_paired_reads(
                     Some((true, raw_3p_clip))
                 };
 
-            for c1 in &scratch.seed.gene_candidates {
-                if evaluated_pairs >= MAX_RESCUE_PAIRS {
-                    break;
-                }
-                let c1_key = c1.key();
-                let expected_r2_key = if cfg.pair_is_rc { c1_key ^ 1 } else { c1_key };
-                let i2 = if use_r2_stack {
-                    let mut slot =
-                        ((expected_r2_key.wrapping_mul(0x9E37_79B1) >> 26) as usize) & 63;
-                    let mut found = None;
-                    loop {
-                        let te = r2_stack[slot];
-                        if te == 0 {
-                            break;
-                        }
-                        if (te as u32) == expected_r2_key {
-                            found = Some(((te >> 32) as usize) - 1);
-                            break;
-                        }
-                        slot = (slot + 1) & 63;
-                    }
-                    let Some(idx2) = found else {
-                        continue;
-                    };
-                    idx2
-                } else if use_r2_map {
-                    let Some(&idx2) = scratch.r2_lookup.get(&expected_r2_key) else {
-                        continue;
-                    };
-                    idx2
-                } else {
-                    let Some(idx2) = scratch
-                        .seed_r2
-                        .gene_candidates
-                        .iter()
-                        .position(|c| c.key() == expected_r2_key)
-                    else {
-                        continue;
-                    };
-                    idx2
-                };
-                let c2 = &scratch.seed_r2.gene_candidates[i2];
-                evaluated_pairs += 1;
+            for i in 0..n_matched.min(MAX_RESCUE_PAIRS) {
+                let c1 = &scratch.seed.gene_candidates[i];
+                let c2 = &scratch.seed_r2.gene_candidates[i];
 
                 let c1_gene_id = c1.gene_id();
                 let c1_is_sense = c1.read_is_sense();
@@ -2113,10 +1988,7 @@ fn try_rescue_unseeded_mate(
     r2_clean: bool,
     r1_has_n: bool,
     r2_has_n: bool,
-    r1_allow_sense: bool,
-    r1_allow_anti: bool,
-    r2_allow_sense: bool,
-    r2_allow_anti: bool,
+    n_matched: usize,
     r1_rc_ready: &mut bool,
     r2_rc_ready: &mut bool,
     cfg: &AlignConfig,
@@ -2130,33 +2002,11 @@ fn try_rescue_unseeded_mate(
     let min_r1 = min_valid_score(r1_len, cfg);
     let min_r2 = min_valid_score(r2_len, cfg);
     let mm_drop = (cfg.match_score - cfg.mismatch_penalty).max(1);
-    let max_cands = cfg.max_gene_candidates.min(4);
-    let top_h1 = scratch
-        .seed
-        .gene_candidates
-        .first()
-        .map(|c| c.hit_count())
-        .unwrap_or(0);
-    let top_h2 = scratch
-        .seed_r2
-        .gene_candidates
-        .first()
-        .map(|c| c.hit_count())
-        .unwrap_or(0);
 
-    // Direction A: R1 anchors strongly while R2 lacks strong minimizer hits elsewhere (`top_h2 < 4`)
-    // and was NOT already tried in the same `(gene_id, exp_r2_sense)` during dual-seeded pairing.
-    let n_c1 = if top_h2 < 4 {
-        scratch.seed.gene_candidates.len().min(max_cands)
-    } else {
-        0
-    };
-    for idx1 in 0..n_c1 {
+    // Direction A: pre-filtered rescue-eligible R1 candidates sit at `[n_matched..]`.
+    let n_c1 = scratch.seed.gene_candidates.len();
+    for idx1 in n_matched..n_c1 {
         let c1 = scratch.seed.gene_candidates[idx1];
-        let c1_hits = c1.hit_count();
-        if c1_hits < 2 || c1_hits * 2 < top_h1 {
-            break;
-        }
         let c1_gene_id = c1.gene_id();
         let c1_is_sense = c1.read_is_sense();
         let exp_r2_sense = if cfg.pair_is_rc {
@@ -2164,22 +2014,6 @@ fn try_rescue_unseeded_mate(
         } else {
             c1_is_sense
         };
-        if (exp_r2_sense && !r2_allow_sense) || (!exp_r2_sense && !r2_allow_anti) {
-            continue;
-        }
-        let exp_r2_key = if cfg.pair_is_rc {
-            c1.key() ^ 1
-        } else {
-            c1.key()
-        };
-        if scratch
-            .seed_r2
-            .gene_candidates
-            .iter()
-            .any(|c2| c2.key() == exp_r2_key)
-        {
-            continue;
-        }
         let q1: &[u8] = if c1_is_sense {
             if r1_clean { r1_raw } else { &scratch.fwd_norm }
         } else {
@@ -2265,19 +2099,10 @@ fn try_rescue_unseeded_mate(
         }
     }
 
-    // Direction B: ALWAYS evaluate R2 -> R1 as well when R1 lacks strong minimizer hits elsewhere
-    // (`top_h1 < 4`) and was not already attempted in the same `(gene_id, exp_r1_sense)`.
-    let n_c2 = if top_h1 < 4 {
-        scratch.seed_r2.gene_candidates.len().min(max_cands)
-    } else {
-        0
-    };
-    for idx2 in 0..n_c2 {
+    // Direction B: pre-filtered rescue-eligible R2 candidates sit at `[n_matched..]`.
+    let n_c2 = scratch.seed_r2.gene_candidates.len();
+    for idx2 in n_matched..n_c2 {
         let c2 = scratch.seed_r2.gene_candidates[idx2];
-        let c2_hits = c2.hit_count();
-        if c2_hits < 2 || c2_hits * 2 < top_h2 {
-            break;
-        }
         let c2_gene_id = c2.gene_id();
         let c2_is_sense = c2.read_is_sense();
         let exp_r1_sense = if cfg.pair_is_rc {
@@ -2285,22 +2110,6 @@ fn try_rescue_unseeded_mate(
         } else {
             c2_is_sense
         };
-        if (exp_r1_sense && !r1_allow_sense) || (!exp_r1_sense && !r1_allow_anti) {
-            continue;
-        }
-        let exp_r1_key = if cfg.pair_is_rc {
-            c2.key() ^ 1
-        } else {
-            c2.key()
-        };
-        if scratch
-            .seed
-            .gene_candidates
-            .iter()
-            .any(|c1| c1.key() == exp_r1_key)
-        {
-            continue;
-        }
         let q2: &[u8] = if c2_is_sense {
             if r2_clean { r2_raw } else { &scratch.r2_fwd_norm }
         } else {
