@@ -210,11 +210,23 @@ impl EventRng {
         }
     }
 
-    /// Allocate mass `c_g` (integer or fractional) across `paths` with normalized probabilities `probs`.
+    /// Allocate mass `c_g` (integer or fractional) across `paths` using unnormalized weights `pi[pid]`.
     ///
-    /// - Preserves exact total mass `sum(alloc) == c_g`.
-    /// - Runs in `O(K)` time independent of `c_g` depth when `c_g > 50` via sequential Binomial reduction.
-    fn multinomial_allocate(&mut self, c_g: f64, probs: &[f64], paths: &[usize], counts: &mut [f64]) {
+    /// - Preserves exact total mass `sum(alloc) == c_g` and bit-identical RNG/draw sequence to
+    ///   dense normalization + linear categorical / sequential Binomial allocation.
+    /// - For `c_g <= 50`: early-stops single-draw scans and builds a sparse strictly-increasing
+    ///   nonzero CDF `(cdf_vals, cdf_pids)` searched via `partition_point` for `>= 2` draws.
+    /// - For `c_g > 50`: computes `pj = pi[pid].max(0.0) * inv` on demand inside `0..(k - 1)`
+    ///   without eagerly normalizing unused tail entries.
+    fn multinomial_allocate_group(
+        &mut self,
+        c_g: f64,
+        pi: &[f64],
+        paths: &[usize],
+        counts: &mut [f64],
+        cdf_vals: &mut Vec<f64>,
+        cdf_pids: &mut Vec<usize>,
+    ) {
         if c_g <= 0.0 || paths.is_empty() {
             return;
         }
@@ -224,6 +236,185 @@ impl EventRng {
             return;
         }
 
+        let mut denom = 0.0;
+        for &pid in paths {
+            denom += pi[pid].max(0.0);
+        }
+
+        if c_g <= 50.0 {
+            let n_int = c_g.floor() as usize;
+            let frac = c_g - (n_int as f64);
+            let has_frac = frac > 1e-12;
+            let total_draws = n_int + usize::from(has_frac);
+            if total_draws == 0 {
+                return;
+            }
+            let last_pid = paths[k - 1];
+
+            if denom > 0.0 {
+                let inv = 1.0 / denom;
+                if !inv.is_finite() {
+                    cdf_vals.clear();
+                    for &pid in paths {
+                        cdf_vals.push(pi[pid].max(0.0) * inv);
+                    }
+                    self.multinomial_allocate_dense(c_g, cdf_vals, paths, counts);
+                    return;
+                }
+                if total_draws == 1 {
+                    let u = self.uniform_open();
+                    let mut acc = 0.0;
+                    let mut chosen = last_pid;
+                    for &pid in paths {
+                        acc += pi[pid].max(0.0) * inv;
+                        if u <= acc {
+                            chosen = pid;
+                            break;
+                        }
+                    }
+                    counts[chosen] += if n_int == 1 { 1.0 } else { frac };
+                } else {
+                    cdf_vals.clear();
+                    cdf_pids.clear();
+                    let mut acc = 0.0;
+                    for &pid in paths {
+                        let p = pi[pid].max(0.0) * inv;
+                        let next = acc + p;
+                        if next > acc {
+                            acc = next;
+                            cdf_vals.push(acc);
+                            cdf_pids.push(pid);
+                        }
+                    }
+                    let m = cdf_vals.len();
+                    if m == 1 && cdf_vals[0] >= 1.0 - f64::EPSILON {
+                        let pid = cdf_pids[0];
+                        for _ in 0..n_int {
+                            let _ = self.next_u64();
+                            counts[pid] += 1.0;
+                        }
+                        if has_frac {
+                            let _ = self.next_u64();
+                            counts[pid] += frac;
+                        }
+                    } else {
+                        for _ in 0..n_int {
+                            let u = self.uniform_open();
+                            let pos = cdf_vals.partition_point(|&c| c < u);
+                            let pid = if pos < m { cdf_pids[pos] } else { last_pid };
+                            counts[pid] += 1.0;
+                        }
+                        if has_frac {
+                            let u = self.uniform_open();
+                            let pos = cdf_vals.partition_point(|&c| c < u);
+                            let pid = if pos < m { cdf_pids[pos] } else { last_pid };
+                            counts[pid] += frac;
+                        }
+                    }
+                }
+            } else {
+                let unif = 1.0 / (k as f64);
+                if total_draws == 1 {
+                    let u = self.uniform_open();
+                    let mut acc = 0.0;
+                    let mut chosen = last_pid;
+                    for &pid in paths {
+                        acc += unif;
+                        if u <= acc {
+                            chosen = pid;
+                            break;
+                        }
+                    }
+                    counts[chosen] += if n_int == 1 { 1.0 } else { frac };
+                } else {
+                    cdf_vals.clear();
+                    let mut acc = 0.0;
+                    for _ in 0..k {
+                        acc += unif;
+                        cdf_vals.push(acc);
+                    }
+                    for _ in 0..n_int {
+                        let u = self.uniform_open();
+                        let pos = cdf_vals.partition_point(|&c| c < u);
+                        counts[paths[pos.min(k - 1)]] += 1.0;
+                    }
+                    if has_frac {
+                        let u = self.uniform_open();
+                        let pos = cdf_vals.partition_point(|&c| c < u);
+                        counts[paths[pos.min(k - 1)]] += frac;
+                    }
+                }
+            }
+            return;
+        }
+
+        // Depth-independent O(K) sequential conditional Binomial reduction for c_g > 50
+        if denom > 0.0 {
+            let inv = 1.0 / denom;
+            if !inv.is_finite() {
+                cdf_vals.clear();
+                for &pid in paths {
+                    cdf_vals.push(pi[pid].max(0.0) * inv);
+                }
+                self.multinomial_allocate_dense(c_g, cdf_vals, paths, counts);
+                return;
+            }
+            let mut rem_n = c_g;
+            let mut rem_p = 1.0f64;
+            for &pid in &paths[..k - 1] {
+                if rem_n <= 0.0 {
+                    break;
+                }
+                let pj = pi[pid].max(0.0) * inv;
+                if pj <= 0.0 {
+                    continue;
+                }
+                let p_cond = if rem_p > 0.0 {
+                    (pj / rem_p).clamp(0.0, 1.0)
+                } else {
+                    1.0
+                };
+                let draw = self.binomial_continuous(rem_n, p_cond);
+                counts[pid] += draw;
+                rem_n = (rem_n - draw).max(0.0);
+                rem_p = (rem_p - pj).max(0.0);
+            }
+            if rem_n > 0.0 {
+                counts[paths[k - 1]] += rem_n;
+            }
+        } else {
+            let pj = 1.0 / (k as f64);
+            let mut rem_n = c_g;
+            let mut rem_p = 1.0f64;
+            for &pid in &paths[..k - 1] {
+                if rem_n <= 0.0 {
+                    break;
+                }
+                let p_cond = if rem_p > 0.0 {
+                    (pj / rem_p).clamp(0.0, 1.0)
+                } else {
+                    1.0
+                };
+                let draw = self.binomial_continuous(rem_n, p_cond);
+                counts[pid] += draw;
+                rem_n = (rem_n - draw).max(0.0);
+                rem_p = (rem_p - pj).max(0.0);
+            }
+            if rem_n > 0.0 {
+                counts[paths[k - 1]] += rem_n;
+            }
+        }
+    }
+
+    /// Fallback for non-finite `1.0 / denom` (subnormal denominator): matches dense normalization.
+    fn multinomial_allocate_dense(
+        &mut self,
+        c_g: f64,
+        probs: &[f64],
+        paths: &[usize],
+        counts: &mut [f64],
+    ) {
+        let k = paths.len();
         if c_g <= 50.0 {
             let n_int = c_g.floor() as usize;
             let frac = c_g - (n_int as f64);
@@ -237,8 +428,6 @@ impl EventRng {
             }
             return;
         }
-
-        // Depth-independent O(K) sequential conditional Binomial reduction
         let mut rem_n = c_g;
         let mut rem_p = 1.0f64;
         for j in 0..(k - 1) {
@@ -340,7 +529,8 @@ pub fn sample_complex_event_gibbs(
 
     let mut counts = vec![0.0f64; n_tot];
     let mut theta = vec![0.0f64; n_tot];
-    let mut group_probs = Vec::with_capacity(n_tot);
+    let mut cdf_vals = Vec::with_capacity(n_tot);
+    let mut cdf_pids = Vec::with_capacity(n_tot);
     let mut psi_draws = Vec::with_capacity(num_samples);
 
     let thin_step = thin.max(1);
@@ -350,26 +540,14 @@ pub fn sample_complex_event_gibbs(
         // Step 1: Allocate each ambiguous edge group c_g across compatible paths ~ Multinomial(c_g, pi_G)
         counts.copy_from_slice(&uniq);
         for (paths, w) in ambig {
-            if *w <= 0.0 || paths.is_empty() {
-                continue;
-            }
-            group_probs.clear();
-            let mut denom = 0.0;
-            for &pid in paths {
-                let v = pi[pid].max(0.0);
-                group_probs.push(v);
-                denom += v;
-            }
-            if denom > 0.0 {
-                let inv = 1.0 / denom;
-                for v in &mut group_probs {
-                    *v *= inv;
-                }
-            } else {
-                let unif = 1.0 / (paths.len() as f64);
-                group_probs.fill(unif);
-            }
-            rng.multinomial_allocate(*w, &group_probs, paths, &mut counts);
+            rng.multinomial_allocate_group(
+                *w,
+                &pi,
+                paths,
+                &mut counts,
+                &mut cdf_vals,
+                &mut cdf_pids,
+            );
         }
 
         // Step 2: Sample path expression rates with exact rate = eff_len[p]:
