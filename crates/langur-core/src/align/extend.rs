@@ -2056,62 +2056,14 @@ fn banded_fits_i16(qlen: usize, rlen: usize, cfg: &AlignConfig) -> bool {
     max_mag <= 250 && ((qlen + rlen + 32) as i64) * (max_mag as i64) <= 10_000
 }
 
-/// Exact 3-step (shifts 1, 2, 4) affine prefix-max within an 8-lane `i16` block:
-/// `out[k] = max_{0 <= t <= k} (a[t] + (k - t) * g1)`.
-fn affine_prefix_8_i16(mut a: [i16; 8], g1: i16, g2: i16, g4: i16) -> [i16; 8] {
-    let p = a;
-    a[1] = a[1].max(p[0] + g1);
-    a[2] = a[2].max(p[1] + g1);
-    a[3] = a[3].max(p[2] + g1);
-    a[4] = a[4].max(p[3] + g1);
-    a[5] = a[5].max(p[4] + g1);
-    a[6] = a[6].max(p[5] + g1);
-    a[7] = a[7].max(p[6] + g1);
-    let p = a;
-    a[2] = a[2].max(p[0] + g2);
-    a[3] = a[3].max(p[1] + g2);
-    a[4] = a[4].max(p[2] + g2);
-    a[5] = a[5].max(p[3] + g2);
-    a[6] = a[6].max(p[4] + g2);
-    a[7] = a[7].max(p[5] + g2);
-    let p = a;
-    a[4] = a[4].max(p[0] + g4);
-    a[5] = a[5].max(p[1] + g4);
-    a[6] = a[6].max(p[2] + g4);
-    a[7] = a[7].max(p[3] + g4);
-    a
-}
-
-/// Exact O(log BW) blocked 3x8 affine prefix-max over 24 lanes for `E[1..25]`.
-fn affine_prefix_24_i16(a: &[i16; 24], gap_ext: i16, step8: &[i16; 8]) -> [i16; 24] {
-    let g1 = gap_ext;
-    let g2 = gap_ext * 2;
-    let g4 = gap_ext * 4;
-    let b0 = affine_prefix_8_i16([a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7]], g1, g2, g4);
-    let mut b1 = affine_prefix_8_i16(
-        [a[8], a[9], a[10], a[11], a[12], a[13], a[14], a[15]],
-        g1,
-        g2,
-        g4,
-    );
-    let mut b2 = affine_prefix_8_i16(
-        [a[16], a[17], a[18], a[19], a[20], a[21], a[22], a[23]],
-        g1,
-        g2,
-        g4,
-    );
-    let m0 = b0[7];
-    for (v, &s) in b1.iter_mut().zip(step8.iter()) {
-        *v = (*v).max(m0 + s);
+/// Find the first lane index in an 8-element slice equal to `target`.
+fn find_first_eq_8(b: &[i16], target: i16) -> Option<usize> {
+    for (k, &v) in b.iter().enumerate() {
+        if v == target {
+            return Some(k);
+        }
     }
-    let m1 = b1[7];
-    for (v, &s) in b2.iter_mut().zip(step8.iter()) {
-        *v = (*v).max(m1 + s);
-    }
-    [
-        b0[0], b0[1], b0[2], b0[3], b0[4], b0[5], b0[6], b0[7], b1[0], b1[1], b1[2], b1[3], b1[4],
-        b1[5], b1[6], b1[7], b2[0], b2[1], b2[2], b2[3], b2[4], b2[5], b2[6], b2[7],
-    ]
+    None
 }
 
 fn banded_gapped_traceback(
@@ -2431,11 +2383,50 @@ fn banded_gapped_prefix<const NEED_COUNTS: bool>(
         );
     }
 
+    let has_n = r_slice[..rlen].contains(&b'N') || q_slice.contains(&b'N');
+    if !has_n {
+        banded_gapped_prefix_i16::<NEED_COUNTS, false>(
+            q_slice,
+            r_slice,
+            rlen,
+            cfg,
+            min_beat,
+            min_branch_rem,
+            dp_trace,
+        )
+    } else {
+        banded_gapped_prefix_i16::<NEED_COUNTS, true>(
+            q_slice,
+            r_slice,
+            rlen,
+            cfg,
+            min_beat,
+            min_branch_rem,
+            dp_trace,
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn banded_gapped_prefix_i16<const NEED_COUNTS: bool, const HAS_N: bool>(
+    q_slice: &[u8],
+    r_slice: &[u8],
+    rlen: usize,
+    cfg: &AlignConfig,
+    min_beat: i32,
+    min_branch_rem: i32,
+    dp_trace: &mut Vec<u8>,
+) -> Option<SegResult> {
+    let qlen = q_slice.len();
     let match_sc = cfg.match_score as i16;
     let mm_pen = cfg.mismatch_penalty as i16;
     let ambig_sc = cfg.ambig_score as i16;
     let gap_open = cfg.gap_open as i16;
     let gap_ext = cfg.gap_extend as i16;
+    let g1 = gap_ext;
+    let g2 = gap_ext * 2;
+    let g4 = gap_ext * 4;
+    let g8 = gap_ext * 8;
 
     if NEED_COUNTS {
         let needed = (qlen + 1) * BANDED_BW;
@@ -2461,17 +2452,6 @@ fn banded_gapped_prefix<const NEED_COUNTS: bool>(
         }
     }
 
-    let step8: [i16; 8] = [
-        gap_ext,
-        gap_ext * 2,
-        gap_ext * 3,
-        gap_ext * 4,
-        gap_ext * 5,
-        gap_ext * 6,
-        gap_ext * 7,
-        gap_ext * 8,
-    ];
-
     // Small stack-padded leading/trailing reference windows (<= 24 bytes each) so every row
     // reads a fixed `&[u8; 25]` slice with zero per-row copies or variable-length loops.
     let mut r_top = [0u8; 37];
@@ -2480,17 +2460,23 @@ fn banded_gapped_prefix<const NEED_COUNTS: bool>(
 
     let mut r_bot = [0u8; 49];
     let bot_r_start = rlen.saturating_sub(24);
-    let bot_copy = rlen - bot_r_start;
-    r_bot[..bot_copy].copy_from_slice(&r_slice[bot_r_start..rlen]);
+    if rlen < qlen + BANDED_HALF_BAND {
+        let bot_copy = rlen - bot_r_start;
+        r_bot[..bot_copy].copy_from_slice(&r_slice[bot_r_start..rlen]);
+    }
+
+    let mut df = [0i16; BANDED_BW];
+    let mut df_f_mask = [0i16; BANDED_BW];
+    let mut f_ext = [0u8; BANDED_BW];
 
     let mut best_score = 0i32;
     let mut best_i = 0usize;
     let mut best_j = 0usize;
 
-    let trace_all: &mut [u8] = if NEED_COUNTS {
-        &mut dp_trace[..(qlen + 1) * BANDED_BW]
+    let mut trace_rows = if NEED_COUNTS {
+        dp_trace[BANDED_BW..(qlen + 1) * BANDED_BW].chunks_exact_mut(BANDED_BW)
     } else {
-        &mut []
+        [].chunks_exact_mut(BANDED_BW)
     };
 
     for (i0, &qb) in q_slice.iter().enumerate() {
@@ -2513,31 +2499,38 @@ fn banded_gapped_prefix<const NEED_COUNTS: bool>(
             r_bot[shift..shift + BANDED_BW].try_into().unwrap()
         };
 
-        // Pass 1: branchless vectorizable diagonal + vertical F recurrence across all 25 slots
-        let mut df = [0i16; BANDED_BW];
-        let mut f_new = [0i16; BANDED_BW];
-        let mut df_is_f = [0i16; BANDED_BW];
-        let mut f_ext = [0u8; BANDED_BW];
-
-        if qb == b'N' {
+        // Pass 1: branchless vectorizable diagonal + vertical F recurrence (in-place `f[k]`
+        // since each `k` reads `f[k + 1]` and `f[24]` stays constant `BANDED_NEG_INF_I16`).
+        if !HAS_N {
+            for k in 0..24 {
+                let sub = if r_row[k] == qb { match_sc } else { mm_pen };
+                let diag = h[k] + sub;
+                let open_f = h[k + 1] + gap_open;
+                let ext_f = f[k + 1] + gap_ext;
+                let f_sc = ext_f.max(open_f);
+                f[k] = f_sc;
+                df[k] = diag.max(f_sc);
+                if NEED_COUNTS {
+                    df_f_mask[k] = if f_sc > diag { -1 } else { 0 };
+                    f_ext[k] = if ext_f >= open_f { 8 } else { 0 };
+                }
+            }
+            let sub24 = if r_row[24] == qb { match_sc } else { mm_pen };
+            df[24] = h[24] + sub24;
+        } else if qb == b'N' {
             for k in 0..24 {
                 let diag = h[k] + ambig_sc;
                 let open_f = h[k + 1] + gap_open;
                 let ext_f = f[k + 1] + gap_ext;
                 let f_sc = ext_f.max(open_f);
-                f_new[k] = f_sc;
+                f[k] = f_sc;
                 df[k] = diag.max(f_sc);
                 if NEED_COUNTS {
-                    df_is_f[k] = if f_sc > diag { 1 } else { 0 };
+                    df_f_mask[k] = if f_sc > diag { -1 } else { 0 };
                     f_ext[k] = if ext_f >= open_f { 8 } else { 0 };
                 }
             }
             df[24] = h[24] + ambig_sc;
-            f_new[24] = BANDED_NEG_INF_I16;
-            if NEED_COUNTS {
-                df_is_f[24] = 0;
-                f_ext[24] = 0;
-            }
         } else {
             for k in 0..24 {
                 let rb = r_row[k];
@@ -2549,10 +2542,10 @@ fn banded_gapped_prefix<const NEED_COUNTS: bool>(
                 let open_f = h[k + 1] + gap_open;
                 let ext_f = f[k + 1] + gap_ext;
                 let f_sc = ext_f.max(open_f);
-                f_new[k] = f_sc;
+                f[k] = f_sc;
                 df[k] = diag.max(f_sc);
                 if NEED_COUNTS {
-                    df_is_f[k] = if f_sc > diag { 1 } else { 0 };
+                    df_f_mask[k] = if f_sc > diag { -1 } else { 0 };
                     f_ext[k] = if ext_f >= open_f { 8 } else { 0 };
                 }
             }
@@ -2562,11 +2555,10 @@ fn banded_gapped_prefix<const NEED_COUNTS: bool>(
                 sub24 = ambig_sc;
             }
             df[24] = h[24] + sub24;
-            f_new[24] = BANDED_NEG_INF_I16;
-            if NEED_COUNTS {
-                df_is_f[24] = 0;
-                f_ext[24] = 0;
-            }
+        }
+        if NEED_COUNTS {
+            df_f_mask[24] = 0;
+            f_ext[24] = 0;
         }
 
         // Top-edge left boundary (`j == 0`): hoisted out of inner loop; right edge `> off_hi` is
@@ -2575,63 +2567,102 @@ fn banded_gapped_prefix<const NEED_COUNTS: bool>(
             let f0 = gap_open + ((i - 1) as i16) * gap_ext;
             for k in 0..off_lo {
                 df[k] = BANDED_NEG_INF_I16;
-                f_new[k] = BANDED_NEG_INF_I16;
+                f[k] = BANDED_NEG_INF_I16;
             }
             df[off_lo] = f0;
-            f_new[off_lo] = f0;
+            f[off_lo] = f0;
         }
-        f = f_new;
 
-        // Pass 2: decoupled horizontal E recurrence via blocked 3x8 affine prefix-max
+        // Pass 2: fused in-register 3x8 Kogge-Stone affine prefix-max over 24 lanes for `E[1..25]`
         // (exact when `gap_extend >= gap_open`: E[k] = max(DF[k-1] + gap_open, E[k-1] + gap_ext)).
         let mut a = [0i16; 24];
-        for (ak, &dfk) in a.iter_mut().zip(df.iter()) {
-            *ak = dfk + gap_open;
+        for k in 0..24 {
+            a[k] = df[k] + gap_open;
         }
-        let e = affine_prefix_24_i16(&a, gap_ext, &step8);
 
+        let mut x0: [i16; 8] = a[0..8].try_into().unwrap();
+        let mut x1: [i16; 8] = a[8..16].try_into().unwrap();
+        let mut x2: [i16; 8] = a[16..24].try_into().unwrap();
+
+        // Shift 1 (self-pad lane 0 with `x0[0]`: since `g1 <= 0`, `x0[0].max(x0[0] + g1) == x0[0]`).
+        let s0 = [x0[0], x0[0], x0[1], x0[2], x0[3], x0[4], x0[5], x0[6]];
+        let s1 = [x0[7], x1[0], x1[1], x1[2], x1[3], x1[4], x1[5], x1[6]];
+        let s2 = [x1[7], x2[0], x2[1], x2[2], x2[3], x2[4], x2[5], x2[6]];
+        for k in 0..8 {
+            x0[k] = x0[k].max(s0[k].saturating_add(g1));
+            x1[k] = x1[k].max(s1[k].saturating_add(g1));
+            x2[k] = x2[k].max(s2[k].saturating_add(g1));
+        }
+
+        // Shift 2
+        let s0 = [x0[0], x0[1], x0[0], x0[1], x0[2], x0[3], x0[4], x0[5]];
+        let s1 = [x0[6], x0[7], x1[0], x1[1], x1[2], x1[3], x1[4], x1[5]];
+        let s2 = [x1[6], x1[7], x2[0], x2[1], x2[2], x2[3], x2[4], x2[5]];
+        for k in 0..8 {
+            x0[k] = x0[k].max(s0[k].saturating_add(g2));
+            x1[k] = x1[k].max(s1[k].saturating_add(g2));
+            x2[k] = x2[k].max(s2[k].saturating_add(g2));
+        }
+
+        // Shift 4
+        let s0 = [x0[0], x0[1], x0[2], x0[3], x0[0], x0[1], x0[2], x0[3]];
+        let s1 = [x0[4], x0[5], x0[6], x0[7], x1[0], x1[1], x1[2], x1[3]];
+        let s2 = [x1[4], x1[5], x1[6], x1[7], x2[0], x2[1], x2[2], x2[3]];
+        for k in 0..8 {
+            x0[k] = x0[k].max(s0[k].saturating_add(g4));
+            x1[k] = x1[k].max(s1[k].saturating_add(g4));
+            x2[k] = x2[k].max(s2[k].saturating_add(g4));
+        }
+
+        // Shift 8 across the 3 blocks (`x1` from `x0`, then `x2` from updated `x1`).
+        for k in 0..8 {
+            x1[k] = x1[k].max(x0[k].saturating_add(g8));
+        }
+        for k in 0..8 {
+            x2[k] = x2[k].max(x1[k].saturating_add(g8));
+        }
+
+        let mut e = [0i16; BANDED_BW];
+        e[0] = BANDED_NEG_INF_I16;
+        e[1..9].copy_from_slice(&x0);
+        e[9..17].copy_from_slice(&x1);
+        e[17..25].copy_from_slice(&x2);
+
+        // Update `h` before `u8` traceback packing so the loop-carried `h -> df -> e -> h`
+        // dependency finishes without waiting on traceback bit-packing or stores.
+        // Note: when `j_lo == 0`, `df[..off_lo] == NEG_INF` and `e[..=off_lo] <= NEG_INF`,
+        // so `h[..off_lo] == NEG_INF` and `h[off_lo] == df[off_lo]` automatically.
         h[0] = df[0];
+        for k in 0..24 {
+            h[k + 1] = df[k + 1].max(e[1 + k]);
+        }
+
         if NEED_COUNTS {
-            let mut tb_out = [0u8; BANDED_BW];
-            tb_out[0] = ((df_is_f[0] as u8) << 1) | f_ext[0];
-            let mut e_prev = [0i16; 24];
-            e_prev[0] = BANDED_NEG_INF_I16;
-            e_prev[1..24].copy_from_slice(&e[..23]);
+            let trace_row = trace_rows.next().unwrap();
+            trace_row[0] = ((df_f_mask[0] as u8) & 2) | f_ext[0];
             for k in 0..24 {
-                let e_sc = e[k];
+                let e_sc = e[1 + k];
                 let d_sc = df[k + 1];
-                h[k + 1] = d_sc.max(e_sc);
-                let df_f = df_is_f[k + 1];
-                // Exact tie-breaking: diag (df_f=0) beats E on tie; E beats F (df_f=1) on tie.
-                let e_wins = e_sc >= d_sc + (1 - df_f);
-                let e_is_ext = (e_prev[k] + gap_ext) >= a[k];
-                tb_out[k + 1] = (if e_wins { 1 } else { (df_f as u8) << 1 })
-                    | (if e_is_ext { 4 } else { 0 })
+                let m = df_f_mask[k + 1];
+                // Exact tie-breaking: diag (m=0) beats E on tie; E beats F (m=-1) on tie.
+                let e_wins = e_sc > d_sc + m;
+                let e_is_ext = e[k].saturating_add(gap_ext) >= a[k];
+                trace_row[k + 1] = (if e_wins { 1u8 } else { (m as u8) & 2 })
+                    | (if e_is_ext { 4u8 } else { 0u8 })
                     | f_ext[k + 1];
             }
             if !is_full && j_lo == 0 {
-                h[..off_lo].fill(BANDED_NEG_INF_I16);
-                h[off_lo] = df[off_lo];
-                tb_out[off_lo] = 2 | if i > 1 { 8 } else { 0 };
-            }
-            let row_off = i * BANDED_BW;
-            trace_all[row_off..row_off + BANDED_BW].copy_from_slice(&tb_out);
-        } else {
-            for k in 0..24 {
-                h[k + 1] = df[k + 1].max(e[k]);
-            }
-            if !is_full && j_lo == 0 {
-                h[..off_lo].fill(BANDED_NEG_INF_I16);
-                h[off_lo] = df[off_lo];
+                trace_row[off_lo] = 2 | if i > 1 { 8 } else { 0 };
             }
         }
 
+        // Reduce `h[1..25]` (matching the exact 3x8 vectors written above) before folding `h[0]`.
         let mut row_max = BANDED_NEG_INF_I16;
-        if is_full {
-            row_max = h[0];
+        if off_hi == BANDED_BW - 1 {
             for &hv in &h[1..BANDED_BW] {
                 row_max = row_max.max(hv);
             }
+            row_max = row_max.max(h[0]);
         } else {
             for &hv in &h[off_lo..=off_hi] {
                 row_max = row_max.max(hv);
@@ -2642,11 +2673,8 @@ fn banded_gapped_prefix<const NEED_COUNTS: bool>(
             best_score = row_max as i32;
             best_i = i;
             let start_off = if j_lo == 0 { off_lo + 1 } else { off_lo };
-            for (off, &hv) in h.iter().enumerate().take(off_hi + 1).skip(start_off) {
-                if hv == row_max {
-                    best_j = off + i - BANDED_HALF_BAND;
-                    break;
-                }
+            if let Some(rel) = find_first_eq_8(&h[start_off..=off_hi], row_max) {
+                best_j = start_off + rel + i - BANDED_HALF_BAND;
             }
         }
 
