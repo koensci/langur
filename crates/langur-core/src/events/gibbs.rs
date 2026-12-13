@@ -269,6 +269,61 @@ pub struct GibbsPosteriorSummary {
     pub ci_hi: f64,
 }
 
+/// Precomputed Marsaglia-Tsang and underflow-cutoff parameters for a constant prior `alpha`.
+#[derive(Copy, Clone)]
+struct PriorGammaParams {
+    alpha: f64,
+    /// `d = (alpha + 1.0) - (1.0 / 3.0)` when `alpha < 1.0`, else `alpha - (1.0 / 3.0)`.
+    d: f64,
+    /// `c = 1.0 / (9.0 * d).sqrt()`.
+    c: f64,
+    /// Conservative threshold `(-700.0001 * alpha).exp()` when `alpha < 1.0` so any
+    /// `u < u_safe_cut` is guaranteed to satisfy `u.ln() / alpha < -700.0` without calling `ln`.
+    u_safe_cut: f64,
+    is_lt_one: bool,
+    is_finite_pos: bool,
+}
+
+impl PriorGammaParams {
+    #[inline]
+    fn new(alpha: f64) -> Self {
+        if !alpha.is_finite() || alpha <= 0.0 {
+            return Self {
+                alpha,
+                d: 0.0,
+                c: 0.0,
+                u_safe_cut: 0.0,
+                is_lt_one: false,
+                is_finite_pos: false,
+            };
+        }
+        if alpha < 1.0 {
+            let d = (alpha + 1.0) - (1.0 / 3.0);
+            let c = 1.0 / (9.0 * d).sqrt();
+            let u_safe_cut = (-700.0001 * alpha).exp();
+            Self {
+                alpha,
+                d,
+                c,
+                u_safe_cut,
+                is_lt_one: true,
+                is_finite_pos: true,
+            }
+        } else {
+            let d = alpha - (1.0 / 3.0);
+            let c = 1.0 / (9.0 * d).sqrt();
+            Self {
+                alpha,
+                d,
+                c,
+                u_safe_cut: 0.0,
+                is_lt_one: false,
+                is_finite_pos: true,
+            }
+        }
+    }
+}
+
 /// Fast deterministic `Xoshiro256++` PRNG seeded via `SplitMix64`.
 struct EventRng {
     s: [u64; 4],
@@ -340,23 +395,10 @@ impl EventRng {
         r * theta.cos()
     }
 
-    /// Standard `Gamma(shape, scale = 1.0)` via Marsaglia-Tsang (with Ahrens-Dieter boost for `shape < 1`).
-    fn gamma_unit_scale(&mut self, shape: f64) -> f64 {
-        if !shape.is_finite() || shape <= 0.0 {
-            return 0.0;
-        }
-        if shape < 1.0 {
-            // Boost: Gamma(a) = Gamma(a + 1) * U^(1/a)
-            let g1 = self.gamma_unit_scale(shape + 1.0);
-            let u = self.uniform_open();
-            let log_scale = u.ln() / shape;
-            if log_scale < -700.0 {
-                return 0.0;
-            }
-            return g1 * log_scale.exp();
-        }
-        let d = shape - (1.0 / 3.0);
-        let c = 1.0 / (9.0 * d).sqrt();
+    /// Non-recursive Marsaglia-Tsang `Gamma(shape, scale = 1.0)` for `shape >= 1.0` given
+    /// precomputed `d = shape - 1/3` and `c = 1 / sqrt(9 * d)`.
+    #[inline]
+    fn gamma_ge_one(&mut self, d: f64, c: f64) -> f64 {
         loop {
             let x = self.normal();
             let v_root = 1.0 + c * x;
@@ -373,6 +415,95 @@ impl EventRng {
                 return d * v;
             }
         }
+    }
+
+    /// Standard `Gamma(shape, scale = 1.0)` via Marsaglia-Tsang (with Ahrens-Dieter boost for `shape < 1`).
+    fn gamma_unit_scale(&mut self, shape: f64) -> f64 {
+        if !shape.is_finite() || shape <= 0.0 {
+            return 0.0;
+        }
+        if shape < 1.0 {
+            // Boost: Gamma(a) = Gamma(a + 1) * U^(1/a)
+            let d = (shape + 1.0) - (1.0 / 3.0);
+            let c = 1.0 / (9.0 * d).sqrt();
+            let g1 = self.gamma_ge_one(d, c);
+            let u = self.uniform_open();
+            let log_scale = u.ln() / shape;
+            if log_scale < -700.0 {
+                return 0.0;
+            }
+            return g1 * log_scale.exp();
+        }
+        let d = shape - (1.0 / 3.0);
+        let c = 1.0 / (9.0 * d).sqrt();
+        self.gamma_ge_one(d, c)
+    }
+
+    /// Sample `theta[i] = Gamma(prior.alpha + counts[i].max(0.0), 1.0) / eff_len[i]` across an
+    /// inclusion or exclusion slice, accumulating into `theta_sum` in exact left-to-right order.
+    fn sample_theta_slice(
+        &mut self,
+        prior: &PriorGammaParams,
+        counts: &[f64],
+        eff_len: &[f64],
+        theta: &mut [f64],
+        mut theta_sum: f64,
+    ) -> f64 {
+        debug_assert_eq!(counts.len(), eff_len.len());
+        debug_assert_eq!(counts.len(), theta.len());
+        if !prior.is_finite_pos {
+            // Only reachable if `prior.alpha` is non-finite (e.g. +inf) or non-positive.
+            for ((&cnt, &el), th) in counts.iter().zip(eff_len).zip(theta.iter_mut()) {
+                let t = self.gamma_unit_scale(prior.alpha + cnt.max(0.0)) / el;
+                *th = t;
+                theta_sum += t;
+            }
+            return theta_sum;
+        }
+        let alpha = prior.alpha;
+        let d = prior.d;
+        let c_param = prior.c;
+        if prior.is_lt_one {
+            let u_safe_cut = prior.u_safe_cut;
+            for ((&cnt, &el), th) in counts.iter().zip(eff_len).zip(theta.iter_mut()) {
+                if cnt == 0.0 {
+                    let g1 = self.gamma_ge_one(d, c_param);
+                    let u = self.uniform_open();
+                    if u < u_safe_cut {
+                        *th = 0.0;
+                        continue;
+                    }
+                    let log_scale = u.ln() / alpha;
+                    if log_scale < -700.0 {
+                        *th = 0.0;
+                        continue;
+                    }
+                    let t = (g1 * log_scale.exp()) / el;
+                    *th = t;
+                    theta_sum += t;
+                } else if cnt == 1.0 {
+                    let t = self.gamma_ge_one(d, c_param) / el;
+                    *th = t;
+                    theta_sum += t;
+                } else {
+                    let t = self.gamma_unit_scale(alpha + cnt.max(0.0)) / el;
+                    *th = t;
+                    theta_sum += t;
+                }
+            }
+        } else {
+            for ((&cnt, &el), th) in counts.iter().zip(eff_len).zip(theta.iter_mut()) {
+                let g = if cnt == 0.0 {
+                    self.gamma_ge_one(d, c_param)
+                } else {
+                    self.gamma_unit_scale(alpha + cnt.max(0.0))
+                };
+                let t = g / el;
+                *th = t;
+                theta_sum += t;
+            }
+        }
+        theta_sum
     }
 
     /// Exact Knuth Poisson sampler for small rate `lambda` (used only when `lambda < 10.0`).
@@ -1057,22 +1188,21 @@ pub(crate) fn sample_complex_event_gibbs_runs(
 
     let mut uniq = vec![0.0f64; n_tot];
     let mut eff_len = vec![1.0f64; n_tot];
-    let mut alpha = vec![0.0f64; n_tot];
 
     // Group-balanced prior preserves symmetric Beta(1, 1) marginal prior on Psi unless
     // `--complex-vb-prior` is explicitly supplied.
     let inc_alpha = vb_prior.map(|a| a.max(1e-6)).unwrap_or(1.0 / (n_inc as f64));
     let exc_alpha = vb_prior.map(|a| a.max(1e-6)).unwrap_or(1.0 / (n_exc as f64));
+    let inc_prior = PriorGammaParams::new(inc_alpha);
+    let exc_prior = PriorGammaParams::new(exc_alpha);
 
     for (i, p) in inc.iter().enumerate() {
         uniq[i] = p.count.max(0.0);
         eff_len[i] = p.eff_len.max(1e-6);
-        alpha[i] = inc_alpha;
     }
     for (i, p) in exc.iter().enumerate() {
         uniq[n_inc + i] = p.count.max(0.0);
         eff_len[n_inc + i] = p.eff_len.max(1e-6);
-        alpha[n_inc + i] = exc_alpha;
     }
 
     let mut rng = EventRng::from_event(global_seed, gene_id, node_1based);
@@ -1094,7 +1224,7 @@ pub(crate) fn sample_complex_event_gibbs_runs(
     let mut psi_draws = Vec::with_capacity(num_samples);
 
     let thin_step = thin.max(1);
-    let total_sweeps = burn_in + num_samples * thin_step;
+    let total_sweeps = burn_in + (num_samples - 1) * thin_step + 1;
 
     for sweep in 0..total_sweeps {
         // Step 1: Allocate each ambiguous edge group c_g across compatible paths ~ Multinomial(c_g, pi_G)
@@ -1112,13 +1242,20 @@ pub(crate) fn sample_complex_event_gibbs_runs(
 
         // Step 2: Sample path expression rates with exact rate = eff_len[p]:
         //   theta_p = Gamma(alpha_p + z_p, scale = 1.0) / eff_len[p]
-        let mut theta_sum = 0.0;
-        for p in 0..n_tot {
-            let shape = alpha[p] + counts[p].max(0.0);
-            let t = rng.gamma_unit_scale(shape) / eff_len[p];
-            theta[p] = t;
-            theta_sum += t;
-        }
+        let theta_sum = rng.sample_theta_slice(
+            &inc_prior,
+            &counts[..n_inc],
+            &eff_len[..n_inc],
+            &mut theta[..n_inc],
+            0.0,
+        );
+        let theta_sum = rng.sample_theta_slice(
+            &exc_prior,
+            &counts[n_inc..],
+            &eff_len[n_inc..],
+            &mut theta[n_inc..],
+            theta_sum,
+        );
 
         if theta_sum > 0.0 && theta_sum.is_finite() {
             let inv = 1.0 / theta_sum;
@@ -1159,18 +1296,17 @@ fn sample_complex_event_gibbs_large_fallback(
     let n_tot = n_inc + n_exc;
     let mut uniq = vec![0.0f64; n_tot];
     let mut eff_len = vec![1.0f64; n_tot];
-    let mut alpha = vec![0.0f64; n_tot];
     let inc_alpha = vb_prior.map(|a| a.max(1e-6)).unwrap_or(1.0 / (n_inc as f64));
     let exc_alpha = vb_prior.map(|a| a.max(1e-6)).unwrap_or(1.0 / (n_exc as f64));
+    let inc_prior = PriorGammaParams::new(inc_alpha);
+    let exc_prior = PriorGammaParams::new(exc_alpha);
     for (i, p) in inc.iter().enumerate() {
         uniq[i] = p.count.max(0.0);
         eff_len[i] = p.eff_len.max(1e-6);
-        alpha[i] = inc_alpha;
     }
     for (i, p) in exc.iter().enumerate() {
         uniq[n_inc + i] = p.count.max(0.0);
         eff_len[n_inc + i] = p.eff_len.max(1e-6);
-        alpha[n_inc + i] = exc_alpha;
     }
 
     let mut rng = EventRng::from_event(global_seed, gene_id, node_1based);
@@ -1189,7 +1325,7 @@ fn sample_complex_event_gibbs_large_fallback(
     let mut group_probs = Vec::with_capacity(n_tot);
     let mut psi_draws = Vec::with_capacity(num_samples);
     let thin_step = thin.max(1);
-    let total_sweeps = burn_in + num_samples * thin_step;
+    let total_sweeps = burn_in + (num_samples - 1) * thin_step + 1;
 
     for sweep in 0..total_sweeps {
         counts.copy_from_slice(&uniq);
@@ -1217,13 +1353,20 @@ fn sample_complex_event_gibbs_large_fallback(
             }
             rng.multinomial_allocate_dense(*w, &group_probs, paths, &mut counts);
         }
-        let mut theta_sum = 0.0;
-        for p in 0..n_tot {
-            let shape = alpha[p] + counts[p].max(0.0);
-            let t = rng.gamma_unit_scale(shape) / eff_len[p];
-            theta[p] = t;
-            theta_sum += t;
-        }
+        let theta_sum = rng.sample_theta_slice(
+            &inc_prior,
+            &counts[..n_inc],
+            &eff_len[..n_inc],
+            &mut theta[..n_inc],
+            0.0,
+        );
+        let theta_sum = rng.sample_theta_slice(
+            &exc_prior,
+            &counts[n_inc..],
+            &eff_len[n_inc..],
+            &mut theta[n_inc..],
+            theta_sum,
+        );
         if theta_sum > 0.0 && theta_sum.is_finite() {
             let inv = 1.0 / theta_sum;
             for p in 0..n_tot {
