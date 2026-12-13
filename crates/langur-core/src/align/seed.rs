@@ -224,6 +224,11 @@ pub struct SeedScratch {
     decoy_rehash: Vec<DecoyTableSlot>,
     pub gene_candidates: Vec<GeneCandidate>,
     pub decoy_candidates: Vec<DecoyCandidate>,
+    /// Total distinct Pass-1 `(gene_id, sense)` candidates seen before paired intersection or
+    /// top-K trimming (`0` if no CSG minimizers matched or when cleared on short/unseeded reads).
+    pub pass1_gene_count: u32,
+    /// Maximum Pass-1 minimizer hit count among those candidates (`0` if `pass1_gene_count == 0`).
+    pub pass1_max_hits: u32,
     /// True iff at least one minimizer from the read had a non-empty decoy posting list.
     pub has_any_decoy_posting: bool,
     /// Minimizers from `collect_seeds` whose CSG slot carried `SLOT_HAS_DECOY_BIT`,
@@ -252,6 +257,8 @@ impl SeedScratch {
     #[inline]
     fn clear_gene_state(&mut self) {
         self.gene_candidates.clear();
+        self.pass1_gene_count = 0;
+        self.pass1_max_hits = 0;
         self.has_any_decoy_posting = false;
         self.decoy_mins.clear();
         if !self.touched_slots.is_empty() {
@@ -1117,6 +1124,7 @@ fn finish_gene_candidates(
     };
 
     let n = scratch.touched_slots.len();
+    scratch.pass1_gene_count = n as u32;
     if n == 0 {
         return;
     }
@@ -1129,6 +1137,7 @@ fn finish_gene_candidates(
         scratch.touched_slots.clear();
 
         let hit_count = (entry >> 32) as u32;
+        scratch.pass1_max_hits = hit_count;
         let key = entry as u32;
         let sort_key = entry ^ 0xFFFF_FFFF_0000_0000u64;
         let alen = hit_count.min(MAX_ANCHORS_PER_CAND);
@@ -1204,6 +1213,7 @@ fn finish_gene_candidates(
         if max_gene_candidates == 1 {
             let best = *scratch.sort_buf.iter().min().unwrap();
             let hit_count = !((best >> 32) as u32);
+            scratch.pass1_max_hits = hit_count;
             let key = best as u32;
             let alen = hit_count.min(MAX_ANCHORS_PER_CAND);
             scratch.gene_candidates.push(GeneCandidate {
@@ -1255,6 +1265,11 @@ fn finish_gene_candidates(
         }
         (p2_cap, p2_shift, offset)
     };
+
+    scratch.pass1_max_hits = scratch
+        .gene_candidates
+        .first()
+        .map_or(0, |c| c.hit_count());
 
     // Pass 2: fill flat prefix-summed `anchor_pool` for selected candidates only, then clear touched slots.
     if both_strands {
@@ -1587,6 +1602,8 @@ fn finish_paired_gene_candidates(
         (0, 0)
     };
     let n2 = scratch2.touched_slots.len();
+    scratch1.pass1_gene_count = n1 as u32;
+    scratch2.pass1_gene_count = n2 as u32;
 
     if n1 == 0 && n2 == 0 {
         return 0;
@@ -1605,6 +1622,11 @@ fn finish_paired_gene_candidates(
         let e2 = scratch2.gene_table[s2];
         scratch2.gene_table[s2] = 0;
         scratch2.touched_slots.clear();
+
+        let h1 = (e1 >> 32) as u32;
+        let h2 = (e2 >> 32) as u32;
+        scratch1.pass1_max_hits = h1;
+        scratch2.pass1_max_hits = h2;
 
         let k1 = e1 as u32;
         let k2 = e2 as u32;
@@ -1635,8 +1657,6 @@ fn finish_paired_gene_candidates(
             return 1;
         }
 
-        let h1 = (e1 >> 32) as u32;
-        let h2 = (e2 >> 32) as u32;
         if h2 < 4 && h1 >= 2 {
             let c1_is_sense = (k1 & 1) == 0;
             let exp_r2_sense = if pair_is_rc { !c1_is_sense } else { c1_is_sense };
@@ -1860,6 +1880,9 @@ fn finish_paired_gene_candidates(
             mx
         };
     }
+
+    scratch1.pass1_max_hits = top_h1;
+    scratch2.pass1_max_hits = top_h2;
 
     let n_matched = matched.len();
 
@@ -2995,5 +3018,124 @@ pub fn collect_decoy_seeds_pair(
                 scratch2,
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_entry<'a>(gene_id: u32, pos: u32, is_rc: bool) -> PrefetchedCsgEntry<'a> {
+        PrefetchedCsgEntry {
+            first: PackedSeedHit::csg_node(gene_id, 1, 100 + pos, is_rc),
+            rest: &[],
+            pos,
+            is_rc_u32: 0,
+        }
+    }
+
+    #[test]
+    fn test_seed_scratch_pass1_summary_fields() {
+        let mut s1 = SeedScratch::default();
+        let mut s2 = SeedScratch::default();
+
+        // 1. 0 CSG hits on both mates -> (0, 0) and (0, 0)
+        s1.clear_gene_state();
+        s2.clear_gene_state();
+        let n_matched = finish_paired_gene_candidates(
+            &[],
+            &[],
+            17,
+            100,
+            true,
+            true,
+            100,
+            true,
+            true,
+            true,
+            16,
+            &mut s1,
+            &mut s2,
+        );
+        assert_eq!(n_matched, 0);
+        assert!(s1.gene_candidates.is_empty());
+        assert!(s2.gene_candidates.is_empty());
+        assert_eq!((s1.pass1_gene_count, s1.pass1_max_hits), (0, 0));
+        assert_eq!((s2.pass1_gene_count, s2.pass1_max_hits), (0, 0));
+
+        // 2. Discordant pair: R1 hits Gene A (id=10) with 5 minimizers (sense),
+        //    R2 hits Gene B (id=20) with 4 minimizers (antisense), n_matched == 0.
+        //    Both top hits >= 4 -> paired intersection drops both gene_candidates,
+        //    but pass1 summary retains (1, 5) on R1 and (1, 4) on R2.
+        let r1_disc: Vec<_> = (0..5).map(|i| mk_entry(10, i * 10, false)).collect();
+        let r2_disc: Vec<_> = (0..4).map(|i| mk_entry(20, i * 10, true)).collect();
+        s1.clear_gene_state();
+        s2.clear_gene_state();
+        let n_matched = finish_paired_gene_candidates(
+            &r1_disc,
+            &r2_disc,
+            17,
+            100,
+            true,
+            true,
+            100,
+            true,
+            true,
+            true,
+            16,
+            &mut s1,
+            &mut s2,
+        );
+        assert_eq!(n_matched, 0);
+        assert!(s1.gene_candidates.is_empty());
+        assert!(s2.gene_candidates.is_empty());
+        assert_eq!((s1.pass1_gene_count, s1.pass1_max_hits), (1, 5));
+        assert_eq!((s2.pass1_gene_count, s2.pass1_max_hits), (1, 4));
+
+        // 3. Split read: R1 hits Gene A (id=10) x3 + Gene B (id=20) x3 (sense),
+        //    R2 hits Gene B (id=20) x5 (antisense -> matches R1 sense under pair_is_rc=true).
+        //    n_matched == 1, R1 keeps pass1_gene_count == 2, pass1_max_hits == 3.
+        let mut r1_split: Vec<_> = (0..3).map(|i| mk_entry(10, i * 10, false)).collect();
+        r1_split.extend((0..3).map(|i| mk_entry(20, 40 + i * 10, false)));
+        let r2_split: Vec<_> = (0..5).map(|i| mk_entry(20, i * 10, true)).collect();
+        s1.clear_gene_state();
+        s2.clear_gene_state();
+        let n_matched = finish_paired_gene_candidates(
+            &r1_split,
+            &r2_split,
+            17,
+            100,
+            true,
+            true,
+            100,
+            true,
+            true,
+            true,
+            16,
+            &mut s1,
+            &mut s2,
+        );
+        assert_eq!(n_matched, 1);
+        assert_eq!(s1.gene_candidates.len(), 1);
+        assert_eq!(s2.gene_candidates.len(), 1);
+        assert_eq!((s1.pass1_gene_count, s1.pass1_max_hits), (2, 3));
+        assert_eq!((s2.pass1_gene_count, s2.pass1_max_hits), (1, 5));
+
+        // 4. Single-end finish_gene_candidates across n == 1, general, and max_gene_candidates == 1
+        s1.clear_gene_state();
+        finish_gene_candidates(&r1_disc, 17, 100, true, true, 16, &mut s1);
+        assert_eq!((s1.pass1_gene_count, s1.pass1_max_hits), (1, 5));
+
+        s1.clear_gene_state();
+        finish_gene_candidates(&r1_split, 17, 100, true, true, 16, &mut s1);
+        assert_eq!((s1.pass1_gene_count, s1.pass1_max_hits), (2, 3));
+
+        s1.clear_gene_state();
+        finish_gene_candidates(&r1_split, 17, 100, true, true, 1, &mut s1);
+        assert_eq!((s1.pass1_gene_count, s1.pass1_max_hits), (2, 3));
+
+        // 5. clear_gene_state resets both summary fields to 0
+        s1.clear_gene_state();
+        assert_eq!((s1.pass1_gene_count, s1.pass1_max_hits), (0, 0));
     }
 }

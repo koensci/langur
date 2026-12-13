@@ -363,6 +363,8 @@ pub fn align_paired_reads(
         || r1_raw.len() < MIN_RESCUE_MATE_LEN
         || r2_raw.len() < MIN_RESCUE_MATE_LEN
     {
+        scratch.seed.clear();
+        scratch.seed_r2.clear();
         return PairedAlignOutcome::Unmapped;
     }
 
