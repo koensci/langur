@@ -117,6 +117,28 @@ impl FastqChunk {
 }
 
 fn open_raw_stream(path: &Path, force_gz: bool) -> Result<BufReader<Box<dyn Read + Send>>> {
+    if path == Path::new("-") {
+        let mut stdin = io::stdin();
+        let mut magic = [0u8; 2];
+        let mut n = 0usize;
+        while n < magic.len() {
+            match stdin.read(&mut magic[n..]) {
+                Ok(0) => break,
+                Ok(r) => n += r,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e.into()),
+            }
+        }
+        let is_gz = force_gz || (n == 2 && magic == [0x1F, 0x8B]);
+        let chained = io::Cursor::new(magic[..n].to_vec()).chain(stdin);
+        return if is_gz {
+            let dec = MultiGzDecoder::new(BufReader::with_capacity(512 * 1024, chained));
+            Ok(BufReader::with_capacity(STREAM_BUF_BYTES, Box::new(dec)))
+        } else {
+            Ok(BufReader::with_capacity(STREAM_BUF_BYTES, Box::new(chained)))
+        };
+    }
+
     let mut f = File::open(path).map_err(|source| LangurError::IoPath {
         path: path.to_path_buf(),
         source,
@@ -440,6 +462,120 @@ impl FastFastqReader {
         Ok(())
     }
 
+    fn fill_interleaved_chunks(
+        &mut self,
+        c1: &mut FastqChunk,
+        c2: &mut FastqChunk,
+        max_pairs: usize,
+        keep_id_qual: bool,
+    ) -> Result<()> {
+        c1.clear_for_reuse(keep_id_qual);
+        c2.clear_for_reuse(keep_id_qual);
+        while c2.len() < max_pairs {
+            let avail = self.buf.fill_buf()?;
+            if avail.is_empty() {
+                break;
+            }
+            let mut pos = 0usize;
+            let len = avail.len();
+
+            while c2.len() < max_pairs && pos < len {
+                while pos < len && (avail[pos] == b'\n' || avail[pos] == b'\r') {
+                    pos += 1;
+                }
+                if pos >= len {
+                    break;
+                }
+                let Some(nl1_rel) = memchr(b'\n', &avail[pos..]) else {
+                    break;
+                };
+                let nl1 = pos + nl1_rel;
+                let s2_start = nl1 + 1;
+                if s2_start >= len {
+                    break;
+                }
+                let Some(nl2_rel) = memchr(b'\n', &avail[s2_start..]) else {
+                    break;
+                };
+                let nl2 = s2_start + nl2_rel;
+                let s3_start = nl2 + 1;
+                if s3_start >= len {
+                    break;
+                }
+                let Some(nl3_rel) = memchr(b'\n', &avail[s3_start..]) else {
+                    break;
+                };
+                let nl3 = s3_start + nl3_rel;
+                let s4_start = nl3 + 1;
+                if s4_start >= len {
+                    break;
+                }
+                let Some(nl4_rel) = memchr(b'\n', &avail[s4_start..]) else {
+                    break;
+                };
+                let nl4 = s4_start + nl4_rel;
+
+                let hdr = strip_cr(&avail[pos..nl1]);
+                if hdr.is_empty() || hdr[0] != b'@' {
+                    self.buf.consume(pos);
+                    return Err(LangurError::Fasta(
+                        "FASTQ parse error: expected '@' header line".into(),
+                    ));
+                }
+                let plus = strip_cr(&avail[s3_start..nl3]);
+                if plus.is_empty() || plus[0] != b'+' {
+                    self.buf.consume(pos);
+                    return Err(LangurError::Fasta(
+                        "FASTQ parse error: expected '+' separator line".into(),
+                    ));
+                }
+
+                let seq = strip_cr(&avail[s2_start..nl2]);
+                let qual = strip_cr(&avail[s4_start..nl4]);
+                if qual.len() != seq.len() {
+                    let (slen, qlen) = (seq.len(), qual.len());
+                    self.buf.consume(pos);
+                    return Err(LangurError::Fasta(format!(
+                        "FASTQ parse error: sequence length ({slen}) != quality length ({qlen})"
+                    )));
+                }
+
+                let target = if c1.len() == c2.len() { &mut *c1 } else { &mut *c2 };
+                target.seqs.extend_from_slice(seq);
+                target.seq_offsets.push(target.seqs.len() as u32);
+                if keep_id_qual {
+                    let id_raw = &hdr[1..];
+                    let id_end = id_raw
+                        .iter()
+                        .position(|&b| b == b' ' || b == b'\t')
+                        .unwrap_or(id_raw.len());
+                    target.ids.extend_from_slice(&id_raw[..id_end]);
+                    target.id_offsets.push(target.ids.len() as u32);
+                    target.quals.extend_from_slice(qual);
+                    target.qual_offsets.push(target.quals.len() as u32);
+                }
+
+                pos = nl4 + 1;
+            }
+
+            if pos > 0 {
+                self.buf.consume(pos);
+                continue;
+            }
+
+            let target = if c1.len() == c2.len() { &mut *c1 } else { &mut *c2 };
+            if !self.read_one_record_slow(target, keep_id_qual)? {
+                break;
+            }
+        }
+        if c1.len() != c2.len() {
+            return Err(LangurError::Fasta(
+                "interleaved paired FASTQ has an odd number of reads (unpaired trailing R1)".into(),
+            ));
+        }
+        Ok(())
+    }
+
     fn next_chunk(&mut self, max_records: usize, keep_id_qual: bool) -> Result<FastqChunk> {
         let mut chunk = FastqChunk::with_capacity(max_records, keep_id_qual);
         self.fill_chunk(&mut chunk, max_records, keep_id_qual)?;
@@ -500,6 +636,62 @@ impl FastqBatchReader {
                             chunk.quals.extend_from_slice(q);
                         }
                         chunk.qual_offsets.push(chunk.quals.len() as u32);
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Fill paired `FastqChunk`s `(c1, c2)` in-place from an interleaved FASTQ/FASTA stream
+    /// (R1/R2 alternating). Returns an error if EOF occurs after an unpaired R1 record.
+    pub fn fill_paired_interleaved_chunks(
+        &mut self,
+        c1: &mut FastqChunk,
+        c2: &mut FastqChunk,
+        max_pairs: usize,
+    ) -> Result<()> {
+        match &mut self.inner {
+            BatchReaderInner::FastFastq(r) => {
+                r.fill_interleaved_chunks(c1, c2, max_pairs, self.keep_id_qual)
+            }
+            BatchReaderInner::Needletail(reader) => {
+                c1.clear_for_reuse(self.keep_id_qual);
+                c2.clear_for_reuse(self.keep_id_qual);
+                while c2.len() < max_pairs {
+                    let Some(rec1_res) = reader.next() else {
+                        break;
+                    };
+                    let rec1 = rec1_res
+                        .map_err(|e| LangurError::Fasta(format!("FASTQ/FASTA parse error: {e}")))?;
+                    c1.seqs.extend_from_slice(&rec1.seq());
+                    c1.seq_offsets.push(c1.seqs.len() as u32);
+                    if self.keep_id_qual {
+                        c1.ids.extend_from_slice(rec1.id());
+                        c1.id_offsets.push(c1.ids.len() as u32);
+                        if let Some(q) = rec1.qual() {
+                            c1.quals.extend_from_slice(q);
+                        }
+                        c1.qual_offsets.push(c1.quals.len() as u32);
+                    }
+
+                    let Some(rec2_res) = reader.next() else {
+                        return Err(LangurError::Fasta(
+                            "interleaved paired FASTA/FASTQ has an odd number of reads (unpaired trailing R1)"
+                                .into(),
+                        ));
+                    };
+                    let rec2 = rec2_res
+                        .map_err(|e| LangurError::Fasta(format!("FASTQ/FASTA parse error: {e}")))?;
+                    c2.seqs.extend_from_slice(&rec2.seq());
+                    c2.seq_offsets.push(c2.seqs.len() as u32);
+                    if self.keep_id_qual {
+                        c2.ids.extend_from_slice(rec2.id());
+                        c2.id_offsets.push(c2.ids.len() as u32);
+                        if let Some(q) = rec2.qual() {
+                            c2.quals.extend_from_slice(q);
+                        }
+                        c2.qual_offsets.push(c2.quals.len() as u32);
                     }
                 }
                 Ok(())
@@ -709,5 +901,73 @@ mod tests {
                 assert_eq!(fbatch[0].seq, b"TTTTAAAA");
             }
         }
+    }
+
+    #[test]
+    fn interleaved_fastq_and_fasta_split_pairs_and_reject_odd_count() {
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        // 1. Interleaved FASTQ across multiple chunks (chunk_size = 2 pairs, total = 3 pairs)
+        let fq_path = dir.path().join("interleaved.fastq");
+        std::fs::write(
+            &fq_path,
+            b"@p1/1\nAAAAAAAA\n+\nIIIIIIII\n@p1/2\nTTTTTTTT\n+\nJJJJJJJJ\n\
+              @p2/1\nCCCCCCCC\n+\nIIIIIIII\n@p2/2\nGGGGGGGG\n+\nJJJJJJJJ\n\
+              @p3/1\nACGTACGT\n+\nIIIIIIII\n@p3/2\nTGCATGCA\n+\nJJJJJJJJ\n",
+        )
+        .expect("write interleaved fastq");
+
+        let mut reader = FastqBatchReader::open(&fq_path, false, true).expect("open fq");
+        let mut c1 = FastqChunk::with_capacity(2, true);
+        let mut c2 = FastqChunk::with_capacity(2, true);
+        reader.fill_paired_interleaved_chunks(&mut c1, &mut c2, 2).expect("chunk 1");
+        assert_eq!(c1.len(), 2);
+        assert_eq!(c2.len(), 2);
+        assert_eq!(c1.seq(0), b"AAAAAAAA");
+        assert_eq!(c2.seq(0), b"TTTTTTTT");
+        assert_eq!(c1.seq(1), b"CCCCCCCC");
+        assert_eq!(c2.seq(1), b"GGGGGGGG");
+        assert_eq!(c1.id(0), b"p1/1");
+        assert_eq!(c2.id(1), b"p2/2");
+
+        reader.fill_paired_interleaved_chunks(&mut c1, &mut c2, 2).expect("chunk 2");
+        assert_eq!(c1.len(), 1);
+        assert_eq!(c2.len(), 1);
+        assert_eq!(c1.seq(0), b"ACGTACGT");
+        assert_eq!(c2.seq(0), b"TGCATGCA");
+
+        reader.fill_paired_interleaved_chunks(&mut c1, &mut c2, 2).expect("eof");
+        assert!(c1.is_empty() && c2.is_empty());
+
+        // 2. Interleaved uncompressed FASTA (matches `sracha fastq --fasta --no-gzip --split interleaved`)
+        let fa_path = dir.path().join("interleaved.fasta");
+        std::fs::write(
+            &fa_path,
+            b">p1/1\nAAAAACCCCC\n>p1/2\nTTTTTGGGGG\n>p2/1\nGATTACA\n>p2/2\nTGTAATC\n",
+        )
+        .expect("write interleaved fasta");
+
+        let mut fa_reader = FastqBatchReader::open(&fa_path, false, false).expect("open fa");
+        let mut f1 = FastqChunk::with_capacity(4, false);
+        let mut f2 = FastqChunk::with_capacity(4, false);
+        fa_reader.fill_paired_interleaved_chunks(&mut f1, &mut f2, 4).expect("fa chunk");
+        assert_eq!(f1.len(), 2);
+        assert_eq!(f2.len(), 2);
+        assert_eq!(f1.seq(0), b"AAAAACCCCC");
+        assert_eq!(f2.seq(0), b"TTTTTGGGGG");
+        assert_eq!(f1.seq(1), b"GATTACA");
+        assert_eq!(f2.seq(1), b"TGTAATC");
+
+        // 3. Odd record count rejected cleanly for both FASTQ and FASTA
+        let odd_fq = dir.path().join("odd.fastq");
+        std::fs::write(&odd_fq, b"@r1\nACGT\n+\nIIII\n@r2\nTGCA\n+\nIIII\n@r3\nAAAA\n+\nIIII\n")
+            .expect("write odd fq");
+        let mut odd_r = FastqBatchReader::open(&odd_fq, false, false).expect("open odd fq");
+        assert!(odd_r.fill_paired_interleaved_chunks(&mut f1, &mut f2, 4).is_err());
+
+        let odd_fa = dir.path().join("odd.fasta");
+        std::fs::write(&odd_fa, b">r1\nACGT\n>r2\nTGCA\n>r3\nAAAA\n").expect("write odd fa");
+        let mut odd_far = FastqBatchReader::open(&odd_fa, false, false).expect("open odd fa");
+        assert!(odd_far.fill_paired_interleaved_chunks(&mut f1, &mut f2, 4).is_err());
     }
 }

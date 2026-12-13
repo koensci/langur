@@ -43,6 +43,8 @@ use std::time::{Duration, Instant};
 pub struct QuantConfig {
     pub r1: PathBuf,
     pub r2: Option<PathBuf>,
+    /// When `true`, `r1` is an interleaved paired-end FASTQ/FASTA stream (R1/R2 alternating; `"-"` reads stdin).
+    pub interleaved: bool,
     pub out_prefix: PathBuf,
     pub index_label: String,
     pub force_gz: bool,
@@ -64,6 +66,7 @@ impl Default for QuantConfig {
         Self {
             r1: PathBuf::new(),
             r2: None,
+            interleaved: false,
             out_prefix: PathBuf::from("./output"),
             index_label: String::from("graph.lidx"),
             force_gz: false,
@@ -708,6 +711,46 @@ fn spawn_fastq_reader(
     })
 }
 
+fn spawn_interleaved_fastq_reader(
+    path: PathBuf,
+    force_gz: bool,
+    emit_sam: bool,
+    chunk_size: usize,
+    tx_pair: mpsc::SyncSender<Result<(FastqChunk, FastqChunk)>>,
+    rx_free1: mpsc::Receiver<FastqChunk>,
+    rx_free2: mpsc::Receiver<FastqChunk>,
+) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        let mut reader = match FastqBatchReader::open(&path, force_gz, emit_sam) {
+            Ok(r) => r,
+            Err(e) => {
+                let _ = tx_pair.send(Err(e));
+                return;
+            }
+        };
+        loop {
+            let mut c1 = rx_free1
+                .try_recv()
+                .unwrap_or_else(|_| FastqChunk::with_capacity(chunk_size, emit_sam));
+            let mut c2 = rx_free2
+                .try_recv()
+                .unwrap_or_else(|_| FastqChunk::with_capacity(chunk_size, emit_sam));
+            match reader.fill_paired_interleaved_chunks(&mut c1, &mut c2, chunk_size) {
+                Ok(()) if c1.is_empty() => break,
+                Ok(()) => {
+                    if tx_pair.send(Ok((c1, c2))).is_err() {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    let _ = tx_pair.send(Err(e));
+                    break;
+                }
+            }
+        }
+    })
+}
+
 struct StreamState<'a> {
     active_cfg: &'a mut QuantConfig,
     strand_resolved: &'a mut bool,
@@ -1247,7 +1290,12 @@ pub fn quantify_sample_with_apa(
     };
 
     let t_align0 = Instant::now();
-    let is_paired = cfg.r2.is_some();
+    let is_paired = cfg.r2.is_some() || cfg.interleaved;
+    if cfg.interleaved && cfg.r2.is_some() {
+        return Err(LangurError::InvalidParam(
+            "cannot combine interleaved mode with a second R2 input file".into(),
+        ));
+    }
     let mut active_cfg = cfg.clone();
     let mut strand_resolved = cfg.align.strand_mode != StrandMode::Auto;
     let mut strand_probe_counts: Option<(u64, u64)> = None;
@@ -1275,28 +1323,58 @@ pub fn quantify_sample_with_apa(
     //    - Stage B: Immediate `rayon` chunk dispatch + incremental deterministic binary-tree reduction
     //               with early Wave-0 primer unlock and overlapped Wave k reduction / Wave k+1 alignment
     //    - Stage C: Dedicated merger thread collapses Wave 0 hexamers and merges waves in strict order
-    if let Some(ref r2_path) = cfg.r2 {
-        let (tx1, rx1) = mpsc::sync_channel::<Result<FastqChunk>>(chan_cap);
-        let (tx2, rx2) = mpsc::sync_channel::<Result<FastqChunk>>(chan_cap);
+    if is_paired {
         let (tx_free1, rx_free1) = mpsc::sync_channel::<FastqChunk>(free_cap);
         let (tx_free2, rx_free2) = mpsc::sync_channel::<FastqChunk>(free_cap);
 
-        let t1 = spawn_fastq_reader(
-            cfg.r1.clone(),
-            cfg.force_gz,
-            cfg.emit_sam,
-            chunk_size,
-            tx1,
-            rx_free1,
-        );
-        let t2 = spawn_fastq_reader(
-            r2_path.clone(),
-            cfg.force_gz,
-            cfg.emit_sam,
-            chunk_size,
-            tx2,
-            rx_free2,
-        );
+        enum PairedReaderSource {
+            Separate {
+                rx1: mpsc::Receiver<Result<FastqChunk>>,
+                rx2: mpsc::Receiver<Result<FastqChunk>>,
+                t1: std::thread::JoinHandle<()>,
+                t2: std::thread::JoinHandle<()>,
+            },
+            Interleaved {
+                rx: mpsc::Receiver<Result<(FastqChunk, FastqChunk)>>,
+                t: std::thread::JoinHandle<()>,
+            },
+        }
+
+        let source = if cfg.interleaved {
+            let (tx_pair, rx_pair) =
+                mpsc::sync_channel::<Result<(FastqChunk, FastqChunk)>>(chan_cap);
+            let t = spawn_interleaved_fastq_reader(
+                cfg.r1.clone(),
+                cfg.force_gz,
+                cfg.emit_sam,
+                chunk_size,
+                tx_pair,
+                rx_free1,
+                rx_free2,
+            );
+            PairedReaderSource::Interleaved { rx: rx_pair, t }
+        } else {
+            let r2_path = cfg.r2.as_ref().expect("r2 set when not interleaved");
+            let (tx1, rx1) = mpsc::sync_channel::<Result<FastqChunk>>(chan_cap);
+            let (tx2, rx2) = mpsc::sync_channel::<Result<FastqChunk>>(chan_cap);
+            let t1 = spawn_fastq_reader(
+                cfg.r1.clone(),
+                cfg.force_gz,
+                cfg.emit_sam,
+                chunk_size,
+                tx1,
+                rx_free1,
+            );
+            let t2 = spawn_fastq_reader(
+                r2_path.clone(),
+                cfg.force_gz,
+                cfg.emit_sam,
+                chunk_size,
+                tx2,
+                rx_free2,
+            );
+            PairedReaderSource::Separate { rx1, rx2, t1, t2 }
+        };
 
         let init_sc = SampleCounts::with_index_capacity(idx);
         let (tx_merge, rx_merge) = mpsc::channel::<MergedWaveMsg>();
@@ -1317,27 +1395,30 @@ pub fn quantify_sample_with_apa(
             &mut stream_state,
             &tx_merge,
             &wave_gate,
-            || {
-                let r1 = rx1.recv();
-                if let Ok(Err(e)) = r1 {
-                    return Some(Err(e));
-                }
-                let r2 = rx2.recv();
-                match (r1, r2) {
-                    (Ok(Ok(c1)), Ok(Ok(c2))) => {
-                        if c1.len() != c2.len() {
-                            Some(Err(LangurError::Fasta(
-                                "paired FASTQ files have different numbers of reads".into(),
-                            )))
-                        } else {
-                            Some(Ok((c1, c2)))
-                        }
+            || match &source {
+                PairedReaderSource::Interleaved { rx, .. } => rx.recv().ok(),
+                PairedReaderSource::Separate { rx1, rx2, .. } => {
+                    let r1 = rx1.recv();
+                    if let Ok(Err(e)) = r1 {
+                        return Some(Err(e));
                     }
-                    (Err(_), Err(_)) => None,
-                    (_, Ok(Err(e))) => Some(Err(e)),
-                    _ => Some(Err(LangurError::Fasta(
-                        "paired FASTQ files have different numbers of reads".into(),
-                    ))),
+                    let r2 = rx2.recv();
+                    match (r1, r2) {
+                        (Ok(Ok(c1)), Ok(Ok(c2))) => {
+                            if c1.len() != c2.len() {
+                                Some(Err(LangurError::Fasta(
+                                    "paired FASTQ files have different numbers of reads".into(),
+                                )))
+                            } else {
+                                Some(Ok((c1, c2)))
+                            }
+                        }
+                        (Err(_), Err(_)) => None,
+                        (_, Ok(Err(e))) => Some(Err(e)),
+                        _ => Some(Err(LangurError::Fasta(
+                            "paired FASTQ files have different numbers of reads".into(),
+                        ))),
+                    }
                 }
             },
             |(c1, _)| c1.len(),
@@ -1352,17 +1433,24 @@ pub fn quantify_sample_with_apa(
             },
         );
 
-        drop(rx1);
-        drop(rx2);
         drop(tx_free1);
         drop(tx_free2);
         drop(tx_merge);
-        let r1_join = t1.join();
-        let r2_join = t2.join();
+        let reader_panicked = match source {
+            PairedReaderSource::Separate { rx1, rx2, t1, t2 } => {
+                drop(rx1);
+                drop(rx2);
+                t1.join().is_err() || t2.join().is_err()
+            }
+            PairedReaderSource::Interleaved { rx, t } => {
+                drop(rx);
+                t.join().is_err()
+            }
+        };
         let merger_res = merger
             .join()
             .map_err(|_| LangurError::InvalidParam("merger thread panicked".into()))?;
-        if r1_join.is_err() || r2_join.is_err() {
+        if reader_panicked {
             return Err(LangurError::InvalidParam(
                 "paired FASTQ reader thread panicked".into(),
             ));

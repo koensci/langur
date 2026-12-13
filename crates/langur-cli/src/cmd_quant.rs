@@ -10,7 +10,7 @@ use std::time::Instant;
 
 #[derive(Args)]
 pub struct QuantArgs {
-    /// Input FASTQ file (R1 for paired-end, or single-end FASTQ; supports .fq / .fq.gz)
+    /// Input FASTQ/FASTA file (R1 for paired-end, interleaved with --interleaved, or single-end; pass '-' for stdin)
     pub r1: Option<PathBuf>,
 
     /// Optional mate-2 FASTQ file (R2 for paired-end)
@@ -53,6 +53,10 @@ pub struct QuantArgs {
     /// Paired reads are on the same strand (fwd/fwd or rev/rev instead of fwd/rev)
     #[arg(long = "pair-same-strand", help_heading = "Library")]
     pub pair_same_strand: bool,
+
+    /// Input <R1> is interleaved paired-end FASTQ/FASTA (R1/R2 alternating; pass '-' to stream from stdin)
+    #[arg(long = "interleaved", help_heading = "Library")]
+    pub interleaved: bool,
 
     /// Force gzip decompression regardless of file extension
     #[arg(long = "force-gz", help_heading = "Library")]
@@ -118,7 +122,8 @@ pub fn run(mut args: QuantArgs) -> Result<()> {
                     .is_some_and(|s| s.starts_with("--stranded="))
             });
             let cand = PathBuf::from(&raw_val);
-            let looks_like_fastq_path = (cand.exists() && !cand.is_dir())
+            let looks_like_fastq_path = raw_val == "-"
+                || (cand.exists() && !cand.is_dir())
                 || raw_val.contains('/')
                 || raw_val.contains('\\')
                 || raw_val.ends_with(".fq")
@@ -155,6 +160,16 @@ pub fn run(mut args: QuantArgs) -> Result<()> {
     if args.batch.is_some() && (args.r1.is_some() || args.r2.is_some()) {
         return Err(LangurError::InvalidParam(
             "cannot combine --batch with positional <R1>/<R2> FASTQ arguments".into(),
+        ));
+    }
+    if args.interleaved && args.batch.is_some() {
+        return Err(LangurError::InvalidParam(
+            "cannot combine --interleaved with --batch".into(),
+        ));
+    }
+    if args.interleaved && args.r2.is_some() {
+        return Err(LangurError::InvalidParam(
+            "cannot combine --interleaved with a second <R2> FASTQ argument".into(),
         ));
     }
     if args.batch.is_some() && args.sam {
@@ -255,6 +270,7 @@ pub fn run(mut args: QuantArgs) -> Result<()> {
     let base_cfg = QuantConfig {
         r1: args.r1.clone().unwrap_or_default(),
         r2: args.r2.clone(),
+        interleaved: args.interleaved,
         out_prefix,
         index_label: idx_path.display().to_string(),
         force_gz: args.force_gz,

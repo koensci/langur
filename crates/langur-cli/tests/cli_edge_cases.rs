@@ -2534,3 +2534,161 @@ fn test_cli_annotate_dge_and_report_python_syntax() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_cli_quant_interleaved_file_and_stdin_bit_identity() {
+    use flate2::read::MultiGzDecoder;
+    use std::io::{Read, Write};
+    use std::process::Stdio;
+
+    let dir = std::env::temp_dir().join(format!("langur_cli_interleaved_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    let mut seq = String::with_capacity(2400);
+    let bases = ['A', 'C', 'G', 'T'];
+    let mut x = 0x1357_9BDF_2468_ACE0_u64;
+    for _ in 0..2400 {
+        x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        seq.push(bases[((x >> 32) & 3) as usize]);
+    }
+    let rc = |s: &str| -> String {
+        s.bytes()
+            .rev()
+            .map(|b| match b {
+                b'A' => 'T',
+                b'T' => 'A',
+                b'C' => 'G',
+                b'G' => 'C',
+                _ => 'N',
+            })
+            .collect()
+    };
+
+    let fa = dir.join("g.fa");
+    let gtf = dir.join("g.gtf");
+    let idx = dir.join("g.lidx");
+    fs::write(&fa, format!(">chr1\n{seq}\n")).unwrap();
+    fs::write(
+        &gtf,
+        "chr1\tt\texon\t101\t350\t.\t+\t.\tgene_id \"G1\"; gene_name \"INTL1\"; transcript_id \"T1\";\n\
+         chr1\tt\texon\t501\t650\t.\t+\t.\tgene_id \"G1\"; gene_name \"INTL1\"; transcript_id \"T1\";\n\
+         chr1\tt\texon\t801\t1600\t.\t+\t.\tgene_id \"G1\"; gene_name \"INTL1\"; transcript_id \"T1\";\n\
+         chr1\tt\texon\t101\t350\t.\t+\t.\tgene_id \"G1\"; gene_name \"INTL1\"; transcript_id \"T2\";\n\
+         chr1\tt\texon\t801\t1200\t.\t+\t.\tgene_id \"G1\"; gene_name \"INTL1\"; transcript_id \"T2\";\n",
+    )
+    .unwrap();
+
+    let st_i = Command::new(langur_bin())
+        .args(["index", "--fasta"])
+        .arg(&fa)
+        .args(["--gtf"])
+        .arg(&gtf)
+        .args(["-x"])
+        .arg(&idx)
+        .args(["-k", "13", "-w", "5", "--no-decoys"])
+        .output()
+        .expect("run langur index");
+    assert!(st_i.status.success(), "index failed: {}", String::from_utf8_lossy(&st_i.stderr));
+
+    let q80 = "I".repeat(80);
+    let r1_inc = format!("{}{}", &seq[290..350], &seq[500..520]);
+    let r2_inc = rc(&format!("{}{}", &seq[610..650], &seq[800..840]));
+    let r1_exc = format!("{}{}", &seq[290..350], &seq[800..820]);
+    let r2_exc = rc(&seq[920..1000]);
+
+    let mut fq1 = String::new();
+    let mut fq2 = String::new();
+    let mut fq_inter = String::new();
+    let mut fa_inter = String::new();
+    for i in 0..24 {
+        fq1.push_str(&format!("@inc{i}/1\n{r1_inc}\n+\n{q80}\n"));
+        fq2.push_str(&format!("@inc{i}/2\n{r2_inc}\n+\n{q80}\n"));
+        fq_inter.push_str(&format!("@inc{i}/1\n{r1_inc}\n+\n{q80}\n@inc{i}/2\n{r2_inc}\n+\n{q80}\n"));
+        fa_inter.push_str(&format!(">inc{i}/1\n{r1_inc}\n>inc{i}/2\n{r2_inc}\n"));
+    }
+    for i in 0..16 {
+        fq1.push_str(&format!("@exc{i}/1\n{r1_exc}\n+\n{q80}\n"));
+        fq2.push_str(&format!("@exc{i}/2\n{r2_exc}\n+\n{q80}\n"));
+        fq_inter.push_str(&format!("@exc{i}/1\n{r1_exc}\n+\n{q80}\n@exc{i}/2\n{r2_exc}\n+\n{q80}\n"));
+        fa_inter.push_str(&format!(">exc{i}/1\n{r1_exc}\n>exc{i}/2\n{r2_exc}\n"));
+    }
+    let p_r1 = dir.join("r1.fq");
+    let p_r2 = dir.join("r2.fq");
+    let p_ifq = dir.join("inter.fq");
+    fs::write(&p_r1, &fq1).unwrap();
+    fs::write(&p_r2, &fq2).unwrap();
+    fs::write(&p_ifq, &fq_inter).unwrap();
+
+    let read_gz = |p: std::path::PathBuf| -> String {
+        let mut s = String::new();
+        MultiGzDecoder::new(fs::File::open(p).unwrap())
+            .read_to_string(&mut s)
+            .unwrap();
+        s
+    };
+
+    // 1. Baseline separate R1 + R2 (--stranded auto)
+    let out_sep = dir.join("sep");
+    let st_sep = Command::new(langur_bin())
+        .args(["quant", "-t", "2", "-x"])
+        .arg(&idx)
+        .args(["-o"])
+        .arg(&out_sep)
+        .arg(&p_r1)
+        .arg(&p_r2)
+        .output()
+        .expect("run quant separate");
+    assert!(st_sep.status.success(), "sep failed: {}", String::from_utf8_lossy(&st_sep.stderr));
+
+    // 2. Interleaved FASTQ file
+    let out_ifq = dir.join("ifq");
+    let st_ifq = Command::new(langur_bin())
+        .args(["quant", "-t", "2", "-x"])
+        .arg(&idx)
+        .args(["--interleaved", "-o"])
+        .arg(&out_ifq)
+        .arg(&p_ifq)
+        .output()
+        .expect("run quant interleaved file");
+    assert!(st_ifq.status.success(), "ifq failed: {}", String::from_utf8_lossy(&st_ifq.stderr));
+
+    // 3. Piped uncompressed interleaved FASTA via stdin (`--interleaved -`)
+    let out_stdin = dir.join("stdin_fa");
+    let mut child = Command::new(langur_bin())
+        .args(["quant", "-t", "2", "-x"])
+        .arg(&idx)
+        .args(["--interleaved", "-o"])
+        .arg(&out_stdin)
+        .arg("-")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn quant stdin");
+    child.stdin.take().unwrap().write_all(fa_inter.as_bytes()).unwrap();
+    let st_stdin = child.wait_with_output().expect("wait quant stdin");
+    assert!(st_stdin.status.success(), "stdin failed: {}", String::from_utf8_lossy(&st_stdin.stderr));
+
+    for ext in [".psi.gz", ".apa.gz", ".gene.tpm.gz", ".isoform.tpm.gz", ".jnc.gz", ".map.gz"] {
+        let base = read_gz(dir.join(format!("sep{ext}")));
+        let got_ifq = read_gz(dir.join(format!("ifq{ext}")));
+        let got_stdin = read_gz(dir.join(format!("stdin_fa{ext}")));
+        assert_eq!(base, got_ifq, "interleaved FASTQ mismatch on {ext}");
+        assert_eq!(base, got_stdin, "interleaved FASTA stdin mismatch on {ext}");
+    }
+
+    // 4. Reject `--interleaved` paired with a second `<R2>` argument
+    let st_bad = Command::new(langur_bin())
+        .args(["quant", "-x"])
+        .arg(&idx)
+        .args(["--interleaved", "-o"])
+        .arg(dir.join("bad"))
+        .arg(&p_r1)
+        .arg(&p_r2)
+        .output()
+        .expect("run bad interleaved + r2");
+    assert!(!st_bad.status.success(), "expected --interleaved + R2 to fail");
+
+    let _ = fs::remove_dir_all(&dir);
+}
