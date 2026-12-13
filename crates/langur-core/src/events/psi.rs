@@ -4,8 +4,8 @@
 //! neutral `K_1` EM / optional complex VBEM, and Beta/Dirichlet `Inf_Var` + 90% CIs.
 
 use crate::events::gibbs::{
-    sample_complex_event_gibbs_runs, AmbigGroup, AmbigRuns, GroupKind, DEFAULT_GIBBS_BURN_IN,
-    DEFAULT_GIBBS_THIN,
+    sample_complex_event_gibbs_runs_with_plan, AmbigRuns, DenomPlan, GroupKind,
+    DEFAULT_GIBBS_BURN_IN, DEFAULT_GIBBS_THIN,
 };
 use crate::events::reduce::{complexity, reduce_graph, shannon_entropy, PathEdge, ReducedPath};
 use crate::graph::EdgeMotif;
@@ -1120,11 +1120,20 @@ fn quantify_spliced_node(
         }
     }
 
-    // Run local EM (neutral EM for binary K_1 events; optional VBEM for complex K_n >= 2 events)
+    // Run local EM (neutral EM for binary K_1 events; optional VBEM for complex K_n >= 2 events),
+    // building a shared DenomPlan once when G >= 4 so complex Gibbs reuses it without rebuilding.
     let k_n = complexity(n_tot);
     let vb_prior = if k_n >= 2 { cfg.complex_vb_prior } else { None };
-    let (all_psi, converged_counts) =
-        solve_local_path_em(&inc_paths, &exc_paths, &ambig_groups, vb_prior, 750);
+    let mut denom_plan =
+        (ambig_groups.groups.len() >= 4).then(|| DenomPlan::new(&ambig_groups));
+    let (all_psi, converged_counts) = solve_local_path_em_with_plan(
+        &inc_paths,
+        &exc_paths,
+        &ambig_groups,
+        vb_prior,
+        750,
+        denom_plan.as_mut(),
+    );
 
     for i in 0..n_inc {
         inc_paths[i].psi = all_psi[i];
@@ -1142,7 +1151,7 @@ fn quantify_spliced_node(
         && !ambig_groups.is_empty()
         && cfg.gibbs_samples >= 2
     {
-        if let Some(gs) = sample_complex_event_gibbs_runs(
+        if let Some(gs) = sample_complex_event_gibbs_runs_with_plan(
             &inc_paths,
             &exc_paths,
             &ambig_groups,
@@ -1154,6 +1163,7 @@ fn quantify_spliced_node(
             cfg.gibbs_seed,
             gene_id,
             (node as u32) + 1,
+            denom_plan.as_mut(),
         ) {
             (gs.ci_lo, gs.ci_hi, gs.inf_var)
         } else {
@@ -1223,110 +1233,17 @@ fn normalize_single_side_path_psi(paths: &mut [ReducedPath]) {
     }
 }
 
-/// Pre-built per-event execution plan for `local_em_e_step_planned`, amortized across all EM
-/// iterations of a `solve_local_path_em` call (`SmallVec` avoids heap allocations for `G <= 64`).
-///
-/// Groups are partitioned by kind and sorted descending by `num_paths` so 4-way lockstep `denom`
-/// batches have matched lengths while preserving exact left-to-right IEEE-754 summation per group
-/// and exact original `0..G` group order during `counts` updates.
-struct LocalEmPlan {
-    sr_idxs: SmallVec<[u32; 32]>,
-    runs_idxs: SmallVec<[u32; 32]>,
-    id_idxs: SmallVec<[u32; 32]>,
-    dup_pairs: SmallVec<[(u32, u32); 32]>,
-    denoms: SmallVec<[f64; 64]>,
-    scales: SmallVec<[f64; 64]>,
-}
-
-impl LocalEmPlan {
-    fn new(ambig: &AmbigRuns) -> Self {
-        let g_len = ambig.groups.len();
-        let mut sr_idxs: SmallVec<[u32; 32]> = SmallVec::new();
-        let mut runs_idxs: SmallVec<[u32; 32]> = SmallVec::new();
-        let mut id_idxs: SmallVec<[u32; 32]> = SmallVec::new();
-        let mut dup_pairs: SmallVec<[(u32, u32); 32]> = SmallVec::new();
-        for (i, g) in ambig.groups.iter().enumerate() {
-            if g.denom_src != u16::MAX && (g.denom_src as usize) < i {
-                dup_pairs.push((i as u32, g.denom_src as u32));
-                continue;
-            }
-            match g.kind {
-                GroupKind::SingleRun => sr_idxs.push(i as u32),
-                GroupKind::Runs => runs_idxs.push(i as u32),
-                GroupKind::Ids => id_idxs.push(i as u32),
-            }
-        }
-        sr_idxs.sort_unstable_by(|&a, &b| {
-            ambig.groups[b as usize]
-                .num_paths
-                .cmp(&ambig.groups[a as usize].num_paths)
-        });
-        if !runs_idxs.is_empty() {
-            // Fold trailing `sr_idxs.len() % 4` SingleRun groups into `runs_idxs` so leftover
-            // SingleRun groups pair with Runs groups into full 4-way lockstep batches.
-            let sr_rem = sr_idxs.len() % 4;
-            if sr_rem != 0 {
-                let keep = sr_idxs.len() - sr_rem;
-                runs_idxs.extend_from_slice(&sr_idxs[keep..]);
-                sr_idxs.truncate(keep);
-            }
-            runs_idxs.sort_unstable_by(|&a, &b| {
-                ambig.groups[b as usize]
-                    .num_paths
-                    .cmp(&ambig.groups[a as usize].num_paths)
-            });
-        }
-        id_idxs.sort_unstable_by(|&a, &b| {
-            ambig.groups[b as usize]
-                .num_paths
-                .cmp(&ambig.groups[a as usize].num_paths)
-        });
-        Self {
-            sr_idxs,
-            runs_idxs,
-            id_idxs,
-            dup_pairs,
-            denoms: smallvec![0.0; g_len],
-            scales: smallvec![0.0; g_len],
-        }
-    }
-}
-
-#[inline]
-fn init_contig_stream<'a>(
-    g: &AmbigGroup,
-    prev: &'a [f64],
-    runs: &'a [(u16, u16)],
-) -> (&'a [f64], &'a [(u16, u16)]) {
-    let start = g.start as usize;
-    let end = g.end as usize;
-    if g.kind == GroupKind::SingleRun {
-        (&prev[start..end], &[])
-    } else {
-        (&[], &runs[start..end])
-    }
-}
-
-#[inline]
-fn sum_runs_into(mut d: f64, prev: &[f64], runs: &[(u16, u16)]) -> f64 {
-    for &(lo, hi) in runs {
-        for &p in &prev[lo as usize..hi as usize] {
-            d += p;
-        }
-    }
-    d
-}
-
 /// Planned 4-way lockstep E-step over flat run-encoded [`AmbigRuns`]:
 /// 1. Sums `denom` in 4-way register-local lockstep across `SingleRun`, `Runs`, and `Ids` groups
-///    (breaking the scalar `fadd` dependency chain while preserving exact left-to-right IEEE-754
-///    summation per group), and copies linked duplicate `denom`s from `quantify_tandem_utr`.
+///    via shared [`DenomPlan::compute_denoms`] (breaking the scalar `fadd` dependency chain while
+///    preserving exact left-to-right IEEE-754 summation per group), and copies linked duplicate
+///    `denom`s from `quantify_tandem_utr`.
 /// 2. Pipelines all `weight / denom` divisions in one decoupled pass.
 /// 3. Applies `counts` updates in exact `0..G` group order, fusing 4 consecutive overlapping
 ///    `SingleRun` groups over their common `[lo_max, hi_min)` intersection.
 fn local_em_e_step_planned(
     ambig: &AmbigRuns,
-    plan: &mut LocalEmPlan,
+    plan: &mut DenomPlan,
     prev_psi: &[f64],
     counts: &mut [f64],
 ) {
@@ -1335,309 +1252,10 @@ fn local_em_e_step_planned(
     let cnt = &mut counts[..n_tot];
     let groups = &ambig.groups;
     let g_len = groups.len();
-    let denoms = &mut plan.denoms[..g_len];
-    let scales = &mut plan.scales[..g_len];
 
-    // Denom pass (SingleRun): 4-way (and 2-way tail) lockstep summation
-    let sr = &plan.sr_idxs;
-    let mut i = 0;
-    while i + 4 <= sr.len() {
-        let (i0, i1, i2, i3) = (
-            sr[i] as usize,
-            sr[i + 1] as usize,
-            sr[i + 2] as usize,
-            sr[i + 3] as usize,
-        );
-        let (g0, g1, g2, g3) = (&groups[i0], &groups[i1], &groups[i2], &groups[i3]);
-        let p0 = &prev[g0.start as usize..g0.end as usize];
-        let p1 = &prev[g1.start as usize..g1.end as usize];
-        let p2 = &prev[g2.start as usize..g2.end as usize];
-        let p3 = &prev[g3.start as usize..g3.end as usize];
-        let m = p0.len().min(p1.len()).min(p2.len()).min(p3.len());
-        let (s0, r0) = p0.split_at(m);
-        let (s1, r1) = p1.split_at(m);
-        let (s2, r2) = p2.split_at(m);
-        let (s3, r3) = p3.split_at(m);
-        let (mut d0, mut d1, mut d2, mut d3) = (0.0, 0.0, 0.0, 0.0);
-        for k in 0..m {
-            d0 += s0[k];
-            d1 += s1[k];
-            d2 += s2[k];
-            d3 += s3[k];
-        }
-        for &p in r0 {
-            d0 += p;
-        }
-        for &p in r1 {
-            d1 += p;
-        }
-        for &p in r2 {
-            d2 += p;
-        }
-        for &p in r3 {
-            d3 += p;
-        }
-        denoms[i0] = d0;
-        denoms[i1] = d1;
-        denoms[i2] = d2;
-        denoms[i3] = d3;
-        i += 4;
-    }
-    while i + 2 <= sr.len() {
-        let (i0, i1) = (sr[i] as usize, sr[i + 1] as usize);
-        let (g0, g1) = (&groups[i0], &groups[i1]);
-        let p0 = &prev[g0.start as usize..g0.end as usize];
-        let p1 = &prev[g1.start as usize..g1.end as usize];
-        let m = p0.len().min(p1.len());
-        let (s0, r0) = p0.split_at(m);
-        let (s1, r1) = p1.split_at(m);
-        let (mut d0, mut d1) = (0.0, 0.0);
-        for k in 0..m {
-            d0 += s0[k];
-            d1 += s1[k];
-        }
-        for &p in r0 {
-            d0 += p;
-        }
-        for &p in r1 {
-            d1 += p;
-        }
-        denoms[i0] = d0;
-        denoms[i1] = d1;
-        i += 2;
-    }
-    if i < sr.len() {
-        let i0 = sr[i] as usize;
-        let g0 = &groups[i0];
-        let mut d0 = 0.0;
-        for &p in &prev[g0.start as usize..g0.end as usize] {
-            d0 += p;
-        }
-        denoms[i0] = d0;
-    }
-
-    // Denom pass (Runs + any folded SingleRun remainder): 4-way / 2-way register-local lockstep
-    let rg = &plan.runs_idxs;
-    let mut i = 0;
-    while i + 4 <= rg.len() {
-        let (i0, i1, i2, i3) = (
-            rg[i] as usize,
-            rg[i + 1] as usize,
-            rg[i + 2] as usize,
-            rg[i + 3] as usize,
-        );
-        let (mut c0, mut r0) = init_contig_stream(&groups[i0], prev, &ambig.runs);
-        let (mut c1, mut r1) = init_contig_stream(&groups[i1], prev, &ambig.runs);
-        let (mut c2, mut r2) = init_contig_stream(&groups[i2], prev, &ambig.runs);
-        let (mut c3, mut r3) = init_contig_stream(&groups[i3], prev, &ambig.runs);
-        let (mut d0, mut d1, mut d2, mut d3) = (0.0, 0.0, 0.0, 0.0);
-        'batch4: loop {
-            while c0.is_empty() {
-                if let Some((&(lo, hi), rest)) = r0.split_first() {
-                    r0 = rest;
-                    c0 = &prev[lo as usize..hi as usize];
-                } else {
-                    break 'batch4;
-                }
-            }
-            while c1.is_empty() {
-                if let Some((&(lo, hi), rest)) = r1.split_first() {
-                    r1 = rest;
-                    c1 = &prev[lo as usize..hi as usize];
-                } else {
-                    break 'batch4;
-                }
-            }
-            while c2.is_empty() {
-                if let Some((&(lo, hi), rest)) = r2.split_first() {
-                    r2 = rest;
-                    c2 = &prev[lo as usize..hi as usize];
-                } else {
-                    break 'batch4;
-                }
-            }
-            while c3.is_empty() {
-                if let Some((&(lo, hi), rest)) = r3.split_first() {
-                    r3 = rest;
-                    c3 = &prev[lo as usize..hi as usize];
-                } else {
-                    break 'batch4;
-                }
-            }
-            let m = c0.len().min(c1.len()).min(c2.len()).min(c3.len());
-            let (s0, t0) = c0.split_at(m);
-            let (s1, t1) = c1.split_at(m);
-            let (s2, t2) = c2.split_at(m);
-            let (s3, t3) = c3.split_at(m);
-            for k in 0..m {
-                d0 += s0[k];
-                d1 += s1[k];
-                d2 += s2[k];
-                d3 += s3[k];
-            }
-            c0 = t0;
-            c1 = t1;
-            c2 = t2;
-            c3 = t3;
-        }
-        for &p in c0 {
-            d0 += p;
-        }
-        d0 = sum_runs_into(d0, prev, r0);
-        for &p in c1 {
-            d1 += p;
-        }
-        d1 = sum_runs_into(d1, prev, r1);
-        for &p in c2 {
-            d2 += p;
-        }
-        d2 = sum_runs_into(d2, prev, r2);
-        for &p in c3 {
-            d3 += p;
-        }
-        d3 = sum_runs_into(d3, prev, r3);
-        denoms[i0] = d0;
-        denoms[i1] = d1;
-        denoms[i2] = d2;
-        denoms[i3] = d3;
-        i += 4;
-    }
-    while i + 2 <= rg.len() {
-        let (i0, i1) = (rg[i] as usize, rg[i + 1] as usize);
-        let (mut c0, mut r0) = init_contig_stream(&groups[i0], prev, &ambig.runs);
-        let (mut c1, mut r1) = init_contig_stream(&groups[i1], prev, &ambig.runs);
-        let (mut d0, mut d1) = (0.0, 0.0);
-        'batch2: loop {
-            while c0.is_empty() {
-                if let Some((&(lo, hi), rest)) = r0.split_first() {
-                    r0 = rest;
-                    c0 = &prev[lo as usize..hi as usize];
-                } else {
-                    break 'batch2;
-                }
-            }
-            while c1.is_empty() {
-                if let Some((&(lo, hi), rest)) = r1.split_first() {
-                    r1 = rest;
-                    c1 = &prev[lo as usize..hi as usize];
-                } else {
-                    break 'batch2;
-                }
-            }
-            let m = c0.len().min(c1.len());
-            let (s0, t0) = c0.split_at(m);
-            let (s1, t1) = c1.split_at(m);
-            for k in 0..m {
-                d0 += s0[k];
-                d1 += s1[k];
-            }
-            c0 = t0;
-            c1 = t1;
-        }
-        for &p in c0 {
-            d0 += p;
-        }
-        d0 = sum_runs_into(d0, prev, r0);
-        for &p in c1 {
-            d1 += p;
-        }
-        d1 = sum_runs_into(d1, prev, r1);
-        denoms[i0] = d0;
-        denoms[i1] = d1;
-        i += 2;
-    }
-    if i < rg.len() {
-        let i0 = rg[i] as usize;
-        let (c0, r0) = init_contig_stream(&groups[i0], prev, &ambig.runs);
-        let mut d0 = 0.0;
-        for &p in c0 {
-            d0 += p;
-        }
-        denoms[i0] = sum_runs_into(d0, prev, r0);
-    }
-
-    // Denom pass (Ids): 4-way (and 2-way tail) lockstep summation
-    let ig = &plan.id_idxs;
-    let mut i = 0;
-    while i + 4 <= ig.len() {
-        let (i0, i1, i2, i3) = (
-            ig[i] as usize,
-            ig[i + 1] as usize,
-            ig[i + 2] as usize,
-            ig[i + 3] as usize,
-        );
-        let (g0, g1, g2, g3) = (&groups[i0], &groups[i1], &groups[i2], &groups[i3]);
-        let p0 = &ambig.ids[g0.start as usize..g0.end as usize];
-        let p1 = &ambig.ids[g1.start as usize..g1.end as usize];
-        let p2 = &ambig.ids[g2.start as usize..g2.end as usize];
-        let p3 = &ambig.ids[g3.start as usize..g3.end as usize];
-        let m = p0.len().min(p1.len()).min(p2.len()).min(p3.len());
-        let (s0, r0) = p0.split_at(m);
-        let (s1, r1) = p1.split_at(m);
-        let (s2, r2) = p2.split_at(m);
-        let (s3, r3) = p3.split_at(m);
-        let (mut d0, mut d1, mut d2, mut d3) = (0.0, 0.0, 0.0, 0.0);
-        for k in 0..m {
-            d0 += prev[s0[k] as usize];
-            d1 += prev[s1[k] as usize];
-            d2 += prev[s2[k] as usize];
-            d3 += prev[s3[k] as usize];
-        }
-        for &pid in r0 {
-            d0 += prev[pid as usize];
-        }
-        for &pid in r1 {
-            d1 += prev[pid as usize];
-        }
-        for &pid in r2 {
-            d2 += prev[pid as usize];
-        }
-        for &pid in r3 {
-            d3 += prev[pid as usize];
-        }
-        denoms[i0] = d0;
-        denoms[i1] = d1;
-        denoms[i2] = d2;
-        denoms[i3] = d3;
-        i += 4;
-    }
-    while i + 2 <= ig.len() {
-        let (i0, i1) = (ig[i] as usize, ig[i + 1] as usize);
-        let (g0, g1) = (&groups[i0], &groups[i1]);
-        let p0 = &ambig.ids[g0.start as usize..g0.end as usize];
-        let p1 = &ambig.ids[g1.start as usize..g1.end as usize];
-        let m = p0.len().min(p1.len());
-        let (s0, r0) = p0.split_at(m);
-        let (s1, r1) = p1.split_at(m);
-        let (mut d0, mut d1) = (0.0, 0.0);
-        for k in 0..m {
-            d0 += prev[s0[k] as usize];
-            d1 += prev[s1[k] as usize];
-        }
-        for &pid in r0 {
-            d0 += prev[pid as usize];
-        }
-        for &pid in r1 {
-            d1 += prev[pid as usize];
-        }
-        denoms[i0] = d0;
-        denoms[i1] = d1;
-        i += 2;
-    }
-    if i < ig.len() {
-        let i0 = ig[i] as usize;
-        let g0 = &groups[i0];
-        let mut d0 = 0.0;
-        for &pid in &ambig.ids[g0.start as usize..g0.end as usize] {
-            d0 += prev[pid as usize];
-        }
-        denoms[i0] = d0;
-    }
-
-    // Reuse bit-identical denoms for linked duplicate groups (e.g. tandem UTR node/edge pairs)
-    for &(dup, src) in &plan.dup_pairs {
-        denoms[dup as usize] = denoms[src as usize];
-    }
+    plan.compute_denoms(ambig, prev);
+    let denoms = &plan.denoms.as_slice()[..g_len];
+    let scales = &mut plan.scales.as_mut_slice()[..g_len];
 
     // Decoupled pipelined divisions
     let mut has_nonpos_denom = false;
@@ -1901,6 +1519,18 @@ fn solve_local_path_em(
     vb_prior: Option<f64>,
     max_iters: usize,
 ) -> (Vec<f64>, Vec<f64>) {
+    solve_local_path_em_with_plan(inc, exc, ambig, vb_prior, max_iters, None)
+}
+
+/// Solve local splice-graph path proportions reusing an optional caller-owned [`DenomPlan`].
+fn solve_local_path_em_with_plan(
+    inc: &[ReducedPath],
+    exc: &[ReducedPath],
+    ambig: &AmbigRuns,
+    vb_prior: Option<f64>,
+    max_iters: usize,
+    mut plan: Option<&mut DenomPlan>,
+) -> (Vec<f64>, Vec<f64>) {
     let n_inc = inc.len();
     let n_tot = n_inc + exc.len();
     let mut uniq = vec![0.0f64; n_tot];
@@ -1965,11 +1595,16 @@ fn solve_local_path_em(
         }
 
         let mut prev_psi = vec![0.0f64; n_tot];
-        let mut plan = (ambig.groups.len() >= 4).then(|| LocalEmPlan::new(ambig));
+        let mut owned_plan = if plan.is_none() && ambig.groups.len() >= 4 {
+            Some(DenomPlan::new(ambig))
+        } else {
+            None
+        };
+        let mut plan_ref = plan.take().or(owned_plan.as_mut());
         for _ in 0..max_iters {
             std::mem::swap(&mut prev_psi, &mut psi);
             counts.copy_from_slice(&uniq);
-            if let Some(p) = plan.as_mut() {
+            if let Some(p) = plan_ref.as_deref_mut() {
                 local_em_e_step_planned(ambig, p, &prev_psi, &mut counts);
             } else {
                 local_em_e_step(ambig, &prev_psi, &mut counts);
@@ -2019,11 +1654,16 @@ fn solve_local_path_em(
         }
 
         let mut prev_psi = vec![0.0f64; n_tot];
-        let mut plan = (ambig.groups.len() >= 4).then(|| LocalEmPlan::new(ambig));
+        let mut owned_plan = if plan.is_none() && ambig.groups.len() >= 4 {
+            Some(DenomPlan::new(ambig))
+        } else {
+            None
+        };
+        let mut plan_ref = plan.take().or(owned_plan.as_mut());
         for _ in 0..max_iters {
             std::mem::swap(&mut prev_psi, &mut psi);
             counts.copy_from_slice(&uniq);
-            if let Some(p) = plan.as_mut() {
+            if let Some(p) = plan_ref.as_deref_mut() {
                 local_em_e_step_planned(ambig, p, &prev_psi, &mut counts);
             } else {
                 local_em_e_step(ambig, &prev_psi, &mut counts);
