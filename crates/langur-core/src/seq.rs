@@ -684,37 +684,12 @@ pub(crate) fn extract_window_minimizer_clean(
     debug_assert!(w >= 1);
     let win = &seq[win_start..win_start + w + k - 1];
     if w == 8 && k <= 24 && is_bijective_hash(k, hash_bits) && hash_bits <= 54 {
-        let kmer_mask = (1u64 << (2 * k)) - 1;
-        let rc_shift2 = (2 * k) as u32;
-        let (mut fwd, mut rc) = warmup_clean_swar(win, k);
-        let ch: &[u8; 8] = win[k - 1..k + 7].try_into().unwrap();
-        let keys = if hash_bits == 54 {
-            hash_8_wide::<true>(
-                &mut fwd,
-                &mut rc,
-                ch,
-                kmer_mask,
-                rc_shift2,
-                0,
-                (1u64 << 54) - 1,
-                27,
-                23,
-            )
-        } else {
-            let hash_mask = (1u64 << hash_bits) - 1;
-            let s1_h = hash_bits / 2;
-            let s2_h = (hash_bits / 2).saturating_sub(4).max(1);
-            hash_8_wide::<false>(
-                &mut fwd,
-                &mut rc,
-                ch,
-                kmer_mask,
-                rc_shift2,
-                0,
-                hash_mask,
-                s1_h,
-                s2_h,
-            )
+        let keys = match (hash_bits, k) {
+            (38, 17) => extract_window_keys_w8::<38, 17>(win, k, hash_bits),
+            (38, _) => extract_window_keys_w8::<38, 0>(win, k, hash_bits),
+            (54, 17) => extract_window_keys_w8::<54, 17>(win, k, hash_bits),
+            (54, _) => extract_window_keys_w8::<54, 0>(win, k, hash_bits),
+            _ => extract_window_keys_w8::<0, 0>(win, k, hash_bits),
         };
         let min_key = (keys[0].min(keys[1]))
             .min(keys[2].min(keys[3]))
@@ -756,6 +731,122 @@ pub(crate) fn extract_window_minimizer_clean(
         pos: best_pos,
         is_rc: best_rc,
     }
+}
+
+macro_rules! hash_8_wide_keys {
+    (
+        $fwd:expr,
+        $rc:expr,
+        $ch:expr,
+        $idx0:expr,
+        $kmer_mask:expr,
+        $rc_shift2:expr,
+        $hash_bits_const:expr,
+        $hash_mask:expr,
+        $s1:expr,
+        $s2:expr
+    ) => {{
+        let (p8, r8) = decode_8_swar($ch);
+        let fw = ($fwd << 16) | p8;
+        let rw = $rc | (r8 << $rc_shift2);
+        let next_fwd = fw & $kmer_mask;
+        let next_rc = (rw >> 16) & $kmer_mask;
+
+        let f0 = (fw >> 14) & $kmer_mask;
+        let r0 = (rw >> 2) & $kmer_mask;
+        let f1 = (fw >> 12) & $kmer_mask;
+        let r1 = (rw >> 4) & $kmer_mask;
+        let f2 = (fw >> 10) & $kmer_mask;
+        let r2 = (rw >> 6) & $kmer_mask;
+        let f3 = (fw >> 8) & $kmer_mask;
+        let r3 = (rw >> 8) & $kmer_mask;
+        let f4 = (fw >> 6) & $kmer_mask;
+        let r4 = (rw >> 10) & $kmer_mask;
+        let f5 = (fw >> 4) & $kmer_mask;
+        let r5 = (rw >> 12) & $kmer_mask;
+        let f6 = (fw >> 2) & $kmer_mask;
+        let r6 = (rw >> 14) & $kmer_mask;
+        let f7 = next_fwd;
+        let r7 = next_rc;
+
+        let mix = |x: u64| -> u64 {
+            if $hash_bits_const == 38 {
+                mix_bits_38(x)
+            } else if $hash_bits_const == 54 {
+                mix_bits_54(x)
+            } else {
+                mix_bits_hoisted(x, $hash_mask, $s1, $s2)
+            }
+        };
+
+        let rc0 = r0 < f0;
+        let h0 = mix(if rc0 { r0 } else { f0 });
+        let rc1 = r1 < f1;
+        let h1 = mix(if rc1 { r1 } else { f1 });
+        let rc2 = r2 < f2;
+        let h2 = mix(if rc2 { r2 } else { f2 });
+        let rc3 = r3 < f3;
+        let h3 = mix(if rc3 { r3 } else { f3 });
+        let rc4 = r4 < f4;
+        let h4 = mix(if rc4 { r4 } else { f4 });
+        let rc5 = r5 < f5;
+        let h5 = mix(if rc5 { r5 } else { f5 });
+        let rc6 = r6 < f6;
+        let h6 = mix(if rc6 { r6 } else { f6 });
+        let rc7 = r7 < f7;
+        let h7 = mix(if rc7 { r7 } else { f7 });
+
+        (
+            next_fwd,
+            next_rc,
+            [
+                pack_read_min_key(h0, $idx0, rc0),
+                pack_read_min_key(h1, $idx0 + 1, rc1),
+                pack_read_min_key(h2, $idx0 + 2, rc2),
+                pack_read_min_key(h3, $idx0 + 3, rc3),
+                pack_read_min_key(h4, $idx0 + 4, rc4),
+                pack_read_min_key(h5, $idx0 + 5, rc5),
+                pack_read_min_key(h6, $idx0 + 6, rc6),
+                pack_read_min_key(h7, $idx0 + 7, rc7),
+            ],
+        )
+    }};
+}
+
+#[inline]
+fn extract_window_keys_w8<const HASH_BITS: u32, const K: usize>(
+    win: &[u8],
+    k_rt: usize,
+    hash_bits_rt: u32,
+) -> [u64; 8] {
+    let k = if K != 0 { K } else { k_rt };
+    let hash_bits = if HASH_BITS != 0 {
+        HASH_BITS
+    } else {
+        hash_bits_rt
+    };
+    let kmer_mask = (1u64 << (2 * k)) - 1;
+    let rc_shift2 = (2 * k) as u32;
+    let hash_mask = (1u64 << hash_bits) - 1;
+    let s1_h = hash_bits / 2;
+    let s2_h = (hash_bits / 2).saturating_sub(4).max(1);
+    let (fwd, rc) = warmup_clean_swar::<K>(win, k);
+    let ch: &[u8; 8] = win[k - 1..k + 7].try_into().unwrap();
+    let (_, _, keys) = hash_8_wide_keys!(
+        fwd, rc, ch, 0, kmer_mask, rc_shift2, HASH_BITS, hash_mask, s1_h, s2_h
+    );
+    keys
+}
+
+#[inline]
+fn mix_bits_38(mut x: u64) -> u64 {
+    const MASK: u64 = (1u64 << 38) - 1;
+    x ^= x >> 19;
+    x = x.wrapping_mul(0x3C79_AC49_2BA7_B653) & MASK;
+    x ^= x >> 15;
+    x = x.wrapping_mul(0x1C69_B3F7_4AC4_AE35) & MASK;
+    x ^= x >> 19;
+    x
 }
 
 #[inline]
@@ -815,7 +906,13 @@ fn decode_8_swar(chunk: &[u8; 8]) -> (u64, u64) {
 }
 
 #[inline]
-fn warmup_clean_swar(seq: &[u8], k: usize) -> (u64, u64) {
+fn warmup_clean_swar<const K: usize>(seq: &[u8], k_rt: usize) -> (u64, u64) {
+    if K == 17 {
+        let (p0, r0) = decode_8_swar(seq[0..8].try_into().unwrap());
+        let (p1, r1) = decode_8_swar(seq[8..16].try_into().unwrap());
+        return ((p0 << 16) | p1, (r0 << 2) | (r1 << 18));
+    }
+    let k = if K != 0 { K } else { k_rt };
     let kmer_mask = (1u64 << (2 * k)) - 1;
     let rc_shift = 2 * (k - 1);
     let rc_shift2 = (2 * k) as u32;
@@ -835,77 +932,39 @@ fn warmup_clean_swar(seq: &[u8], k: usize) -> (u64, u64) {
     (fwd, rc)
 }
 
-#[allow(clippy::too_many_arguments)]
-#[inline]
-fn hash_8_wide<const FIXED_54: bool>(
-    fwd: &mut u64,
-    rc: &mut u64,
-    ch: &[u8; 8],
-    kmer_mask: u64,
-    rc_shift2: u32,
-    idx0: usize,
-    hash_mask: u64,
-    s1: u32,
-    s2: u32,
-) -> [u64; 8] {
-    let (p8, r8) = decode_8_swar(ch);
-    let fw = (*fwd << 16) | p8;
-    let rw = *rc | (r8 << rc_shift2);
-    *fwd = fw & kmer_mask;
-    *rc = (rw >> 16) & kmer_mask;
-
-    let f0 = (fw >> 14) & kmer_mask;
-    let r0 = (rw >> 2) & kmer_mask;
-    let f1 = (fw >> 12) & kmer_mask;
-    let r1 = (rw >> 4) & kmer_mask;
-    let f2 = (fw >> 10) & kmer_mask;
-    let r2 = (rw >> 6) & kmer_mask;
-    let f3 = (fw >> 8) & kmer_mask;
-    let r3 = (rw >> 8) & kmer_mask;
-    let f4 = (fw >> 6) & kmer_mask;
-    let r4 = (rw >> 10) & kmer_mask;
-    let f5 = (fw >> 4) & kmer_mask;
-    let r5 = (rw >> 12) & kmer_mask;
-    let f6 = (fw >> 2) & kmer_mask;
-    let r6 = (rw >> 14) & kmer_mask;
-    let f7 = fw & kmer_mask;
-    let r7 = *rc;
-
-    let mix = |x: u64| -> u64 {
-        if FIXED_54 {
-            mix_bits_54(x)
-        } else {
-            mix_bits_hoisted(x, hash_mask, s1, s2)
+fn extract_clean_run_w8<const HASH_BITS: u32, const K: usize>(
+    run: &[u8],
+    base_pos: u32,
+    k_rt: usize,
+    hash_bits_rt: u32,
+    scratch: &mut Vec<u64>,
+    out: &mut Vec<ReadMinimizer>,
+) {
+    let k = if K != 0 { K } else { k_rt };
+    let n_kmers = run.len() - k + 1;
+    // Chunk by 512 k-mers (with w-1 = 7 k-mer overlap) so local_idx fits in 9 bits of the packed u64 key.
+    const MAX_CHUNK_KMERS: usize = 512;
+    const CHUNK_STRIDE: usize = MAX_CHUNK_KMERS - 7;
+    let mut kmer_start = 0usize;
+    let mut last_emitted_pos = u32::MAX;
+    loop {
+        let chunk_kmers = (n_kmers - kmer_start).min(MAX_CHUNK_KMERS);
+        let chunk_seq = &run[kmer_start..kmer_start + chunk_kmers + k - 1];
+        let chunk_base = base_pos + kmer_start as u32;
+        extract_clean_chunk_w8::<HASH_BITS, K>(
+            chunk_seq,
+            chunk_base,
+            k,
+            hash_bits_rt,
+            &mut last_emitted_pos,
+            scratch,
+            out,
+        );
+        if kmer_start + chunk_kmers >= n_kmers {
+            break;
         }
-    };
-
-    let rc0 = r0 < f0;
-    let h0 = mix(if rc0 { r0 } else { f0 });
-    let rc1 = r1 < f1;
-    let h1 = mix(if rc1 { r1 } else { f1 });
-    let rc2 = r2 < f2;
-    let h2 = mix(if rc2 { r2 } else { f2 });
-    let rc3 = r3 < f3;
-    let h3 = mix(if rc3 { r3 } else { f3 });
-    let rc4 = r4 < f4;
-    let h4 = mix(if rc4 { r4 } else { f4 });
-    let rc5 = r5 < f5;
-    let h5 = mix(if rc5 { r5 } else { f5 });
-    let rc6 = r6 < f6;
-    let h6 = mix(if rc6 { r6 } else { f6 });
-    let rc7 = r7 < f7;
-    let h7 = mix(if rc7 { r7 } else { f7 });
-
-    [
-        pack_read_min_key(h0, idx0, rc0),
-        pack_read_min_key(h1, idx0 + 1, rc1),
-        pack_read_min_key(h2, idx0 + 2, rc2),
-        pack_read_min_key(h3, idx0 + 3, rc3),
-        pack_read_min_key(h4, idx0 + 4, rc4),
-        pack_read_min_key(h5, idx0 + 5, rc5),
-        pack_read_min_key(h6, idx0 + 6, rc6),
-        pack_read_min_key(h7, idx0 + 7, rc7),
-    ]
+        kmer_start += CHUNK_STRIDE;
+    }
 }
 
 fn extract_clean_run_append(
@@ -918,42 +977,13 @@ fn extract_clean_run_append(
     out: &mut Vec<ReadMinimizer>,
 ) {
     debug_assert!(run.len() >= k);
-    let n_kmers = run.len() - k + 1;
     if w == 8 && k <= 24 && is_bijective_hash(k, hash_bits) && hash_bits <= 54 {
-        // Chunk by 512 k-mers (with w-1 = 7 k-mer overlap) so local_idx fits in 9 bits of the packed u64 key.
-        const MAX_CHUNK_KMERS: usize = 512;
-        const CHUNK_STRIDE: usize = MAX_CHUNK_KMERS - 7;
-        let mut kmer_start = 0usize;
-        let mut last_emitted_pos = u32::MAX;
-        loop {
-            let chunk_kmers = (n_kmers - kmer_start).min(MAX_CHUNK_KMERS);
-            let chunk_seq = &run[kmer_start..kmer_start + chunk_kmers + k - 1];
-            let chunk_base = base_pos + kmer_start as u32;
-            if hash_bits == 54 {
-                extract_clean_chunk_w8::<true>(
-                    chunk_seq,
-                    chunk_base,
-                    k,
-                    hash_bits,
-                    &mut last_emitted_pos,
-                    scratch,
-                    out,
-                );
-            } else {
-                extract_clean_chunk_w8::<false>(
-                    chunk_seq,
-                    chunk_base,
-                    k,
-                    hash_bits,
-                    &mut last_emitted_pos,
-                    scratch,
-                    out,
-                );
-            }
-            if kmer_start + chunk_kmers >= n_kmers {
-                break;
-            }
-            kmer_start += CHUNK_STRIDE;
+        match (hash_bits, k) {
+            (38, 17) => extract_clean_run_w8::<38, 17>(run, base_pos, k, hash_bits, scratch, out),
+            (38, _) => extract_clean_run_w8::<38, 0>(run, base_pos, k, hash_bits, scratch, out),
+            (54, 17) => extract_clean_run_w8::<54, 17>(run, base_pos, k, hash_bits, scratch, out),
+            (54, _) => extract_clean_run_w8::<54, 0>(run, base_pos, k, hash_bits, scratch, out),
+            _ => extract_clean_run_w8::<0, 0>(run, base_pos, k, hash_bits, scratch, out),
         }
         return;
     }
@@ -963,34 +993,50 @@ fn extract_clean_run_append(
 
 /// Branchless streaming van Herk / Gil-Werman block-8 minimizer extractor over a clean chunk
 /// of `1..=512` k-mers (`w == 8`, `k <= 24`, bijective `hash_bits <= 54`).
-fn extract_clean_chunk_w8<const FIXED_54: bool>(
+fn extract_clean_chunk_w8<const HASH_BITS: u32, const K: usize>(
     seq: &[u8],
     base_pos: u32,
-    k: usize,
-    hash_bits: u32,
+    k_rt: usize,
+    hash_bits_rt: u32,
     last_emitted_pos: &mut u32,
     scratch: &mut Vec<u64>,
     out: &mut Vec<ReadMinimizer>,
 ) {
+    let k = if K != 0 { K } else { k_rt };
+    let hash_bits = if HASH_BITS != 0 {
+        HASH_BITS
+    } else {
+        hash_bits_rt
+    };
     let n_kmers = seq.len() - k + 1;
     let kmer_mask = (1u64 << (2 * k)) - 1;
     let rc_shift = 2 * (k - 1);
     let rc_shift2 = (2 * k) as u32;
-    let hash_mask = if FIXED_54 {
+    let hash_mask = if HASH_BITS == 38 {
+        (1u64 << 38) - 1
+    } else if HASH_BITS == 54 {
         (1u64 << 54) - 1
     } else if hash_bits == 64 {
         u64::MAX
     } else {
         (1u64 << hash_bits) - 1
     };
-    let s1_h = if FIXED_54 { 27 } else { hash_bits / 2 };
-    let s2_h = if FIXED_54 {
+    let s1_h = if HASH_BITS == 38 {
+        19
+    } else if HASH_BITS == 54 {
+        27
+    } else {
+        hash_bits / 2
+    };
+    let s2_h = if HASH_BITS == 38 {
+        15
+    } else if HASH_BITS == 54 {
         23
     } else {
         (hash_bits / 2).saturating_sub(4).max(1)
     };
 
-    let (mut fwd, mut rc) = warmup_clean_swar(seq, k);
+    let (mut fwd, mut rc) = warmup_clean_swar::<K>(seq, k);
     let rest = &seq[k - 1..];
 
     if n_kmers < 8 {
@@ -1001,7 +1047,9 @@ fn extract_clean_chunk_w8<const FIXED_54: bool>(
             rc = (rc >> 2) | ((3 ^ c) << rc_shift);
             let is_rc = rc < fwd;
             let canon = if is_rc { rc } else { fwd };
-            let h = if FIXED_54 {
+            let h = if HASH_BITS == 38 {
+                mix_bits_38(canon)
+            } else if HASH_BITS == 54 {
                 mix_bits_54(canon)
             } else {
                 mix_bits_hoisted(canon, hash_mask, s1_h, s2_h)
@@ -1023,17 +1071,11 @@ fn extract_clean_chunk_w8<const FIXED_54: bool>(
     let buf = &mut scratch[..n_win + 8];
 
     let (chunks, rem) = rest.as_chunks::<8>();
-    let k0 = hash_8_wide::<FIXED_54>(
-        &mut fwd,
-        &mut rc,
-        &chunks[0],
-        kmer_mask,
-        rc_shift2,
-        0,
-        hash_mask,
-        s1_h,
-        s2_h,
+    let (nf, nr, k0) = hash_8_wide_keys!(
+        fwd, rc, &chunks[0], 0, kmer_mask, rc_shift2, HASH_BITS, hash_mask, s1_h, s2_h
     );
+    fwd = nf;
+    rc = nr;
     let mut s7 = k0[7];
     let mut s6 = k0[6].min(s7);
     let mut s5 = k0[5].min(s6);
@@ -1048,17 +1090,11 @@ fn extract_clean_chunk_w8<const FIXED_54: bool>(
 
     let mut idx = 8usize;
     for ch in &chunks[1..] {
-        let kv = hash_8_wide::<FIXED_54>(
-            &mut fwd,
-            &mut rc,
-            ch,
-            kmer_mask,
-            rc_shift2,
-            idx,
-            hash_mask,
-            s1_h,
-            s2_h,
+        let (nf, nr, kv) = hash_8_wide_keys!(
+            fwd, rc, ch, idx, kmer_mask, rc_shift2, HASH_BITS, hash_mask, s1_h, s2_h
         );
+        fwd = nf;
+        rc = nr;
         let p0 = kv[0];
         let w0 = s1.min(p0);
         let p1 = p0.min(kv[1]);
@@ -1117,7 +1153,9 @@ fn extract_clean_chunk_w8<const FIXED_54: bool>(
             rc = (rc >> 2) | ((3 ^ c) << rc_shift);
             let is_rc = rc < fwd;
             let canon = if is_rc { rc } else { fwd };
-            let h = if FIXED_54 {
+            let h = if HASH_BITS == 38 {
+                mix_bits_38(canon)
+            } else if HASH_BITS == 54 {
                 mix_bits_54(canon)
             } else {
                 mix_bits_hoisted(canon, hash_mask, s1_h, s2_h)
@@ -1405,15 +1443,9 @@ fn for_each_minimizer_w8<const CHECK_AMBIG: bool, const HASH_BITS: u32, F>(
 
     macro_rules! mix_lane {
         ($x:expr) => {{
-            let mut v: u64 = $x;
+            let v: u64 = $x;
             if HASH_BITS == 38 {
-                const MASK38: u64 = (1u64 << 38) - 1;
-                v ^= v >> 19;
-                v = v.wrapping_mul(0x3C79_AC49_2BA7_B653) & MASK38;
-                v ^= v >> 15;
-                v = v.wrapping_mul(0x1C69_B3F7_4AC4_AE35) & MASK38;
-                v ^= v >> 19;
-                v
+                mix_bits_38(v)
             } else if HASH_BITS == 54 {
                 mix_bits_54(v)
             } else {
