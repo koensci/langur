@@ -1296,23 +1296,265 @@ pub fn is_mate_compatible_with_tx(aln: &ReadAlignment, tx_nodes: &[u16]) -> bool
     true
 }
 
-/// Return `(first_idx, last_idx)` in `tx_nodes` iff `aln` is strictly compatible with `tx_nodes`
+/// Return `(first_idx, last_idx)` in `tx_nodes` iff `segs` is strictly compatible with `tx_nodes`
 /// (single binary search per mate per transcript).
 #[inline]
-fn mate_tx_node_range(aln: &ReadAlignment, tx_nodes: &[u16]) -> Option<(usize, usize)> {
-    if aln.segs.is_empty() {
+fn segs_tx_node_range(segs: &[super::AlignedNodeSeg], tx_nodes: &[u16]) -> Option<(usize, usize)> {
+    let n = segs.len();
+    let tn = tx_nodes.len();
+    if tn < n {
         return None;
     }
-    let first_pos = tx_nodes.binary_search(&aln.segs[0].node_id).ok()?;
-    let mut prev_pos = first_pos;
-    for seg in &aln.segs[1..] {
-        let next_pos = prev_pos + 1;
-        if next_pos >= tx_nodes.len() || tx_nodes[next_pos] != seg.node_id {
+    let first_nid = segs[0].node_id;
+    let last_nid = segs[n - 1].node_id;
+    if first_nid < tx_nodes[0] || last_nid > tx_nodes[tn - 1] {
+        return None;
+    }
+    let first_pos = tx_nodes.binary_search(&first_nid).ok()?;
+    if n == 1 {
+        return Some((first_pos, first_pos));
+    }
+    let end_pos = first_pos + n - 1;
+    if end_pos >= tn {
+        return None;
+    }
+    for i in 1..n {
+        if tx_nodes[first_pos + i] != segs[i].node_id {
             return None;
         }
-        prev_pos = next_pos;
     }
-    Some((first_pos, prev_pos))
+    Some((first_pos, end_pos))
+}
+
+/// Check whether a non-empty strictly ascending `path` of node IDs appears contiguously in `tx_nodes`.
+#[inline]
+fn u16_path_in_tx(path: &[u16], tx_nodes: &[u16]) -> bool {
+    let n = path.len();
+    let tn = tx_nodes.len();
+    if tn < n {
+        return false;
+    }
+    let first_nid = path[0];
+    let last_nid = path[n - 1];
+    if first_nid < tx_nodes[0] || last_nid > tx_nodes[tn - 1] {
+        return false;
+    }
+    let Ok(first_pos) = tx_nodes.binary_search(&first_nid) else {
+        return false;
+    };
+    if n == 1 {
+        return true;
+    }
+    if first_pos + n > tn {
+        return false;
+    }
+    for i in 1..n {
+        if tx_nodes[first_pos + i] != path[i] {
+            return false;
+        }
+    }
+    true
+}
+
+/// Filter `mask` (for `num_tx <= 64`) to transcripts in which a strictly ascending `path` is contiguous.
+/// Returns `None` if an internal gap exceeds `8 * mask.count_ones()` so the caller falls back to `tx_nodes`.
+#[inline]
+fn filter_mask_contiguous_u16(mut mask: u64, path: &[u16], node_masks: &[u64]) -> Option<u64> {
+    for w in path.windows(2) {
+        let a = w[0] as usize;
+        let b = w[1] as usize;
+        let gap = b - a - 1;
+        if gap == 0 {
+            continue;
+        }
+        if gap > (mask.count_ones() as usize) * 8 {
+            return None;
+        }
+        for &nm in &node_masks[(a + 1)..b] {
+            mask &= !nm;
+            if mask == 0 {
+                return Some(0);
+            }
+        }
+    }
+    Some(mask)
+}
+
+/// Filter `mask` (for `num_tx <= 64`) to transcripts in which strictly ascending `segs` are contiguous.
+#[inline]
+fn filter_mask_contiguous_segs(
+    mut mask: u64,
+    segs: &[super::AlignedNodeSeg],
+    node_masks: &[u64],
+) -> Option<u64> {
+    for w in segs.windows(2) {
+        let a = w[0].node_id as usize;
+        let b = w[1].node_id as usize;
+        let gap = b - a - 1;
+        if gap == 0 {
+            continue;
+        }
+        if gap > (mask.count_ones() as usize) * 8 {
+            return None;
+        }
+        for &nm in &node_masks[(a + 1)..b] {
+            mask &= !nm;
+            if mask == 0 {
+                return Some(0);
+            }
+        }
+    }
+    Some(mask)
+}
+
+/// Evaluate fragment-length orientation/range check for a single pair of transcript coordinates.
+#[inline]
+fn eval_pair_flen(
+    pos_5p: u32,
+    pos_5p_end: u32,
+    pos_3p_start: u32,
+    pos_3p_end: u32,
+    max_dovetail_left: u32,
+    max_dovetail_right: u32,
+    max_frag_len: u32,
+) -> Option<u32> {
+    if pos_3p_end <= pos_5p {
+        return None;
+    }
+    let left_over = pos_5p.saturating_sub(pos_3p_start);
+    let right_over = pos_5p_end.saturating_sub(pos_3p_end);
+    // Accept standard inward pairs (`left_over == 0 && right_over == 0`), strictly
+    // contained shorter/trimmed `mate_3p` (`left_over == 0`), and genuine read-through
+    // dovetails (`left_over > 0`) bounded symmetrically by soft-clip tolerances.
+    let flen = if left_over == 0 {
+        pos_3p_end.max(pos_5p_end) - pos_5p
+    } else if left_over <= max_dovetail_left && right_over <= max_dovetail_right {
+        pos_3p_end - pos_5p
+    } else {
+        return None;
+    };
+    if flen <= max_frag_len {
+        Some(flen)
+    } else {
+        None
+    }
+}
+
+/// Record one compatible transcript `(tid, flen)` with lazy `compat_flens` allocation.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn push_compat_tx_flen(
+    tid: u32,
+    flen: u32,
+    compat_txs: &mut SmallVec<[u32; 4]>,
+    compat_flens: &mut SmallVec<[u16; 4]>,
+    first_fl: &mut u32,
+    sum: &mut u64,
+    cnt: &mut u64,
+) {
+    compat_txs.push(tid);
+    if *cnt == 0 {
+        *first_fl = flen;
+    } else if !compat_flens.is_empty() {
+        compat_flens.push(flen.min(u16::MAX as u32) as u16);
+    } else if flen != *first_fl {
+        compat_flens.reserve(*cnt as usize + 1);
+        compat_flens.resize(*cnt as usize, (*first_fl).min(u16::MAX as u32) as u16);
+        compat_flens.push(flen.min(u16::MAX as u32) as u16);
+    }
+    *sum += flen as u64;
+    *cnt += 1;
+}
+
+/// Check a single transcript for disjoint mates (`n3_first > n5_last`) using O(1) adjacent-node shortcuts.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn check_disjoint_tx(
+    tid: usize,
+    t: &crate::index::TranscriptRecord,
+    all_tx_nodes: &[u16],
+    all_tx_prefix: &[u32],
+    m5_segs: &[super::AlignedNodeSeg],
+    m3_segs: &[super::AlignedNodeSeg],
+    n3_first: u16,
+    start_off_5p: u32,
+    end_off_5p_last: u32,
+    start_off_3p: u32,
+    end_off_3p: u32,
+    max_dovetail_left: u32,
+    max_dovetail_right: u32,
+    max_frag_len: u32,
+    compat_txs: &mut SmallVec<[u32; 4]>,
+    compat_flens: &mut SmallVec<[u16; 4]>,
+    first_fl: &mut u32,
+    sum: &mut u64,
+    cnt: &mut u64,
+) {
+    let ts = t.tx_node_offset as usize;
+    let tn = t.num_nodes as usize;
+    let tnodes = &all_tx_nodes[ts..ts + tn];
+    let Some((idx_5p_s, idx_5p_e)) = segs_tx_node_range(m5_segs, tnodes) else {
+        return;
+    };
+    let p1 = idx_5p_e + 1;
+    if p1 >= tn {
+        return;
+    }
+    let v1 = tnodes[p1];
+    let idx_3p_s = if v1 == n3_first {
+        p1
+    } else if v1 > n3_first {
+        return;
+    } else {
+        let p2 = p1 + 1;
+        if p2 >= tn {
+            return;
+        }
+        let v2 = tnodes[p2];
+        if v2 == n3_first {
+            p2
+        } else if v2 > n3_first {
+            return;
+        } else if let Ok(off) = tnodes[p2 + 1..].binary_search(&n3_first) {
+            p2 + 1 + off
+        } else {
+            return;
+        }
+    };
+    let m3_len = m3_segs.len();
+    let idx_3p_e = idx_3p_s + m3_len - 1;
+    if idx_3p_e >= tn {
+        return;
+    }
+    for i in 1..m3_len {
+        if tnodes[idx_3p_s + i] != m3_segs[i].node_id {
+            return;
+        }
+    }
+    let prefix = &all_tx_prefix[ts..ts + tn];
+    let pos_5p = prefix[idx_5p_s] + start_off_5p;
+    let pos_5p_end = prefix[idx_5p_e] + end_off_5p_last;
+    let pos_3p_start = prefix[idx_3p_s] + start_off_3p;
+    let pos_3p_end = prefix[idx_3p_e] + end_off_3p;
+    if let Some(flen) = eval_pair_flen(
+        pos_5p,
+        pos_5p_end,
+        pos_3p_start,
+        pos_3p_end,
+        max_dovetail_left,
+        max_dovetail_right,
+        max_frag_len,
+    ) {
+        push_compat_tx_flen(
+            tid as u32,
+            flen,
+            compat_txs,
+            compat_flens,
+            first_fl,
+            sum,
+            cnt,
+        );
+    }
 }
 
 /// Fused fragment-length calculation AND compatible-transcript discovery in a single pass
@@ -1341,11 +1583,12 @@ pub(crate) fn compute_pair_fragment_length_with_flens(
     let g = &idx.genes()[gene_id as usize];
     let tx_off = g.tx_offset as usize;
     let num_tx = g.num_tx as usize;
+    let node_off = g.node_offset as usize;
+    let num_nodes = g.num_nodes as usize;
 
     let mut compat_txs: SmallVec<[u32; 4]> = SmallVec::new();
     let mut compat_flens: SmallVec<[u16; 4]> = SmallVec::new();
-    let mut min_fl = u32::MAX;
-    let mut max_fl = 0u32;
+    let mut first_fl = 0u32;
     let mut sum: u64 = 0;
     let mut cnt: u64 = 0;
     let start_off_5p = mate_5p.start_offset_in_first_node();
@@ -1355,112 +1598,419 @@ pub(crate) fn compute_pair_fragment_length_with_flens(
     let max_dovetail_left = mate_3p.soft_left.max(mate_5p.soft_right).max(10) + 5;
     let max_dovetail_right = mate_5p.soft_right.max(mate_3p.soft_left).max(10) + 5;
 
-    let mut check_tx = |tid: usize| {
-        let tnodes = idx.transcript_nodes(tid);
-        let Some((idx_5p_s, idx_5p_e)) = mate_tx_node_range(mate_5p, tnodes) else {
-            return;
-        };
-        let Some((idx_3p_s, idx_3p_e)) = mate_tx_node_range(mate_3p, tnodes) else {
-            return;
-        };
-        if idx_3p_e >= idx_5p_s {
-            let prefix = idx.transcript_prefix_lens(tid);
-            let pos_5p = prefix[idx_5p_s] + start_off_5p;
-            let pos_5p_end = prefix[idx_5p_e] + end_off_5p_last;
-            let pos_3p_start = prefix[idx_3p_s] + start_off_3p;
-            let pos_3p_end = prefix[idx_3p_e] + end_off_3p;
-            if pos_3p_end > pos_5p {
-                let left_over = pos_5p.saturating_sub(pos_3p_start);
-                let right_over = pos_5p_end.saturating_sub(pos_3p_end);
-                // Accept standard inward pairs (`left_over == 0 && right_over == 0`), strictly
-                // contained shorter/trimmed `mate_3p` (`left_over == 0`), and genuine read-through
-                // dovetails (`left_over > 0`) bounded symmetrically by soft-clip tolerances.
-                let orient_ok = if left_over == 0 {
-                    true
-                } else {
-                    left_over <= max_dovetail_left && right_over <= max_dovetail_right
-                };
-                if orient_ok {
-                    let flen = if left_over == 0 {
-                        pos_3p_end.max(pos_5p_end) - pos_5p
-                    } else {
-                        pos_3p_end - pos_5p
-                    };
-                    if flen <= max_frag_len {
-                        compat_txs.push(tid as u32);
-                        compat_flens.push(flen.min(u16::MAX as u32) as u16);
-                        if flen < min_fl {
-                            min_fl = flen;
-                        }
-                        if flen > max_fl {
-                            max_fl = flen;
-                        }
-                        sum += flen as u64;
-                        cnt += 1;
-                    }
-                }
-            }
-        }
-    };
+    let m5_segs = mate_5p.segs.as_slice();
+    let m3_segs = mate_3p.segs.as_slice();
 
-    if num_tx > 0 && num_tx <= 64 && !mate_5p.segs.is_empty() && !mate_3p.segs.is_empty() {
-        let node_masks = idx.gene_node_tx_masks(gene_id);
-        let mut mask = u64::MAX;
-        for seg in &mate_5p.segs {
-            mask &= node_masks[seg.node_id as usize];
-        }
-        for seg in &mate_3p.segs {
-            mask &= node_masks[seg.node_id as usize];
-        }
-        if mask != 0 {
-            if mate_5p.segs.len() == 1
-                && mate_3p.segs.len() == 1
-                && mate_5p.segs[0].node_id == mate_3p.segs[0].node_id
-            {
-                // Both mates reside in the same single CSG node: `prefix[idx]` cancels out,
-                // so fragment length is identical across all transcripts in `mask` (zero `tx_nodes` reads!).
-                if end_off_3p > start_off_5p {
-                    let left_over = start_off_5p.saturating_sub(start_off_3p);
-                    let right_over = end_off_5p_last.saturating_sub(end_off_3p);
-                    let orient_ok = if left_over == 0 {
-                        true
-                    } else {
-                        left_over <= max_dovetail_left && right_over <= max_dovetail_right
-                    };
-                    if orient_ok {
-                        let flen = if left_over == 0 {
-                            end_off_3p.max(end_off_5p_last) - start_off_5p
+    if num_tx > 0 && !m5_segs.is_empty() && !m3_segs.is_empty() {
+        let same_single_node = m5_segs.len() == 1
+            && m3_segs.len() == 1
+            && m5_segs[0].node_id == m3_segs[0].node_id;
+
+        if same_single_node {
+            // Both mates reside in the same single CSG node: `prefix[idx]` cancels out,
+            // so fragment length is identical across all transcripts containing `target`.
+            if let Some(flen) = eval_pair_flen(
+                start_off_5p,
+                end_off_5p_last,
+                start_off_3p,
+                end_off_3p,
+                max_dovetail_left,
+                max_dovetail_right,
+                max_frag_len,
+            ) {
+                let target = m5_segs[0].node_id;
+                if num_tx <= 64 {
+                    let mask = idx.node_tx_mask()[node_off + (target as usize)];
+                    if mask != 0 {
+                        compat_txs.reserve(mask.count_ones() as usize);
+                        let mut m = mask;
+                        while m != 0 {
+                            let rel = m.trailing_zeros() as usize;
+                            m &= m - 1;
+                            compat_txs.push((tx_off + rel) as u32);
+                        }
+                        return Some((flen, compat_txs, SmallVec::new()));
+                    }
+                } else {
+                    let transcripts = &idx.transcripts()[tx_off..tx_off + num_tx];
+                    let all_tx_nodes = idx.tx_nodes();
+                    for (rel, t) in transcripts.iter().enumerate() {
+                        let ts = t.tx_node_offset as usize;
+                        let tn = t.num_nodes as usize;
+                        if tn == 0 {
+                            continue;
+                        }
+                        let tnodes = &all_tx_nodes[ts..ts + tn];
+                        if target >= tnodes[0]
+                            && target <= tnodes[tn - 1]
+                            && tnodes.binary_search(&target).is_ok()
+                        {
+                            compat_txs.push((tx_off + rel) as u32);
+                        }
+                    }
+                    if !compat_txs.is_empty() {
+                        return Some((flen, compat_txs, SmallVec::new()));
+                    }
+                }
+            }
+        } else {
+            let n5_first = m5_segs[0].node_id;
+            let n5_last = m5_segs[m5_segs.len() - 1].node_id;
+            let n3_first = m3_segs[0].node_id;
+            let n3_last = m3_segs[m3_segs.len() - 1].node_id;
+
+            // Strictly ascending transcript node arrays can only match strictly ascending mate paths
+            // with `idx_3p_e >= idx_5p_s` (`n3_last >= n5_first`).
+            let paths_valid = n3_last >= n5_first
+                && m5_segs.windows(2).all(|w| w[1].node_id > w[0].node_id)
+                && m3_segs.windows(2).all(|w| w[1].node_id > w[0].node_id);
+
+            if paths_valid {
+                let node_masks: &[u64] = if num_tx <= 64 {
+                    &idx.node_tx_mask()[node_off..node_off + num_nodes]
+                } else {
+                    &[]
+                };
+                let mut mask = if num_tx <= 64 {
+                    let mut m = u64::MAX;
+                    for seg in m5_segs {
+                        m &= node_masks[seg.node_id as usize];
+                    }
+                    for seg in m3_segs {
+                        m &= node_masks[seg.node_id as usize];
+                    }
+                    m
+                } else {
+                    1
+                };
+
+                if mask != 0 {
+                    if n3_first <= n5_last {
+                        // Overlapping mates in node-ID range: any compatible transcript must contain
+                        // their merged contiguous union path `union_path`, so relative coordinates and
+                        // `flen` are identical across all compatible transcripts (zero `prefix` reads!).
+                        let nodes = &idx.nodes()[node_off..node_off + num_nodes];
+                        let mut union_path: SmallVec<[u16; 8]> = SmallVec::new();
+                        let coords = if n3_first >= n5_first {
+                            m5_segs
+                                .iter()
+                                .position(|s| s.node_id == n3_first)
+                                .and_then(|k| {
+                                    let ov = (m5_segs.len() - k).min(m3_segs.len());
+                                    for j in 0..ov {
+                                        if m5_segs[k + j].node_id != m3_segs[j].node_id {
+                                            return None;
+                                        }
+                                    }
+                                    let mut m5_to_k = 0u32;
+                                    for seg in &m5_segs[..k] {
+                                        m5_to_k += nodes[seg.node_id as usize].len;
+                                        union_path.push(seg.node_id);
+                                    }
+                                    let mut m5_before_last = m5_to_k;
+                                    for seg in &m5_segs[k..m5_segs.len() - 1] {
+                                        m5_before_last += nodes[seg.node_id as usize].len;
+                                    }
+                                    let mut m3_before_last = 0u32;
+                                    for seg in &m3_segs[..m3_segs.len() - 1] {
+                                        m3_before_last += nodes[seg.node_id as usize].len;
+                                    }
+                                    if k + m3_segs.len() >= m5_segs.len() {
+                                        for seg in m3_segs {
+                                            union_path.push(seg.node_id);
+                                        }
+                                    } else {
+                                        for seg in &m5_segs[k..] {
+                                            union_path.push(seg.node_id);
+                                        }
+                                    }
+                                    Some((
+                                        start_off_5p,
+                                        m5_before_last + end_off_5p_last,
+                                        m5_to_k + start_off_3p,
+                                        m5_to_k + m3_before_last + end_off_3p,
+                                    ))
+                                })
                         } else {
-                            end_off_3p - start_off_5p
+                            // Cross-node dovetail (`n3_first < n5_first <= n3_last`).
+                            m3_segs
+                                .iter()
+                                .position(|s| s.node_id == n5_first)
+                                .and_then(|k| {
+                                    let ov = (m3_segs.len() - k).min(m5_segs.len());
+                                    for j in 0..ov {
+                                        if m3_segs[k + j].node_id != m5_segs[j].node_id {
+                                            return None;
+                                        }
+                                    }
+                                    let mut m3_to_k = 0u32;
+                                    for seg in &m3_segs[..k] {
+                                        m3_to_k += nodes[seg.node_id as usize].len;
+                                        union_path.push(seg.node_id);
+                                    }
+                                    let mut m3_before_last = m3_to_k;
+                                    for seg in &m3_segs[k..m3_segs.len() - 1] {
+                                        m3_before_last += nodes[seg.node_id as usize].len;
+                                    }
+                                    let mut m5_before_last = 0u32;
+                                    for seg in &m5_segs[..m5_segs.len() - 1] {
+                                        m5_before_last += nodes[seg.node_id as usize].len;
+                                    }
+                                    if k + m5_segs.len() >= m3_segs.len() {
+                                        for seg in m5_segs {
+                                            union_path.push(seg.node_id);
+                                        }
+                                    } else {
+                                        for seg in &m3_segs[k..] {
+                                            union_path.push(seg.node_id);
+                                        }
+                                    }
+                                    Some((
+                                        m3_to_k + start_off_5p,
+                                        m3_to_k + m5_before_last + end_off_5p_last,
+                                        start_off_3p,
+                                        m3_before_last + end_off_3p,
+                                    ))
+                                })
                         };
-                        if flen <= max_frag_len {
-                            let mut m = mask;
-                            while m != 0 {
-                                let rel = m.trailing_zeros() as usize;
-                                m &= m - 1;
-                                compat_txs.push((tx_off + rel) as u32);
+
+                        if let Some((pos_5p, pos_5p_end, pos_3p_start, pos_3p_end)) = coords {
+                            if let Some(flen) = eval_pair_flen(
+                                pos_5p,
+                                pos_5p_end,
+                                pos_3p_start,
+                                pos_3p_end,
+                                max_dovetail_left,
+                                max_dovetail_right,
+                                max_frag_len,
+                            ) {
+                                if num_tx <= 64 {
+                                    if let Some(exact_mask) = filter_mask_contiguous_u16(
+                                        mask,
+                                        &union_path,
+                                        node_masks,
+                                    ) {
+                                        if exact_mask != 0 {
+                                            compat_txs.reserve(exact_mask.count_ones() as usize);
+                                            let mut m = exact_mask;
+                                            while m != 0 {
+                                                let rel = m.trailing_zeros() as usize;
+                                                m &= m - 1;
+                                                compat_txs.push((tx_off + rel) as u32);
+                                            }
+                                            return Some((flen, compat_txs, SmallVec::new()));
+                                        }
+                                    } else {
+                                        let transcripts = idx.transcripts();
+                                        let all_tx_nodes = idx.tx_nodes();
+                                        while mask != 0 {
+                                            let rel = mask.trailing_zeros() as usize;
+                                            mask &= mask - 1;
+                                            let tid = tx_off + rel;
+                                            let t = &transcripts[tid];
+                                            let ts = t.tx_node_offset as usize;
+                                            let tn = t.num_nodes as usize;
+                                            if u16_path_in_tx(
+                                                &union_path,
+                                                &all_tx_nodes[ts..ts + tn],
+                                            ) {
+                                                compat_txs.push(tid as u32);
+                                            }
+                                        }
+                                        if !compat_txs.is_empty() {
+                                            return Some((flen, compat_txs, SmallVec::new()));
+                                        }
+                                    }
+                                } else {
+                                    let transcripts = &idx.transcripts()[tx_off..tx_off + num_tx];
+                                    let all_tx_nodes = idx.tx_nodes();
+                                    for (rel, t) in transcripts.iter().enumerate() {
+                                        let ts = t.tx_node_offset as usize;
+                                        let tn = t.num_nodes as usize;
+                                        if u16_path_in_tx(&union_path, &all_tx_nodes[ts..ts + tn]) {
+                                            compat_txs.push((tx_off + rel) as u32);
+                                        }
+                                    }
+                                    if !compat_txs.is_empty() {
+                                        return Some((flen, compat_txs, SmallVec::new()));
+                                    }
+                                }
                             }
-                            return Some((flen, compat_txs, SmallVec::new()));
+                        }
+                    } else if num_tx <= 64 {
+                        // Disjoint mates (`n3_first > n5_last`) on `num_tx <= 64` gene:
+                        // resolve contiguity and intervening node lengths directly from `node_masks`
+                        // whenever gaps are bounded, falling back to hoisted `tx_nodes` otherwise.
+                        let mut resolved_by_mask = false;
+                        if let Some(m1) = filter_mask_contiguous_segs(mask, m5_segs, node_masks) {
+                            if let Some(exact_mask) =
+                                filter_mask_contiguous_segs(m1, m3_segs, node_masks)
+                            {
+                                mask = exact_mask;
+                                if mask == 0 {
+                                    resolved_by_mask = true;
+                                } else {
+                                    let gap_start = (n5_last as usize) + 1;
+                                    let gap_end = n3_first as usize;
+                                    let gap_nodes = gap_end - gap_start;
+                                    if gap_nodes <= (mask.count_ones() as usize) * 8 {
+                                        let nodes = &idx.nodes()[node_off..node_off + num_nodes];
+                                        let mut common_gap = 0u32;
+                                        let mut diff_nodes = [(0u64, 0u32); 8];
+                                        let mut n_diff = 0usize;
+                                        let mut too_many = false;
+                                        for m_nid in gap_start..gap_end {
+                                            let hit = node_masks[m_nid] & mask;
+                                            if hit == mask {
+                                                common_gap += nodes[m_nid].len;
+                                            } else if hit != 0 {
+                                                if n_diff < diff_nodes.len() {
+                                                    diff_nodes[n_diff] = (hit, nodes[m_nid].len);
+                                                    n_diff += 1;
+                                                } else {
+                                                    too_many = true;
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                        if !too_many {
+                                            resolved_by_mask = true;
+                                            let mut m5_before_last = 0u32;
+                                            for seg in &m5_segs[..m5_segs.len() - 1] {
+                                                m5_before_last += nodes[seg.node_id as usize].len;
+                                            }
+                                            let m5_full = m5_before_last + nodes[n5_last as usize].len;
+                                            let mut m3_before_last = 0u32;
+                                            for seg in &m3_segs[..m3_segs.len() - 1] {
+                                                m3_before_last += nodes[seg.node_id as usize].len;
+                                            }
+                                            let pos_5p = start_off_5p;
+                                            let pos_5p_end = m5_before_last + end_off_5p_last;
+                                            let base_3p_start = m5_full + common_gap + start_off_3p;
+                                            let base_3p_end =
+                                                m5_full + common_gap + m3_before_last + end_off_3p;
+                                            if n_diff == 0 {
+                                                if let Some(flen) = eval_pair_flen(
+                                                    pos_5p,
+                                                    pos_5p_end,
+                                                    base_3p_start,
+                                                    base_3p_end,
+                                                    max_dovetail_left,
+                                                    max_dovetail_right,
+                                                    max_frag_len,
+                                                ) {
+                                                    compat_txs.reserve(mask.count_ones() as usize);
+                                                    let mut m = mask;
+                                                    while m != 0 {
+                                                        let rel = m.trailing_zeros() as usize;
+                                                        m &= m - 1;
+                                                        compat_txs.push((tx_off + rel) as u32);
+                                                    }
+                                                    return Some((flen, compat_txs, SmallVec::new()));
+                                                }
+                                            } else {
+                                                let mut m = mask;
+                                                while m != 0 {
+                                                    let rel = m.trailing_zeros() as usize;
+                                                    m &= m - 1;
+                                                    let bit = 1u64 << rel;
+                                                    let mut extra = 0u32;
+                                                    for &(dm, dlen) in &diff_nodes[..n_diff] {
+                                                        if (dm & bit) != 0 {
+                                                            extra += dlen;
+                                                        }
+                                                    }
+                                                    if let Some(flen) = eval_pair_flen(
+                                                        pos_5p,
+                                                        pos_5p_end,
+                                                        base_3p_start + extra,
+                                                        base_3p_end + extra,
+                                                        max_dovetail_left,
+                                                        max_dovetail_right,
+                                                        max_frag_len,
+                                                    ) {
+                                                        push_compat_tx_flen(
+                                                            (tx_off + rel) as u32,
+                                                            flen,
+                                                            &mut compat_txs,
+                                                            &mut compat_flens,
+                                                            &mut first_fl,
+                                                            &mut sum,
+                                                            &mut cnt,
+                                                        );
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if !resolved_by_mask && mask != 0 {
+                            let transcripts = idx.transcripts();
+                            let all_tx_nodes = idx.tx_nodes();
+                            let all_tx_prefix = idx.tx_node_prefix_len();
+                            while mask != 0 {
+                                let rel = mask.trailing_zeros() as usize;
+                                mask &= mask - 1;
+                                let tid = tx_off + rel;
+                                check_disjoint_tx(
+                                    tid,
+                                    &transcripts[tid],
+                                    all_tx_nodes,
+                                    all_tx_prefix,
+                                    m5_segs,
+                                    m3_segs,
+                                    n3_first,
+                                    start_off_5p,
+                                    end_off_5p_last,
+                                    start_off_3p,
+                                    end_off_3p,
+                                    max_dovetail_left,
+                                    max_dovetail_right,
+                                    max_frag_len,
+                                    &mut compat_txs,
+                                    &mut compat_flens,
+                                    &mut first_fl,
+                                    &mut sum,
+                                    &mut cnt,
+                                );
+                            }
+                        }
+                    } else {
+                        // Disjoint mates (`n3_first > n5_last`) on `num_tx > 64` gene.
+                        let transcripts = &idx.transcripts()[tx_off..tx_off + num_tx];
+                        let all_tx_nodes = idx.tx_nodes();
+                        let all_tx_prefix = idx.tx_node_prefix_len();
+                        for (rel, t) in transcripts.iter().enumerate() {
+                            check_disjoint_tx(
+                                tx_off + rel,
+                                t,
+                                all_tx_nodes,
+                                all_tx_prefix,
+                                m5_segs,
+                                m3_segs,
+                                n3_first,
+                                start_off_5p,
+                                end_off_5p_last,
+                                start_off_3p,
+                                end_off_3p,
+                                max_dovetail_left,
+                                max_dovetail_right,
+                                max_frag_len,
+                                &mut compat_txs,
+                                &mut compat_flens,
+                                &mut first_fl,
+                                &mut sum,
+                                &mut cnt,
+                            );
                         }
                     }
                 }
-            } else {
-                while mask != 0 {
-                    let rel = mask.trailing_zeros() as usize;
-                    mask &= mask - 1;
-                    check_tx(tx_off + rel);
-                }
             }
-        }
-    } else {
-        for rel in 0..num_tx {
-            check_tx(tx_off + rel);
         }
     }
     if let Some(avg) = sum.checked_div(cnt) {
-        if compat_txs.len() <= 1 || min_fl == max_fl {
-            compat_flens.clear();
-        }
         return Some((avg as u32, compat_txs, compat_flens));
     }
 
@@ -1525,13 +2075,17 @@ pub(crate) fn compute_pair_fragment_length_with_flens(
             let mut best_tx_gap: Option<i64> = None;
             let n5_u16 = n5_last as u16;
             let n3_u16 = n3_first as u16;
-            for rel in 0..num_tx {
-                let tid = tx_off + rel;
-                let tnodes = idx.transcript_nodes(tid);
-                if let (Ok(i5), Ok(i3)) = (tnodes.binary_search(&n5_u16), tnodes.binary_search(&n3_u16))
-                {
-                    if i3 >= i5 {
-                        let prefix = idx.transcript_prefix_lens(tid);
+            let transcripts = &idx.transcripts()[tx_off..tx_off + num_tx];
+            let all_tx_nodes = idx.tx_nodes();
+            let all_tx_prefix = idx.tx_node_prefix_len();
+            for t in transcripts {
+                let ts = t.tx_node_offset as usize;
+                let tn = t.num_nodes as usize;
+                let tnodes = &all_tx_nodes[ts..ts + tn];
+                if let Ok(i5) = tnodes.binary_search(&n5_u16) {
+                    if let Ok(off) = tnodes[i5..].binary_search(&n3_u16) {
+                        let i3 = i5 + off;
+                        let prefix = &all_tx_prefix[ts..ts + tn];
                         let p5_end = (prefix[i5] + end_off_5p) as i64;
                         let p3_start = (prefix[i3] + start_off_3p) as i64;
                         let g_gap = p3_start - p5_end;
