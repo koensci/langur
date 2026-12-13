@@ -19,6 +19,243 @@ pub const DEFAULT_GIBBS_BURN_IN: usize = 32;
 /// Default thinning interval between collected draws.
 pub const DEFAULT_GIBBS_THIN: usize = 2;
 
+/// Encoding strategy for one ambiguous compatible-path group inside [`AmbigRuns`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum GroupKind {
+    /// Single contiguous path-ID interval `[start, end)` stored inline (zero indirection).
+    SingleRun,
+    /// Slice `&runs[start..end]` of contiguous `(lo, hi)` half-open intervals.
+    Runs,
+    /// Slice `&ids[start..end]` of explicit `u16` path IDs (used when `2 * num_runs >= num_paths`
+    /// or for non-monotonic external slices).
+    Ids,
+}
+
+/// Compact 24-byte descriptor for one ambiguous compatible-path group.
+#[derive(Copy, Clone, Debug)]
+pub(crate) struct AmbigGroup {
+    pub(crate) kind: GroupKind,
+    pub(crate) start: u32,
+    pub(crate) end: u32,
+    pub(crate) num_paths: u32,
+    pub(crate) weight: f64,
+}
+
+/// Flat contiguous CSR storage for ambiguous compatible-path groups shared between
+/// `solve_local_path_em` and `sample_complex_event_gibbs_runs`.
+///
+/// Replaces `Vec<(Vec<usize>, f64)>` (one heap allocation per group) with three flat arrays:
+/// inline single-run intervals (`SingleRun`), contiguous `(u16, u16)` run intervals (`Runs`)
+/// when `4 * num_runs < 2 * num_paths`, and flat `u16` path IDs (`Ids`) at byte break-even
+/// (`2 * num_runs >= num_paths`).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct AmbigRuns {
+    pub(crate) runs: Vec<(u16, u16)>,
+    pub(crate) ids: Vec<u16>,
+    pub(crate) groups: Vec<AmbigGroup>,
+}
+
+impl AmbigRuns {
+    #[inline]
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.groups.is_empty()
+    }
+
+    /// Push a single contiguous `[lo, hi)` group without deduplicating (preserves exact order
+    /// for tandem UTR EM groups).
+    #[inline]
+    pub(crate) fn push_single_run(&mut self, lo: u32, hi: u32, weight: f64) {
+        debug_assert!(lo < hi);
+        self.groups.push(AmbigGroup {
+            kind: GroupKind::SingleRun,
+            start: lo,
+            end: hi,
+            num_paths: hi - lo,
+            weight,
+        });
+    }
+
+    /// Add a single contiguous `[lo, hi)` group, merging weight into any existing identical group.
+    #[inline]
+    pub(crate) fn add_single_run_merged(&mut self, lo: u16, hi: u16, weight: f64) {
+        let (lo32, hi32) = (lo as u32, hi as u32);
+        for g in &mut self.groups {
+            if g.kind == GroupKind::SingleRun && g.start == lo32 && g.end == hi32 {
+                g.weight += weight;
+                return;
+            }
+        }
+        self.groups.push(AmbigGroup {
+            kind: GroupKind::SingleRun,
+            start: lo32,
+            end: hi32,
+            num_paths: hi32 - lo32,
+            weight,
+        });
+    }
+
+    /// Add a multi-run (`cur_runs.len() >= 2`) strictly-increasing group, merging weight into any
+    /// existing identical group.
+    pub(crate) fn add_runs_merged(
+        &mut self,
+        cur_runs: &[(u16, u16)],
+        num_paths: usize,
+        weight: f64,
+        scratch_ids: &mut Vec<u16>,
+    ) {
+        debug_assert!(cur_runs.len() >= 2);
+        let num_paths32 = num_paths as u32;
+        if cur_runs.len() * 2 >= num_paths {
+            scratch_ids.clear();
+            for &(lo, hi) in cur_runs {
+                for pid in lo..hi {
+                    scratch_ids.push(pid);
+                }
+            }
+            for g in &mut self.groups {
+                if g.kind == GroupKind::Ids
+                    && g.num_paths == num_paths32
+                    && self.ids[g.start as usize..g.end as usize] == *scratch_ids.as_slice()
+                {
+                    g.weight += weight;
+                    return;
+                }
+            }
+            let start = self.ids.len() as u32;
+            self.ids.extend_from_slice(scratch_ids);
+            let end = self.ids.len() as u32;
+            self.groups.push(AmbigGroup {
+                kind: GroupKind::Ids,
+                start,
+                end,
+                num_paths: num_paths32,
+                weight,
+            });
+        } else {
+            for g in &mut self.groups {
+                if g.kind == GroupKind::Runs
+                    && g.num_paths == num_paths32
+                    && self.runs[g.start as usize..g.end as usize] == *cur_runs
+                {
+                    g.weight += weight;
+                    return;
+                }
+            }
+            let start = self.runs.len() as u32;
+            self.runs.extend_from_slice(cur_runs);
+            let end = self.runs.len() as u32;
+            self.groups.push(AmbigGroup {
+                kind: GroupKind::Runs,
+                start,
+                end,
+                num_paths: num_paths32,
+                weight,
+            });
+        }
+    }
+
+    /// Convert legacy `&[(Vec<usize>, f64)]` groups into flat [`AmbigRuns`] preserving exact group
+    /// and element order. Returns `None` only if `n_tot > u16::MAX` or any path ID is out of range.
+    pub(crate) fn from_slices(ambig: &[(Vec<usize>, f64)], n_tot: usize) -> Option<Self> {
+        if n_tot > u16::MAX as usize {
+            return None;
+        }
+        let mut out = Self {
+            runs: Vec::new(),
+            ids: Vec::new(),
+            groups: Vec::with_capacity(ambig.len()),
+        };
+        let mut cur_runs: Vec<(u16, u16)> = Vec::new();
+        for (paths, w) in ambig {
+            if *w <= 0.0 || paths.is_empty() {
+                continue;
+            }
+            if paths.iter().any(|&p| p >= n_tot) {
+                return None;
+            }
+            let k = paths.len();
+            if k == 1 {
+                let p = paths[0] as u32;
+                out.push_single_run(p, p + 1, *w);
+                continue;
+            }
+            let strictly_inc = paths.windows(2).all(|win| win[0] < win[1]);
+            if strictly_inc {
+                cur_runs.clear();
+                let mut r_lo = paths[0] as u16;
+                let mut r_hi = r_lo + 1;
+                for &p in &paths[1..] {
+                    let p16 = p as u16;
+                    if p16 == r_hi {
+                        r_hi += 1;
+                    } else {
+                        cur_runs.push((r_lo, r_hi));
+                        r_lo = p16;
+                        r_hi = p16 + 1;
+                    }
+                }
+                if cur_runs.is_empty() {
+                    out.push_single_run(r_lo as u32, r_hi as u32, *w);
+                } else {
+                    cur_runs.push((r_lo, r_hi));
+                    if cur_runs.len() * 2 >= k {
+                        let start = out.ids.len() as u32;
+                        out.ids.extend(paths.iter().map(|&p| p as u16));
+                        let end = out.ids.len() as u32;
+                        out.groups.push(AmbigGroup {
+                            kind: GroupKind::Ids,
+                            start,
+                            end,
+                            num_paths: k as u32,
+                            weight: *w,
+                        });
+                    } else {
+                        let start = out.runs.len() as u32;
+                        out.runs.extend_from_slice(&cur_runs);
+                        let end = out.runs.len() as u32;
+                        out.groups.push(AmbigGroup {
+                            kind: GroupKind::Runs,
+                            start,
+                            end,
+                            num_paths: k as u32,
+                            weight: *w,
+                        });
+                    }
+                }
+            } else {
+                let start = out.ids.len() as u32;
+                out.ids.extend(paths.iter().map(|&p| p as u16));
+                let end = out.ids.len() as u32;
+                out.groups.push(AmbigGroup {
+                    kind: GroupKind::Ids,
+                    start,
+                    end,
+                    num_paths: k as u32,
+                    weight: *w,
+                });
+            }
+        }
+        Some(out)
+    }
+}
+
+#[inline]
+fn nth_in_runs(runs: &[(u16, u16)], mut idx: usize) -> usize {
+    for &(lo, hi) in runs {
+        let len = (hi - lo) as usize;
+        if idx < len {
+            return (lo as usize) + idx;
+        }
+        idx -= len;
+    }
+    (runs[runs.len() - 1].1 as usize) - 1
+}
+
 /// Summary returned by the local-event two-block data-augmented Gibbs sampler.
 #[derive(Copy, Clone, Debug)]
 pub struct GibbsPosteriorSummary {
@@ -210,36 +447,64 @@ impl EventRng {
         }
     }
 
-    /// Allocate mass `c_g` (integer or fractional) across `paths` using unnormalized weights `pi[pid]`.
+    /// Allocate mass `c_g` (integer or fractional) across one flat [`AmbigGroup`] using
+    /// unnormalized weights `pi[pid]`.
     ///
-    /// - Preserves exact total mass `sum(alloc) == c_g` and bit-identical RNG/draw sequence to
-    ///   dense normalization + linear categorical / sequential Binomial allocation.
-    /// - For `c_g <= 50`: early-stops single-draw scans and builds a sparse strictly-increasing
-    ///   nonzero CDF `(cdf_vals, cdf_pids)` searched via `partition_point` for `>= 2` draws.
-    /// - For `c_g > 50`: computes `pj = pi[pid].max(0.0) * inv` on demand inside `0..(k - 1)`
-    ///   without eagerly normalizing unused tail entries.
-    fn multinomial_allocate_group(
+    /// Preserves exact total mass `sum(alloc) == c_g` and bit-identical RNG/draw sequence to
+    /// dense normalization + linear categorical / sequential Binomial allocation, while scanning
+    /// contiguous `SingleRun` / `Runs` intervals or compact `u16` `Ids` without heap pointer chasing.
+    fn multinomial_allocate_ambig_group(
         &mut self,
-        c_g: f64,
+        ambig: &AmbigRuns,
+        g: &AmbigGroup,
         pi: &[f64],
-        paths: &[usize],
         counts: &mut [f64],
         cdf_vals: &mut Vec<f64>,
         cdf_pids: &mut Vec<usize>,
     ) {
-        if c_g <= 0.0 || paths.is_empty() {
+        let c_g = g.weight;
+        let k = g.num_paths as usize;
+        if c_g <= 0.0 || k == 0 {
             return;
         }
-        let k = paths.len();
+        let start = g.start as usize;
+        let end = g.end as usize;
+
         if k == 1 {
-            counts[paths[0]] += c_g;
+            let pid = match g.kind {
+                GroupKind::SingleRun => start,
+                GroupKind::Runs => ambig.runs[start].0 as usize,
+                GroupKind::Ids => ambig.ids[start] as usize,
+            };
+            counts[pid] += c_g;
             return;
         }
 
         let mut denom = 0.0;
-        for &pid in paths {
-            denom += pi[pid].max(0.0);
-        }
+        let last_pid = match g.kind {
+            GroupKind::SingleRun => {
+                for &p in &pi[start..end] {
+                    denom += p.max(0.0);
+                }
+                end - 1
+            }
+            GroupKind::Runs => {
+                let run_slice = &ambig.runs[start..end];
+                for &(lo, hi) in run_slice {
+                    for &p in &pi[lo as usize..hi as usize] {
+                        denom += p.max(0.0);
+                    }
+                }
+                (run_slice[run_slice.len() - 1].1 as usize) - 1
+            }
+            GroupKind::Ids => {
+                let id_slice = &ambig.ids[start..end];
+                for &pid in id_slice {
+                    denom += pi[pid as usize].max(0.0);
+                }
+                id_slice[id_slice.len() - 1] as usize
+            }
+        };
 
         if c_g <= 50.0 {
             let n_int = c_g.floor() as usize;
@@ -249,27 +514,50 @@ impl EventRng {
             if total_draws == 0 {
                 return;
             }
-            let last_pid = paths[k - 1];
 
             if denom > 0.0 {
                 let inv = 1.0 / denom;
                 if !inv.is_finite() {
-                    cdf_vals.clear();
-                    for &pid in paths {
-                        cdf_vals.push(pi[pid].max(0.0) * inv);
-                    }
-                    self.multinomial_allocate_dense(c_g, cdf_vals, paths, counts);
+                    self.multinomial_allocate_ambig_dense_fallback(
+                        ambig, g, inv, pi, counts, cdf_vals, cdf_pids,
+                    );
                     return;
                 }
                 if total_draws == 1 {
                     let u = self.uniform_open();
                     let mut acc = 0.0;
                     let mut chosen = last_pid;
-                    for &pid in paths {
-                        acc += pi[pid].max(0.0) * inv;
-                        if u <= acc {
-                            chosen = pid;
-                            break;
+                    match g.kind {
+                        GroupKind::SingleRun => {
+                            for (off, &p) in pi[start..end].iter().enumerate() {
+                                acc += p.max(0.0) * inv;
+                                if u <= acc {
+                                    chosen = start + off;
+                                    break;
+                                }
+                            }
+                        }
+                        GroupKind::Runs => {
+                            'outer: for &(rlo, rhi) in &ambig.runs[start..end] {
+                                let base = rlo as usize;
+                                for (off, &p) in pi[base..rhi as usize].iter().enumerate() {
+                                    acc += p.max(0.0) * inv;
+                                    if u <= acc {
+                                        chosen = base + off;
+                                        break 'outer;
+                                    }
+                                }
+                            }
+                        }
+                        GroupKind::Ids => {
+                            for &pid in &ambig.ids[start..end] {
+                                let pid = pid as usize;
+                                acc += pi[pid].max(0.0) * inv;
+                                if u <= acc {
+                                    chosen = pid;
+                                    break;
+                                }
+                            }
                         }
                     }
                     counts[chosen] += if n_int == 1 { 1.0 } else { frac };
@@ -277,13 +565,43 @@ impl EventRng {
                     cdf_vals.clear();
                     cdf_pids.clear();
                     let mut acc = 0.0;
-                    for &pid in paths {
-                        let p = pi[pid].max(0.0) * inv;
-                        let next = acc + p;
-                        if next > acc {
-                            acc = next;
-                            cdf_vals.push(acc);
-                            cdf_pids.push(pid);
+                    match g.kind {
+                        GroupKind::SingleRun => {
+                            for (off, &p) in pi[start..end].iter().enumerate() {
+                                let prob = p.max(0.0) * inv;
+                                let next = acc + prob;
+                                if next > acc {
+                                    acc = next;
+                                    cdf_vals.push(acc);
+                                    cdf_pids.push(start + off);
+                                }
+                            }
+                        }
+                        GroupKind::Runs => {
+                            for &(rlo, rhi) in &ambig.runs[start..end] {
+                                let base = rlo as usize;
+                                for (off, &p) in pi[base..rhi as usize].iter().enumerate() {
+                                    let prob = p.max(0.0) * inv;
+                                    let next = acc + prob;
+                                    if next > acc {
+                                        acc = next;
+                                        cdf_vals.push(acc);
+                                        cdf_pids.push(base + off);
+                                    }
+                                }
+                            }
+                        }
+                        GroupKind::Ids => {
+                            for &pid in &ambig.ids[start..end] {
+                                let pid = pid as usize;
+                                let prob = pi[pid].max(0.0) * inv;
+                                let next = acc + prob;
+                                if next > acc {
+                                    acc = next;
+                                    cdf_vals.push(acc);
+                                    cdf_pids.push(pid);
+                                }
+                            }
                         }
                     }
                     let m = cdf_vals.len();
@@ -318,11 +636,35 @@ impl EventRng {
                     let u = self.uniform_open();
                     let mut acc = 0.0;
                     let mut chosen = last_pid;
-                    for &pid in paths {
-                        acc += unif;
-                        if u <= acc {
-                            chosen = pid;
-                            break;
+                    match g.kind {
+                        GroupKind::SingleRun => {
+                            for pid in start..end {
+                                acc += unif;
+                                if u <= acc {
+                                    chosen = pid;
+                                    break;
+                                }
+                            }
+                        }
+                        GroupKind::Runs => {
+                            'outer: for &(rlo, rhi) in &ambig.runs[start..end] {
+                                for pid in (rlo as usize)..(rhi as usize) {
+                                    acc += unif;
+                                    if u <= acc {
+                                        chosen = pid;
+                                        break 'outer;
+                                    }
+                                }
+                            }
+                        }
+                        GroupKind::Ids => {
+                            for &pid in &ambig.ids[start..end] {
+                                acc += unif;
+                                if u <= acc {
+                                    chosen = pid as usize;
+                                    break;
+                                }
+                            }
                         }
                     }
                     counts[chosen] += if n_int == 1 { 1.0 } else { frac };
@@ -333,15 +675,45 @@ impl EventRng {
                         acc += unif;
                         cdf_vals.push(acc);
                     }
-                    for _ in 0..n_int {
-                        let u = self.uniform_open();
-                        let pos = cdf_vals.partition_point(|&c| c < u);
-                        counts[paths[pos.min(k - 1)]] += 1.0;
-                    }
-                    if has_frac {
-                        let u = self.uniform_open();
-                        let pos = cdf_vals.partition_point(|&c| c < u);
-                        counts[paths[pos.min(k - 1)]] += frac;
+                    match g.kind {
+                        GroupKind::SingleRun => {
+                            for _ in 0..n_int {
+                                let u = self.uniform_open();
+                                let pos = cdf_vals.partition_point(|&c| c < u);
+                                counts[start + pos.min(k - 1)] += 1.0;
+                            }
+                            if has_frac {
+                                let u = self.uniform_open();
+                                let pos = cdf_vals.partition_point(|&c| c < u);
+                                counts[start + pos.min(k - 1)] += frac;
+                            }
+                        }
+                        GroupKind::Runs => {
+                            let run_slice = &ambig.runs[start..end];
+                            for _ in 0..n_int {
+                                let u = self.uniform_open();
+                                let pos = cdf_vals.partition_point(|&c| c < u);
+                                counts[nth_in_runs(run_slice, pos.min(k - 1))] += 1.0;
+                            }
+                            if has_frac {
+                                let u = self.uniform_open();
+                                let pos = cdf_vals.partition_point(|&c| c < u);
+                                counts[nth_in_runs(run_slice, pos.min(k - 1))] += frac;
+                            }
+                        }
+                        GroupKind::Ids => {
+                            let id_slice = &ambig.ids[start..end];
+                            for _ in 0..n_int {
+                                let u = self.uniform_open();
+                                let pos = cdf_vals.partition_point(|&c| c < u);
+                                counts[id_slice[pos.min(k - 1)] as usize] += 1.0;
+                            }
+                            if has_frac {
+                                let u = self.uniform_open();
+                                let pos = cdf_vals.partition_point(|&c| c < u);
+                                counts[id_slice[pos.min(k - 1)] as usize] += frac;
+                            }
+                        }
                     }
                 }
             }
@@ -352,58 +724,195 @@ impl EventRng {
         if denom > 0.0 {
             let inv = 1.0 / denom;
             if !inv.is_finite() {
-                cdf_vals.clear();
-                for &pid in paths {
-                    cdf_vals.push(pi[pid].max(0.0) * inv);
-                }
-                self.multinomial_allocate_dense(c_g, cdf_vals, paths, counts);
+                self.multinomial_allocate_ambig_dense_fallback(
+                    ambig, g, inv, pi, counts, cdf_vals, cdf_pids,
+                );
                 return;
             }
             let mut rem_n = c_g;
             let mut rem_p = 1.0f64;
-            for &pid in &paths[..k - 1] {
-                if rem_n <= 0.0 {
-                    break;
+            match g.kind {
+                GroupKind::SingleRun => {
+                    for (c_slot, &pi_val) in
+                        counts[start..end - 1].iter_mut().zip(&pi[start..end - 1])
+                    {
+                        if rem_n <= 0.0 {
+                            break;
+                        }
+                        let pj = pi_val.max(0.0) * inv;
+                        if pj <= 0.0 {
+                            continue;
+                        }
+                        let p_cond = if rem_p > 0.0 {
+                            (pj / rem_p).clamp(0.0, 1.0)
+                        } else {
+                            1.0
+                        };
+                        let draw = self.binomial_continuous(rem_n, p_cond);
+                        *c_slot += draw;
+                        rem_n = (rem_n - draw).max(0.0);
+                        rem_p = (rem_p - pj).max(0.0);
+                    }
                 }
-                let pj = pi[pid].max(0.0) * inv;
-                if pj <= 0.0 {
-                    continue;
+                GroupKind::Runs => {
+                    let run_slice = &ambig.runs[start..end];
+                    let last_ri = run_slice.len() - 1;
+                    'outer: for (ri, &(rlo, rhi)) in run_slice.iter().enumerate() {
+                        let lo = rlo as usize;
+                        let hi = (rhi as usize) - usize::from(ri == last_ri);
+                        for (c_slot, &pi_val) in counts[lo..hi].iter_mut().zip(&pi[lo..hi]) {
+                            if rem_n <= 0.0 {
+                                break 'outer;
+                            }
+                            let pj = pi_val.max(0.0) * inv;
+                            if pj <= 0.0 {
+                                continue;
+                            }
+                            let p_cond = if rem_p > 0.0 {
+                                (pj / rem_p).clamp(0.0, 1.0)
+                            } else {
+                                1.0
+                            };
+                            let draw = self.binomial_continuous(rem_n, p_cond);
+                            *c_slot += draw;
+                            rem_n = (rem_n - draw).max(0.0);
+                            rem_p = (rem_p - pj).max(0.0);
+                        }
+                    }
                 }
-                let p_cond = if rem_p > 0.0 {
-                    (pj / rem_p).clamp(0.0, 1.0)
-                } else {
-                    1.0
-                };
-                let draw = self.binomial_continuous(rem_n, p_cond);
-                counts[pid] += draw;
-                rem_n = (rem_n - draw).max(0.0);
-                rem_p = (rem_p - pj).max(0.0);
+                GroupKind::Ids => {
+                    let id_slice = &ambig.ids[start..end];
+                    for &pid in &id_slice[..k - 1] {
+                        if rem_n <= 0.0 {
+                            break;
+                        }
+                        let pid = pid as usize;
+                        let pj = pi[pid].max(0.0) * inv;
+                        if pj <= 0.0 {
+                            continue;
+                        }
+                        let p_cond = if rem_p > 0.0 {
+                            (pj / rem_p).clamp(0.0, 1.0)
+                        } else {
+                            1.0
+                        };
+                        let draw = self.binomial_continuous(rem_n, p_cond);
+                        counts[pid] += draw;
+                        rem_n = (rem_n - draw).max(0.0);
+                        rem_p = (rem_p - pj).max(0.0);
+                    }
+                }
             }
             if rem_n > 0.0 {
-                counts[paths[k - 1]] += rem_n;
+                counts[last_pid] += rem_n;
             }
         } else {
             let pj = 1.0 / (k as f64);
             let mut rem_n = c_g;
             let mut rem_p = 1.0f64;
-            for &pid in &paths[..k - 1] {
-                if rem_n <= 0.0 {
-                    break;
+            match g.kind {
+                GroupKind::SingleRun => {
+                    for c_slot in &mut counts[start..end - 1] {
+                        if rem_n <= 0.0 {
+                            break;
+                        }
+                        let p_cond = if rem_p > 0.0 {
+                            (pj / rem_p).clamp(0.0, 1.0)
+                        } else {
+                            1.0
+                        };
+                        let draw = self.binomial_continuous(rem_n, p_cond);
+                        *c_slot += draw;
+                        rem_n = (rem_n - draw).max(0.0);
+                        rem_p = (rem_p - pj).max(0.0);
+                    }
                 }
-                let p_cond = if rem_p > 0.0 {
-                    (pj / rem_p).clamp(0.0, 1.0)
-                } else {
-                    1.0
-                };
-                let draw = self.binomial_continuous(rem_n, p_cond);
-                counts[pid] += draw;
-                rem_n = (rem_n - draw).max(0.0);
-                rem_p = (rem_p - pj).max(0.0);
+                GroupKind::Runs => {
+                    let run_slice = &ambig.runs[start..end];
+                    let last_ri = run_slice.len() - 1;
+                    'outer: for (ri, &(rlo, rhi)) in run_slice.iter().enumerate() {
+                        let lo = rlo as usize;
+                        let hi = (rhi as usize) - usize::from(ri == last_ri);
+                        for c_slot in &mut counts[lo..hi] {
+                            if rem_n <= 0.0 {
+                                break 'outer;
+                            }
+                            let p_cond = if rem_p > 0.0 {
+                                (pj / rem_p).clamp(0.0, 1.0)
+                            } else {
+                                1.0
+                            };
+                            let draw = self.binomial_continuous(rem_n, p_cond);
+                            *c_slot += draw;
+                            rem_n = (rem_n - draw).max(0.0);
+                            rem_p = (rem_p - pj).max(0.0);
+                        }
+                    }
+                }
+                GroupKind::Ids => {
+                    let id_slice = &ambig.ids[start..end];
+                    for &pid in &id_slice[..k - 1] {
+                        if rem_n <= 0.0 {
+                            break;
+                        }
+                        let p_cond = if rem_p > 0.0 {
+                            (pj / rem_p).clamp(0.0, 1.0)
+                        } else {
+                            1.0
+                        };
+                        let draw = self.binomial_continuous(rem_n, p_cond);
+                        counts[pid as usize] += draw;
+                        rem_n = (rem_n - draw).max(0.0);
+                        rem_p = (rem_p - pj).max(0.0);
+                    }
+                }
             }
             if rem_n > 0.0 {
-                counts[paths[k - 1]] += rem_n;
+                counts[last_pid] += rem_n;
             }
         }
+    }
+
+    /// Cold fallback for non-finite `1.0 / denom` (subnormal denominator) on an [`AmbigGroup`].
+    #[allow(clippy::too_many_arguments)]
+    fn multinomial_allocate_ambig_dense_fallback(
+        &mut self,
+        ambig: &AmbigRuns,
+        g: &AmbigGroup,
+        inv: f64,
+        pi: &[f64],
+        counts: &mut [f64],
+        cdf_vals: &mut Vec<f64>,
+        cdf_pids: &mut Vec<usize>,
+    ) {
+        cdf_vals.clear();
+        cdf_pids.clear();
+        let start = g.start as usize;
+        let end = g.end as usize;
+        match g.kind {
+            GroupKind::SingleRun => {
+                for pid in start..end {
+                    cdf_pids.push(pid);
+                    cdf_vals.push(pi[pid].max(0.0) * inv);
+                }
+            }
+            GroupKind::Runs => {
+                for &(rlo, rhi) in &ambig.runs[start..end] {
+                    for pid in (rlo as usize)..(rhi as usize) {
+                        cdf_pids.push(pid);
+                        cdf_vals.push(pi[pid].max(0.0) * inv);
+                    }
+                }
+            }
+            GroupKind::Ids => {
+                for &pid in &ambig.ids[start..end] {
+                    let pid = pid as usize;
+                    cdf_pids.push(pid);
+                    cdf_vals.push(pi[pid].max(0.0) * inv);
+                }
+            }
+        }
+        self.multinomial_allocate_dense(g.weight, cdf_vals, cdf_pids, counts);
     }
 
     /// Fallback for non-finite `1.0 / denom` (subnormal denominator): matches dense normalization.
@@ -494,6 +1003,57 @@ pub fn sample_complex_event_gibbs(
     if num_samples < 2 || n_inc == 0 || n_exc == 0 || init_psi.len() != n_tot {
         return None;
     }
+    if let Some(ambig_runs) = AmbigRuns::from_slices(ambig, n_tot) {
+        return sample_complex_event_gibbs_runs(
+            inc,
+            exc,
+            &ambig_runs,
+            init_psi,
+            vb_prior,
+            num_samples,
+            burn_in,
+            thin,
+            global_seed,
+            gene_id,
+            node_1based,
+        );
+    }
+    sample_complex_event_gibbs_large_fallback(
+        inc,
+        exc,
+        ambig,
+        init_psi,
+        vb_prior,
+        num_samples,
+        burn_in,
+        thin,
+        global_seed,
+        gene_id,
+        node_1based,
+    )
+}
+
+/// Internal entry point operating directly on flat run-encoded [`AmbigRuns`] with zero conversion.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn sample_complex_event_gibbs_runs(
+    inc: &[ReducedPath],
+    exc: &[ReducedPath],
+    ambig: &AmbigRuns,
+    init_psi: &[f64],
+    vb_prior: Option<f64>,
+    num_samples: usize,
+    burn_in: usize,
+    thin: usize,
+    global_seed: u64,
+    gene_id: u32,
+    node_1based: u32,
+) -> Option<GibbsPosteriorSummary> {
+    let n_inc = inc.len();
+    let n_exc = exc.len();
+    let n_tot = n_inc + n_exc;
+    if num_samples < 2 || n_inc == 0 || n_exc == 0 || init_psi.len() != n_tot {
+        return None;
+    }
 
     let mut uniq = vec![0.0f64; n_tot];
     let mut eff_len = vec![1.0f64; n_tot];
@@ -539,11 +1099,11 @@ pub fn sample_complex_event_gibbs(
     for sweep in 0..total_sweeps {
         // Step 1: Allocate each ambiguous edge group c_g across compatible paths ~ Multinomial(c_g, pi_G)
         counts.copy_from_slice(&uniq);
-        for (paths, w) in ambig {
-            rng.multinomial_allocate_group(
-                *w,
+        for g in &ambig.groups {
+            rng.multinomial_allocate_ambig_group(
+                ambig,
+                g,
                 &pi,
-                paths,
                 &mut counts,
                 &mut cdf_vals,
                 &mut cdf_pids,
@@ -576,11 +1136,116 @@ pub fn sample_complex_event_gibbs(
         }
     }
 
+    summarize_psi_draws(&mut psi_draws)
+}
+
+/// Fallback path for public `sample_complex_event_gibbs` when `n_tot > u16::MAX`.
+#[allow(clippy::too_many_arguments)]
+fn sample_complex_event_gibbs_large_fallback(
+    inc: &[ReducedPath],
+    exc: &[ReducedPath],
+    ambig: &[(Vec<usize>, f64)],
+    init_psi: &[f64],
+    vb_prior: Option<f64>,
+    num_samples: usize,
+    burn_in: usize,
+    thin: usize,
+    global_seed: u64,
+    gene_id: u32,
+    node_1based: u32,
+) -> Option<GibbsPosteriorSummary> {
+    let n_inc = inc.len();
+    let n_exc = exc.len();
+    let n_tot = n_inc + n_exc;
+    let mut uniq = vec![0.0f64; n_tot];
+    let mut eff_len = vec![1.0f64; n_tot];
+    let mut alpha = vec![0.0f64; n_tot];
+    let inc_alpha = vb_prior.map(|a| a.max(1e-6)).unwrap_or(1.0 / (n_inc as f64));
+    let exc_alpha = vb_prior.map(|a| a.max(1e-6)).unwrap_or(1.0 / (n_exc as f64));
+    for (i, p) in inc.iter().enumerate() {
+        uniq[i] = p.count.max(0.0);
+        eff_len[i] = p.eff_len.max(1e-6);
+        alpha[i] = inc_alpha;
+    }
+    for (i, p) in exc.iter().enumerate() {
+        uniq[n_inc + i] = p.count.max(0.0);
+        eff_len[n_inc + i] = p.eff_len.max(1e-6);
+        alpha[n_inc + i] = exc_alpha;
+    }
+
+    let mut rng = EventRng::from_event(global_seed, gene_id, node_1based);
+    let mut pi = init_psi.to_vec();
+    let pi_sum: f64 = pi.iter().sum();
+    if pi_sum <= 0.0 || !pi_sum.is_finite() {
+        pi.fill(1.0 / (n_tot as f64));
+    } else {
+        for v in &mut pi {
+            *v = (*v).max(0.0) / pi_sum;
+        }
+    }
+
+    let mut counts = vec![0.0f64; n_tot];
+    let mut theta = vec![0.0f64; n_tot];
+    let mut group_probs = Vec::with_capacity(n_tot);
+    let mut psi_draws = Vec::with_capacity(num_samples);
+    let thin_step = thin.max(1);
+    let total_sweeps = burn_in + num_samples * thin_step;
+
+    for sweep in 0..total_sweeps {
+        counts.copy_from_slice(&uniq);
+        for (paths, w) in ambig {
+            if *w <= 0.0 || paths.is_empty() {
+                continue;
+            }
+            if paths.len() == 1 {
+                counts[paths[0]] += *w;
+                continue;
+            }
+            let mut denom = 0.0;
+            for &pid in paths {
+                denom += pi[pid].max(0.0);
+            }
+            group_probs.clear();
+            if denom > 0.0 {
+                let inv = 1.0 / denom;
+                for &pid in paths {
+                    group_probs.push(pi[pid].max(0.0) * inv);
+                }
+            } else {
+                let u = 1.0 / (paths.len() as f64);
+                group_probs.resize(paths.len(), u);
+            }
+            rng.multinomial_allocate_dense(*w, &group_probs, paths, &mut counts);
+        }
+        let mut theta_sum = 0.0;
+        for p in 0..n_tot {
+            let shape = alpha[p] + counts[p].max(0.0);
+            let t = rng.gamma_unit_scale(shape) / eff_len[p];
+            theta[p] = t;
+            theta_sum += t;
+        }
+        if theta_sum > 0.0 && theta_sum.is_finite() {
+            let inv = 1.0 / theta_sum;
+            for p in 0..n_tot {
+                pi[p] = theta[p] * inv;
+            }
+        } else {
+            pi.fill(1.0 / (n_tot as f64));
+        }
+        if sweep >= burn_in && (sweep - burn_in).is_multiple_of(thin_step) {
+            psi_draws.push(pi[..n_inc].iter().sum::<f64>().clamp(0.0, 1.0));
+        }
+    }
+
+    summarize_psi_draws(&mut psi_draws)
+}
+
+#[inline]
+fn summarize_psi_draws(psi_draws: &mut [f64]) -> Option<GibbsPosteriorSummary> {
     let b = psi_draws.len();
     if b < 2 {
         return None;
     }
-
     let mean_psi = psi_draws.iter().sum::<f64>() / (b as f64);
     let ss: f64 = psi_draws
         .iter()
@@ -594,8 +1259,8 @@ pub fn sample_complex_event_gibbs(
     let inf_var = (ss / ((b - 1) as f64)).clamp(0.0, 0.25);
 
     psi_draws.sort_unstable_by(|a, b| a.total_cmp(b));
-    let ci_lo = quantile_sorted(&psi_draws, 0.05).clamp(0.0, 1.0);
-    let ci_hi = quantile_sorted(&psi_draws, 0.95).clamp(0.0, 1.0);
+    let ci_lo = quantile_sorted(psi_draws, 0.05).clamp(0.0, 1.0);
+    let ci_hi = quantile_sorted(psi_draws, 0.95).clamp(0.0, 1.0);
 
     Some(GibbsPosteriorSummary {
         mean_psi,
