@@ -1,4 +1,4 @@
-# Langur `v1.6.0` Output Schemas & Advanced Flags
+# Langur `v1.6.1` Output Schemas & Advanced Flags
 
 ## Output File Schemas
 
@@ -20,7 +20,7 @@ Sample  Total_Reads  Mapped_Pct  Decoy_Filtered_Pct  Resolved_Strand  Strand_Sen
 
 - **`Decay_3p_5p`:** 3'/5' coverage-decay ratio across expressed long genes (prioritizing compact/single-isoform genes); `~1.0` = uniform, `> 2.0` = 3'-biased/degraded.
 - **`Median_RI_Psi`:** Median retained-intron $\Psi$ across expressed `RI` nodes (`Total_Reads >= 10`).
-- **`Inferred_Sex`:** `F`, `M`, or `NA` from case-insensitive human (`XIST` vs. chrY markers) or mouse (`Xist` vs. chrY markers) TPMs (`>= 1.0` TPM floor, `5×` dominance ratio guard).
+- **`Inferred_Sex`:** `F`, `M`, `Mixed`, or `NA` from case-insensitive human (`XIST` vs. expanded non-PAR chrY MSY panel) or mouse (`Xist` vs. chrY markers) TPMs (`>= 1.0` TPM floor, `5×` dominance ratio guard, plus batch index-hopping guard).
 - **`Adapter_Pct` / `PolyG_Pct` / `Adapter_Rescued_Pct`:** Wave-0 (`<= 50,000` reads/pairs) detected 3'-adapter rate, 2-color NovaSeq/NextSeq poly-G tail rate (`>= 10 bp`, `>= 85%` `G`), and percentage of total reads/pairs rescued via deferred verified raw-3' soft-clip/dovetail rescue (verified synthetic tails are stripped before `--biascorrect` and suppressed symmetrically in `discover`).
 - **`Junction_Start_Entropy` / `Unique_Start_Ratio` / `Binary_CE_Frac` / `APA_Viable`:** Zero-BAM clinical/FFPE library diagnostics — median normalized junction overhang Shannon entropy, coupon-collector depth-invariant unique overhang ratio (`~1.0` high complexity vs `~0.05–0.30` PCR-jackpotted FFPE), fraction of `N >= 20` `CE` events strictly binary (`0.0`/`1.0`), and 3'-UTR APA viability (`true` / `false` / `NA`, flagging exome-capture or 3'-depleted libraries).
 - **`Out_Prefix`:** Directly usable via `langur delta --design cohort_qc.tsv` (`Out_Prefix` auto-detected when `--file-col` is omitted; mode-aware resolution for splicing `.psi.gz` vs. `--dge-only` `.gene.tpm.gz`).
@@ -127,10 +127,11 @@ Isoform  TpM  Read_Counts  Length  EffectiveLength
 
 ### `langur quant`
 - `--batch <manifest.csv>` + `-o <out_dir>` + `--qc-out <cohort_qc.tsv>`: Cohort mode (maps `.lidx` once, emits `cohort_qc.tsv`; `out_prefix` column optional in headered manifests).
-- `--stranded [auto|fr|rf|unstranded]` / `--pair-same-strand` / `--force-gz`: Library strand orientation (defaults to `auto`).
+- `--stranded [auto|fr|rf|unstranded]` / `--pair-same-strand` / `--interleaved` / `--force-gz`: Library strand orientation (defaults to `auto`), interleaved paired-end input (pass `-` as `<R1>` to stream PE/SE from stdin), and forced gzip decompression.
+- `--gzip-level <1>`: Output RFC 1952 gzip compression level (`0–9`; default `1` = fast `zlib-ng`; `0` = uncompressed valid gzip).
 - `--pas <BED[.gz]>` + `--pas-min-score <0.0>` + `--pas-merge-gtf`: External curated PAS cleavage-site BED for APA (weighted BEDs also apply adaptive gene-relative pruning; opt-in `--pas-merge-gtf` keeps BED-covered genes purely poly(A)-anchored while falling back to GTF ends on genes with 0 passing exclusive-block BED hits, useful for shallow cohorts with sparse `discover --pas-out` BEDs).
 - `--circ`: Enable circular back-splicing (`BS`) detection.
-- `--no-apa`, `--no-biascorrect`: Opt out of APA quantification or 5'-hexamer + 20-bin GC bias correction (both ON by default).
+- `--no-apa`, `--no-biascorrect`, `--no-adapter-rescue`: Opt out of APA quantification, 5'-hexamer + 20-bin GC bias correction, or Wave-0 3'-adapter / poly-G deferred rescue (all ON by default).
 - `--sam`: Stream SAM alignments to stdout (cannot be combined with `--batch`).
 - `--max-frag-len <2000>`, `-S / --score-min <0.65>`: Paired fragment-length and alignment-score thresholds.
 

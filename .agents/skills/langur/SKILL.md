@@ -15,7 +15,7 @@ description: >-
 
 # Langur Splice-Graph RNA-seq Workflow
 
-Langur (`v1.6.0`) is a multithreaded, deterministic Rust engine (`run`, `index`, `inspect`, `quant`, `discover`, `delta`, `annotate`, `report`) for alignment-free Contiguous Splice Graph (CSG) splicing (including composite intronic polyadenylation `IPA`), PAS-anchored 3'-UTR alternative polyadenylation (APA, ON by default), circular RNA (`--circ`), zero-STAR novel junction / `6–36 bp` microexon / de novo PAS discovery (`langur discover`), gene/isoform expression, automatic sample/cohort & clinical/FFPE library QC (`cohort_qc.tsv`), covariate-aware differential splicing & APA (`BB-QLF`) + differential gene expression (`NB-QLF` `--dge` / `--all`), ORF/frameshift/50-nt EJC & 3'-UTR dEJC NMD annotation with `NMD_Escape` and `--dge` `Mechanism_Tag` (`langur annotate`), and zero-install PEP 723 interactive Marimo reporting (`langur report`) directly from bulk short-read FASTQ files (~0.8–2.2 GiB private heap, zero BAMs).
+Langur (`v1.6.1`) is a multithreaded, deterministic Rust engine (`run`, `index`, `inspect`, `quant`, `discover`, `delta`, `annotate`, `report`) for alignment-free Contiguous Splice Graph (CSG) splicing (including composite intronic polyadenylation `IPA`), PAS-anchored 3'-UTR alternative polyadenylation (APA, ON by default), circular RNA (`--circ`), zero-STAR novel junction / `6–36 bp` microexon / de novo PAS discovery (`langur discover`), gene/isoform expression, automatic sample/cohort & clinical/FFPE library QC (`cohort_qc.tsv`), covariate-aware differential splicing & APA (`BB-QLF`) + differential gene expression (`NB-QLF` `--dge` / `--all`), ORF/frameshift/50-nt EJC & 3'-UTR dEJC NMD annotation with `NMD_Escape` and `--dge` `Mechanism_Tag` (`langur annotate`), and zero-install PEP 723 interactive Marimo reporting (`langur report`) directly from bulk short-read FASTQ/FASTA files or stdin pipes (~0.8–1.0 GiB private heap for `quant`, ~0.2–0.3 GiB for `discover`, zero BAMs).
 
 ## Quickstart: One-Command End-to-End Pipeline (`langur run`)
 
@@ -56,7 +56,7 @@ For Snakemake/Nextflow/HPC pipelines or custom stage parameters, all modular sub
 
 ## 1. Build and Verify a `.lidx` v2 Index (Optional Zero-STAR Discovery First)
 
-Ensure chromosome naming matches between genome FASTA and GTF (e.g., both `chr1` or both `1`). Note: `v1.5.0+` uses `.lidx` v2 (100% binary compatible between `v1.5.0` and `v1.6.0`; rebuild older v1 `.lidx` files with `langur index`).
+Ensure chromosome naming matches between genome FASTA and GTF (e.g., both `chr1` or both `1`). Note: `v1.5.0+` uses `.lidx` v2 (100% binary compatible across `v1.5.0`–`v1.6.1`; rebuild older v1 `.lidx` files with `langur index`).
 
 ```bash
 # Standard annotation index (includes lazy selective genomic decoys by default)
@@ -135,6 +135,10 @@ langur quant \
   -t 16 \
   -o results/sample1 \
   sample1.fastq.gz
+
+# Zero-disk interleaved PE streaming from stdin (e.g., piped from sracha)
+sracha fastq SRR123456.sra --split interleaved --fasta -Z --no-progress -t 4 | \
+  langur quant -x index/my_index.lidx -t 8 --interleaved -o results/SRR123456 -
 ```
 
 **Batch manifest format** (CSV or TSV; `out_prefix` column is optional when a header starting with `sample`/`sample_id` is present — extra metadata columns such as `batch`, `donor`, `condition` carry straight into `cohort_qc.tsv`):
@@ -155,6 +159,8 @@ langur quant \
 ```
 
 When `out_prefix` is omitted from the manifest, `-o <dir>` sets the output directory (`<dir>/<sample>.*` plus `<dir>/cohort_qc.tsv`; defaults to `<manifest_dir>/quant/<sample>` if `-o` is omitted). Each sample writes `<prefix>.psi.gz`, `.jnc.gz`, `.gene.tpm.gz`, `.isoform.tpm.gz`, `.map.gz`, and `.apa.gz` (unless `--no-apa`).
+
+> **High-throughput SRA/EC2 tip (FASTA & stdin streaming):** `langur quant` ignores FASTQ quality scores (unless `--sam` is requested) and natively auto-detects FASTA (`>` vs `@`) and uncompressed streams. In `v1.6.1+`, pass `--interleaved -` (PE) or `-` (SE) to pipe uncompressed FASTA/FASTQ directly from `sracha fastq --split interleaved --fasta -Z` with zero temp files on disk and overlapped decode/quant CPU (and optionally tune output compression with `--gzip-level 0..9`, default `1` fast `zlib-ng`). For joint single-pass genomic profiling (`SNV/indel/fusion/ASE/CNV/cell-line/microbial` + `langur quant` + `novel-SJ/PAS` in one alignment pass), pipe `sracha` into `loris profile --interleaved -1 - --emit-langur-quant ... --emit-novel-sj ...`.
 
 ## 3. Multi-Modal Differential Splicing, APA & DGE (`langur delta`)
 

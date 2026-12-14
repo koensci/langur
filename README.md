@@ -13,7 +13,7 @@
 ### Why Langur?
 
 - **One command, start to interactive report:** `langur run` orchestrates indexing, optional BAM-free discovery, cohort quantification, covariate-aware differential testing, NMD annotation, and a zero-install Marimo workbook.
-- **Scales cleanly to modern `GENCODE v50` (347,111 transcripts):** Indexes GRCh38 `v50` in **7.2 s at 2.15 GB RAM** (`1.42 GB` `.lidx`, `< 1 ms` lazy `mmap` load) and quantifies 773 M LongBench reads (splicing + APA + TPMs + QC) in **5.4 min at 2.1 GB RAM** (`6.6 min` at `5.6 GB` with discovery): **5.4×–11.2× faster** than native `arm64` `STAR`-based and `Salmon 2 + SUPPA2` pipelines (`1.6×–3.4×` faster than `QAPA` and `LABRAT`, **48×–70× faster** than `MicroExonator` and `vast-tools`) and **12×–32× leaner** in peak memory depending on metric.
+- **Scales cleanly to modern `GENCODE v50` (347,111 transcripts):** Builds the decoy-aware GRCh38 `v50` index in **12.6 s at 5.38 GB RAM** (`1.42 GB` `.lidx`, `< 1 ms` lazy `mmap` load; vs. `143.1 s / 24.7 GB` for decoy-aware `Salmon 2`) and quantifies 773 M LongBench reads (splicing + APA + TPMs + QC) in **5.4 min at 2.1 GB RAM** (`6.6 min` at `5.6 GB` with discovery): **5.4×–11.2× faster** than native `arm64` `STAR`-based and `Salmon 2 + SUPPA2` pipelines (`1.6×–3.4×` faster than `QAPA` and `LABRAT`, **48×–70× faster** than `MicroExonator` and `vast-tools`) and **12×–32× leaner** in peak memory depending on metric. **`v1.6.1`** further cuts peak physical footprint by **47–49%** in `quant`, **32%** in `discover`, and **34%** in `annotate`, accelerates `quant` post-alignment by **24%** (`events` −33%, `vbem` −11%) with 0-bit output changes, and adds `--interleaved` / stdin (`-`) streaming, configurable `--gzip-level`, and single-pass `langur-core` library hooks.
 - **BAM-free discovery of cryptic exons, 6–36 bp microexons, spliced IPA, and poly(A) sites:** `langur discover` uses a two-step soft-clip jump to recover unannotated 6–12 bp neural microexons missed by default 1-pass `STAR` overhang heuristics (e.g., *PACSIN2*, *CLIP1*, and *FRYL*, confirmed in 472.9 M matched long reads) alongside cryptic splice junctions (`95.9%` exact-coordinate concordance vs. `STAR` on *TDP-43* KD) and *de novo* poly(A) cleavage sites (`--pas-out`), with `--sj --pas` bounding *STMN2*-style spliced IPA exons into exact `AL` nodes and opt-in gene-selective `--pas-merge-gtf` available for shallow cohorts needing GTF fallback on 0-BED genes. Against 155 unbiased dual-platform long-read novel intronic microexons (`<= 30 bp`), `langur discover` ranks #1 on `1–9 bp` ultra-short microexons (**`55.0%`** recall vs. `45.0%` `vast-tools`, `20.0%` `MicroExonator`, and `5.0%` `STAR + rMATS --novelSS`) and leads in LR-validated precision (**`94.2%`** vs. `57.6%–86.5%`).
 - **Validated against 472.9 M PacBio Kinnex + ONT direct RNA reads:** Achieves `r = 0.902` across all shared exons (`r = 0.978` on differential exons), `AUPRC = 0.87` in splicing and `r = 0.750`, `AUPRC = 0.940` (`98.1%` precision at `70%` recall) in native RT-free APA on LongBench `GENCODE v50`.
 - **Smart, resilient defaults:** Auto-detects library strandness (`--stranded auto`), applies unified 5'-hexamer + 20-bin GC bias correction, rescues 3'-adapter / 2-color poly-G tails automatically, and filters processed pseudogenes via decoupled selective genomic decoys.
@@ -35,7 +35,7 @@ cargo install langur
 
 ```bash
 RUSTFLAGS="-C target-cpu=native" cargo build --release
-cargo test --workspace   # 188 workspace tests (including 6 proptest suites)
+cargo test --workspace   # 202 workspace tests (including 6 proptest suites)
 ./target/release/langur --help
 ```
 
@@ -145,25 +145,27 @@ Evaluated on LongBench (`3 LUAD` vs. `3 SCLC-A`, `773 M` PE reads, `GRCh38 GENCO
 ![Empirical v50 microexon recovery, scaling, and 7-arm ENCODE CPSF6 KD APA enrichment](docs/figures/fig3_longbench_microexon_perf.png)
 
 - **Retrospective `v38 → v50` & Long-Read Microexon Validation:** Indexed on `GENCODE v38`, `langur Discover` recovered `14` truly intronic unannotated `≤ 12 bp` microexons (`p ≤ 0.05`, all `14/14` `SCLC-A`-enriched), of which **`13/14` (`92.9%`)** are supported by `GENCODE v50` curation (`7/14` at exact `0 bp` coordinates: *EMC1*, *CARMIL1*, *HOOK3*, *ANK3*, *MADD*, *EVI5*, *RPGRIP1L*) and/or dual-platform PacBio Kinnex and ONT direct RNA reads (`6/7` still-unannotated loci: *PACSIN2*, *CLIP1*, *FRYL*, *ASAP2*, *NINL*, *SYPL1*; `6/6` of Empirical Bayes `S ≤ 0.05` calls; `5/6` of `v50` `p ≤ 0.05` novel `6–9 bp` calls). On `GENCODE v50`, both default 1-pass `STAR + MAJIQ v3` and `STAR + rMATS --novelSS` recovered `5/5` consensus `18–27 bp` novel microexons (matching `langur`) but `0` unannotated `≤ 12 bp` microexons (aggressively tuned 2-pass `STAR` on `H146` bootstrapped `7/8` high-depth loci at `2.2×` default single-pass alignment time and `188,855` Pass-1 novel junctions, still missing the upstream flank of 6 bp *HOOK3*).
-- **Seven-Arm ENCODE K562 *CPSF6* KD APA (`GENCODE v50`, 140.5 M PE pairs):**
+- **Seven-Arm ENCODE K562 *CPSF6* KD APA (`GENCODE v50`, `ENCSR384BDV`, 140.5 M PE pairs / 281.1 M PE reads, Apple M4 Max `arm64`, frozen `v1.6.0` `FDR ≤ 0.05, |Δ| ≥ 0.10`):**
 
-| Pipeline (`CPSF6` KD, `v50`) | Time | Peak RAM | Tested | FDR ≤ 0.05 (`% Short`) | Top-200 / Top-500 | Strict 3'-UTR eCLIP OR (`p`) |
+| Pipeline (`CPSF6` KD, `v50`) | Time | Peak RAM | Sig. Genes (`FDR ≤ 0.05, \|Δ\| ≥ 0.10`) | `% Shortened` (Sig.) | Top-200 Ranked `% Short` | Strict 3'-UTR eCLIP OR (`p`) |
 |---|---:|---:|---:|---:|---:|---:|
-| **`langur` (`PAS`)** | **118.9 s** | 1.24 GB | 9,050 | 1,004 (`90.0%`) | **96.5% / 92.6%** | 2.78 (`1.7e-5`) |
-| **`langur` (`GTF`)** | 121.1 s | 1.28 GB | 8,027 | 495 (`80.8%`) | 85.0% / 81.2% | **3.13 (`2.8e-6`)** |
-| **`langur` (`Discover`)** | 190.0 s | 5.91 GB | 1,634 | 412 (**`91.5%`**) | 96.0% / 91.0% | 2.06 (`3.2e-3`) |
-| `QAPA` | 153.0 s | **0.98 GB** | 3,836 | 74 (`90.5%`) | 85.0% / 77.6% | 1.93 |
-| `LABRAT` | 549.8 s | 69.36 GB | 6,463 | 2,005 (`73.6%`) | 81.0% / 78.4% | 1.49 |
-| `STAR + APAlyzer` *(stranded `invert`)* | 928.0 s | 32.47 GB | 5,877 | 223 (`90.6%`) | 90.5% / 88.4% | 1.44 |
-| `STAR + DaPars2` *(native `arm64`)* | 1,364.1 s | 32.47 GB | 8,117 | 0 (`—`) | 84.5% / 74.8% | 0.59 |
+| **`langur` (`PAS`)** | **118.9 s** | 1.24 GB | **673** (529 TUTR + 136 Comp. + 8 ALE) | **92.9%** (**95.3%** TUTR) | **96.5%** | 2.78 (`1.7e-5`) |
+| **`langur` (`Discover`)** | 190.0 s | 5.91 GB | 339 (177 TUTR + 115 Comp. + 47 ALE) | 85.0% (93.8% TUTR) | 90.0% | 2.06 (`3.2e-3`) |
+| **`langur` (`GTF-only`)** | 121.1 s | 1.28 GB | 291 (134 TUTR) | 83.2% (91.0% TUTR) | 85.0% | **3.13 (`2.8e-6`)** |
+| `LABRAT` | 549.8 s | 69.36 GB | 379 | 77.8% | 81.0% | 1.49 |
+| `STAR + APAlyzer` *(stranded `invert`)* | 928.0 s | 32.47 GB | 0 native / 147 `limma` | 91.2% (`limma`) | 91.5% | 1.44 |
+| `QAPA` | 153.0 s | **0.98 GB** | NA native / 74 `limma` | 90.5% (`limma`) | 85.0% | 1.93 |
+| `STAR + DaPars2` *(native `arm64`)* | 1,364.1 s | 32.47 GB | 0 native / 0 `limma` | — | 84.5% | 0.59 |
 
-### 3. Additional Validated Regimes (`GRCh38 GENCODE v38`)
+### 3. Cohort Calibration (`GENCODE v50`) & Additional Validated Regimes
 
-- **LRGASP WTC11 PacBio HiFi (`91.6 M` raw reads):** Builds the `v38` index in **9.5 s** (`1.04 GB`) and runs in **32.2 s at 1.16 GB RAM** (auto-rescuing `+4.25 M` Nextera adapter-contaminated pairs; `27.1 s / 0.98 GB` with `--no-adapter-rescue`), `11.5×–16.3×` faster than `STAR + MAJIQ v3 / rMATS-turbo` (`10.0×–11.8×` faster at `12.3×` lower max RSS / `20.6×` lower `RssAnon` on Linux `x86_64`). Achieves `r = 0.957 / MAE = 0.065` across `3,672` 6-way shared PacBio HiFi events (and matches `STAR + MAJIQ v3` on MAJIQ's own 12,899 SJ LSVs: `MAE = 0.065` vs. `0.063`).
-- **100-Donor Geuvadis Scaling (`5.211 B` reads, Linux `x86_64`):** Quantifies all 100 donors in **39.8 min** (`23.9 s/donor`) at a flat **1.59 GB** anonymous RSS (`1.69 GB` `.psi.gz`, `0` BAMs). Stratified `50 vs. 50` multivariable nulls (`~ center + pop + sex + null_grp`) yield **0.00 mean FPs/split** at `FDR ≤ 0.05, |ΔΨ| ≥ 0.10` (`0.30` at `|ΔΨ| ≥ 0.05`); biological contrast recovers `2/2` (`100%`) `chrX` spliced hits (*MSL3*) with `0` autosomal calls.
-- **Stranded *PTBP1* KD (`255.3 M` reads) & Zero-STAR *TDP-43* Cryptic Exons (`779.7 M` reads):** On K562 *PTBP1* KD, finishes in `94.3 s` at `1.02 GB RAM` (`eCLIP OR = 10.4, p = 2.7e-8`) while eliminating `201` antisense-bleed genes. On SH-SY5Y *TDP-43* KD (Linux `x86_64`), `langur discover` finishes end-to-end in `14.2 min` (`4.3×–4.9×` faster than `STAR` pipelines; `6.4 min` annotated) at `1.57 GB` `RssAnon` (`95.9%` exact-coordinate concordance vs. `STAR`), recovering cryptic exons in *STMN2* (`+0.652`, DGE `log2FC = -2.28`), *STRA6*, *ELAVL3*, and *PFKP* (`TARDBP` eCLIP enrichment comparable to `STAR + MAJIQ v3`).
+- **100-Donor Geuvadis Scaling (`5.211 B` reads, `GENCODE v50`, AWS EC2 `m7i.4xlarge` Linux `x86_64`):** Quantifies all 100 donors in **39.8 min** (`23.9 s/donor`) at a flat **1.59 GB** anonymous RSS (`1.69 GB` `.psi.gz`, `0` BAMs; `44.4 s / 0.61 GB` for covariate delta). Ten center- and sex-stratified `50 vs. 50` null splits (`~ center + sex + null_grp`) yield **0.00 mean FPs/split** at `FDR ≤ 0.05, |ΔΨ| ≥ 0.10` (`0.30` at `|ΔΨ| ≥ 0.05`); biological contrast (`~ center + sex`) recovers `2/2` (`100%`) `chrX` spliced hits (*MSL3*) with `0` autosomal calls and matches `edgeR` DGE across `72/73` shared sex-associated genes (`r = 0.998`).
+- **Zero-STAR *TDP-43* Cryptic Exons (`PRJEB42763`, `779.7 M` reads, `GENCODE v50`, AWS EC2 `m7i.4xlarge`/`m7i.8xlarge` Linux `x86_64`):** `langur run --pas --discover` completes discovery, quantification, differential testing, and ORF/NMD annotation in **10.5 min** at **5.2 GB** peak RSS (`3.7 GB` `RssAnon`, **5.5×–7.3× faster** and **6.2× lower RAM** than `STAR` + `LeafCutter`/`MAJIQ v3`/`rMATS-turbo`), returning a focused set of `246` significant events with the ALS-associated *STMN2* cryptic exon ranked **#1 by `|ΔΨ|`** (`+0.806`, `FDR = 2.59e-5`) alongside canonical targets (*POLDIP3*, *AGRN*, *PFKP*, *KCNQ2*, *ELAVL3*) and NMD cryptic exons (*CEP72*, *STRA6*), with the highest raw flanking ±300 bp `(UG)5+`/`(UG)6+` incidence (`4.1% / 2.8%`; `OR = 1.96 / 2.23`).
+- **LRGASP WTC11 PacBio HiFi (`91.6 M` raw reads, `GENCODE v38`):** Builds the `v38` index in **9.5 s** (`1.04 GB`) and runs in **32.2 s at 1.16 GB RAM** (auto-rescuing `+4.25 M` Nextera adapter-contaminated pairs; `27.1 s / 0.98 GB` with `--no-adapter-rescue`), `11.5×–16.3×` faster than `STAR + MAJIQ v3 / rMATS-turbo` (`10.0×–11.8×` faster at `12.3×` lower max RSS / `20.6×` lower `RssAnon` on Linux `x86_64`). Achieves `r = 0.957 / MAE = 0.065` across `3,672` 6-way shared PacBio HiFi events (and matches `STAR + MAJIQ v3` on MAJIQ's own 12,899 SJ LSVs: `MAE = 0.065` vs. `0.063`).
+- **Stranded *PTBP1* KD (`255.3 M` reads, `GENCODE v38`):** On K562 *PTBP1* KD, finishes in `94.3 s` at `1.02 GB RAM` (`eCLIP OR = 10.4, p = 2.7e-8`) while eliminating `201` antisense-bleed genes.
 - **Integrated DGE (`--dge`), Circular RNA (`--circ`) & Synthetic Microexons:** Built-in `NB-QLF` tracks `edgeR::glmQLFTest` across four human cohorts (`r = 0.948–0.9999`, `3.29 s` for 100 donors); `--circ` on HeLa RiboMinus (`234.9 M` reads) matches `CIRCexplorer2` (`499/500 = 99.8%`) and `CIRI2` (`r = 0.973` linear) in `114.6 s`; `3–27 bp` synthetic microexons achieve `MAE = 0.0192` (`r = 0.9952`).
-- **Safety & Determinism:** `188/188` CI tests on Linux `x86_64` and macOS `arm64`, `0` Clippy warnings, `6` `proptest` suites (`5,000` stress cases via `PROPTEST_CASES=1000`), `#![forbid(unsafe_code)]` (`langur`) / `#![deny(unsafe_code)]` (`langur-core`).
+- **`v1.6.1` Performance & Memory Improvements (32.75 M PE `SRR8615581`, M4 Max 8T, 0-bit output diffs):** Cuts `langur quant` peak physical footprint by **−47.1%** (`1,546 → 817 MB`, **−49.2%** at 16T: `1,735 → 882 MB`) and `post_align` time by **−23.8%** (`13.81 → 10.53 s`), cuts `langur discover` peak footprint by **−31.7%** (`283 → 193 MB`, `−9.5%` wall), and cuts `langur annotate` peak footprint by **−34.4%** (`528 → 346 MB`, `−15.5%` wall).
+- **Safety & Determinism:** `202/202` CI tests on Linux `x86_64` and macOS `arm64`, `0` warnings, `6` `proptest` suites (`5,000` stress cases via `PROPTEST_CASES=1000`), `#![forbid(unsafe_code)]` (`langur`) / `#![deny(unsafe_code)]` (`langur-core`).
 
 ---
 
@@ -184,5 +186,5 @@ ln -s "$(pwd)/.agents/skills/langur" ~/.gemini/config/skills/langur
 
 - **Lineage:** Independent Rust re-architecture building on the Contiguous Splice Graph framework pioneered by **Tim Sterne-Weiler** and colleagues in **Whippet** (*Molecular Cell*, 2018), alongside independent implementations of published methods from Salmon, edgeR, DESeq2, and MAJIQ. See **[Whippet2-turbo](https://github.com/koensci/Whippet2.jl)** ([DOI: 10.5281/zenodo.24519354](https://doi.org/10.5281/zenodo.24519354)) for the companion Julia 1.9 baseline.
 - **AI-Assisted Development:** Google's Gemini models were used via Google Antigravity in implementing, optimizing, and testing the `langur` codebase and benchmarks.
-- **Citation:** *Langur* (`v1.6.0`), Zenodo: https://doi.org/10.5281/zenodo.24615835.
+- **Citation:** *Langur* (`v1.6.1`), Zenodo: https://doi.org/10.5281/zenodo.24615835.
 - **License:** MIT (see [LICENSE](LICENSE)).
