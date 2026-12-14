@@ -4,13 +4,15 @@
 //! neutral `K_1` EM / optional complex VBEM, and Beta/Dirichlet `Inf_Var` + 90% CIs.
 
 use crate::events::gibbs::{
-    sample_complex_event_gibbs, DEFAULT_GIBBS_BURN_IN, DEFAULT_GIBBS_THIN,
+    sample_complex_event_gibbs_runs_with_plan, AmbigRuns, DenomPlan, GroupKind,
+    DEFAULT_GIBBS_BURN_IN, DEFAULT_GIBBS_THIN,
 };
 use crate::events::reduce::{complexity, reduce_graph, shannon_entropy, PathEdge, ReducedPath};
 use crate::graph::EdgeMotif;
 use crate::index::{MmapIndex, NodeRecord};
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
+use smallvec::{smallvec, SmallVec};
 use statrs::distribution::{Beta, ContinuousCDF};
 use statrs::function::gamma::digamma;
 
@@ -1039,7 +1041,9 @@ fn quantify_spliced_node(
     let n_exc = exc_paths.len();
     let n_tot = n_inc + n_exc;
 
-    let mut ambig_groups: Vec<(Vec<usize>, f64)> = Vec::new();
+    let mut ambig_groups = AmbigRuns::new();
+    let mut cur_runs: Vec<(u16, u16)> = Vec::new();
+    let mut scratch_ids: Vec<u16> = Vec::new();
     let mut ambig_read_sum = 0.0f64;
 
     for e in &local_edges {
@@ -1053,32 +1057,58 @@ fn quantify_spliced_node(
         };
         let eff_c = e.count * edge_scale;
         let eff_l = e.eff_len * edge_scale;
-        let mut compat: Vec<usize> = Vec::new();
+        cur_runs.clear();
+        let mut run_lo = 0u16;
+        let mut run_hi = 0u16;
+        let mut num_compat = 0usize;
         for (pi, p) in inc_paths.iter_mut().enumerate() {
             if p.contains_edge(e.src, e.dst) {
-                compat.push(pi);
+                let pid16 = pi as u16;
+                num_compat += 1;
+                if run_lo == run_hi {
+                    run_lo = pid16;
+                    run_hi = pid16 + 1;
+                } else if pid16 == run_hi {
+                    run_hi = pid16 + 1;
+                } else {
+                    cur_runs.push((run_lo, run_hi));
+                    run_lo = pid16;
+                    run_hi = pid16 + 1;
+                }
                 p.eff_len += eff_l;
             }
         }
         for (pi, p) in exc_paths.iter_mut().enumerate() {
             if p.contains_edge(e.src, e.dst) {
-                compat.push(n_inc + pi);
+                let pid16 = (n_inc + pi) as u16;
+                num_compat += 1;
+                if run_lo == run_hi {
+                    run_lo = pid16;
+                    run_hi = pid16 + 1;
+                } else if pid16 == run_hi {
+                    run_hi = pid16 + 1;
+                } else {
+                    cur_runs.push((run_lo, run_hi));
+                    run_lo = pid16;
+                    run_hi = pid16 + 1;
+                }
                 p.eff_len += eff_l;
             }
         }
-        if compat.len() == 1 {
-            let pid = compat[0];
+        if num_compat == 1 {
+            let pid = run_lo as usize;
             if pid < n_inc {
                 inc_paths[pid].count += eff_c;
             } else {
                 exc_paths[pid - n_inc].count += eff_c;
             }
-        } else if compat.len() > 1 && eff_c > 0.0 {
+        } else if num_compat > 1 && eff_c > 0.0 {
             ambig_read_sum += eff_c;
-            if let Some(ag) = ambig_groups.iter_mut().find(|g| g.0 == compat) {
-                ag.1 += eff_c;
+            if cur_runs.is_empty() {
+                ambig_groups.add_single_run_merged(run_lo, run_hi, eff_c);
             } else {
-                ambig_groups.push((compat, eff_c));
+                cur_runs.push((run_lo, run_hi));
+                ambig_groups.add_runs_merged(&cur_runs, num_compat, eff_c, &mut scratch_ids);
             }
         }
     }
@@ -1090,11 +1120,20 @@ fn quantify_spliced_node(
         }
     }
 
-    // Run local EM (neutral EM for binary K_1 events; optional VBEM for complex K_n >= 2 events)
+    // Run local EM (neutral EM for binary K_1 events; optional VBEM for complex K_n >= 2 events),
+    // building a shared DenomPlan once when G >= 4 so complex Gibbs reuses it without rebuilding.
     let k_n = complexity(n_tot);
     let vb_prior = if k_n >= 2 { cfg.complex_vb_prior } else { None };
-    let (all_psi, converged_counts) =
-        solve_local_path_em(&inc_paths, &exc_paths, &ambig_groups, vb_prior, 750);
+    let mut denom_plan =
+        (ambig_groups.groups.len() >= 4).then(|| DenomPlan::new(&ambig_groups));
+    let (all_psi, converged_counts) = solve_local_path_em_with_plan(
+        &inc_paths,
+        &exc_paths,
+        &ambig_groups,
+        vb_prior,
+        750,
+        denom_plan.as_mut(),
+    );
 
     for i in 0..n_inc {
         inc_paths[i].psi = all_psi[i];
@@ -1112,7 +1151,7 @@ fn quantify_spliced_node(
         && !ambig_groups.is_empty()
         && cfg.gibbs_samples >= 2
     {
-        if let Some(gs) = sample_complex_event_gibbs(
+        if let Some(gs) = sample_complex_event_gibbs_runs_with_plan(
             &inc_paths,
             &exc_paths,
             &ambig_groups,
@@ -1124,6 +1163,7 @@ fn quantify_spliced_node(
             cfg.gibbs_seed,
             gene_id,
             (node as u32) + 1,
+            denom_plan.as_mut(),
         ) {
             (gs.ci_lo, gs.ci_hi, gs.inf_var)
         } else {
@@ -1193,13 +1233,303 @@ fn normalize_single_side_path_psi(paths: &mut [ReducedPath]) {
     }
 }
 
+/// Planned 4-way lockstep E-step over flat run-encoded [`AmbigRuns`]:
+/// 1. Sums `denom` in 4-way register-local lockstep across `SingleRun`, `Runs`, and `Ids` groups
+///    via shared [`DenomPlan::compute_denoms`] (breaking the scalar `fadd` dependency chain while
+///    preserving exact left-to-right IEEE-754 summation per group), and copies linked duplicate
+///    `denom`s from `quantify_tandem_utr`.
+/// 2. Pipelines all `weight / denom` divisions in one decoupled pass.
+/// 3. Applies `counts` updates in exact `0..G` group order, fusing 4 consecutive overlapping
+///    `SingleRun` groups over their common `[lo_max, hi_min)` intersection.
+fn local_em_e_step_planned(
+    ambig: &AmbigRuns,
+    plan: &mut DenomPlan,
+    prev_psi: &[f64],
+    counts: &mut [f64],
+) {
+    let n_tot = prev_psi.len();
+    let prev = &prev_psi[..n_tot];
+    let cnt = &mut counts[..n_tot];
+    let groups = &ambig.groups;
+    let g_len = groups.len();
+
+    plan.compute_denoms(ambig, prev);
+    let denoms = &plan.denoms.as_slice()[..g_len];
+    let scales = &mut plan.scales.as_mut_slice()[..g_len];
+
+    // Decoupled pipelined divisions
+    let mut has_nonpos_denom = false;
+    for ((g, &d), s_out) in groups.iter().zip(denoms.iter()).zip(scales.iter_mut()) {
+        if d > 0.0 {
+            *s_out = g.weight / d;
+        } else {
+            *s_out = g.weight / (g.num_paths as f64);
+            has_nonpos_denom = true;
+        }
+    }
+
+    // Phase B: exact `0..G` group-order `counts` accumulation
+    if !has_nonpos_denom {
+        let mut gi = 0;
+        while gi < g_len {
+            let g = &groups[gi];
+            let scale = scales[gi];
+            let start = g.start as usize;
+            let end = g.end as usize;
+            match g.kind {
+                GroupKind::SingleRun => {
+                    if gi + 4 <= g_len
+                        && groups[gi + 1].kind == GroupKind::SingleRun
+                        && groups[gi + 2].kind == GroupKind::SingleRun
+                        && groups[gi + 3].kind == GroupKind::SingleRun
+                    {
+                        let (lo0, hi0, s0) = (start, end, scale);
+                        let (lo1, hi1, s1) = (
+                            groups[gi + 1].start as usize,
+                            groups[gi + 1].end as usize,
+                            scales[gi + 1],
+                        );
+                        let (lo2, hi2, s2) = (
+                            groups[gi + 2].start as usize,
+                            groups[gi + 2].end as usize,
+                            scales[gi + 2],
+                        );
+                        let (lo3, hi3, s3) = (
+                            groups[gi + 3].start as usize,
+                            groups[gi + 3].end as usize,
+                            scales[gi + 3],
+                        );
+                        let lo_max = lo0.max(lo1).max(lo2).max(lo3);
+                        let hi_min = hi0.min(hi1).min(hi2).min(hi3);
+                        if lo_max < hi_min {
+                            if lo0 < lo_max {
+                                let e = hi0.min(lo_max);
+                                for (c, &p) in cnt[lo0..e].iter_mut().zip(&prev[lo0..e]) {
+                                    *c += p * s0;
+                                }
+                            }
+                            if lo1 < lo_max {
+                                let e = hi1.min(lo_max);
+                                for (c, &p) in cnt[lo1..e].iter_mut().zip(&prev[lo1..e]) {
+                                    *c += p * s1;
+                                }
+                            }
+                            if lo2 < lo_max {
+                                let e = hi2.min(lo_max);
+                                for (c, &p) in cnt[lo2..e].iter_mut().zip(&prev[lo2..e]) {
+                                    *c += p * s2;
+                                }
+                            }
+                            if lo3 < lo_max {
+                                let e = hi3.min(lo_max);
+                                for (c, &p) in cnt[lo3..e].iter_mut().zip(&prev[lo3..e]) {
+                                    *c += p * s3;
+                                }
+                            }
+                            for (c, &p) in cnt[lo_max..hi_min].iter_mut().zip(&prev[lo_max..hi_min])
+                            {
+                                let mut v = *c;
+                                v += p * s0;
+                                v += p * s1;
+                                v += p * s2;
+                                v += p * s3;
+                                *c = v;
+                            }
+                            if hi0 > hi_min {
+                                let s = lo0.max(hi_min);
+                                for (c, &p) in cnt[s..hi0].iter_mut().zip(&prev[s..hi0]) {
+                                    *c += p * s0;
+                                }
+                            }
+                            if hi1 > hi_min {
+                                let s = lo1.max(hi_min);
+                                for (c, &p) in cnt[s..hi1].iter_mut().zip(&prev[s..hi1]) {
+                                    *c += p * s1;
+                                }
+                            }
+                            if hi2 > hi_min {
+                                let s = lo2.max(hi_min);
+                                for (c, &p) in cnt[s..hi2].iter_mut().zip(&prev[s..hi2]) {
+                                    *c += p * s2;
+                                }
+                            }
+                            if hi3 > hi_min {
+                                let s = lo3.max(hi_min);
+                                for (c, &p) in cnt[s..hi3].iter_mut().zip(&prev[s..hi3]) {
+                                    *c += p * s3;
+                                }
+                            }
+                            gi += 4;
+                            continue;
+                        }
+                    }
+                    for (c, &p) in cnt[start..end].iter_mut().zip(&prev[start..end]) {
+                        *c += p * scale;
+                    }
+                }
+                GroupKind::Runs => {
+                    for &(lo, hi) in &ambig.runs[start..end] {
+                        let (lo, hi) = (lo as usize, hi as usize);
+                        for (c, &p) in cnt[lo..hi].iter_mut().zip(&prev[lo..hi]) {
+                            *c += p * scale;
+                        }
+                    }
+                }
+                GroupKind::Ids => {
+                    for &pid in &ambig.ids[start..end] {
+                        let idx = pid as usize;
+                        cnt[idx] += prev[idx] * scale;
+                    }
+                }
+            }
+            gi += 1;
+        }
+    } else {
+        for ((g, &d), &scale) in groups.iter().zip(denoms.iter()).zip(scales.iter()) {
+            let start = g.start as usize;
+            let end = g.end as usize;
+            match g.kind {
+                GroupKind::SingleRun => {
+                    if d > 0.0 {
+                        for (c, &p) in cnt[start..end].iter_mut().zip(&prev[start..end]) {
+                            *c += p * scale;
+                        }
+                    } else {
+                        for c in &mut cnt[start..end] {
+                            *c += scale;
+                        }
+                    }
+                }
+                GroupKind::Runs => {
+                    if d > 0.0 {
+                        for &(lo, hi) in &ambig.runs[start..end] {
+                            let (lo, hi) = (lo as usize, hi as usize);
+                            for (c, &p) in cnt[lo..hi].iter_mut().zip(&prev[lo..hi]) {
+                                *c += p * scale;
+                            }
+                        }
+                    } else {
+                        for &(lo, hi) in &ambig.runs[start..end] {
+                            for c in &mut cnt[lo as usize..hi as usize] {
+                                *c += scale;
+                            }
+                        }
+                    }
+                }
+                GroupKind::Ids => {
+                    if d > 0.0 {
+                        for &pid in &ambig.ids[start..end] {
+                            let idx = pid as usize;
+                            cnt[idx] += prev[idx] * scale;
+                        }
+                    } else {
+                        for &pid in &ambig.ids[start..end] {
+                            cnt[pid as usize] += scale;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// E-step over flat run-encoded [`AmbigRuns`]: exact left-to-right `denom` accumulation and
+/// contiguous slice updates (`counts[lo..hi] += prev_psi[lo..hi] * scale`).
+#[inline]
+fn local_em_e_step(ambig: &AmbigRuns, prev_psi: &[f64], counts: &mut [f64]) {
+    let n_tot = prev_psi.len();
+    let prev = &prev_psi[..n_tot];
+    let cnt = &mut counts[..n_tot];
+    for g in &ambig.groups {
+        let start = g.start as usize;
+        let end = g.end as usize;
+        match g.kind {
+            GroupKind::SingleRun => {
+                let p_slice = &prev[start..end];
+                let mut denom = 0.0;
+                for &p in p_slice {
+                    denom += p;
+                }
+                let c_slice = &mut cnt[start..end];
+                if denom > 0.0 {
+                    let scale = g.weight / denom;
+                    for (c, &p) in c_slice.iter_mut().zip(p_slice) {
+                        *c += p * scale;
+                    }
+                } else {
+                    let share = g.weight / (g.num_paths as f64);
+                    for c in c_slice.iter_mut() {
+                        *c += share;
+                    }
+                }
+            }
+            GroupKind::Runs => {
+                let run_slice = &ambig.runs[start..end];
+                let mut denom = 0.0;
+                for &(lo, hi) in run_slice {
+                    for &p in &prev[lo as usize..hi as usize] {
+                        denom += p;
+                    }
+                }
+                if denom > 0.0 {
+                    let scale = g.weight / denom;
+                    for &(lo, hi) in run_slice {
+                        let (lo, hi) = (lo as usize, hi as usize);
+                        for (c, &p) in cnt[lo..hi].iter_mut().zip(&prev[lo..hi]) {
+                            *c += p * scale;
+                        }
+                    }
+                } else {
+                    let share = g.weight / (g.num_paths as f64);
+                    for &(lo, hi) in run_slice {
+                        for c in &mut cnt[lo as usize..hi as usize] {
+                            *c += share;
+                        }
+                    }
+                }
+            }
+            GroupKind::Ids => {
+                let id_slice = &ambig.ids[start..end];
+                let mut denom = 0.0;
+                for &pid in id_slice {
+                    denom += prev[pid as usize];
+                }
+                if denom > 0.0 {
+                    let scale = g.weight / denom;
+                    for &pid in id_slice {
+                        let idx = pid as usize;
+                        cnt[idx] += prev[idx] * scale;
+                    }
+                } else {
+                    let share = g.weight / (g.num_paths as f64);
+                    for &pid in id_slice {
+                        cnt[pid as usize] += share;
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Solve local splice-graph path proportions via neutral EM (or optional VBEM for `K_n >= 2`).
 fn solve_local_path_em(
     inc: &[ReducedPath],
     exc: &[ReducedPath],
-    ambig: &[(Vec<usize>, f64)],
+    ambig: &AmbigRuns,
     vb_prior: Option<f64>,
     max_iters: usize,
+) -> (Vec<f64>, Vec<f64>) {
+    solve_local_path_em_with_plan(inc, exc, ambig, vb_prior, max_iters, None)
+}
+
+/// Solve local splice-graph path proportions reusing an optional caller-owned [`DenomPlan`].
+fn solve_local_path_em_with_plan(
+    inc: &[ReducedPath],
+    exc: &[ReducedPath],
+    ambig: &AmbigRuns,
+    vb_prior: Option<f64>,
+    max_iters: usize,
+    mut plan: Option<&mut DenomPlan>,
 ) -> (Vec<f64>, Vec<f64>) {
     let n_inc = inc.len();
     let n_tot = n_inc + exc.len();
@@ -1216,72 +1546,150 @@ fn solve_local_path_em(
 
     // Initialize counts uniformly across ambiguous groups
     let mut counts = uniq.clone();
-    for (paths, w) in ambig {
-        let share = *w / (paths.len() as f64);
-        for &pid in paths {
-            counts[pid] += share;
+    for g in &ambig.groups {
+        let share = g.weight / (g.num_paths as f64);
+        let start = g.start as usize;
+        let end = g.end as usize;
+        match g.kind {
+            GroupKind::SingleRun => {
+                for c in &mut counts[start..end] {
+                    *c += share;
+                }
+            }
+            GroupKind::Runs => {
+                for &(lo, hi) in &ambig.runs[start..end] {
+                    for c in &mut counts[lo as usize..hi as usize] {
+                        *c += share;
+                    }
+                }
+            }
+            GroupKind::Ids => {
+                for &pid in &ambig.ids[start..end] {
+                    counts[pid as usize] += share;
+                }
+            }
         }
     }
 
     let mut psi = vec![0.0f64; n_tot];
-    let mut prev_psi = vec![0.0f64; n_tot];
 
-    let update_psi = |c: &[f64], out: &mut [f64]| {
+    if let Some(a0) = vb_prior {
         let mut s = 0.0;
-        for i in 0..n_tot {
-            let v = if let Some(a0) = vb_prior {
-                let alpha = a0 + c[i].max(0.0);
-                if alpha > 1e-12 {
-                    digamma(alpha).exp() / eff_len[i]
-                } else {
-                    0.0
-                }
+        for ((out_v, &c), &el) in psi.iter_mut().zip(&counts).zip(&eff_len) {
+            let alpha = a0 + c.max(0.0);
+            let v = if alpha > 1e-12 {
+                digamma(alpha).exp() / el
             } else {
-                c[i].max(0.0) / eff_len[i]
+                0.0
             };
-            out[i] = v;
+            *out_v = v;
             s += v;
         }
         if s > 0.0 {
-            for v in out.iter_mut() {
+            for v in &mut psi {
                 *v /= s;
             }
         }
-    };
-
-    update_psi(&counts, &mut psi);
-
-    if ambig.is_empty() {
-        return (psi, counts);
-    }
-
-    for _ in 0..max_iters {
-        prev_psi.copy_from_slice(&psi);
-        counts.copy_from_slice(&uniq);
-
-        for (paths, w) in ambig {
-            let denom: f64 = paths.iter().map(|&pid| prev_psi[pid]).sum();
-            if denom > 0.0 {
-                let scale = *w / denom;
-                for &pid in paths {
-                    counts[pid] += prev_psi[pid] * scale;
-                }
-            } else {
-                let share = *w / (paths.len() as f64);
-                for &pid in paths {
-                    counts[pid] += share;
-                }
-            }
+        if ambig.is_empty() {
+            return (psi, counts);
         }
 
-        update_psi(&counts, &mut psi);
-        let max_d = psi
-            .iter()
-            .zip(prev_psi.iter())
-            .map(|(a, b)| (a - b).abs())
-            .fold(0.0f64, f64::max);
-        if max_d < 1e-6 {
-            break;
+        let mut prev_psi = vec![0.0f64; n_tot];
+        let mut owned_plan = if plan.is_none() && ambig.groups.len() >= 4 {
+            Some(DenomPlan::new(ambig))
+        } else {
+            None
+        };
+        let mut plan_ref = plan.take().or(owned_plan.as_mut());
+        for _ in 0..max_iters {
+            std::mem::swap(&mut prev_psi, &mut psi);
+            counts.copy_from_slice(&uniq);
+            if let Some(p) = plan_ref.as_deref_mut() {
+                local_em_e_step_planned(ambig, p, &prev_psi, &mut counts);
+            } else {
+                local_em_e_step(ambig, &prev_psi, &mut counts);
+            }
+
+            let mut s = 0.0;
+            for ((out_v, &c), &el) in psi.iter_mut().zip(&counts).zip(&eff_len) {
+                let alpha = a0 + c.max(0.0);
+                let v = if alpha > 1e-12 {
+                    digamma(alpha).exp() / el
+                } else {
+                    0.0
+                };
+                *out_v = v;
+                s += v;
+            }
+            let mut max_d = 0.0f64;
+            if s > 0.0 {
+                for (v, &prev) in psi.iter_mut().zip(&prev_psi) {
+                    let nv = *v / s;
+                    *v = nv;
+                    max_d = max_d.max((nv - prev).abs());
+                }
+            } else {
+                for (&v, &prev) in psi.iter().zip(&prev_psi) {
+                    max_d = max_d.max((v - prev).abs());
+                }
+            }
+            if max_d < 1e-6 {
+                break;
+            }
+        }
+    } else {
+        let mut s = 0.0;
+        for ((out_v, &c), &el) in psi.iter_mut().zip(&counts).zip(&eff_len) {
+            let v = c.max(0.0) / el;
+            *out_v = v;
+            s += v;
+        }
+        if s > 0.0 {
+            for v in &mut psi {
+                *v /= s;
+            }
+        }
+        if ambig.is_empty() {
+            return (psi, counts);
+        }
+
+        let mut prev_psi = vec![0.0f64; n_tot];
+        let mut owned_plan = if plan.is_none() && ambig.groups.len() >= 4 {
+            Some(DenomPlan::new(ambig))
+        } else {
+            None
+        };
+        let mut plan_ref = plan.take().or(owned_plan.as_mut());
+        for _ in 0..max_iters {
+            std::mem::swap(&mut prev_psi, &mut psi);
+            counts.copy_from_slice(&uniq);
+            if let Some(p) = plan_ref.as_deref_mut() {
+                local_em_e_step_planned(ambig, p, &prev_psi, &mut counts);
+            } else {
+                local_em_e_step(ambig, &prev_psi, &mut counts);
+            }
+
+            let mut s = 0.0;
+            for ((out_v, &c), &el) in psi.iter_mut().zip(&counts).zip(&eff_len) {
+                let v = c.max(0.0) / el;
+                *out_v = v;
+                s += v;
+            }
+            let mut max_d = 0.0f64;
+            if s > 0.0 {
+                for (v, &prev) in psi.iter_mut().zip(&prev_psi) {
+                    let nv = *v / s;
+                    *v = nv;
+                    max_d = max_d.max((nv - prev).abs());
+                }
+            } else {
+                for (&v, &prev) in psi.iter().zip(&prev_psi) {
+                    max_d = max_d.max((v - prev).abs());
+                }
+            }
+            if max_d < 1e-6 {
+                break;
+            }
         }
     }
 
@@ -1347,60 +1755,61 @@ fn quantify_tandem_utr(
         );
     }
 
-    // Build nested UTR paths (TS grows backward from end_n..start_n; TE grows forward from start_n..end_n)
-    let mut paths: Vec<Vec<u16>> = Vec::with_capacity(seg_len);
-    let mut cur_set: Vec<u16> = Vec::new();
-    for step in 0..seg_len {
-        let nid = if motif == EdgeMotif::TS {
-            (end_n - step) as u16
-        } else {
-            (start_n + step) as u16
-        };
-        cur_set.push(nid);
-        cur_set.sort_unstable();
-        paths.push(cur_set.clone());
-    }
-
+    // Nested UTR paths are suffix ranges:
+    // - TS: path `pi` covers `[end_n - pi ..= end_n]`, so node `n` belongs to `pi in (end_n - n)..seg_len`
+    //   and adjacent edge `(src, src+1)` belongs to `pi in (end_n - src)..seg_len`.
+    // - TE: path `pi` covers `[start_n ..= start_n + pi]`, so node `n` belongs to `pi in (n - start_n)..seg_len`
+    //   and adjacent edge `(src, src+1)` belongs to `pi in (dst - start_n)..seg_len`.
     let mut eff_lens = vec![0.0f64; seg_len];
     let mut uniq_cnt = vec![0.0f64; seg_len];
-    let mut ambig: Vec<(Vec<usize>, f64)> = Vec::new();
+    let mut node_grp_by_lo: SmallVec<[u16; 64]> = smallvec![u16::MAX; seg_len];
+    let mut ambig = AmbigRuns::new();
     let mut total_cnt = 0.0f64;
 
     for n in start_n..=end_n {
-        let nid = n as u16;
         let c = local_node_cnt[n];
         total_cnt += c;
-        let mut compat = Vec::new();
-        for (pi, p) in paths.iter().enumerate() {
-            if p.binary_search(&nid).is_ok() {
-                compat.push(pi);
-                eff_lens[pi] += nodes[n].len as f64;
-            }
+        let lo = if motif == EdgeMotif::TS {
+            end_n - n
+        } else {
+            n - start_n
+        };
+        let n_len = nodes[n].len as f64;
+        for el in &mut eff_lens[lo..seg_len] {
+            *el += n_len;
         }
-        if compat.len() == 1 {
-            uniq_cnt[compat[0]] += c;
-        } else if compat.len() > 1 && c > 0.0 {
-            ambig.push((compat, c));
+        let cnt_compat = seg_len - lo;
+        if cnt_compat == 1 {
+            uniq_cnt[lo] += c;
+        } else if cnt_compat > 1 && c > 0.0 {
+            let gi = ambig.groups.len();
+            ambig.push_single_run(lo as u32, seg_len as u32, c);
+            if gi < u16::MAX as usize {
+                node_grp_by_lo[lo] = gi as u16;
+            }
         }
     }
 
     for e in linear_edges {
-        if (e.src as usize) >= start_n && (e.dst as usize) <= end_n {
-            let mut compat = Vec::new();
-            for (pi, p) in paths.iter().enumerate() {
-                if let Ok(pos) = p.binary_search(&e.src) {
-                    if pos + 1 < p.len() && p[pos + 1] == e.dst {
-                        compat.push(pi);
-                    }
-                }
-            }
-            if !compat.is_empty() {
-                total_cnt += e.count;
-            }
-            if compat.len() == 1 {
-                uniq_cnt[compat[0]] += e.count;
-            } else if compat.len() > 1 && e.count > 0.0 {
-                ambig.push((compat, e.count));
+        let src = e.src as usize;
+        let dst = e.dst as usize;
+        if src >= start_n && dst <= end_n && dst == src + 1 {
+            let lo = if motif == EdgeMotif::TS {
+                end_n - src
+            } else {
+                dst - start_n
+            };
+            total_cnt += e.count;
+            let cnt_compat = seg_len - lo;
+            if cnt_compat == 1 {
+                uniq_cnt[lo] += e.count;
+            } else if cnt_compat > 1 && e.count > 0.0 {
+                ambig.push_single_run_with_denom_src(
+                    lo as u32,
+                    seg_len as u32,
+                    e.count,
+                    node_grp_by_lo[lo],
+                );
             }
         }
     }
@@ -1412,6 +1821,16 @@ fn quantify_tandem_utr(
             .collect();
         return (evts, next_i);
     }
+
+    let paths: Vec<Vec<u16>> = (0..seg_len)
+        .map(|step| {
+            if motif == EdgeMotif::TS {
+                ((end_n - step) as u16..=end_n as u16).collect()
+            } else {
+                (start_n as u16..=(start_n + step) as u16).collect()
+            }
+        })
+        .collect();
 
     let reduced: Vec<ReducedPath> = paths
         .iter()

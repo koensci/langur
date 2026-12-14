@@ -587,12 +587,59 @@ pub fn solve_cc_vbem(
     graph.solve(idx, tx_eff_len, cfg, warm_start)
 }
 
+/// Cached `(digamma, exp(digamma), ln_gamma)` at `alpha0 = vb_prior + 0.0` for
+/// transcripts whose count is clamped to `0.0` (or tiny enough that `vb_prior + xi == alpha0`).
+/// When disabled (`use_em` or `alpha0 <= 1e-12`), `alpha0` is `NaN` so `alpha == zero.alpha0`
+/// is always false without an extra branch.
+#[derive(Clone, Copy)]
+struct VbZeroCache {
+    alpha0: f64,
+    psi: f64,
+    ep: f64,
+    lg: f64,
+}
+
+impl Default for VbZeroCache {
+    fn default() -> Self {
+        Self::disabled()
+    }
+}
+
+impl VbZeroCache {
+    #[inline]
+    fn disabled() -> Self {
+        Self {
+            alpha0: f64::NAN,
+            psi: 0.0,
+            ep: 0.0,
+            lg: 0.0,
+        }
+    }
+
+    #[inline]
+    fn new(cfg: &VbemConfig) -> Self {
+        let alpha0 = cfg.vb_prior + 0.0;
+        if !cfg.use_em && alpha0 > 1e-12 {
+            let psi = digamma(alpha0);
+            Self {
+                alpha0,
+                psi,
+                ep: psi.exp(),
+                lg: ln_gamma(alpha0),
+            }
+        } else {
+            Self::disabled()
+        }
+    }
+}
+
 /// Reusable per-worker scratch buffers for small/serial connected components.
 #[derive(Default)]
 struct SerialCompScratch {
     eff_lens: Vec<f64>,
     inv_eff_lens: Vec<f64>,
     ln_eff_lens: Vec<f64>,
+    zero_w_div: Vec<f64>,
     x: Vec<f64>,
     x1: Vec<f64>,
     x2: Vec<f64>,
@@ -600,17 +647,36 @@ struct SerialCompScratch {
     x_next: Vec<f64>,
     weights: Vec<f64>,
     w_cache: Vec<f64>,
+    w_cache_b: Vec<f64>,
     exp_psi_cur: Vec<f64>,
     exp_psi_next: Vec<f64>,
     exp_psi_x2: Vec<f64>,
+    zero_valid: bool,
+    zero_prior_bits: u64,
+    zero_cache: VbZeroCache,
 }
 
 impl SerialCompScratch {
+    #[inline]
+    fn get_zero_cache(&mut self, cfg: &VbemConfig) -> VbZeroCache {
+        if cfg.use_em {
+            return VbZeroCache::disabled();
+        }
+        let bits = cfg.vb_prior.to_bits();
+        if !self.zero_valid || self.zero_prior_bits != bits {
+            self.zero_cache = VbZeroCache::new(cfg);
+            self.zero_prior_bits = bits;
+            self.zero_valid = true;
+        }
+        self.zero_cache
+    }
+
     fn resize_for(&mut self, m: usize, use_em: bool) {
         self.eff_lens.resize(m, 0.0);
         self.inv_eff_lens.resize(m, 0.0);
         if !use_em {
             self.ln_eff_lens.resize(m, 0.0);
+            self.zero_w_div.resize(m, 0.0);
             self.exp_psi_cur.resize(m, 0.0);
             self.exp_psi_next.resize(m, 0.0);
             self.exp_psi_x2.resize(m, 0.0);
@@ -622,6 +688,7 @@ impl SerialCompScratch {
         self.x_next.resize(m, 0.0);
         self.weights.resize(m, 0.0);
         self.w_cache.resize(m, 0.0);
+        self.w_cache_b.resize(m, 0.0);
     }
 }
 
@@ -637,6 +704,7 @@ fn solve_single_component_serial(
 ) -> usize {
     let m = comp.tx_ids.len();
     let n_ecs = comp.ec_counts.len();
+    let zero = s.get_zero_cache(cfg);
     s.resize_for(m, cfg.use_em);
 
     for i in 0..m {
@@ -646,6 +714,7 @@ fn solve_single_component_serial(
         s.inv_eff_lens[i] = 1.0 / el;
         if !cfg.use_em {
             s.ln_eff_lens[i] = el.ln();
+            s.zero_w_div[i] = zero.ep / el;
         }
     }
 
@@ -696,6 +765,7 @@ fn solve_single_component_serial(
             comp,
             &s.inv_eff_lens[..m],
             cfg,
+            &zero,
             &s.x[..m],
             &mut s.x1[..m],
             &mut s.weights[..m],
@@ -709,6 +779,7 @@ fn solve_single_component_serial(
             comp,
             &s.inv_eff_lens[..m],
             cfg,
+            &zero,
             &s.x1[..m],
             &mut s.x2[..m],
             &mut s.weights[..m],
@@ -756,30 +827,27 @@ fn solve_single_component_serial(
                 comp,
                 &s.inv_eff_lens[..m],
                 cfg,
+                &zero,
                 &s.x_cand[..m],
                 &mut s.x_next[..m],
                 &mut s.weights[..m],
                 None,
             );
-            let (obj_next, next_psi_ok) = eval_comp_objective_serial(
+            let ((obj_next, next_psi_ok), (obj_x2, x2_psi_ok)) = eval_comp_objective_serial(
                 &s.x_next[..m],
+                &s.x2[..m],
                 comp,
                 &s.eff_lens[..m],
                 &s.ln_eff_lens,
+                &s.zero_w_div,
                 cfg,
+                &zero,
                 &mut s.w_cache[..m],
+                &mut s.w_cache_b[..m],
                 &mut s.exp_psi_next,
+                &mut s.exp_psi_x2,
             );
             if obj_next.is_finite() {
-                let (obj_x2, x2_psi_ok) = eval_comp_objective_serial(
-                    &s.x2[..m],
-                    comp,
-                    &s.eff_lens[..m],
-                    &s.ln_eff_lens,
-                    cfg,
-                    &mut s.w_cache[..m],
-                    &mut s.exp_psi_x2,
-                );
                 if obj_x2.is_finite() && obj_next >= obj_x2 - 1e-7 {
                     let diff = max_rel_diff(&s.x[..m], &s.x_next[..m]);
                     std::mem::swap(&mut s.x, &mut s.x_next);
@@ -821,10 +889,12 @@ fn solve_single_component_serial(
 }
 
 #[inline]
+#[allow(clippy::too_many_arguments)]
 fn em_step_serial(
     comp: &ComponentGraph,
     inv_eff_lens: &[f64],
     cfg: &VbemConfig,
+    zero: &VbZeroCache,
     src: &[f64],
     dst: &mut [f64],
     wbuf: &mut [f64],
@@ -840,9 +910,14 @@ fn em_step_serial(
             wbuf[i] = exp_psi[i] * inv_eff_lens[i];
         }
     } else {
+        let vb_prior = cfg.vb_prior;
+        let alpha0 = zero.alpha0;
+        let zero_ep = zero.ep;
         for i in 0..m {
-            let alpha = cfg.vb_prior + src[i].max(0.0);
-            wbuf[i] = if alpha > 1e-12 {
+            let alpha = vb_prior + src[i].max(0.0);
+            wbuf[i] = if alpha == alpha0 {
+                zero_ep * inv_eff_lens[i]
+            } else if alpha > 1e-12 {
                 digamma(alpha).exp() * inv_eff_lens[i]
             } else {
                 0.0
@@ -909,110 +984,244 @@ fn em_step_serial(
 }
 
 #[inline]
+#[allow(clippy::too_many_arguments)]
 fn eval_comp_objective_serial(
-    src: &[f64],
+    src_a: &[f64],
+    src_b: &[f64],
     comp: &ComponentGraph,
     eff_lens: &[f64],
     ln_eff_lens: &[f64],
+    zero_w_div: &[f64],
     cfg: &VbemConfig,
-    w_cache: &mut [f64],
-    exp_psi_out: &mut [f64],
-) -> (f64, bool) {
+    zero: &VbZeroCache,
+    w_cache_a: &mut [f64],
+    w_cache_b: &mut [f64],
+    exp_psi_a: &mut [f64],
+    exp_psi_b: &mut [f64],
+) -> ((f64, bool), (f64, bool)) {
     let m = comp.tx_ids.len();
     let n_ecs = comp.ec_counts.len();
     let n_u = comp.n_unweighted_ecs;
     let w_base = comp.weighted_member_base;
-    let mut obj = 0.0f64;
+    let mut obj_a = 0.0f64;
+    let mut obj_b = 0.0f64;
+    let mut b_tx_ok = true;
+
     if cfg.use_em {
         for i in 0..m {
-            let w = src[i].max(0.0) / eff_lens[i];
-            w_cache[i] = w;
+            let el = eff_lens[i];
             let u = comp.uniq_counts[i];
+            let xia = src_a[i].max(0.0);
+            let wa = xia / el;
+            w_cache_a[i] = wa;
+            let mut t_a = 0.0f64;
             if u > 0.0 {
-                if w <= 0.0 {
-                    return (f64::NEG_INFINITY, false);
+                if wa <= 0.0 {
+                    return ((f64::NEG_INFINITY, false), (f64::NEG_INFINITY, false));
                 }
-                obj += u * w.ln();
+                t_a = u * wa.ln();
+                obj_a += t_a;
+            }
+            if b_tx_ok {
+                let xib = src_b[i].max(0.0);
+                if xib == xia {
+                    w_cache_b[i] = wa;
+                    if u > 0.0 {
+                        obj_b += t_a;
+                    }
+                } else {
+                    let wb = xib / el;
+                    w_cache_b[i] = wb;
+                    if u > 0.0 {
+                        if wb <= 0.0 {
+                            b_tx_ok = false;
+                            obj_b = f64::NEG_INFINITY;
+                        } else {
+                            obj_b += u * wb.ln();
+                        }
+                    }
+                }
             }
         }
-        for e in 0..n_u {
-            let cnt = comp.ec_counts[e];
-            let members = &comp.ec_members[comp.ec_offsets[e]..comp.ec_offsets[e + 1]];
-            let mut s = 0.0f64;
-            for &t in members {
-                s += w_cache[t as usize];
-            }
-            if s <= 0.0 {
-                return (f64::NEG_INFINITY, false);
-            }
-            obj += cnt * s.ln();
-        }
-        for e in n_u..n_ecs {
-            let cnt = comp.ec_counts[e];
-            let start = comp.ec_offsets[e];
-            let end = comp.ec_offsets[e + 1];
-            let members = &comp.ec_members[start..end];
-            let aux = &comp.ec_aux_weights[start - w_base..end - w_base];
-            let mut s = 0.0f64;
-            for (&t, &aw) in members.iter().zip(aux.iter()) {
-                s += w_cache[t as usize] * (aw as f64);
-            }
-            if s <= 0.0 {
-                return (f64::NEG_INFINITY, false);
-            }
-            obj += cnt * s.ln();
-        }
-        (obj, false)
     } else {
+        let vb_prior = cfg.vb_prior;
+        let alpha0 = zero.alpha0;
+        let zero_psi = zero.psi;
+        let zero_ep = zero.ep;
+        let zero_lg = zero.lg;
         for i in 0..m {
-            let xi = src[i].max(0.0);
-            let alpha = cfg.vb_prior + xi;
-            if alpha > 1e-12 {
-                let psi = digamma(alpha);
-                obj += ln_gamma(alpha) - xi * psi;
-                let exp_psi = psi.exp();
-                exp_psi_out[i] = exp_psi;
-                w_cache[i] = exp_psi / eff_lens[i];
-                let u = comp.uniq_counts[i];
+            let u = comp.uniq_counts[i];
+            let xia = src_a[i].max(0.0);
+            let alpha_a = vb_prior + xia;
+            let xib = src_b[i].max(0.0);
+            let alpha_b = vb_prior + xib;
+
+            if b_tx_ok && alpha_a == alpha0 && alpha_b == alpha0 {
+                let wa = zero_w_div[i];
+                obj_a += zero_lg - xia * zero_psi;
+                obj_b += zero_lg - xib * zero_psi;
+                exp_psi_a[i] = zero_ep;
+                exp_psi_b[i] = zero_ep;
+                w_cache_a[i] = wa;
+                w_cache_b[i] = wa;
                 if u > 0.0 {
-                    obj += u * (psi - ln_eff_lens[i]);
+                    let t2 = u * (zero_psi - ln_eff_lens[i]);
+                    obj_a += t2;
+                    obj_b += t2;
                 }
-            } else if comp.uniq_counts[i] > 0.0 {
-                return (f64::NEG_INFINITY, false);
+            } else if alpha_a > 1e-12 {
+                let (psi_a, ep_a, lg_a, wa) = if alpha_a == alpha0 {
+                    (zero_psi, zero_ep, zero_lg, zero_w_div[i])
+                } else {
+                    let p = digamma(alpha_a);
+                    let ep = p.exp();
+                    (p, ep, ln_gamma(alpha_a), ep / eff_lens[i])
+                };
+                obj_a += lg_a - xia * psi_a;
+                exp_psi_a[i] = ep_a;
+                w_cache_a[i] = wa;
+                let mut t2_a = 0.0f64;
+                if u > 0.0 {
+                    t2_a = u * (psi_a - ln_eff_lens[i]);
+                    obj_a += t2_a;
+                }
+                if b_tx_ok {
+                    if alpha_b == alpha_a {
+                        obj_b += lg_a - xib * psi_a;
+                        exp_psi_b[i] = ep_a;
+                        w_cache_b[i] = wa;
+                        if u > 0.0 {
+                            obj_b += t2_a;
+                        }
+                    } else if alpha_b == alpha0 {
+                        obj_b += zero_lg - xib * zero_psi;
+                        exp_psi_b[i] = zero_ep;
+                        w_cache_b[i] = zero_w_div[i];
+                        if u > 0.0 {
+                            obj_b += u * (zero_psi - ln_eff_lens[i]);
+                        }
+                    } else if alpha_b > 1e-12 {
+                        let psi_b = digamma(alpha_b);
+                        obj_b += ln_gamma(alpha_b) - xib * psi_b;
+                        let ep_b = psi_b.exp();
+                        exp_psi_b[i] = ep_b;
+                        w_cache_b[i] = ep_b / eff_lens[i];
+                        if u > 0.0 {
+                            obj_b += u * (psi_b - ln_eff_lens[i]);
+                        }
+                    } else if u > 0.0 {
+                        b_tx_ok = false;
+                        obj_b = f64::NEG_INFINITY;
+                    } else {
+                        exp_psi_b[i] = 0.0;
+                        w_cache_b[i] = 0.0;
+                    }
+                }
+            } else if u > 0.0 {
+                return ((f64::NEG_INFINITY, false), (f64::NEG_INFINITY, false));
             } else {
-                exp_psi_out[i] = 0.0;
-                w_cache[i] = 0.0;
+                exp_psi_a[i] = 0.0;
+                w_cache_a[i] = 0.0;
+                if b_tx_ok {
+                    if alpha_b == alpha0 {
+                        obj_b += zero_lg - xib * zero_psi;
+                        exp_psi_b[i] = zero_ep;
+                        w_cache_b[i] = zero_w_div[i];
+                    } else if alpha_b > 1e-12 {
+                        let psi_b = digamma(alpha_b);
+                        obj_b += ln_gamma(alpha_b) - xib * psi_b;
+                        let ep_b = psi_b.exp();
+                        exp_psi_b[i] = ep_b;
+                        w_cache_b[i] = ep_b / eff_lens[i];
+                    } else {
+                        exp_psi_b[i] = 0.0;
+                        w_cache_b[i] = 0.0;
+                    }
+                }
             }
         }
-        for e in 0..n_u {
-            let cnt = comp.ec_counts[e];
-            let members = &comp.ec_members[comp.ec_offsets[e]..comp.ec_offsets[e + 1]];
-            let mut s = 0.0f64;
-            for &t in members {
-                s += w_cache[t as usize];
-            }
-            if s <= 0.0 {
-                return (f64::NEG_INFINITY, true);
-            }
-            obj += cnt * s.ln();
-        }
-        for e in n_u..n_ecs {
-            let cnt = comp.ec_counts[e];
-            let start = comp.ec_offsets[e];
-            let end = comp.ec_offsets[e + 1];
-            let members = &comp.ec_members[start..end];
-            let aux = &comp.ec_aux_weights[start - w_base..end - w_base];
-            let mut s = 0.0f64;
-            for (&t, &aw) in members.iter().zip(aux.iter()) {
-                s += w_cache[t as usize] * (aw as f64);
-            }
-            if s <= 0.0 {
-                return (f64::NEG_INFINITY, true);
-            }
-            obj += cnt * s.ln();
-        }
-        (obj, true)
     }
+
+    let a_psi_ok = !cfg.use_em;
+    let b_psi_ok = !cfg.use_em && b_tx_ok;
+    let mut b_ec_ok = b_tx_ok;
+
+    for e in 0..n_u {
+        let cnt = comp.ec_counts[e];
+        let members = &comp.ec_members[comp.ec_offsets[e]..comp.ec_offsets[e + 1]];
+        if b_ec_ok {
+            let mut sa = 0.0f64;
+            let mut sb = 0.0f64;
+            for &t in members {
+                let ti = t as usize;
+                sa += w_cache_a[ti];
+                sb += w_cache_b[ti];
+            }
+            if sa <= 0.0 {
+                return ((f64::NEG_INFINITY, a_psi_ok), (f64::NEG_INFINITY, false));
+            }
+            let ta = cnt * sa.ln();
+            obj_a += ta;
+            if sb == sa {
+                obj_b += ta;
+            } else if sb <= 0.0 {
+                b_ec_ok = false;
+                obj_b = f64::NEG_INFINITY;
+            } else {
+                obj_b += cnt * sb.ln();
+            }
+        } else {
+            let mut sa = 0.0f64;
+            for &t in members {
+                sa += w_cache_a[t as usize];
+            }
+            if sa <= 0.0 {
+                return ((f64::NEG_INFINITY, a_psi_ok), (f64::NEG_INFINITY, false));
+            }
+            obj_a += cnt * sa.ln();
+        }
+    }
+    for e in n_u..n_ecs {
+        let cnt = comp.ec_counts[e];
+        let start = comp.ec_offsets[e];
+        let end = comp.ec_offsets[e + 1];
+        let members = &comp.ec_members[start..end];
+        let aux = &comp.ec_aux_weights[start - w_base..end - w_base];
+        if b_ec_ok {
+            let mut sa = 0.0f64;
+            let mut sb = 0.0f64;
+            for (&t, &aw) in members.iter().zip(aux.iter()) {
+                let ti = t as usize;
+                let aw_f = aw as f64;
+                sa += w_cache_a[ti] * aw_f;
+                sb += w_cache_b[ti] * aw_f;
+            }
+            if sa <= 0.0 {
+                return ((f64::NEG_INFINITY, a_psi_ok), (f64::NEG_INFINITY, false));
+            }
+            let ta = cnt * sa.ln();
+            obj_a += ta;
+            if sb == sa {
+                obj_b += ta;
+            } else if sb <= 0.0 {
+                b_ec_ok = false;
+                obj_b = f64::NEG_INFINITY;
+            } else {
+                obj_b += cnt * sb.ln();
+            }
+        } else {
+            let mut sa = 0.0f64;
+            for (&t, &aw) in members.iter().zip(aux.iter()) {
+                sa += w_cache_a[t as usize] * (aw as f64);
+            }
+            if sa <= 0.0 {
+                return ((f64::NEG_INFINITY, a_psi_ok), (f64::NEG_INFINITY, false));
+            }
+            obj_a += cnt * sa.ln();
+        }
+    }
+
+    ((obj_a, a_psi_ok), (obj_b, b_psi_ok))
 }
 
 /// Process-wide lock ensuring at most one large component claims persistent rayon workers at a time
@@ -1181,9 +1390,15 @@ fn solve_single_component_par(
     let tx_chunk = (m / (n_workers * 8)).clamp(32, 256);
     let ec_chunk = (n_ecs / (n_workers * 8)).clamp(32, 256);
 
+    let zero = VbZeroCache::new(cfg);
     let mut eff_lens = vec![0.0f64; m];
     let mut inv_eff_lens = vec![0.0f64; m];
     let mut ln_eff_lens = if cfg.use_em {
+        Vec::new()
+    } else {
+        vec![0.0f64; m]
+    };
+    let mut zero_w_div = if cfg.use_em {
         Vec::new()
     } else {
         vec![0.0f64; m]
@@ -1194,6 +1409,7 @@ fn solve_single_component_par(
         inv_eff_lens[i] = 1.0 / el;
         if !cfg.use_em {
             ln_eff_lens[i] = el.ln();
+            zero_w_div[i] = zero.ep / el;
         }
     }
 
@@ -1290,6 +1506,7 @@ fn solve_single_component_par(
     let eff_lens_ref = &eff_lens;
     let inv_eff_lens_ref = &inv_eff_lens;
     let ln_eff_lens_ref = &ln_eff_lens;
+    let zero_w_div_ref = &zero_w_div;
     let state_bufs_ref = &state_bufs;
     let x1_ref = &x1_buf;
     let wbuf_ref = &wbuf;
@@ -1337,6 +1554,10 @@ fn solve_single_component_par(
         let use_em = cfg.use_em;
         let vb_prior = cfg.vb_prior;
         let rel_tol = cfg.rel_tol;
+        let alpha0 = zero.alpha0;
+        let zero_psi = zero.psi;
+        let zero_ep = zero.ep;
+        let zero_lg = zero.lg;
 
         let mut x_slot: usize = 0;
         let mut x2_slot: usize = 1;
@@ -1363,7 +1584,9 @@ fn solve_single_component_par(
                 for (off, &inv_l) in inv_eff_lens_ref[start..end].iter().enumerate() {
                     let i = start + off;
                     let alpha = vb_prior + load_f64(x_arr, i).max(0.0);
-                    let w = if alpha > 1e-12 {
+                    let w = if alpha == alpha0 {
+                        zero_ep * inv_l
+                    } else if alpha > 1e-12 {
                         digamma(alpha).exp() * inv_l
                     } else {
                         0.0
@@ -1472,7 +1695,9 @@ fn solve_single_component_par(
                         acc.max(0.0) * inv_eff_lens_ref[t]
                     } else {
                         let alpha = vb_prior + acc.max(0.0);
-                        if alpha > 1e-12 {
+                        if alpha == alpha0 {
+                            zero_ep * inv_eff_lens_ref[t]
+                        } else if alpha > 1e-12 {
                             digamma(alpha).exp() * inv_eff_lens_ref[t]
                         } else {
                             0.0
@@ -1641,7 +1866,9 @@ fn solve_single_component_par(
                         for (off, &inv_l) in inv_eff_lens_ref[start..end].iter().enumerate() {
                             let i = start + off;
                             let alpha = vb_prior + load_f64(x_arr, i).max(0.0);
-                            let w = if alpha > 1e-12 {
+                            let w = if alpha == alpha0 {
+                                zero_ep * inv_l
+                            } else if alpha > 1e-12 {
                                 digamma(alpha).exp() * inv_l
                             } else {
                                 0.0
@@ -1683,7 +1910,9 @@ fn solve_single_component_par(
                         xc * inv_l
                     } else {
                         let a = vb_prior + xc;
-                        if a > 1e-12 {
+                        if a == alpha0 {
+                            zero_ep * inv_l
+                        } else if a > 1e-12 {
                             digamma(a).exp() * inv_l
                         } else {
                             0.0
@@ -1736,7 +1965,9 @@ fn solve_single_component_par(
                         for (off, &inv_l) in inv_eff_lens_ref[start..end].iter().enumerate() {
                             let i = start + off;
                             let a = vb_prior + load_f64(x_new, i).max(0.0);
-                            let w = if a > 1e-12 {
+                            let w = if a == alpha0 {
+                                zero_ep * inv_l
+                            } else if a > 1e-12 {
                                 digamma(a).exp() * inv_l
                             } else {
                                 0.0
@@ -1841,78 +2072,165 @@ fn solve_single_component_par(
                     }
                     store_f64(xnext_arr, t, acc);
 
-                    let el = eff_lens_ref[t];
                     let u = uniq_counts[t];
                     let x2t = load_f64(x2_arr, t);
                     if use_em {
-                        let va = acc.max(0.0) / el;
+                        let el = eff_lens_ref[t];
+                        let xia = acc.max(0.0);
+                        let va = xia / el;
                         store_f64(w_cache_a_ref, t, va);
-                        if u > 0.0 {
+                        let mut t1_a = 0.0f64;
+                        let flg_a = if u > 0.0 {
                             if va <= 0.0 {
-                                tx_flg_a_ref[t].store(3, Ordering::Relaxed);
+                                3u8
                             } else {
-                                store_f64(tx_t1_a_ref, t, u * va.ln());
-                                tx_flg_a_ref[t].store(1, Ordering::Relaxed);
+                                t1_a = u * va.ln();
+                                store_f64(tx_t1_a_ref, t, t1_a);
+                                1u8
                             }
                         } else {
-                            tx_flg_a_ref[t].store(0, Ordering::Relaxed);
-                        }
+                            0u8
+                        };
+                        tx_flg_a_ref[t].store(flg_a, Ordering::Relaxed);
 
-                        let vb = x2t.max(0.0) / el;
-                        store_f64(w_cache_b_ref, t, vb);
-                        if u > 0.0 {
-                            if vb <= 0.0 {
-                                tx_flg_b_ref[t].store(3, Ordering::Relaxed);
-                            } else {
-                                store_f64(tx_t1_b_ref, t, u * vb.ln());
-                                tx_flg_b_ref[t].store(1, Ordering::Relaxed);
+                        let xib = x2t.max(0.0);
+                        if xib == xia {
+                            store_f64(w_cache_b_ref, t, va);
+                            if flg_a == 1 {
+                                store_f64(tx_t1_b_ref, t, t1_a);
                             }
+                            tx_flg_b_ref[t].store(flg_a, Ordering::Relaxed);
                         } else {
-                            tx_flg_b_ref[t].store(0, Ordering::Relaxed);
+                            let vb = xib / el;
+                            store_f64(w_cache_b_ref, t, vb);
+                            if u > 0.0 {
+                                if vb <= 0.0 {
+                                    tx_flg_b_ref[t].store(3, Ordering::Relaxed);
+                                } else {
+                                    store_f64(tx_t1_b_ref, t, u * vb.ln());
+                                    tx_flg_b_ref[t].store(1, Ordering::Relaxed);
+                                }
+                            } else {
+                                tx_flg_b_ref[t].store(0, Ordering::Relaxed);
+                            }
                         }
                     } else {
-                        let ln_el = ln_eff_lens_ref[t];
                         let psi_a_arr = &psi_bufs_ref[psi_a_slot];
                         let psi_b_arr = &psi_bufs_ref[psi_b_slot];
 
                         let xia = acc.max(0.0);
                         let alpha_a = vb_prior + xia;
-                        if alpha_a > 1e-12 {
-                            let psi = digamma(alpha_a);
-                            store_f64(tx_t1_a_ref, t, ln_gamma(alpha_a) - xia * psi);
-                            let ep = psi.exp();
-                            store_f64(psi_a_arr, t, ep);
-                            store_f64(w_cache_a_ref, t, ep / el);
+                        let xib = x2t.max(0.0);
+                        let alpha_b = vb_prior + xib;
+
+                        if alpha_a == alpha0 && alpha_b == alpha0 {
+                            let wa = zero_w_div_ref[t];
+                            store_f64(tx_t1_a_ref, t, zero_lg - xia * zero_psi);
+                            store_f64(tx_t1_b_ref, t, zero_lg - xib * zero_psi);
+                            store_f64(psi_a_arr, t, zero_ep);
+                            store_f64(psi_b_arr, t, zero_ep);
+                            store_f64(w_cache_a_ref, t, wa);
+                            store_f64(w_cache_b_ref, t, wa);
                             if u > 0.0 {
-                                store_f64(tx_t2_a_ref, t, u * (psi - ln_el));
+                                let t2 = u * (zero_psi - ln_eff_lens_ref[t]);
+                                store_f64(tx_t2_a_ref, t, t2);
+                                store_f64(tx_t2_b_ref, t, t2);
                                 tx_flg_a_ref[t].store(2, Ordering::Relaxed);
+                                tx_flg_b_ref[t].store(2, Ordering::Relaxed);
                             } else {
                                 tx_flg_a_ref[t].store(1, Ordering::Relaxed);
+                                tx_flg_b_ref[t].store(1, Ordering::Relaxed);
+                            }
+                        } else if alpha_a > 1e-12 {
+                            let (psi_a, ep_a, lg_a, wa) = if alpha_a == alpha0 {
+                                (zero_psi, zero_ep, zero_lg, zero_w_div_ref[t])
+                            } else {
+                                let p = digamma(alpha_a);
+                                let ep = p.exp();
+                                (p, ep, ln_gamma(alpha_a), ep / eff_lens_ref[t])
+                            };
+                            store_f64(tx_t1_a_ref, t, lg_a - xia * psi_a);
+                            store_f64(psi_a_arr, t, ep_a);
+                            store_f64(w_cache_a_ref, t, wa);
+                            let mut t2_a = 0.0f64;
+                            let flg_a = if u > 0.0 {
+                                t2_a = u * (psi_a - ln_eff_lens_ref[t]);
+                                store_f64(tx_t2_a_ref, t, t2_a);
+                                2u8
+                            } else {
+                                1u8
+                            };
+                            tx_flg_a_ref[t].store(flg_a, Ordering::Relaxed);
+
+                            if alpha_b == alpha_a {
+                                store_f64(tx_t1_b_ref, t, lg_a - xib * psi_a);
+                                store_f64(psi_b_arr, t, ep_a);
+                                store_f64(w_cache_b_ref, t, wa);
+                                if u > 0.0 {
+                                    store_f64(tx_t2_b_ref, t, t2_a);
+                                }
+                                tx_flg_b_ref[t].store(flg_a, Ordering::Relaxed);
+                            } else if alpha_b == alpha0 {
+                                store_f64(tx_t1_b_ref, t, zero_lg - xib * zero_psi);
+                                store_f64(psi_b_arr, t, zero_ep);
+                                store_f64(w_cache_b_ref, t, zero_w_div_ref[t]);
+                                if u > 0.0 {
+                                    store_f64(tx_t2_b_ref, t, u * (zero_psi - ln_eff_lens_ref[t]));
+                                    tx_flg_b_ref[t].store(2, Ordering::Relaxed);
+                                } else {
+                                    tx_flg_b_ref[t].store(1, Ordering::Relaxed);
+                                }
+                            } else if alpha_b > 1e-12 {
+                                let psi_b = digamma(alpha_b);
+                                store_f64(tx_t1_b_ref, t, ln_gamma(alpha_b) - xib * psi_b);
+                                let ep_b = psi_b.exp();
+                                store_f64(psi_b_arr, t, ep_b);
+                                store_f64(w_cache_b_ref, t, ep_b / eff_lens_ref[t]);
+                                if u > 0.0 {
+                                    store_f64(tx_t2_b_ref, t, u * (psi_b - ln_eff_lens_ref[t]));
+                                    tx_flg_b_ref[t].store(2, Ordering::Relaxed);
+                                } else {
+                                    tx_flg_b_ref[t].store(1, Ordering::Relaxed);
+                                }
+                            } else {
+                                store_f64(psi_b_arr, t, 0.0);
+                                store_f64(w_cache_b_ref, t, 0.0);
+                                tx_flg_b_ref[t]
+                                    .store(if u > 0.0 { 3 } else { 0 }, Ordering::Relaxed);
                             }
                         } else {
                             store_f64(psi_a_arr, t, 0.0);
                             store_f64(w_cache_a_ref, t, 0.0);
                             tx_flg_a_ref[t].store(if u > 0.0 { 3 } else { 0 }, Ordering::Relaxed);
-                        }
 
-                        let xib = x2t.max(0.0);
-                        let alpha_b = vb_prior + xib;
-                        if alpha_b > 1e-12 {
-                            let psi = digamma(alpha_b);
-                            store_f64(tx_t1_b_ref, t, ln_gamma(alpha_b) - xib * psi);
-                            let ep = psi.exp();
-                            store_f64(psi_b_arr, t, ep);
-                            store_f64(w_cache_b_ref, t, ep / el);
-                            if u > 0.0 {
-                                store_f64(tx_t2_b_ref, t, u * (psi - ln_el));
-                                tx_flg_b_ref[t].store(2, Ordering::Relaxed);
+                            if alpha_b == alpha0 {
+                                store_f64(tx_t1_b_ref, t, zero_lg - xib * zero_psi);
+                                store_f64(psi_b_arr, t, zero_ep);
+                                store_f64(w_cache_b_ref, t, zero_w_div_ref[t]);
+                                if u > 0.0 {
+                                    store_f64(tx_t2_b_ref, t, u * (zero_psi - ln_eff_lens_ref[t]));
+                                    tx_flg_b_ref[t].store(2, Ordering::Relaxed);
+                                } else {
+                                    tx_flg_b_ref[t].store(1, Ordering::Relaxed);
+                                }
+                            } else if alpha_b > 1e-12 {
+                                let psi_b = digamma(alpha_b);
+                                store_f64(tx_t1_b_ref, t, ln_gamma(alpha_b) - xib * psi_b);
+                                let ep_b = psi_b.exp();
+                                store_f64(psi_b_arr, t, ep_b);
+                                store_f64(w_cache_b_ref, t, ep_b / eff_lens_ref[t]);
+                                if u > 0.0 {
+                                    store_f64(tx_t2_b_ref, t, u * (psi_b - ln_eff_lens_ref[t]));
+                                    tx_flg_b_ref[t].store(2, Ordering::Relaxed);
+                                } else {
+                                    tx_flg_b_ref[t].store(1, Ordering::Relaxed);
+                                }
                             } else {
-                                tx_flg_b_ref[t].store(1, Ordering::Relaxed);
+                                store_f64(psi_b_arr, t, 0.0);
+                                store_f64(w_cache_b_ref, t, 0.0);
+                                tx_flg_b_ref[t]
+                                    .store(if u > 0.0 { 3 } else { 0 }, Ordering::Relaxed);
                             }
-                        } else {
-                            store_f64(psi_b_arr, t, 0.0);
-                            store_f64(w_cache_b_ref, t, 0.0);
-                            tx_flg_b_ref[t].store(if u > 0.0 { 3 } else { 0 }, Ordering::Relaxed);
                         }
                     }
                 }
@@ -1939,16 +2257,20 @@ fn solve_single_component_par(
                         sa += load_f64(w_cache_a_ref, ti);
                         sb += load_f64(w_cache_b_ref, ti);
                     }
-                    store_f64(
-                        ec_term_a_ref,
-                        e,
-                        if sa <= 0.0 { f64::NEG_INFINITY } else { cnt * sa.ln() },
-                    );
-                    store_f64(
-                        ec_term_b_ref,
-                        e,
-                        if sb <= 0.0 { f64::NEG_INFINITY } else { cnt * sb.ln() },
-                    );
+                    let ta = if sa <= 0.0 {
+                        f64::NEG_INFINITY
+                    } else {
+                        cnt * sa.ln()
+                    };
+                    store_f64(ec_term_a_ref, e, ta);
+                    let tb = if sb == sa {
+                        ta
+                    } else if sb <= 0.0 {
+                        f64::NEG_INFINITY
+                    } else {
+                        cnt * sb.ln()
+                    };
+                    store_f64(ec_term_b_ref, e, tb);
                 }
                 for e in start.max(n_u_ecs)..end {
                     let es = ec_offsets[e];
@@ -1964,16 +2286,20 @@ fn solve_single_component_par(
                         sa += load_f64(w_cache_a_ref, ti) * aw_f;
                         sb += load_f64(w_cache_b_ref, ti) * aw_f;
                     }
-                    store_f64(
-                        ec_term_a_ref,
-                        e,
-                        if sa <= 0.0 { f64::NEG_INFINITY } else { cnt * sa.ln() },
-                    );
-                    store_f64(
-                        ec_term_b_ref,
-                        e,
-                        if sb <= 0.0 { f64::NEG_INFINITY } else { cnt * sb.ln() },
-                    );
+                    let ta = if sa <= 0.0 {
+                        f64::NEG_INFINITY
+                    } else {
+                        cnt * sa.ln()
+                    };
+                    store_f64(ec_term_a_ref, e, ta);
+                    let tb = if sb == sa {
+                        ta
+                    } else if sb <= 0.0 {
+                        f64::NEG_INFINITY
+                    } else {
+                        cnt * sb.ln()
+                    };
+                    store_f64(ec_term_b_ref, e, tb);
                 }
             }
             if !barrier_ref.wait() {
@@ -2120,7 +2446,9 @@ fn solve_single_component_par(
                     for (off, &inv_l) in inv_eff_lens_ref[start..end].iter().enumerate() {
                         let i = start + off;
                         let a = vb_prior + load_f64(x_cur, i).max(0.0);
-                        let w = if a > 1e-12 {
+                        let w = if a == alpha0 {
+                            zero_ep * inv_l
+                        } else if a > 1e-12 {
                             digamma(a).exp() * inv_l
                         } else {
                             0.0
