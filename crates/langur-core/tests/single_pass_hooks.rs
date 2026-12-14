@@ -328,7 +328,7 @@ chr1\tT\texon\t1401\t1700\t.\t+\t.\tgene_id \"G_DISC\"; transcript_id \"T1\";
     for i in 0..6usize {
         let mut r1 = Vec::new();
         r1.extend_from_slice(&chr[1545 - i..1620]); // 75+i bp ending at 1620
-        r1.extend_from_slice(&vec![b'A'; 20]); // 20 bp non-templated poly(A) tail
+        r1.extend_from_slice(&[b'A'; 20]); // 20 bp non-templated poly(A) tail
         pairs.push((r1, revcomp(&chr[1520..1615])));
     }
 

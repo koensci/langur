@@ -342,7 +342,8 @@ pub fn write_jnc_gz_with_compression(
 ) -> Result<()> {
     let header = b"CHROM\tDONOR_COORD\tACCEPTOR_COORD\tGENEID:NODES:TYPE\tREADCOUNT\tSTRAND\tDistinct_Pos\tMax_Stack\n";
 
-    let mut rows: Vec<(u32, u16, u16, f64, u32, u32)> = final_edges
+    type JncRow = (u32, u16, u16, f64, u32, u32);
+    let mut rows: Vec<JncRow> = final_edges
         .iter()
         .filter(|(_, &(cnt, _, _))| cnt > 0.0)
         .map(|(&(gid, u, v), &(cnt, dpos, mstack))| (gid, u, v, cnt, dpos, mstack))
@@ -351,7 +352,7 @@ pub fn write_jnc_gz_with_compression(
 
     let chunk_size = 4096usize;
     let mut gz = StreamingParallelGzWriter::create_with_compression(path, header, compression)?;
-    let slices: Vec<&[(u32, u16, u16, f64, u32, u32)]> = rows.chunks(chunk_size).collect();
+    let slices: Vec<&[JncRow]> = rows.chunks(chunk_size).collect();
     gz.write_blocks_parallel(&slices, |chunk| {
         let mut buf = String::with_capacity(chunk.len() * 80);
         for &(gid, u, v, cnt, dpos, mstack) in chunk {

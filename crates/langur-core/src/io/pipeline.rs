@@ -2428,7 +2428,7 @@ fn process_single_chunk(
     (shard, sam_lines)
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 #[inline(always)]
 fn record_paired_outcome_inner(
     idx: &MmapIndex,

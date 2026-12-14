@@ -1088,6 +1088,7 @@ fn advance_state_vals(
 /// Count Bernoulli hits in register-local `Xoshiro256++` state `(s0, s1, s2, s3)` across `n_int`
 /// unit trials plus optional fractional trial `frac` where a hit is `next_u64() < thresh_u64`.
 #[inline]
+#[allow(clippy::too_many_arguments)]
 fn count_u64_below_vals(
     mut s0: u64,
     mut s1: u64,
@@ -1582,6 +1583,7 @@ impl EventRng {
     }
 
     /// Exact Knuth Poisson sampler for small rate `lambda` (used only when `lambda < 10.0`).
+    #[allow(clippy::neg_cmp_op_on_partial_ord)]
     fn poisson_small(&mut self, lambda: f64) -> u64 {
         if lambda <= 0.0 {
             return 0;
@@ -1688,6 +1690,7 @@ impl EventRng {
     /// Cold exact per-path replay of a batched Phase 2 `u11` slice on the `< 1e-6` hit or
     /// pairwise false-positive path. Returns `true` if `rem_n` reached `0.0`.
     #[cold]
+    #[allow(clippy::neg_cmp_op_on_partial_ord)]
     fn replay_u11_slice(
         ctx: &mut U11ReplayCtx,
         pi: &[f64],
@@ -1809,8 +1812,7 @@ impl EventRng {
         } else {
             runs.len()
         };
-        for ri in start_ri..limit_ri {
-            let (rlo, rhi) = runs[ri];
+        for (ri, &(rlo, rhi)) in runs.iter().enumerate().take(limit_ri).skip(start_ri) {
             let run_hi = (rhi as usize) - usize::from(ri == last_ri);
             let lo = if ri == start_ri {
                 start_pid
@@ -1829,6 +1831,7 @@ impl EventRng {
     /// `end_i` in `ids`.
     #[cold]
     #[inline(never)]
+    #[allow(clippy::neg_cmp_op_on_partial_ord)]
     fn replay_u11_ids(
         ctx: &mut U11ReplayCtx,
         ids: &[u16],
@@ -1955,6 +1958,7 @@ impl EventRng {
     /// hoisting invariant `rem_p` bounds, keeping `[s0, s1, s2, s3]` in registers, and batching
     /// Phase 1 tiny-`pj` advances and Phase 2 `u11` paths across run boundaries.
     /// Returns remaining unallocated mass `rem_n` for `last_pid`.
+    #[allow(clippy::neg_cmp_op_on_partial_ord)]
     fn alloc_seq_binom_runs(
         &mut self,
         runs: &[(u16, u16)],
@@ -2052,9 +2056,8 @@ impl EventRng {
                 continue;
             }
             let pi_run = &pi[lo..hi];
-            let rlen = pi_run.len();
-            for off in 0..rlen {
-                let pj = pi_run[off] * inv;
+            for (off, &pi_val) in pi_run.iter().enumerate() {
+                let pj = pi_val * inv;
                 if pj <= u11_batch_hi {
                     batch_paths += usize::from(pj > 0.0);
                     continue;
@@ -2216,6 +2219,7 @@ impl EventRng {
 
     /// Two-phase sequential conditional Binomial loop over explicit `u16` path IDs (`c_g > 50.0`).
     /// Returns remaining unallocated mass `rem_n` for `last_pid`.
+    #[allow(clippy::neg_cmp_op_on_partial_ord)]
     fn alloc_seq_binom_ids(
         &mut self,
         ids: &[u16],
@@ -3030,16 +3034,17 @@ impl EventRng {
         let end = g.end as usize;
         match g.kind {
             GroupKind::SingleRun => {
-                for pid in start..end {
-                    paths.push(pid);
-                    probs.push(pi[pid].max(0.0) * inv);
+                for (off, &pv) in pi[start..end].iter().enumerate() {
+                    paths.push(start + off);
+                    probs.push(pv.max(0.0) * inv);
                 }
             }
             GroupKind::Runs => {
                 for &(rlo, rhi) in &ambig.runs[start..end] {
-                    for pid in (rlo as usize)..(rhi as usize) {
-                        paths.push(pid);
-                        probs.push(pi[pid].max(0.0) * inv);
+                    let lo = rlo as usize;
+                    for (off, &pv) in pi[lo..(rhi as usize)].iter().enumerate() {
+                        paths.push(lo + off);
+                        probs.push(pv.max(0.0) * inv);
                     }
                 }
             }
