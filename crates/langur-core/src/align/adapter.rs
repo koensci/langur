@@ -932,6 +932,133 @@ pub fn probe_wave0_adapters_se(
     }
 }
 
+/// Slice-based equivalent of [`probe_wave0_adapters_pe`] for callers holding buffered in-memory
+/// read pairs (e.g. single-pass `sracha` stdin pipes without reopening inputs).
+pub fn probe_wave0_adapters_pe_slices(
+    pairs: &[(&[u8], &[u8])],
+    pair_is_rc: bool,
+    max_probe_reads: usize,
+) -> AdapterProfile {
+    let slice = &pairs[..pairs.len().min(max_probe_reads)];
+    struct ChunkProbe {
+        n_reads: u64,
+        n_polyg: u64,
+        r1_kmers: FxHashMap<u32, u64>,
+        r2_kmers: FxHashMap<u32, u64>,
+    }
+    let partials: Vec<ChunkProbe> = slice
+        .par_chunks(1024)
+        .map(|chunk| {
+            let mut n_polyg = 0u64;
+            let mut r1_kmers: FxHashMap<u32, u64> = FxHashMap::default();
+            let mut r2_kmers: FxHashMap<u32, u64> = FxHashMap::default();
+            for &(s1, s2) in chunk {
+                if read_has_3p_polyg(s1) || read_has_3p_polyg(s2) {
+                    n_polyg += 1;
+                }
+                if pair_is_rc {
+                    if let Some((k1, k2)) = detect_pe_dovetail_adapter_12mers(s1, s2) {
+                        if let Some(code1) = k1 {
+                            *r1_kmers.entry(code1).or_insert(0) += 1;
+                        }
+                        if let Some(code2) = k2 {
+                            *r2_kmers.entry(code2).or_insert(0) += 1;
+                        }
+                    }
+                }
+            }
+            ChunkProbe {
+                n_reads: chunk.len() as u64,
+                n_polyg,
+                r1_kmers,
+                r2_kmers,
+            }
+        })
+        .collect();
+
+    let mut probe_reads = 0u64;
+    let mut probe_polyg_reads = 0u64;
+    let mut r1_kmers: FxHashMap<u32, u64> = FxHashMap::default();
+    let mut r2_kmers: FxHashMap<u32, u64> = FxHashMap::default();
+    for p in partials {
+        probe_reads += p.n_reads;
+        probe_polyg_reads += p.n_polyg;
+        for (k, v) in p.r1_kmers {
+            *r1_kmers.entry(k).or_insert(0) += v;
+        }
+        for (k, v) in p.r2_kmers {
+            *r2_kmers.entry(k).or_insert(0) += v;
+        }
+    }
+
+    let detected_r1 = select_consensus_12mer(&r1_kmers, probe_reads);
+    let detected_r2 = select_consensus_12mer(&r2_kmers, probe_reads);
+
+    let probe_adapter_reads: u64 = slice
+        .par_chunks(1024)
+        .map(|chunk| {
+            let mut n_adap = 0u64;
+            for &(s1, s2) in chunk {
+                if read_has_3p_adapter(s1, detected_r1.as_ref())
+                    || read_has_3p_adapter(s2, detected_r2.as_ref())
+                {
+                    n_adap += 1;
+                }
+            }
+            n_adap
+        })
+        .sum();
+
+    AdapterProfile {
+        detected_r1,
+        detected_r2,
+        probe_reads,
+        probe_adapter_reads,
+        probe_polyg_reads,
+    }
+}
+
+/// Slice-based equivalent of [`probe_wave0_adapters_se`] for callers holding buffered in-memory
+/// single-end read slices.
+pub fn probe_wave0_adapters_se_slices(
+    seqs: &[&[u8]],
+    detected_r1: Option<[u8; 12]>,
+    max_probe_reads: usize,
+) -> AdapterProfile {
+    let slice = &seqs[..seqs.len().min(max_probe_reads)];
+    let counts: Vec<(u64, u64, u64)> = slice
+        .par_chunks(1024)
+        .map(|chunk| {
+            let mut n_adap = 0u64;
+            let mut n_polyg = 0u64;
+            for &s in chunk {
+                if read_has_3p_adapter(s, detected_r1.as_ref()) {
+                    n_adap += 1;
+                }
+                if read_has_3p_polyg(s) {
+                    n_polyg += 1;
+                }
+            }
+            (chunk.len() as u64, n_adap, n_polyg)
+        })
+        .collect();
+
+    let (mut probe_reads, mut probe_adapter_reads, mut probe_polyg_reads) = (0, 0, 0);
+    for (r, a, g) in counts {
+        probe_reads += r;
+        probe_adapter_reads += a;
+        probe_polyg_reads += g;
+    }
+
+    AdapterProfile {
+        detected_r1,
+        detected_r2: None,
+        probe_reads,
+        probe_adapter_reads,
+        probe_polyg_reads,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

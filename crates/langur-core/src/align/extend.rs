@@ -72,6 +72,7 @@ pub fn align_single_read(
     scratch: &mut AlignScratch,
 ) -> SingleAlignOutcome {
     if raw_seq.len() < (idx.header().minimizer_k as usize) {
+        scratch.seed.clear();
         return SingleAlignOutcome::Unmapped;
     }
 

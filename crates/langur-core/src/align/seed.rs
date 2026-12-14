@@ -231,6 +231,11 @@ pub struct SeedScratch {
     pub pass1_max_hits: u32,
     /// True iff at least one minimizer from the read had a non-empty decoy posting list.
     pub has_any_decoy_posting: bool,
+    /// True iff `decoy_mins` and `has_any_decoy_posting` were populated from a full scan of
+    /// `self.mins` (`collect_seeds_from_mins`, `collect_paired_seeds_from_mins`, or
+    /// `collect_seeds_from_mins_pair`); `false` after `clear_gene_state()` or when
+    /// `try_fast_inline_pair` short-circuited without scanning all minimizers.
+    pub decoy_mins_fresh: bool,
     /// Minimizers from `collect_seeds` whose CSG slot carried `SLOT_HAS_DECOY_BIT`,
     /// queried lazily against the decoupled `DecoyMinBuckets` table only when needed.
     pub decoy_mins: Vec<ReadMinimizer>,
@@ -260,6 +265,7 @@ impl SeedScratch {
         self.pass1_gene_count = 0;
         self.pass1_max_hits = 0;
         self.has_any_decoy_posting = false;
+        self.decoy_mins_fresh = false;
         self.decoy_mins.clear();
         if !self.touched_slots.is_empty() {
             for &slot in &self.touched_slots {
@@ -2143,11 +2149,13 @@ pub fn collect_seeds_from_mins(
 ) {
     scratch.clear_gene_state();
     if scratch.mins.is_empty() {
+        scratch.decoy_mins_fresh = true;
         return;
     }
     let k = idx.header().minimizer_k as usize;
     let table = idx.minimizer_table();
     let entries = collect_screened_entries_single(&table, allow_sense, allow_antisense, scratch);
+    scratch.decoy_mins_fresh = true;
     if entries.is_empty() {
         return;
     }
@@ -2189,6 +2197,8 @@ pub(crate) fn collect_paired_seeds_from_mins(
     let n1 = scratch1.mins.len();
     let n2 = scratch2.mins.len();
     if n1 == 0 && n2 == 0 {
+        scratch1.decoy_mins_fresh = true;
+        scratch2.decoy_mins_fresh = true;
         return 0;
     }
     let k = idx.header().minimizer_k as usize;
@@ -2205,6 +2215,8 @@ pub(crate) fn collect_paired_seeds_from_mins(
         } else {
             SmallVec::new()
         };
+        scratch1.decoy_mins_fresh = true;
+        scratch2.decoy_mins_fresh = true;
         return finish_paired_gene_candidates(
             &entries1,
             &entries2,
@@ -2232,6 +2244,8 @@ pub(crate) fn collect_paired_seeds_from_mins(
         &mut hit_orig,
     );
     if n_hits_total == 0 {
+        scratch1.decoy_mins_fresh = true;
+        scratch2.decoy_mins_fresh = true;
         return 0;
     }
 
@@ -2275,6 +2289,8 @@ pub(crate) fn collect_paired_seeds_from_mins(
             &mut n_low2,
         );
     }
+    scratch1.decoy_mins_fresh = true;
+    scratch2.decoy_mins_fresh = true;
     if entries.is_empty() {
         return 0;
     }
@@ -2402,6 +2418,8 @@ pub fn collect_seeds_from_mins_pair(
         &mut hit_orig,
     );
     if n_hits_total == 0 {
+        scratch1.decoy_mins_fresh = true;
+        scratch2.decoy_mins_fresh = true;
         return;
     }
 
@@ -2445,6 +2463,8 @@ pub fn collect_seeds_from_mins_pair(
             &mut n_low2,
         );
     }
+    scratch1.decoy_mins_fresh = true;
+    scratch2.decoy_mins_fresh = true;
     if entries.is_empty() {
         return;
     }

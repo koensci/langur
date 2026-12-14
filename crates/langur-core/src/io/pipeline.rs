@@ -2,8 +2,9 @@
 //! cohort runner (loads `.lidx` once via `mmap` across all samples).
 
 use crate::align::adapter::{
-    pack_non_homopolymer_12mer, probe_wave0_adapters_pe, probe_wave0_adapters_se,
-    select_consensus_12mer, AdapterProfile, MAX_WAVE0_ADAPTER_PROBE,
+    pack_non_homopolymer_12mer, probe_wave0_adapters_pe, probe_wave0_adapters_pe_slices,
+    probe_wave0_adapters_se, probe_wave0_adapters_se_slices, select_consensus_12mer,
+    AdapterProfile, MAX_WAVE0_ADAPTER_PROBE,
 };
 use crate::align::{
     align_paired_reads, align_single_read, AlignConfig, AlignScratch, PairedAlignOutcome,
@@ -252,6 +253,227 @@ fn probe_strand_single_with_limit(
         None
     };
     (classify_auto_strand(tot_s, tot_a), tot_s, tot_a, custom_se)
+}
+
+/// Deterministic Wave-0 strand and 3'-adapter/poly-G detection from in-memory paired-end slices
+/// (avoids seeking/reopening streaming stdin pipes).
+///
+/// Matches `quantify_sample`'s Wave-0 detection:
+/// - When `cfg.align.adapter_rescue` is enabled, runs `probe_wave0_adapters_pe_slices` capped at
+///   `limit.min(MAX_WAVE0_ADAPTER_PROBE)` (preserving any pre-populated `detected_r1`/`detected_r2`).
+/// - When `cfg.align.strand_mode == StrandMode::Auto`, probes up to `limit` pairs (expanding to
+///   all supplied `pairs` if fewer than 20 uniquely mapped pairs are seen in `limit`).
+/// - When `cfg.align.strand_mode != StrandMode::Auto`, preserves `cfg.align.strand_mode` without
+///   re-aligning probe pairs.
+pub fn probe_strand_and_adapters_paired_with_counts(
+    idx: &MmapIndex,
+    pairs: &[(&[u8], &[u8])],
+    cfg: &QuantConfig,
+    limit: usize,
+) -> (StrandMode, AdapterProfile, Option<(u64, u64)>) {
+    let mut profile = cfg.align.adapter_profile.clone();
+    if cfg.align.adapter_rescue {
+        let prev_r1 = profile.detected_r1;
+        let prev_r2 = profile.detected_r2;
+        let mut prof = probe_wave0_adapters_pe_slices(
+            pairs,
+            cfg.align.pair_is_rc,
+            limit.min(MAX_WAVE0_ADAPTER_PROBE),
+        );
+        if prof.detected_r1.is_none() {
+            prof.detected_r1 = prev_r1;
+        }
+        if prof.detected_r2.is_none() {
+            prof.detected_r2 = prev_r2;
+        }
+        profile = prof;
+    }
+
+    if cfg.align.strand_mode != StrandMode::Auto {
+        return (cfg.align.strand_mode, profile, None);
+    }
+
+    let mut probe_align = cfg.align.clone();
+    probe_align.strand_mode = StrandMode::Unstranded;
+    probe_align.adapter_profile = profile.clone();
+
+    let run_probe = |slice: &[(&[u8], &[u8])]| -> (u64, u64) {
+        let partials: Vec<(u64, u64)> = slice
+            .par_chunks(1024)
+            .map_init(
+                || AlignScratch::new(&probe_align),
+                |scratch, chunk| {
+                    let mut ns = 0u64;
+                    let mut na = 0u64;
+                    for &(s1, s2) in chunk {
+                        if let PairedAlignOutcome::Mapped(alns) =
+                            align_paired_reads(idx, s1, s2, &probe_align, scratch)
+                        {
+                            if alns.len() == 1 {
+                                let p = &alns[0];
+                                let r1_sense = if probe_align.pair_is_rc {
+                                    p.r1_is_5p
+                                } else {
+                                    p.mate_5p.read_is_sense
+                                };
+                                if r1_sense {
+                                    ns += 1;
+                                } else {
+                                    na += 1;
+                                }
+                            }
+                        }
+                    }
+                    (ns, na)
+                },
+            )
+            .collect();
+        let (mut s, mut a) = (0u64, 0u64);
+        for (ps, pa) in partials {
+            s += ps;
+            a += pa;
+        }
+        (s, a)
+    };
+
+    let cap = pairs.len().min(limit);
+    let (mut ns, mut na) = run_probe(&pairs[..cap]);
+    if ns + na < 20 && cap < pairs.len() {
+        let (extra_s, extra_a) = run_probe(&pairs[cap..]);
+        ns += extra_s;
+        na += extra_a;
+    }
+    (classify_auto_strand(ns, na), profile, Some((ns, na)))
+}
+
+/// Convenience wrapper around [`probe_strand_and_adapters_paired_with_counts`] returning
+/// `(StrandMode, AdapterProfile)`.
+pub fn probe_strand_and_adapters_paired(
+    idx: &MmapIndex,
+    pairs: &[(&[u8], &[u8])],
+    cfg: &QuantConfig,
+    limit: usize,
+) -> (StrandMode, AdapterProfile) {
+    let (mode, prof, _) = probe_strand_and_adapters_paired_with_counts(idx, pairs, cfg, limit);
+    (mode, prof)
+}
+
+/// Deterministic Wave-0 strand and 3'-adapter/poly-G detection from in-memory single-end slices.
+pub fn probe_strand_and_adapters_single_with_counts(
+    idx: &MmapIndex,
+    seqs: &[&[u8]],
+    cfg: &QuantConfig,
+    limit: usize,
+) -> (StrandMode, AdapterProfile, Option<(u64, u64)>) {
+    let mut profile = cfg.align.adapter_profile.clone();
+    if cfg.align.adapter_rescue {
+        let prev_r1 = profile.detected_r1;
+        let mut prof =
+            probe_wave0_adapters_se_slices(seqs, prev_r1, limit.min(MAX_WAVE0_ADAPTER_PROBE));
+        if prof.detected_r1.is_none() {
+            prof.detected_r1 = prev_r1;
+        }
+        profile = prof;
+    }
+
+    if cfg.align.strand_mode != StrandMode::Auto {
+        return (cfg.align.strand_mode, profile, None);
+    }
+
+    let mut probe_align = cfg.align.clone();
+    probe_align.strand_mode = StrandMode::Unstranded;
+    probe_align.adapter_profile = profile.clone();
+    let harvest_clips = cfg.align.adapter_rescue && profile.detected_r1.is_none();
+
+    let run_probe = |slice: &[&[u8]]| -> (u64, u64, u64, FxHashMap<u32, u64>) {
+        let partials: Vec<(u64, u64, u64, FxHashMap<u32, u64>)> = slice
+            .par_chunks(1024)
+            .map_init(
+                || AlignScratch::new(&probe_align),
+                |scratch, chunk| {
+                    let mut ns = 0u64;
+                    let mut na = 0u64;
+                    let mut clip_kmers: FxHashMap<u32, u64> = FxHashMap::default();
+                    for &seq in chunk {
+                        if let SingleAlignOutcome::Mapped(alns) =
+                            align_single_read(idx, seq, &probe_align, scratch)
+                        {
+                            if alns.len() == 1 {
+                                let a = &alns[0];
+                                if a.read_is_sense {
+                                    ns += 1;
+                                } else {
+                                    na += 1;
+                                }
+                                if harvest_clips {
+                                    let (raw_5p, raw_3p) = if a.read_is_sense {
+                                        (a.soft_left, a.soft_right)
+                                    } else {
+                                        (a.soft_right, a.soft_left)
+                                    };
+                                    if raw_5p <= 5
+                                        && raw_3p >= 12
+                                        && (raw_3p as usize) < seq.len()
+                                    {
+                                        let tail = &seq[seq.len() - (raw_3p as usize)..];
+                                        if let Some(code) = pack_non_homopolymer_12mer(tail) {
+                                            *clip_kmers.entry(code).or_insert(0) += 1;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    (ns, na, chunk.len() as u64, clip_kmers)
+                },
+            )
+            .collect();
+        let (mut tot_s, mut tot_a, mut tot_n) = (0u64, 0u64, 0u64);
+        let mut merged_kmers: FxHashMap<u32, u64> = FxHashMap::default();
+        for (s, a, n, km) in partials {
+            tot_s += s;
+            tot_a += a;
+            tot_n += n;
+            for (k, v) in km {
+                *merged_kmers.entry(k).or_insert(0) += v;
+            }
+        }
+        (tot_s, tot_a, tot_n, merged_kmers)
+    };
+
+    let cap = seqs.len().min(limit);
+    let (mut ns, mut na, mut tot_n, mut kmers) = run_probe(&seqs[..cap]);
+    if ns + na < 20 && cap < seqs.len() {
+        let (es, ea, en, ekm) = run_probe(&seqs[cap..]);
+        ns += es;
+        na += ea;
+        tot_n += en;
+        for (k, v) in ekm {
+            *kmers.entry(k).or_insert(0) += v;
+        }
+    }
+    if harvest_clips {
+        if let Some(kmer) = select_consensus_12mer(&kmers, tot_n) {
+            profile = probe_wave0_adapters_se_slices(
+                seqs,
+                Some(kmer),
+                limit.min(MAX_WAVE0_ADAPTER_PROBE),
+            );
+        }
+    }
+    (classify_auto_strand(ns, na), profile, Some((ns, na)))
+}
+
+/// Convenience wrapper around [`probe_strand_and_adapters_single_with_counts`] returning
+/// `(StrandMode, AdapterProfile)`.
+pub fn probe_strand_and_adapters_single(
+    idx: &MmapIndex,
+    seqs: &[&[u8]],
+    cfg: &QuantConfig,
+    limit: usize,
+) -> (StrandMode, AdapterProfile) {
+    let (mode, prof, _) = probe_strand_and_adapters_single_with_counts(idx, seqs, cfg, limit);
+    (mode, prof)
 }
 
 type ShardResult = (QuantShard, Vec<String>);
@@ -1300,7 +1522,7 @@ pub fn quantify_sample_with_apa(
     let mut active_cfg = cfg.clone();
     let mut strand_resolved = cfg.align.strand_mode != StrandMode::Auto;
     let mut strand_probe_counts: Option<(u64, u64)> = None;
-    let mut sample_counts;
+    let sample_counts;
     let mut locked_primer: Option<Arc<Vec<f64>>> = None;
 
     let mut stdout_handle = if cfg.emit_sam {
@@ -1523,8 +1745,77 @@ pub fn quantify_sample_with_apa(
     if !strand_resolved {
         active_cfg.align.strand_mode = StrandMode::Unstranded;
     }
+
+    if let Some(mut out) = stdout_handle {
+        out.flush()?;
+    }
+    let align_secs = t_align0.elapsed().as_secs_f64();
+
+    finish_quant_from_counts_inner(
+        idx,
+        sample_counts,
+        locked_primer,
+        apa_ref,
+        &active_cfg,
+        is_paired,
+        align_secs,
+        strand_probe_counts,
+    )
+}
+
+/// Run post-alignment VBEM, Stage-2 splice-graph PSI/APA quantification, library QC, and
+/// parallel-gzip output writing from a finalized [`SampleCounts`].
+///
+/// Takes `sample_counts` by value so single-pass callers (such as Loris) can finalize and drop
+/// their own pileup/depth memory before handing `SampleCounts` here, keeping Peak #2 dirty
+/// memory footprint cleanly separated.
+pub fn finish_quant_from_counts(
+    idx: &MmapIndex,
+    sample_counts: SampleCounts,
+    locked_primer: Option<Arc<Vec<f64>>>,
+    apa_idx: Option<&ApaIndex>,
+    active_cfg: &QuantConfig,
+    is_paired: bool,
+    align_secs: f64,
+) -> Result<QuantSummary> {
+    if let Some(parent) = active_cfg.out_prefix.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|source| LangurError::IoPath {
+                path: parent.to_path_buf(),
+                source,
+            })?;
+        }
+    }
+    finish_quant_from_counts_inner(
+        idx,
+        sample_counts,
+        locked_primer,
+        apa_idx,
+        active_cfg,
+        is_paired,
+        align_secs,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_quant_from_counts_inner(
+    idx: &MmapIndex,
+    mut sample_counts: SampleCounts,
+    locked_primer: Option<Arc<Vec<f64>>>,
+    apa_ref: Option<&ApaIndex>,
+    active_cfg: &QuantConfig,
+    is_paired: bool,
+    align_secs: f64,
+    strand_probe_counts: Option<(u64, u64)>,
+) -> Result<QuantSummary> {
+    let resolved_strand_mode = if active_cfg.align.strand_mode == StrandMode::Auto {
+        StrandMode::Unstranded
+    } else {
+        active_cfg.align.strand_mode
+    };
     // Warn if running unstranded (explicit default or auto fallback) on a strongly stranded library
-    if active_cfg.align.strand_mode == StrandMode::Unstranded {
+    if resolved_strand_mode == StrandMode::Unstranded {
         let ns = sample_counts.stats.unique_r1_sense;
         let na = sample_counts.stats.unique_r1_anti;
         let tot = ns + na;
@@ -1544,10 +1835,7 @@ pub fn quantify_sample_with_apa(
         }
     }
 
-    if let Some(mut out) = stdout_handle {
-        out.flush()?;
-    }
-    let align_secs = t_align0.elapsed().as_secs_f64();
+    let cfg = active_cfg;
     let t_vbem0 = Instant::now();
 
     // 2. Finalize deterministic post-pass FragLenDist & base transcript effective lengths (Safeguard #2)
@@ -1861,7 +2149,7 @@ pub fn quantify_sample_with_apa(
     });
     let qc = compute_sample_qc_precomputed(
         idx,
-        active_cfg.align.strand_mode,
+        resolved_strand_mode,
         &sample_counts.stats,
         strand_probe_counts,
         if active_cfg.align.adapter_rescue {
@@ -1897,12 +2185,12 @@ pub fn quantify_sample_with_apa(
         };
         let apa_hex_strand = if (is_paired && active_cfg.align.pair_is_rc)
             || matches!(
-                active_cfg.align.strand_mode,
+                resolved_strand_mode,
                 StrandMode::Unstranded | StrandMode::Auto
             )
         {
             ApaHexamerStrand::Both
-        } else if active_cfg.align.strand_mode == StrandMode::ReverseRF {
+        } else if resolved_strand_mode == StrandMode::ReverseRF {
             ApaHexamerStrand::Antisense
         } else {
             ApaHexamerStrand::Sense
@@ -1965,7 +2253,7 @@ pub fn quantify_sample_with_apa(
         vbem_secs,
         events_secs,
         write_secs,
-        resolved_strand_mode: active_cfg.align.strand_mode,
+        resolved_strand_mode,
         qc,
     })
 }
@@ -1986,6 +2274,116 @@ fn bias_seq_for_aln<'a>(seq: &'a [u8], aln: &crate::align::ReadAlignment) -> &'a
     &seq[..seq.len().saturating_sub(clip3)]
 }
 
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn record_single_outcome_inner(
+    idx: &MmapIndex,
+    outcome: &SingleAlignOutcome,
+    seq: &[u8],
+    cfg: &QuantConfig,
+    locked_primer: Option<&[f64]>,
+    apa_idx: Option<&ApaIndex>,
+    shard: &mut QuantShard,
+    sam_ctx: Option<(&[u8], &[u8], &mut Vec<String>)>,
+) {
+    shard.stats.total_reads += 1;
+    shard.stats.read_len_sum += seq.len() as u64;
+    shard.stats.read_len_cnt += 1;
+
+    match outcome {
+        SingleAlignOutcome::Unmapped => {}
+        SingleAlignOutcome::DecoyFiltered => {
+            shard.stats.decoy_filtered_reads += 1;
+        }
+        SingleAlignOutcome::Mapped(alns) => {
+            shard.stats.mapped_reads += 1;
+            let any_rescued = alns.iter().any(|a| a.adapter_rescued);
+            if any_rescued {
+                shard.stats.adapter_rescued_reads += 1;
+            }
+            let bias_seq = bias_seq_for_aln(seq, &alns[0]);
+            let hex_buf: SmallVec<[u16; 2]>;
+            let bias_obs = if !cfg.bias_correct {
+                ReadBiasObs::None
+            } else if let Some(pw) = locked_primer {
+                let (w_sum, n_hex, gc_bin) = shard.bias.observe_read_fast(bias_seq, pw);
+                let primer_w = if n_hex > 0 {
+                    Some(w_sum / (n_hex as f64))
+                } else {
+                    None
+                };
+                ReadBiasObs::Fast { primer_w, gc_bin }
+            } else {
+                let (h, gc_bin) = shard.bias.observe_read(bias_seq);
+                hex_buf = h;
+                ReadBiasObs::Wave0 {
+                    hexamers: &hex_buf,
+                    gc_bin,
+                }
+            };
+
+            if alns.len() == 1 {
+                if alns[0].read_is_sense {
+                    shard.stats.unique_r1_sense += 1;
+                } else {
+                    shard.stats.unique_r1_anti += 1;
+                }
+                shard.record_single_unique(idx, &alns[0], bias_obs);
+                if let Some(apa) = apa_idx {
+                    record_single_apa(
+                        apa,
+                        &alns[0],
+                        1.0,
+                        &mut shard.apa_counts,
+                        &mut shard.apa_end_profile,
+                    );
+                }
+            } else {
+                shard.stats.multimap_reads += 1;
+                shard.record_single_multi(idx, alns, bias_obs);
+            }
+
+            if let Some((id, qual, sam_lines)) = sam_ctx {
+                for (ai, a) in alns.iter().enumerate() {
+                    sam_lines.push(format_sam_line(
+                        idx,
+                        id,
+                        seq,
+                        qual,
+                        a,
+                        false,
+                        true,
+                        ai > 0,
+                    ));
+                }
+            }
+        }
+    }
+}
+
+/// Record one single-end alignment outcome into `shard` by shared reference (zero clones, never
+/// mutates `AlignScratch`, so single-pass callers can consume the owned `outcome` + `scratch`
+/// immediately afterward).
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub fn record_single_outcome_into_shard(
+    idx: &MmapIndex,
+    outcome: &SingleAlignOutcome,
+    seq: &[u8],
+    cfg: &QuantConfig,
+    locked_primer: Option<&[f64]>,
+    apa_idx: Option<&ApaIndex>,
+    shard: &mut QuantShard,
+    sam_lines: Option<&mut Vec<String>>,
+) {
+    let sam_ctx = if cfg.emit_sam {
+        sam_lines.map(|out| (&b"read"[..], &b""[..], out))
+    } else {
+        None
+    };
+    record_single_outcome_inner(idx, outcome, seq, cfg, locked_primer, apa_idx, shard, sam_ctx);
+}
+
 fn process_single_chunk(
     idx: &MmapIndex,
     chunk: &FastqChunk,
@@ -1994,89 +2392,204 @@ fn process_single_chunk(
     apa_idx: Option<&ApaIndex>,
     scratch: &mut AlignScratch,
 ) -> (QuantShard, Vec<String>) {
-    let mut shard = QuantShard::with_chunk_hint(locked_primer.is_some() || !cfg.bias_correct, chunk.len());
+    let mut shard =
+        QuantShard::with_chunk_hint(locked_primer.is_some() || !cfg.bias_correct, chunk.len());
     let mut sam_lines = Vec::new();
 
     for i in 0..chunk.len() {
         let seq = chunk.seq(i);
-        shard.stats.total_reads += 1;
-        shard.stats.read_len_sum += seq.len() as u64;
-        shard.stats.read_len_cnt += 1;
+        let outcome = align_single_read(idx, seq, &cfg.align, scratch);
+        let sam_ctx = if cfg.emit_sam {
+            Some((chunk.id(i), chunk.qual(i), &mut sam_lines))
+        } else {
+            None
+        };
+        record_single_outcome_inner(
+            idx,
+            &outcome,
+            seq,
+            cfg,
+            locked_primer,
+            apa_idx,
+            &mut shard,
+            sam_ctx,
+        );
+    }
 
-        match align_single_read(idx, seq, &cfg.align, scratch) {
-            SingleAlignOutcome::Unmapped => {}
-            SingleAlignOutcome::DecoyFiltered => {
-                shard.stats.decoy_filtered_reads += 1;
+    (shard, sam_lines)
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn record_paired_outcome_inner(
+    idx: &MmapIndex,
+    outcome: &PairedAlignOutcome,
+    s1: &[u8],
+    s2: &[u8],
+    cfg: &QuantConfig,
+    locked_primer: Option<&[f64]>,
+    apa_idx: Option<&ApaIndex>,
+    shard: &mut QuantShard,
+    sam_ctx: Option<(&[u8], &[u8], &[u8], &[u8], &mut Vec<String>)>,
+) {
+    shard.stats.total_reads += 1;
+    shard.stats.read_len_sum += (s1.len() + s2.len()) as u64;
+    shard.stats.read_len_cnt += 2;
+
+    match outcome {
+        PairedAlignOutcome::Unmapped => {}
+        PairedAlignOutcome::DecoyFiltered => {
+            shard.stats.decoy_filtered_reads += 1;
+        }
+        PairedAlignOutcome::Mapped(pairs) => {
+            shard.stats.mapped_reads += 1;
+            let any_rescued = pairs
+                .iter()
+                .any(crate::align::PairedAlignment::is_adapter_rescued);
+            if any_rescued {
+                shard.stats.adapter_rescued_reads += 1;
             }
-            SingleAlignOutcome::Mapped(alns) => {
-                shard.stats.mapped_reads += 1;
-                let any_rescued = alns.iter().any(|a| a.adapter_rescued);
-                if any_rescued {
-                    shard.stats.adapter_rescued_reads += 1;
-                }
-                let bias_seq = bias_seq_for_aln(seq, &alns[0]);
-                let hex_buf: SmallVec<[u16; 2]>;
-                let bias_obs = if !cfg.bias_correct {
-                    ReadBiasObs::None
-                } else if let Some(pw) = locked_primer {
-                    let (w_sum, n_hex, gc_bin) = shard.bias.observe_read_fast(bias_seq, pw);
-                    let primer_w = if n_hex > 0 {
-                        Some(w_sum / (n_hex as f64))
-                    } else {
-                        None
-                    };
-                    ReadBiasObs::Fast { primer_w, gc_bin }
+            let (b_s1, b_s2): (&[u8], &[u8]) = if pairs[0].is_adapter_rescued() {
+                let (a1, a2) = if pairs[0].r1_is_5p {
+                    (&pairs[0].mate_5p, &pairs[0].mate_3p)
                 } else {
-                    let (h, gc_bin) = shard.bias.observe_read(bias_seq);
-                    hex_buf = h;
-                    ReadBiasObs::Wave0 {
-                        hexamers: &hex_buf,
-                        gc_bin,
-                    }
+                    (&pairs[0].mate_3p, &pairs[0].mate_5p)
                 };
-
-                if alns.len() == 1 {
-                    if alns[0].read_is_sense {
-                        shard.stats.unique_r1_sense += 1;
-                    } else {
-                        shard.stats.unique_r1_anti += 1;
-                    }
-                    shard.record_single_unique(idx, &alns[0], bias_obs);
-                    if let Some(apa) = apa_idx {
-                        record_single_apa(
-                            apa,
-                            &alns[0],
-                            1.0,
-                            &mut shard.apa_counts,
-                            &mut shard.apa_end_profile,
-                        );
-                    }
+                (bias_seq_for_aln(s1, a1), bias_seq_for_aln(s2, a2))
+            } else {
+                (s1, s2)
+            };
+            let mut hex_buf: SmallVec<[u16; 4]> = SmallVec::new();
+            let bias_obs = if !cfg.bias_correct {
+                ReadBiasObs::None
+            } else if let Some(pw) = locked_primer {
+                let (w1, n1, g1) = shard.bias.observe_read_fast(b_s1, pw);
+                let (w2, n2, g2) = shard.bias.observe_read_fast(b_s2, pw);
+                let n_tot = n1 + n2;
+                let primer_w = if n_tot > 0 {
+                    Some((w1 + w2) / (n_tot as f64))
                 } else {
-                    shard.stats.multimap_reads += 1;
-                    shard.record_single_multi(idx, &alns, bias_obs);
-                }
-
-                if cfg.emit_sam {
-                    let id = chunk.id(i);
-                    let qual = chunk.qual(i);
-                    for (ai, a) in alns.iter().enumerate() {
-                        sam_lines.push(format_sam_line(
-                            idx,
-                            id,
-                            seq,
-                            qual,
-                            a,
-                            false,
-                            true,
-                            ai > 0,
-                        ));
+                    None
+                };
+                let gc_bin = match (g1, g2) {
+                    (Some(a), Some(b)) => Some((a + b) / 2),
+                    (Some(a), None) => Some(a),
+                    (None, Some(b)) => Some(b),
+                    (None, None) => None,
+                };
+                ReadBiasObs::Fast { primer_w, gc_bin }
+            } else {
+                let (h1, g1) = shard.bias.observe_read(b_s1);
+                let (h2, g2) = shard.bias.observe_read(b_s2);
+                hex_buf.extend_from_slice(&h1);
+                for x in h2 {
+                    if hex_buf.len() < 4 {
+                        hex_buf.push(x);
                     }
+                }
+                let gc_bin = match (g1, g2) {
+                    (Some(a), Some(b)) => Some((a + b) / 2),
+                    (Some(a), None) => Some(a),
+                    (None, Some(b)) => Some(b),
+                    (None, None) => None,
+                };
+                ReadBiasObs::Wave0 {
+                    hexamers: &hex_buf,
+                    gc_bin,
+                }
+            };
+
+            if pairs.len() == 1 {
+                let r1_sense = if cfg.align.pair_is_rc {
+                    pairs[0].r1_is_5p
+                } else {
+                    pairs[0].mate_5p.read_is_sense
+                };
+                if r1_sense {
+                    shard.stats.unique_r1_sense += 1;
+                } else {
+                    shard.stats.unique_r1_anti += 1;
+                }
+                shard.record_paired_unique(idx, &pairs[0], bias_obs);
+                if let Some(apa) = apa_idx {
+                    record_paired_apa(
+                        apa,
+                        &pairs[0],
+                        1.0,
+                        &mut shard.apa_counts,
+                        &mut shard.apa_end_profile,
+                    );
+                }
+            } else {
+                shard.stats.multimap_reads += 1;
+                shard.record_paired_multi(pairs, bias_obs);
+            }
+
+            if let Some((id1, q1, id2, q2, sam_lines)) = sam_ctx {
+                for (pi, p) in pairs.iter().enumerate() {
+                    let (a1, a2) = if p.r1_is_5p {
+                        (&p.mate_5p, &p.mate_3p)
+                    } else {
+                        (&p.mate_3p, &p.mate_5p)
+                    };
+                    sam_lines.push(format_sam_line(
+                        idx,
+                        id1,
+                        s1,
+                        q1,
+                        a1,
+                        true,
+                        true,
+                        pi > 0,
+                    ));
+                    sam_lines.push(format_sam_line(
+                        idx,
+                        id2,
+                        s2,
+                        q2,
+                        a2,
+                        true,
+                        false,
+                        pi > 0,
+                    ));
                 }
             }
         }
     }
+}
 
-    (shard, sam_lines)
+/// Record one paired-end alignment outcome into `shard` by shared reference (zero clones, never
+/// mutates `AlignScratch`, so single-pass callers can consume the owned `outcome` + `scratch`
+/// immediately afterward).
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub fn record_paired_outcome_into_shard(
+    idx: &MmapIndex,
+    outcome: &PairedAlignOutcome,
+    s1: &[u8],
+    s2: &[u8],
+    cfg: &QuantConfig,
+    locked_primer: Option<&[f64]>,
+    apa_idx: Option<&ApaIndex>,
+    shard: &mut QuantShard,
+    sam_lines: Option<&mut Vec<String>>,
+) {
+    let sam_ctx = if cfg.emit_sam {
+        sam_lines.map(|out| (&b"read"[..], &b""[..], &b"read"[..], &b""[..], out))
+    } else {
+        None
+    };
+    record_paired_outcome_inner(
+        idx,
+        outcome,
+        s1,
+        s2,
+        cfg,
+        locked_primer,
+        apa_idx,
+        shard,
+        sam_ctx,
+    );
 }
 
 fn process_paired_chunk(
@@ -2088,140 +2601,30 @@ fn process_paired_chunk(
     apa_idx: Option<&ApaIndex>,
     scratch: &mut AlignScratch,
 ) -> (QuantShard, Vec<String>) {
-    let mut shard = QuantShard::with_chunk_hint(locked_primer.is_some() || !cfg.bias_correct, c1.len());
+    let mut shard =
+        QuantShard::with_chunk_hint(locked_primer.is_some() || !cfg.bias_correct, c1.len());
     let mut sam_lines = Vec::new();
 
     for i in 0..c1.len() {
         let s1 = c1.seq(i);
         let s2 = c2.seq(i);
-        shard.stats.total_reads += 1;
-        shard.stats.read_len_sum += (s1.len() + s2.len()) as u64;
-        shard.stats.read_len_cnt += 2;
-
-        match align_paired_reads(idx, s1, s2, &cfg.align, scratch) {
-            PairedAlignOutcome::Unmapped => {}
-            PairedAlignOutcome::DecoyFiltered => {
-                shard.stats.decoy_filtered_reads += 1;
-            }
-            PairedAlignOutcome::Mapped(pairs) => {
-                shard.stats.mapped_reads += 1;
-                let any_rescued = pairs
-                    .iter()
-                    .any(crate::align::PairedAlignment::is_adapter_rescued);
-                if any_rescued {
-                    shard.stats.adapter_rescued_reads += 1;
-                }
-                let (b_s1, b_s2): (&[u8], &[u8]) = if pairs[0].is_adapter_rescued() {
-                    let (a1, a2) = if pairs[0].r1_is_5p {
-                        (&pairs[0].mate_5p, &pairs[0].mate_3p)
-                    } else {
-                        (&pairs[0].mate_3p, &pairs[0].mate_5p)
-                    };
-                    (bias_seq_for_aln(s1, a1), bias_seq_for_aln(s2, a2))
-                } else {
-                    (s1, s2)
-                };
-                let mut hex_buf: SmallVec<[u16; 4]> = SmallVec::new();
-                let bias_obs = if !cfg.bias_correct {
-                    ReadBiasObs::None
-                } else if let Some(pw) = locked_primer {
-                    let (w1, n1, g1) = shard.bias.observe_read_fast(b_s1, pw);
-                    let (w2, n2, g2) = shard.bias.observe_read_fast(b_s2, pw);
-                    let n_tot = n1 + n2;
-                    let primer_w = if n_tot > 0 {
-                        Some((w1 + w2) / (n_tot as f64))
-                    } else {
-                        None
-                    };
-                    let gc_bin = match (g1, g2) {
-                        (Some(a), Some(b)) => Some((a + b) / 2),
-                        (Some(a), None) => Some(a),
-                        (None, Some(b)) => Some(b),
-                        (None, None) => None,
-                    };
-                    ReadBiasObs::Fast { primer_w, gc_bin }
-                } else {
-                    let (h1, g1) = shard.bias.observe_read(b_s1);
-                    let (h2, g2) = shard.bias.observe_read(b_s2);
-                    hex_buf.extend_from_slice(&h1);
-                    for x in h2 {
-                        if hex_buf.len() < 4 {
-                            hex_buf.push(x);
-                        }
-                    }
-                    let gc_bin = match (g1, g2) {
-                        (Some(a), Some(b)) => Some((a + b) / 2),
-                        (Some(a), None) => Some(a),
-                        (None, Some(b)) => Some(b),
-                        (None, None) => None,
-                    };
-                    ReadBiasObs::Wave0 {
-                        hexamers: &hex_buf,
-                        gc_bin,
-                    }
-                };
-
-                if pairs.len() == 1 {
-                    let r1_sense = if cfg.align.pair_is_rc {
-                        pairs[0].r1_is_5p
-                    } else {
-                        pairs[0].mate_5p.read_is_sense
-                    };
-                    if r1_sense {
-                        shard.stats.unique_r1_sense += 1;
-                    } else {
-                        shard.stats.unique_r1_anti += 1;
-                    }
-                    shard.record_paired_unique(idx, &pairs[0], bias_obs);
-                    if let Some(apa) = apa_idx {
-                        record_paired_apa(
-                            apa,
-                            &pairs[0],
-                            1.0,
-                            &mut shard.apa_counts,
-                            &mut shard.apa_end_profile,
-                        );
-                    }
-                } else {
-                    shard.stats.multimap_reads += 1;
-                    shard.record_paired_multi(&pairs, bias_obs);
-                }
-
-                if cfg.emit_sam {
-                    let id1 = c1.id(i);
-                    let q1 = c1.qual(i);
-                    let id2 = c2.id(i);
-                    let q2 = c2.qual(i);
-                    for (pi, p) in pairs.iter().enumerate() {
-                        let (a1, a2) = if p.r1_is_5p {
-                            (&p.mate_5p, &p.mate_3p)
-                        } else {
-                            (&p.mate_3p, &p.mate_5p)
-                        };
-                        sam_lines.push(format_sam_line(
-                            idx,
-                            id1,
-                            s1,
-                            q1,
-                            a1,
-                            true,
-                            true,
-                            pi > 0,
-                        ));
-                        sam_lines.push(format_sam_line(
-                            idx,
-                            id2,
-                            s2,
-                            q2,
-                            a2,
-                            true,
-                            false,
-                            pi > 0,
-                        ));
-                    }
-                }
-            }
-        }
+        let outcome = align_paired_reads(idx, s1, s2, &cfg.align, scratch);
+        let sam_ctx = if cfg.emit_sam {
+            Some((c1.id(i), c1.qual(i), c2.id(i), c2.qual(i), &mut sam_lines))
+        } else {
+            None
+        };
+        record_paired_outcome_inner(
+            idx,
+            &outcome,
+            s1,
+            s2,
+            cfg,
+            locked_primer,
+            apa_idx,
+            &mut shard,
+            sam_ctx,
+        );
     }
 
     (shard, sam_lines)

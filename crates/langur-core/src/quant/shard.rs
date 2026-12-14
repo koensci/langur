@@ -1345,6 +1345,12 @@ pub struct SampleCounts {
 }
 
 impl SampleCounts {
+    /// Construct an empty `SampleCounts` accumulator (prefer [`Self::with_index_capacity`]
+    /// when an open [`MmapIndex`] is available to avoid table rehashes).
+    pub fn new() -> Self {
+        Self::default()
+    }
+
     /// Pre-size global sample tables from index dimensions so the background merger thread
     /// avoids expensive multi-hundred-thousand-entry rehashes across waves.
     pub fn with_index_capacity(idx: &MmapIndex) -> Self {
@@ -1418,6 +1424,21 @@ impl SampleCounts {
                 fc.bias.fold_wave0_hexamers(&hexes, primer_weight);
             }
         }
+    }
+
+    /// Finalize deterministic Wave-0 5'-hexamer primer weights from `self.bias` and collapse any
+    /// buffered Wave-0 hexamer entries (`self.wave0_hex`) in place.
+    ///
+    /// Returns `Some(Arc<Vec<f64>>)` when at least one primer hexamer was observed, or `None`
+    /// otherwise. Pass the returned `Arc` to Waves 1..N (`record_*_outcome_into_shard`) and
+    /// `finish_quant_from_counts` to match `WaveTree` Wave-0 primer locking bitwise-identically.
+    pub fn lock_primer_weights(&mut self) -> Option<std::sync::Arc<Vec<f64>>> {
+        if !self.bias.has_primer_obs() {
+            return None;
+        }
+        let pw = std::sync::Arc::new(self.bias.finalize_primer().primer_weight);
+        self.collapse_wave0_hexamers(&pw);
+        Some(pw)
     }
 
     pub fn merge_shard(&mut self, mut shard: QuantShard) {

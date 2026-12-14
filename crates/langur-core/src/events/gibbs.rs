@@ -2111,7 +2111,6 @@ impl EventRng {
                         has_frac = ctx.has_frac;
                         steps = ctx.steps;
                         u11_hi = 5.5e-17 * rem_p;
-                        u11_batch_hi = if rem_p - u11_hi == rem_p { u11_hi } else { 0.0 };
                     }
                     batch_paths = 0;
                 }
@@ -2341,7 +2340,6 @@ impl EventRng {
                     has_frac = ctx.has_frac;
                     steps = ctx.steps;
                     u11_hi = 5.5e-17 * rem_p;
-                    u11_batch_hi = if rem_p - u11_hi == rem_p { u11_hi } else { 0.0 };
                 }
                 batch_paths = 0;
             }

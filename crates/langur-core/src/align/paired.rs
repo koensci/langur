@@ -59,6 +59,8 @@ fn try_fast_inline_pair(
     let hash_bits = idx.hash_bits();
     let r1_seq = if r1_clean { r1_raw } else { &scratch.fwd_norm };
     let r2_seq = if r2_clean { r2_raw } else { &scratch.r2_fwd_norm };
+    scratch.seed.decoy_mins_fresh = false;
+    scratch.seed_r2.decoy_mins_fresh = false;
     scratch
         .seed
         .extract_minimizers(r1_seq, k, w, hash_bits, r1_has_n);

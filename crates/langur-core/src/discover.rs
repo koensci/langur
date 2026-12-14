@@ -26,7 +26,9 @@ use crate::align::extend::{
     AlignScratch, NoClipProbeResult,
 };
 use crate::align::seed::{lookup_minimizer_batch, LOOKUP_BATCH};
-use crate::align::{AlignConfig, ReadAlignment, SingleAlignOutcome, StrandMode};
+use crate::align::{
+    AlignConfig, PairedAlignOutcome, ReadAlignment, SingleAlignOutcome, StrandMode,
+};
 use crate::error::{LangurError, Result};
 use crate::index::MmapIndex;
 use crate::io::fastq::{FastqBatchReader, FastqChunk};
@@ -41,7 +43,7 @@ use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Mutex};
 use std::time::Instant;
 
@@ -853,6 +855,29 @@ fn build_discover_align_cfg(strand_mode: StrandMode, cfg: &DiscoverConfig) -> Al
         pair_is_rc: cfg.pair_is_rc,
         ..Default::default()
     }
+}
+
+/// Construct the single-end Pass-1 discovery `AlignConfig` (`min_anno_overhang = 8`,
+/// `min_score_frac = 0.05`, `max_decoy_candidates = 0`) for a resolved library strand mode.
+pub fn build_discover_single_align_cfg(strand_mode: StrandMode, cfg: &DiscoverConfig) -> AlignConfig {
+    build_discover_align_cfg(strand_mode, cfg)
+}
+
+/// Construct the paired-end `(align_cfg1, align_cfg2)` Pass-1 discovery configs (with mate-2
+/// strand flipped automatically when `cfg.pair_is_rc` is true) for use with
+/// [`observe_paired_outcome_for_discover`].
+pub fn build_discover_paired_align_cfgs(
+    strand_mode: StrandMode,
+    cfg: &DiscoverConfig,
+) -> (AlignConfig, AlignConfig) {
+    let resolved = if strand_mode == StrandMode::Auto {
+        StrandMode::Unstranded
+    } else {
+        strand_mode
+    };
+    let c1 = build_discover_align_cfg(resolved, cfg);
+    let c2 = build_discover_align_cfg(mate2_strand_mode(resolved, cfg.pair_is_rc), cfg);
+    (c1, c2)
 }
 
 fn mate2_strand_mode(r1_mode: StrandMode, pair_is_rc: bool) -> StrandMode {
@@ -6417,10 +6442,754 @@ fn discover_novel_features_with_ablation(
             sharded.finish_sample_anchors(idx, s_idx, ac, &mut anchor_anno_map);
         }
     }
-    let (mut global_clips, clip_side, mut global_pas, pas_side) = sharded.into_global();
+    let (global_clips, clip_side, global_pas, pas_side) = sharded.into_global();
     let pass1_secs = t1.elapsed().as_secs_f64();
     // Free per-node anchor scratch buffer before Pass 2 streams genome FASTA
     drop(anchor_counters);
+
+    resolve_pass2_from_globals(
+        idx,
+        fasta_path,
+        cfg,
+        ablation,
+        global_clips,
+        &clip_side,
+        global_pas,
+        &pas_side,
+        &anchor_anno_map,
+        pass1_secs,
+        total_mates,
+        total_clips,
+        total_mate_rescued,
+        total_polya_clips,
+    )
+}
+
+/// Shared sharded collector receiving bounded worker flushes during a single-pass external
+/// alignment loop (e.g., `sracha | loris --emit-langur-quant --emit-novel-sj`).
+pub struct SinglePassDiscoverCollector {
+    sharded: ShardedGlobalDiscover,
+    anchor_counters: Option<AnchorCounters>,
+    discover_pas: bool,
+    track_min_frac: bool,
+    total_mates: AtomicU64,
+    total_clips: AtomicU64,
+    total_mate_rescued: AtomicU64,
+    total_polya_clips: AtomicU64,
+    pass1_start: Instant,
+}
+
+impl SinglePassDiscoverCollector {
+    /// Create a new collector validated against `cfg` and sized for `idx`.
+    pub fn new(idx: &MmapIndex, cfg: &DiscoverConfig) -> Result<Self> {
+        cfg.validate()?;
+        let track_min_frac = cfg.min_frac > 0.0;
+        let track_sample = track_min_frac || cfg.min_sample_reads > 0 || cfg.min_samples > 1;
+        let anchor_counters = if track_min_frac {
+            Some(AnchorCounters::new(idx.nodes().len()))
+        } else {
+            None
+        };
+        Ok(Self {
+            sharded: ShardedGlobalDiscover::new(track_sample, track_min_frac),
+            anchor_counters,
+            discover_pas: cfg.discover_pas,
+            track_min_frac,
+            total_mates: AtomicU64::new(0),
+            total_clips: AtomicU64::new(0),
+            total_mate_rescued: AtomicU64::new(0),
+            total_polya_clips: AtomicU64::new(0),
+            pass1_start: Instant::now(),
+        })
+    }
+
+    /// Create a per-worker bounded Pass-1 clip & PAS accumulator matching this collector's flags.
+    pub fn new_worker(&self) -> SinglePassDiscoverWorker {
+        SinglePassDiscoverWorker::with_min_frac(self.discover_pas, self.track_min_frac)
+    }
+
+    /// Flush a worker's accumulated clips, PAS sites, optional anchor counts, and summary counters
+    /// into this shared collector under sample index `0`.
+    pub fn flush_worker(&self, worker: &mut SinglePassDiscoverWorker) {
+        self.flush_worker_sample(0, worker);
+    }
+
+    /// Flush a worker's accumulated observations into this shared collector under `sample_idx`.
+    pub fn flush_worker_sample(&self, sample_idx: u32, worker: &mut SinglePassDiscoverWorker) {
+        if !worker.local_clips.is_empty() {
+            self.sharded.flush_clips(sample_idx, &mut worker.local_clips);
+        }
+        if let Some(ref mut lp) = worker.local_pas {
+            if !lp.is_empty() {
+                self.sharded.flush_pas(sample_idx, lp);
+            }
+        }
+        if let Some(ref ac) = self.anchor_counters {
+            for slot in worker.local_donor_anchors.drain(..) {
+                ac.donor[slot].fetch_add(1, Ordering::Relaxed);
+            }
+            for slot in worker.local_accep_anchors.drain(..) {
+                ac.accep[slot].fetch_add(1, Ordering::Relaxed);
+            }
+        } else {
+            worker.local_donor_anchors.clear();
+            worker.local_accep_anchors.clear();
+        }
+        if worker.mates > 0 {
+            self.total_mates.fetch_add(worker.mates, Ordering::Relaxed);
+            worker.mates = 0;
+        }
+        if worker.clips > 0 {
+            self.total_clips.fetch_add(worker.clips, Ordering::Relaxed);
+            worker.clips = 0;
+        }
+        if worker.rescued > 0 {
+            self.total_mate_rescued
+                .fetch_add(worker.rescued, Ordering::Relaxed);
+            worker.rescued = 0;
+        }
+        if worker.pas_clips > 0 {
+            self.total_polya_clips
+                .fetch_add(worker.pas_clips, Ordering::Relaxed);
+            worker.pas_clips = 0;
+        }
+    }
+}
+
+/// Worker-local flat Pass-1 clip & PAS buffer with bounded flush into [`SinglePassDiscoverCollector`].
+pub struct SinglePassDiscoverWorker {
+    local_clips: GeneClipMap,
+    local_pas: Option<GenePasMap>,
+    orient_buf: Vec<u8>,
+    track_min_frac: bool,
+    local_donor_anchors: Vec<usize>,
+    local_accep_anchors: Vec<usize>,
+    mates: u64,
+    clips: u64,
+    rescued: u64,
+    pas_clips: u64,
+}
+
+impl SinglePassDiscoverWorker {
+    /// Construct a new per-worker accumulator (enable `discover_pas` to collect de novo poly(A) clips).
+    pub fn new(discover_pas: bool) -> Self {
+        Self::with_min_frac(discover_pas, false)
+    }
+
+    /// Construct a new per-worker accumulator with optional `--min-frac` anchor tracking.
+    pub fn with_min_frac(discover_pas: bool, track_min_frac: bool) -> Self {
+        Self {
+            local_clips: FxHashMap::default(),
+            local_pas: if discover_pas {
+                Some(FxHashMap::default())
+            } else {
+                None
+            },
+            orient_buf: Vec::with_capacity(256),
+            track_min_frac,
+            local_donor_anchors: Vec::new(),
+            local_accep_anchors: Vec::new(),
+            mates: 0,
+            clips: 0,
+            rescued: 0,
+            pas_clips: 0,
+        }
+    }
+
+    /// Returns `true` when worker-local tables have reached the bounded flush watermark.
+    #[inline]
+    pub fn should_flush(&self) -> bool {
+        self.local_clips.len() >= WORKER_CLIP_FLUSH_THRESHOLD
+            || self
+                .local_pas
+                .as_ref()
+                .is_some_and(|p| p.len() >= WORKER_PAS_FLUSH_THRESHOLD)
+    }
+
+    /// Unconditionally flush all buffered observations into `collector` (call at chunk/wave end).
+    #[inline]
+    pub fn flush_into(&mut self, collector: &SinglePassDiscoverCollector) {
+        collector.flush_worker(self);
+    }
+
+    /// Flush buffered observations into `collector` only if the bounded watermark was reached.
+    #[inline]
+    pub fn maybe_flush_into(&mut self, collector: &SinglePassDiscoverCollector) {
+        if self.should_flush() {
+            collector.flush_worker(self);
+        }
+    }
+
+    #[inline]
+    fn record_spliced_anchors(&mut self, idx: &MmapIndex, aln: &ReadAlignment) {
+        if !self.track_min_frac || aln.segs.len() < 2 {
+            return;
+        }
+        let gene = &idx.genes()[aln.gene_id as usize];
+        let is_pos = gene.is_pos_strand();
+        let nodes = idx.gene_nodes(aln.gene_id);
+        let base = gene.node_offset as usize;
+        for w in aln.segs.windows(2) {
+            let a = w[0].node_id as usize;
+            let b = w[1].node_id as usize;
+            let contiguous = if is_pos {
+                nodes[a].genomic_coord + nodes[a].len == nodes[b].genomic_coord
+            } else {
+                nodes[b].genomic_coord + nodes[b].len == nodes[a].genomic_coord
+            };
+            if !contiguous {
+                self.local_donor_anchors.push(base + a);
+                self.local_accep_anchors.push(base + b);
+            }
+        }
+    }
+}
+
+#[inline]
+fn has_short_terminal_splice_bleed(a: &ReadAlignment, eff_min_clip: u32) -> bool {
+    if a.segs.len() < 2 {
+        return false;
+    }
+    let thresh = eff_min_clip.saturating_sub(7);
+    (a.soft_left >= thresh && a.segs.first().is_some_and(|s| s.read_len < 8))
+        || (a.soft_right >= thresh && a.segs.last().is_some_and(|s| s.read_len < 8))
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn extract_clips_from_aligned_mate(
+    idx: &MmapIndex,
+    raw: &[u8],
+    aln: &ReadAlignment,
+    discover_cfg: &DiscoverConfig,
+    min_len: usize,
+    min_len_pas: usize,
+    seen_pair_pas: &mut Option<(u32, u32)>,
+    worker: &mut SinglePassDiscoverWorker,
+) {
+    let has_sj_clip = raw.len() >= min_len
+        && (aln.soft_left >= discover_cfg.min_clip || aln.soft_right >= discover_cfg.min_clip);
+    let has_pas_clip = worker.local_pas.is_some()
+        && raw.len() >= min_len_pas
+        && aln.soft_right >= MIN_POLYA_CLIP;
+    if !has_sj_clip && !has_pas_clip {
+        return;
+    }
+    worker.orient_buf.clear();
+    if aln.read_is_sense {
+        append_normalized(raw, &mut worker.orient_buf);
+    } else {
+        append_revcomp_normalized(raw, &mut worker.orient_buf);
+    }
+    if has_sj_clip {
+        worker.clips += extract_boundary_clips(
+            idx,
+            aln,
+            &worker.orient_buf,
+            discover_cfg,
+            &mut worker.local_clips,
+        );
+    }
+    if has_pas_clip {
+        if let Some(ref mut pas_out) = worker.local_pas {
+            if let Some(hit) = detect_polya_clip(idx, aln, &worker.orient_buf, discover_cfg) {
+                if !seen_pair_pas
+                    .is_some_and(|(g, p)| g == hit.0 && p.abs_diff(hit.1) <= PAS_CLUSTER_WINDOW)
+                {
+                    *seen_pair_pas = Some(hit);
+                    worker.pas_clips += record_polya_hit(hit, pas_out);
+                }
+            }
+        }
+    }
+}
+
+/// Observe one paired-end alignment outcome for single-pass novel SJ & PAS discovery.
+///
+/// - **Fast skip (`0 ns` on ~80–85% of reads):** When `outcome` is `Mapped` and neither mate has
+///   a qualifying soft-clip (or short `< 8 bp` terminal splice overhang), returns immediately
+///   without touching `scratch` or re-aligning.
+/// - **Full sensitivity on clipped / `Unmapped` / `DecoyFiltered` reads:** Extracts clips directly
+///   from uniquely mapped clipped mates (or runs the `min_anno_overhang = 8`, `min_score_frac = 0.05`,
+///   `max_decoy_candidates = 0` discovery fallback when a terminal splice overhang `< 8 bp`,
+///   adapter rescue, multimap, `Unmapped`, or `DecoyFiltered` occurred).
+///
+/// Call this *after* any downstream consumer (such as Loris) has finished reading `scratch.seed`
+/// / `scratch.seed_r2`, or pass a separate `AlignScratch`.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub fn observe_paired_outcome_for_discover(
+    idx: &MmapIndex,
+    outcome: &PairedAlignOutcome,
+    s1: &[u8],
+    s2: &[u8],
+    discover_cfg: &DiscoverConfig,
+    align_cfg1: &AlignConfig,
+    align_cfg2: &AlignConfig,
+    scratch: &mut AlignScratch,
+    worker: &mut SinglePassDiscoverWorker,
+) {
+    worker.mates += 2;
+    let collect_pas = worker.local_pas.is_some();
+    let eff_min_clip = if collect_pas {
+        discover_cfg.min_clip.min(MIN_POLYA_CLIP)
+    } else {
+        discover_cfg.min_clip
+    };
+    let min_len = (discover_cfg.min_anchor + discover_cfg.min_clip) as usize;
+    let min_len_pas = (discover_cfg.min_anchor + MIN_POLYA_CLIP) as usize;
+
+    match outcome {
+        PairedAlignOutcome::Mapped(pairs) if pairs.len() == 1 => {
+            let p = &pairs[0];
+            let (a1, a2) = if p.r1_is_5p {
+                (&p.mate_5p, &p.mate_3p)
+            } else {
+                (&p.mate_3p, &p.mate_5p)
+            };
+            if worker.track_min_frac {
+                let min_sc = (discover_cfg.min_anchor as i32) * 2;
+                if a1.score >= min_sc {
+                    worker.record_spliced_anchors(idx, a1);
+                }
+                if a2.score >= min_sc {
+                    worker.record_spliced_anchors(idx, a2);
+                }
+            }
+
+            let m1_sj = s1.len() >= min_len
+                && (a1.soft_left >= discover_cfg.min_clip || a1.soft_right >= discover_cfg.min_clip);
+            let m1_pas =
+                collect_pas && s1.len() >= min_len_pas && a1.soft_right >= MIN_POLYA_CLIP;
+            let m1_bleed = has_short_terminal_splice_bleed(a1, eff_min_clip);
+            let m1_hit = m1_sj || m1_pas || m1_bleed;
+
+            let m2_sj = s2.len() >= min_len
+                && (a2.soft_left >= discover_cfg.min_clip || a2.soft_right >= discover_cfg.min_clip);
+            let m2_pas =
+                collect_pas && s2.len() >= min_len_pas && a2.soft_right >= MIN_POLYA_CLIP;
+            let m2_bleed = has_short_terminal_splice_bleed(a2, eff_min_clip);
+            let m2_hit = m2_sj || m2_pas || m2_bleed;
+
+            if !m1_hit && !m2_hit {
+                return;
+            }
+
+            let mut seen_pair_pas: Option<(u32, u32)> = None;
+            if m1_hit {
+                if m1_bleed || a1.adapter_rescued {
+                    let mut pas_opt = worker.local_pas.as_mut();
+                    let (cl, rs, pa) = process_single_fallback_mate(
+                        idx,
+                        s1,
+                        align_cfg1,
+                        s2,
+                        align_cfg2,
+                        discover_cfg,
+                        min_len,
+                        min_len_pas,
+                        scratch,
+                        &mut worker.orient_buf,
+                        &mut worker.local_clips,
+                        &mut pas_opt,
+                    );
+                    worker.clips += cl;
+                    worker.rescued += rs;
+                    worker.pas_clips += pa;
+                } else {
+                    extract_clips_from_aligned_mate(
+                        idx,
+                        s1,
+                        a1,
+                        discover_cfg,
+                        min_len,
+                        min_len_pas,
+                        &mut seen_pair_pas,
+                        worker,
+                    );
+                }
+            }
+            if m2_hit {
+                if m2_bleed || a2.adapter_rescued {
+                    let mut pas_opt = worker.local_pas.as_mut();
+                    let (cl, rs, pa) = process_single_fallback_mate(
+                        idx,
+                        s2,
+                        align_cfg2,
+                        s1,
+                        align_cfg1,
+                        discover_cfg,
+                        min_len,
+                        min_len_pas,
+                        scratch,
+                        &mut worker.orient_buf,
+                        &mut worker.local_clips,
+                        &mut pas_opt,
+                    );
+                    worker.clips += cl;
+                    worker.rescued += rs;
+                    worker.pas_clips += pa;
+                } else {
+                    extract_clips_from_aligned_mate(
+                        idx,
+                        s2,
+                        a2,
+                        discover_cfg,
+                        min_len,
+                        min_len_pas,
+                        &mut seen_pair_pas,
+                        worker,
+                    );
+                }
+            }
+        }
+        PairedAlignOutcome::Mapped(pairs) => {
+            let mut m1_any = false;
+            let mut m2_any = false;
+            for p in pairs {
+                let (a1, a2) = if p.r1_is_5p {
+                    (&p.mate_5p, &p.mate_3p)
+                } else {
+                    (&p.mate_3p, &p.mate_5p)
+                };
+                if (s1.len() >= min_len
+                    && (a1.soft_left >= discover_cfg.min_clip
+                        || a1.soft_right >= discover_cfg.min_clip))
+                    || (collect_pas && s1.len() >= min_len_pas && a1.soft_right >= MIN_POLYA_CLIP)
+                    || has_short_terminal_splice_bleed(a1, eff_min_clip)
+                {
+                    m1_any = true;
+                }
+                if (s2.len() >= min_len
+                    && (a2.soft_left >= discover_cfg.min_clip
+                        || a2.soft_right >= discover_cfg.min_clip))
+                    || (collect_pas && s2.len() >= min_len_pas && a2.soft_right >= MIN_POLYA_CLIP)
+                    || has_short_terminal_splice_bleed(a2, eff_min_clip)
+                {
+                    m2_any = true;
+                }
+            }
+            if !m1_any && !m2_any {
+                return;
+            }
+            if m1_any && !m2_any {
+                let mut pas_opt = worker.local_pas.as_mut();
+                let (cl, rs, pa) = process_single_fallback_mate(
+                    idx,
+                    s1,
+                    align_cfg1,
+                    s2,
+                    align_cfg2,
+                    discover_cfg,
+                    min_len,
+                    min_len_pas,
+                    scratch,
+                    &mut worker.orient_buf,
+                    &mut worker.local_clips,
+                    &mut pas_opt,
+                );
+                worker.clips += cl;
+                worker.rescued += rs;
+                worker.pas_clips += pa;
+            } else if m2_any && !m1_any {
+                let mut pas_opt = worker.local_pas.as_mut();
+                let (cl, rs, pa) = process_single_fallback_mate(
+                    idx,
+                    s2,
+                    align_cfg2,
+                    s1,
+                    align_cfg1,
+                    discover_cfg,
+                    min_len,
+                    min_len_pas,
+                    scratch,
+                    &mut worker.orient_buf,
+                    &mut worker.local_clips,
+                    &mut pas_opt,
+                );
+                worker.clips += cl;
+                worker.rescued += rs;
+                worker.pas_clips += pa;
+            } else {
+                observe_paired_fallback_both(
+                    idx,
+                    s1,
+                    s2,
+                    align_cfg1,
+                    align_cfg2,
+                    discover_cfg,
+                    min_len,
+                    min_len_pas,
+                    scratch,
+                    worker,
+                );
+            }
+        }
+        PairedAlignOutcome::Unmapped | PairedAlignOutcome::DecoyFiltered => {
+            observe_paired_fallback_both(
+                idx,
+                s1,
+                s2,
+                align_cfg1,
+                align_cfg2,
+                discover_cfg,
+                min_len,
+                min_len_pas,
+                scratch,
+                worker,
+            );
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn observe_paired_fallback_both(
+    idx: &MmapIndex,
+    raw1: &[u8],
+    raw2: &[u8],
+    cfg1: &AlignConfig,
+    cfg2: &AlignConfig,
+    cfg: &DiscoverConfig,
+    min_len: usize,
+    min_len_pas: usize,
+    scratch: &mut AlignScratch,
+    worker: &mut SinglePassDiscoverWorker,
+) {
+    let o1 = if raw1.len() >= cfg.min_anchor as usize {
+        align_single_read(idx, raw1, cfg1, scratch)
+    } else {
+        SingleAlignOutcome::Unmapped
+    };
+    let o2 = if raw2.len() >= cfg.min_anchor as usize {
+        align_single_read(idx, raw2, cfg2, scratch)
+    } else {
+        SingleAlignOutcome::Unmapped
+    };
+
+    let u1 = match &o1 {
+        SingleAlignOutcome::Mapped(a) => unique_gene_of(idx, a, cfg),
+        _ => None,
+    };
+    let u2 = match &o2 {
+        SingleAlignOutcome::Mapped(a) => unique_gene_of(idx, a, cfg),
+        _ => None,
+    };
+
+    let min_sc = (cfg.min_anchor as i32) * 2;
+    let mut seen_pair_pas: Option<(u32, u32)> = None;
+    for (raw, outcome, mate_hint) in [(raw1, &o1, u2), (raw2, &o2, u1)] {
+        let SingleAlignOutcome::Mapped(alns) = outcome else {
+            continue;
+        };
+        let Some((best, was_rescued)) = select_alignment_with_mate_hint(idx, alns, mate_hint, cfg)
+        else {
+            continue;
+        };
+        if worker.track_min_frac && best.score >= min_sc {
+            worker.record_spliced_anchors(idx, best);
+        }
+        let has_sj_clip = raw.len() >= min_len
+            && (best.soft_left >= cfg.min_clip || best.soft_right >= cfg.min_clip);
+        let has_pas_clip = worker.local_pas.is_some()
+            && raw.len() >= min_len_pas
+            && best.soft_right >= MIN_POLYA_CLIP;
+        if !has_sj_clip && !has_pas_clip {
+            continue;
+        }
+        worker.orient_buf.clear();
+        if best.read_is_sense {
+            append_normalized(raw, &mut worker.orient_buf);
+        } else {
+            append_revcomp_normalized(raw, &mut worker.orient_buf);
+        }
+        if has_sj_clip {
+            let added = extract_boundary_clips(
+                idx,
+                best,
+                &worker.orient_buf,
+                cfg,
+                &mut worker.local_clips,
+            );
+            worker.clips += added;
+            if was_rescued {
+                worker.rescued += added;
+            }
+        }
+        if has_pas_clip {
+            if let Some(ref mut pas_out) = worker.local_pas {
+                if let Some(hit) = detect_polya_clip(idx, best, &worker.orient_buf, cfg) {
+                    if !seen_pair_pas.is_some_and(|(g, p)| {
+                        g == hit.0 && p.abs_diff(hit.1) <= PAS_CLUSTER_WINDOW
+                    }) {
+                        seen_pair_pas = Some(hit);
+                        worker.pas_clips += record_polya_hit(hit, pas_out);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Single-end equivalent of [`observe_paired_outcome_for_discover`].
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub fn observe_single_outcome_for_discover(
+    idx: &MmapIndex,
+    outcome: &SingleAlignOutcome,
+    seq: &[u8],
+    discover_cfg: &DiscoverConfig,
+    align_cfg: &AlignConfig,
+    scratch: &mut AlignScratch,
+    worker: &mut SinglePassDiscoverWorker,
+) {
+    worker.mates += 1;
+    let collect_pas = worker.local_pas.is_some();
+    let eff_min_clip = if collect_pas {
+        discover_cfg.min_clip.min(MIN_POLYA_CLIP)
+    } else {
+        discover_cfg.min_clip
+    };
+    let min_len = (discover_cfg.min_anchor + discover_cfg.min_clip) as usize;
+    let min_len_pas = (discover_cfg.min_anchor + MIN_POLYA_CLIP) as usize;
+    let min_len_eff = (discover_cfg.min_anchor + eff_min_clip) as usize;
+    if seq.len() < min_len_eff {
+        return;
+    }
+
+    match outcome {
+        SingleAlignOutcome::Mapped(alns) if alns.len() == 1 => {
+            let a = &alns[0];
+            if worker.track_min_frac && a.score >= (discover_cfg.min_anchor as i32) * 2 {
+                worker.record_spliced_anchors(idx, a);
+            }
+            let sj = seq.len() >= min_len
+                && (a.soft_left >= discover_cfg.min_clip || a.soft_right >= discover_cfg.min_clip);
+            let pas = collect_pas && seq.len() >= min_len_pas && a.soft_right >= MIN_POLYA_CLIP;
+            let bleed = has_short_terminal_splice_bleed(a, eff_min_clip);
+            if !sj && !pas && !bleed {
+                return;
+            }
+            if !bleed && !a.adapter_rescued {
+                let mut seen_pas = None;
+                extract_clips_from_aligned_mate(
+                    idx,
+                    seq,
+                    a,
+                    discover_cfg,
+                    min_len,
+                    min_len_pas,
+                    &mut seen_pas,
+                    worker,
+                );
+                return;
+            }
+        }
+        SingleAlignOutcome::Mapped(alns) => {
+            let any_hit = alns.iter().any(|a| {
+                (seq.len() >= min_len
+                    && (a.soft_left >= discover_cfg.min_clip
+                        || a.soft_right >= discover_cfg.min_clip))
+                    || (collect_pas && seq.len() >= min_len_pas && a.soft_right >= MIN_POLYA_CLIP)
+                    || has_short_terminal_splice_bleed(a, eff_min_clip)
+            });
+            if !any_hit {
+                return;
+            }
+        }
+        SingleAlignOutcome::Unmapped | SingleAlignOutcome::DecoyFiltered => {}
+    }
+
+    // Fallback single-read discovery alignment (`min_anno_overhang = 8`, `max_decoy_candidates = 0`)
+    let SingleAlignOutcome::Mapped(alns) = align_single_read(idx, seq, align_cfg, scratch) else {
+        return;
+    };
+    let Some(best) = alns.iter().max_by_key(|a| a.score) else {
+        return;
+    };
+    if alns.len() > 1
+        && alns.iter().any(|a| {
+            a.gene_id != best.gene_id
+                || (a.score == best.score && a.read_is_sense != best.read_is_sense)
+        })
+    {
+        return;
+    }
+    if worker.track_min_frac && best.score >= (discover_cfg.min_anchor as i32) * 2 {
+        worker.record_spliced_anchors(idx, best);
+    }
+    let mut seen_pas = None;
+    extract_clips_from_aligned_mate(
+        idx,
+        seq,
+        best,
+        discover_cfg,
+        min_len,
+        min_len_pas,
+        &mut seen_pas,
+        worker,
+    );
+}
+
+/// Resolve Pass-1 clips and PAS sites collected during a single-pass external alignment loop into
+/// canonical novel splice junctions and de novo PAS clusters via `discover`'s validated `.fai`
+/// Pass-2 genomic resolver (with automatic streaming FASTA fallback; no `.lidx` rebuild).
+pub fn resolve_single_pass_discover(
+    idx: &MmapIndex,
+    collector: SinglePassDiscoverCollector,
+    genome_fasta: &Path,
+    cfg: &DiscoverConfig,
+) -> Result<(Vec<DiscoveredJunction>, Vec<DiscoveredPasSite>, DiscoverSummary)> {
+    cfg.validate()?;
+    let pass1_secs = collector.pass1_start.elapsed().as_secs_f64();
+    let total_mates = collector.total_mates.load(Ordering::Relaxed);
+    let total_clips = collector.total_clips.load(Ordering::Relaxed);
+    let total_mate_rescued = collector.total_mate_rescued.load(Ordering::Relaxed);
+    let total_polya_clips = collector.total_polya_clips.load(Ordering::Relaxed);
+
+    let mut anchor_anno_map: AnchorAnnoMap = FxHashMap::default();
+    if let Some(ref ac) = collector.anchor_counters {
+        collector
+            .sharded
+            .finish_sample_anchors(idx, 0, ac, &mut anchor_anno_map);
+    }
+    drop(collector.anchor_counters);
+    let (global_clips, clip_side, global_pas, pas_side) = collector.sharded.into_global();
+
+    resolve_pass2_from_globals(
+        idx,
+        genome_fasta,
+        cfg,
+        MicroexonAblation::DEFAULT,
+        global_clips,
+        &clip_side,
+        global_pas,
+        &pas_side,
+        &anchor_anno_map,
+        pass1_secs,
+        total_mates,
+        total_clips,
+        total_mate_rescued,
+        total_polya_clips,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_pass2_from_globals(
+    idx: &MmapIndex,
+    fasta_path: &Path,
+    cfg: &DiscoverConfig,
+    ablation: MicroexonAblation,
+    mut global_clips: GlobalGeneClipMap,
+    clip_side: &SupportSideTable,
+    mut global_pas: GlobalGenePasMap,
+    pas_side: &SupportSideTable,
+    anchor_anno_map: &AnchorAnnoMap,
+    pass1_secs: f64,
+    total_mates: u64,
+    total_clips: u64,
+    total_mate_rescued: u64,
+    total_polya_clips: u64,
+) -> Result<(Vec<DiscoveredJunction>, Vec<DiscoveredPasSite>, DiscoverSummary)> {
 
     // Filter candidate genes with at least `min_reads` total clips (or PAS clips) and group by chromosome
     let mut by_chrom: FxHashMap<String, Vec<u32>> = FxHashMap::default();
