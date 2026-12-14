@@ -15,8 +15,9 @@ use crate::events::{stream_all_events_with_double_jnc, EventConfig};
 use crate::index::MmapIndex;
 use crate::io::fastq::{FastqBatchReader, FastqChunk};
 use crate::io::writers::{
-    format_sam_line, write_gene_tpm_gz, write_isoform_tpm_gz, write_jnc_gz, write_map_gz,
-    write_sam_header, StreamingPsiGzWriter,
+    format_sam_line, write_gene_tpm_gz_with_compression, write_isoform_tpm_gz_with_compression,
+    write_jnc_gz_with_compression, write_map_gz_with_compression, write_sam_header,
+    StreamingPsiGzWriter,
 };
 use crate::quant::bias::{BiasAccum, BiasModel};
 use crate::quant::fld::{
@@ -26,10 +27,11 @@ use crate::quant::shard::{ReadBiasObs, WeightedEcKey};
 use crate::quant::{
     build_apa_index, compute_junction_complexity, compute_sample_qc_precomputed,
     quantify_all_apa, record_paired_apa, record_single_apa, route_multimappers_to_stage2_owned,
-    sanitize_tsv_cell, write_apa_gz, write_cohort_qc_tsv, ApaConfig,
+    sanitize_tsv_cell, write_apa_gz_with_compression, write_cohort_qc_tsv, ApaConfig,
     ApaHexamerStrand, ApaIndex, ApaQcSignal, CohortQcRow, QuantShard, SampleCounts, SampleQcMetrics,
     VbemCcGraph, VbemConfig, WeightedEc, RESERVED_QC_HEADERS,
 };
+use flate2::Compression;
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
@@ -61,6 +63,10 @@ pub struct QuantConfig {
     pub chunk_size: usize,
     /// Number of parallel chunks per deterministic merge wave (default `32`).
     pub chunks_per_wave: usize,
+    /// RFC 1952 gzip compression level for `.psi.gz`, `.gene.tpm.gz`, `.isoform.tpm.gz`,
+    /// `.jnc.gz`, `.map.gz`, and `.apa.gz` (`0..=9`; default `1` = `flate2::Compression::fast()`).
+    /// Values `> 9` are clamped to `9`; `0` writes valid uncompressed RFC 1952 gzip blocks.
+    pub gzip_level: u32,
 }
 
 impl Default for QuantConfig {
@@ -80,6 +86,7 @@ impl Default for QuantConfig {
             apa: ApaConfig::default(),
             chunk_size: 16384,
             chunks_per_wave: 32,
+            gzip_level: 1,
         }
     }
 }
@@ -2109,9 +2116,10 @@ fn finish_quant_from_counts_inner(
     ev_cfg.min_anno_overhang = cfg.align.min_anno_overhang;
     ev_cfg.min_overhang = cfg.align.min_novel_overhang;
 
+    let gz_compression = Compression::new(cfg.gzip_level.min(9));
     let prefix = cfg.out_prefix.to_string_lossy();
     let psi_path = PathBuf::from(format!("{prefix}.psi.gz"));
-    let mut psi_writer = StreamingPsiGzWriter::create(&psi_path)?;
+    let mut psi_writer = StreamingPsiGzWriter::create_with_compression(&psi_path, gz_compression)?;
     let mut psi_write_secs = 0.0f64;
     let ev_summary = stream_all_events_with_double_jnc(
         idx,
@@ -2217,10 +2225,10 @@ fn finish_quant_from_counts_inner(
     let jnc_path = PathBuf::from(format!("{prefix}.jnc.gz"));
     let map_path = PathBuf::from(format!("{prefix}.map.gz"));
 
-    write_gene_tpm_gz(&g_tpm_path, idx, &vbem_final)?;
-    write_isoform_tpm_gz(&i_tpm_path, idx, &vbem_final)?;
-    write_jnc_gz(&jnc_path, idx, &final_edges)?;
-    write_map_gz(
+    write_gene_tpm_gz_with_compression(&g_tpm_path, idx, &vbem_final, gz_compression)?;
+    write_isoform_tpm_gz_with_compression(&i_tpm_path, idx, &vbem_final, gz_compression)?;
+    write_jnc_gz_with_compression(&jnc_path, idx, &final_edges, gz_compression)?;
+    write_map_gz_with_compression(
         &map_path,
         &cfg.index_label,
         &sample_counts.stats,
@@ -2230,10 +2238,11 @@ fn finish_quant_from_counts_inner(
         &final_edges,
         idx,
         &qc,
+        gz_compression,
     )?;
     if let Some(ref rows) = apa_rows {
         let apa_path = PathBuf::from(format!("{prefix}.apa.gz"));
-        write_apa_gz(idx, rows, &apa_path)?;
+        write_apa_gz_with_compression(idx, rows, &apa_path, gz_compression)?;
     }
     let write_secs = psi_write_secs + t_wr0.elapsed().as_secs_f64();
 

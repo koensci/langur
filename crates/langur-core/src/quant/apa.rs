@@ -2099,11 +2099,21 @@ pub fn quantify_all_apa(
 
 /// Write `<out>.apa.gz` sorted deterministically by `gene_id`.
 pub fn write_apa_gz(idx: &MmapIndex, rows: &[ApaQuantRow], path: &Path) -> Result<()> {
+    write_apa_gz_with_compression(idx, rows, path, Compression::fast())
+}
+
+/// Write `<out>.apa.gz` sorted deterministically by `gene_id` with configurable gzip compression.
+pub fn write_apa_gz_with_compression(
+    idx: &MmapIndex,
+    rows: &[ApaQuantRow],
+    path: &Path,
+    compression: Compression,
+) -> Result<()> {
     let f = File::create(path).map_err(|source| LangurError::IoPath {
         path: path.to_path_buf(),
         source,
     })?;
-    let mut gz = GzEncoder::new(BufWriter::with_capacity(256 * 1024, f), Compression::fast());
+    let mut gz = GzEncoder::new(BufWriter::with_capacity(256 * 1024, f), compression);
     gz.write_all(
         b"Gene\tGene_Name\tCoord\tStrand\tNum_PAS\tProximal_PAS\tDistal_PAS\tUTR_Span_bp\tPsi_Distal\tPAU_Proximal\tPAU_Distal\tTotal_Reads\tSeg_Reads\tInf_Var\tPAS_Coords\tPAS_PAUs\tAPA_Type\n",
     )?;

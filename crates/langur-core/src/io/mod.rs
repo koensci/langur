@@ -17,5 +17,7 @@ pub use pipeline::{
     record_paired_outcome_into_shard, record_single_outcome_into_shard, QuantConfig, QuantSummary,
 };
 pub use writers::{
-    write_gene_tpm_gz, write_isoform_tpm_gz, write_jnc_gz, write_map_gz, write_psi_gz,
+    write_gene_tpm_gz, write_gene_tpm_gz_with_compression, write_isoform_tpm_gz,
+    write_isoform_tpm_gz_with_compression, write_jnc_gz, write_jnc_gz_with_compression,
+    write_map_gz, write_map_gz_with_compression, write_psi_gz, write_psi_gz_with_compression,
 };

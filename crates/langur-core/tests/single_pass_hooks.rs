@@ -12,11 +12,13 @@
 
 use flate2::read::MultiGzDecoder;
 use langur_core::align::{
-    align_paired_reads, AlignConfig, AlignScratch, PairedAlignOutcome, StrandMode,
+    align_paired_reads, align_single_read, AlignConfig, AlignScratch, PairedAlignOutcome,
+    SingleAlignOutcome, StrandMode,
 };
 use langur_core::annotation::{load_gtf_reader, GtfOptions};
 use langur_core::discover::{
-    build_discover_paired_align_cfgs, discover_novel_features, observe_paired_outcome_for_discover,
+    build_discover_paired_align_cfgs, build_discover_single_align_cfg, discover_novel_features,
+    observe_paired_outcome_for_discover, observe_single_outcome_for_discover,
     resolve_single_pass_discover, DiscoverConfig, DiscoverSample, SinglePassDiscoverCollector,
 };
 use langur_core::index::{build_index_from_memory, DecoyMode, IndexBuildConfig, MmapIndex};
@@ -375,6 +377,10 @@ chr1\tT\texon\t1401\t1700\t.\t+\t.\tgene_id \"G_DISC\"; transcript_id \"T1\";
 
     for (s1, s2) in &pairs {
         let outcome = align_paired_reads(&idx, s1, s2, &quant_align_cfg, &mut quant_scratch);
+        let p1_counts = Some((
+            quant_scratch.seed.pass1_gene_count,
+            quant_scratch.seed_r2.pass1_gene_count,
+        ));
         observe_paired_outcome_for_discover(
             &idx,
             &outcome,
@@ -383,6 +389,7 @@ chr1\tT\texon\t1401\t1700\t.\t+\t.\tgene_id \"G_DISC\"; transcript_id \"T1\";
             &dcfg,
             &d_cfg1,
             &d_cfg2,
+            p1_counts,
             &mut disc_scratch,
             &mut worker,
         );
@@ -469,4 +476,300 @@ fn test_seed_scratch_decoy_mins_fresh_fast_vs_full_path() {
         !scratch.seed.decoy_mins_fresh && !scratch.seed_r2.decoy_mins_fresh,
         "try_fast_inline_pair must reset stale decoy_mins_fresh=true back to false"
     );
+}
+
+#[test]
+fn test_discover_pass1_zero_hit_fast_skip_pe_and_se() {
+    // Gene G_SKIP (+): E1 201..400, E2 1401..1700, cryptic exon 801..880.
+    let mut chr = pseudo_dna(31415, 3000);
+    chr[400..402].copy_from_slice(b"GT");
+    chr[798..800].copy_from_slice(b"AG");
+    chr[880..882].copy_from_slice(b"GT");
+    chr[1398..1400].copy_from_slice(b"AG");
+
+    let gtf = "\
+chr1\tT\texon\t201\t400\t.\t+\t.\tgene_id \"G_SKIP\"; transcript_id \"T1\";
+chr1\tT\texon\t1401\t1700\t.\t+\t.\tgene_id \"G_SKIP\"; transcript_id \"T1\";
+";
+    let refset = load_gtf_reader(BufReader::new(Cursor::new(gtf)), &GtfOptions::default()).unwrap();
+    let dir = tempdir().unwrap();
+    let fa_path = dir.path().join("genome.fa");
+    {
+        let mut f = std::fs::File::create(&fa_path).unwrap();
+        writeln!(f, ">chr1").unwrap();
+        for chunk in chr.chunks(60) {
+            writeln!(f, "{}", std::str::from_utf8(chunk).unwrap()).unwrap();
+        }
+    }
+    std::fs::write(
+        dir.path().join("genome.fa.fai"),
+        format!("chr1\t{}\t6\t60\t61\n", chr.len()),
+    )
+    .unwrap();
+
+    let idx_path = dir.path().join("skip.lidx");
+    let icfg = IndexBuildConfig {
+        minimizer_k: 13,
+        minimizer_w: 5,
+        decoy_mode: DecoyMode::None,
+        ..Default::default()
+    };
+    build_index_from_memory(&[("chr1", &chr)], &refset, &idx_path, &icfg).unwrap();
+    let idx = MmapIndex::open(&idx_path).unwrap();
+
+    let dcfg = DiscoverConfig {
+        strand_mode: StrandMode::ForwardFR,
+        min_reads: 3,
+        ..Default::default()
+    };
+    let quant_cfg = AlignConfig {
+        strand_mode: StrandMode::ForwardFR,
+        ..Default::default()
+    };
+    let (d_cfg1, d_cfg2) = build_discover_paired_align_cfgs(StrandMode::ForwardFR, &dcfg);
+    let d_cfg_se = build_discover_single_align_cfg(StrandMode::ForwardFR, &dcfg);
+
+    // 1. PE `(0, 0)` Unmapped fast-skip: neither mate hits CSG -> `disc_scratch` is untouched.
+    let noise_r1 = pseudo_dna(111_111, 100);
+    let noise_r2 = pseudo_dna(222_222, 100);
+    let mut q_scratch = AlignScratch::new(&quant_cfg);
+    let out_noise = align_paired_reads(&idx, &noise_r1, &noise_r2, &quant_cfg, &mut q_scratch);
+    assert!(matches!(out_noise, PairedAlignOutcome::Unmapped));
+    assert_eq!(q_scratch.seed.pass1_gene_count, 0);
+    assert_eq!(q_scratch.seed_r2.pass1_gene_count, 0);
+
+    let collector_probe = SinglePassDiscoverCollector::new(&idx, &dcfg).unwrap();
+    let mut worker_probe = collector_probe.new_worker();
+    let mut d_scratch = AlignScratch::new(&d_cfg1);
+    d_scratch.fwd_norm.clear();
+    observe_paired_outcome_for_discover(
+        &idx,
+        &out_noise,
+        &noise_r1,
+        &noise_r2,
+        &dcfg,
+        &d_cfg1,
+        &d_cfg2,
+        Some((0, 0)),
+        &mut d_scratch,
+        &mut worker_probe,
+    );
+    assert!(
+        d_scratch.fwd_norm.is_empty(),
+        "PE Unmapped with (0, 0) pass1_gene_counts must skip align_single_read"
+    );
+
+    // 2. PE `DecoyFiltered` must NEVER skip fallback even if (0, 0) were passed.
+    let mut r1_cryptic = Vec::new();
+    r1_cryptic.extend_from_slice(&chr[335..400]); // 65 bp E1 anchor
+    r1_cryptic.extend_from_slice(&chr[800..835]); // 35 bp cryptic clip
+    let intronic_r2 = revcomp(&chr[850..950]); // completely intronic -> 0 CSG hits
+    d_scratch.fwd_norm.clear();
+    observe_paired_outcome_for_discover(
+        &idx,
+        &PairedAlignOutcome::DecoyFiltered,
+        &r1_cryptic,
+        &intronic_r2,
+        &dcfg,
+        &d_cfg1,
+        &d_cfg2,
+        Some((0, 0)),
+        &mut d_scratch,
+        &mut worker_probe,
+    );
+    assert!(
+        !d_scratch.fwd_norm.is_empty(),
+        "PE DecoyFiltered must always run discovery fallback"
+    );
+
+    // 3. PE short-mate (<12 bp) guard: `align_paired_reads` returns early with (0, 0),
+    //    so `observe_paired_outcome_for_discover` must NOT skip the long mate.
+    let tiny_r2 = b"ACGTACGT";
+    let out_short = align_paired_reads(&idx, &r1_cryptic, tiny_r2, &quant_cfg, &mut q_scratch);
+    assert!(matches!(out_short, PairedAlignOutcome::Unmapped));
+    assert_eq!(q_scratch.seed.pass1_gene_count, 0);
+    d_scratch.fwd_norm.clear();
+    observe_paired_outcome_for_discover(
+        &idx,
+        &out_short,
+        &r1_cryptic,
+        tiny_r2,
+        &dcfg,
+        &d_cfg1,
+        &d_cfg2,
+        Some((
+            q_scratch.seed.pass1_gene_count,
+            q_scratch.seed_r2.pass1_gene_count,
+        )),
+        &mut d_scratch,
+        &mut worker_probe,
+    );
+    assert!(
+        !d_scratch.fwd_norm.is_empty(),
+        "short-mate (<12 bp) Unmapped pair must not skip fallback on the long mate"
+    );
+
+    // 4. PE one-sided `Unmapped` (>0, 0) parity: R1 spans E1->CE (pass1 > 0), R2 is intronic
+    //    (pass1 == 0) -> paired outcome is Unmapped, skipping R2 recovers the exact same cryptic
+    //    junction as `pass1_gene_counts = None`.
+    let mut one_sided_pairs = Vec::new();
+    for i in 0..5usize {
+        let mut r1 = Vec::new();
+        r1.extend_from_slice(&chr[335 - i..400]);
+        r1.extend_from_slice(&chr[800..835 - i]);
+        let r2 = revcomp(&chr[850 + i..950 + i]);
+        one_sided_pairs.push((r1, r2));
+    }
+    let col_fast = SinglePassDiscoverCollector::new(&idx, &dcfg).unwrap();
+    let col_full = SinglePassDiscoverCollector::new(&idx, &dcfg).unwrap();
+    let mut w_fast = col_fast.new_worker();
+    let mut w_full = col_full.new_worker();
+    for (s1, s2) in &one_sided_pairs {
+        let out = align_paired_reads(&idx, s1, s2, &quant_cfg, &mut q_scratch);
+        assert!(matches!(out, PairedAlignOutcome::Unmapped));
+        assert!(q_scratch.seed.pass1_gene_count > 0);
+        assert_eq!(q_scratch.seed_r2.pass1_gene_count, 0);
+        observe_paired_outcome_for_discover(
+            &idx,
+            &out,
+            s1,
+            s2,
+            &dcfg,
+            &d_cfg1,
+            &d_cfg2,
+            Some((
+                q_scratch.seed.pass1_gene_count,
+                q_scratch.seed_r2.pass1_gene_count,
+            )),
+            &mut d_scratch,
+            &mut w_fast,
+        );
+        observe_paired_outcome_for_discover(
+            &idx,
+            &out,
+            s1,
+            s2,
+            &dcfg,
+            &d_cfg1,
+            &d_cfg2,
+            None,
+            &mut d_scratch,
+            &mut w_full,
+        );
+    }
+    w_fast.flush_into(&col_fast);
+    w_full.flush_into(&col_full);
+    let (j_fast, _, _) = resolve_single_pass_discover(&idx, col_fast, &fa_path, &dcfg).unwrap();
+    let (j_full, _, _) = resolve_single_pass_discover(&idx, col_full, &fa_path, &dcfg).unwrap();
+    assert_eq!(j_fast.len(), 1);
+    assert_eq!(j_fast.len(), j_full.len());
+    assert_eq!(
+        (j_fast[0].intron_start, j_fast[0].intron_end, j_fast[0].reads),
+        (j_full[0].intron_start, j_full[0].intron_end, j_full[0].reads)
+    );
+
+    // 5. SE `Some(0)` Unmapped fast-skip + `DecoyFiltered` non-skip.
+    let out_se = align_single_read(&idx, &noise_r1, &quant_cfg, &mut q_scratch);
+    assert!(matches!(out_se, SingleAlignOutcome::Unmapped));
+    assert_eq!(q_scratch.seed.pass1_gene_count, 0);
+    d_scratch.fwd_norm.clear();
+    observe_single_outcome_for_discover(
+        &idx,
+        &out_se,
+        &noise_r1,
+        &dcfg,
+        &d_cfg_se,
+        Some(0),
+        &mut d_scratch,
+        &mut worker_probe,
+    );
+    assert!(
+        d_scratch.fwd_norm.is_empty(),
+        "SE Unmapped with Some(0) pass1_gene_count must skip align_single_read"
+    );
+    observe_single_outcome_for_discover(
+        &idx,
+        &SingleAlignOutcome::DecoyFiltered,
+        &r1_cryptic,
+        &dcfg,
+        &d_cfg_se,
+        Some(0),
+        &mut d_scratch,
+        &mut worker_probe,
+    );
+    assert!(
+        !d_scratch.fwd_norm.is_empty(),
+        "SE DecoyFiltered must always run discovery fallback"
+    );
+}
+
+#[test]
+fn test_quant_configurable_gzip_level_decompressed_parity() {
+    let mut chr = pseudo_dna(4242, 4000);
+    chr[400..402].copy_from_slice(b"GT");
+    chr[798..800].copy_from_slice(b"AG");
+    let gtf = "\
+chr1\tT\texon\t201\t400\t.\t+\t.\tgene_id \"G1\"; transcript_id \"T1\";
+chr1\tT\texon\t801\t1400\t.\t+\t.\tgene_id \"G1\"; transcript_id \"T1\";
+";
+    let refset = load_gtf_reader(BufReader::new(Cursor::new(gtf)), &GtfOptions::default()).unwrap();
+    let dir = tempdir().unwrap();
+    let idx_path = dir.path().join("gz.lidx");
+    let icfg = IndexBuildConfig {
+        minimizer_k: 13,
+        minimizer_w: 5,
+        decoy_mode: DecoyMode::None,
+        ..Default::default()
+    };
+    build_index_from_memory(&[("chr1", &chr)], &refset, &idx_path, &icfg).unwrap();
+    let idx = MmapIndex::open(&idx_path).unwrap();
+
+    let tx: Vec<u8> = [&chr[200..400], &chr[800..1400]].concat();
+    let r1_path = dir.path().join("r1.fa");
+    {
+        let mut f = std::fs::File::create(&r1_path).unwrap();
+        for i in 0..40usize {
+            let s = &tx[i * 5..i * 5 + 80];
+            writeln!(f, ">r_{i}\n{}", std::str::from_utf8(s).unwrap()).unwrap();
+        }
+    }
+
+    let mut prefixes = Vec::new();
+    for lvl in [0u32, 1, 6] {
+        let out_prefix = dir.path().join(format!("lvl_{lvl}/sample"));
+        let mut cfg = QuantConfig {
+            r1: r1_path.clone(),
+            out_prefix: out_prefix.clone(),
+            index_label: "gz.lidx".to_owned(),
+            gzip_level: lvl,
+            ..Default::default()
+        };
+        cfg.align.strand_mode = StrandMode::ForwardFR;
+        quantify_sample_with_apa(&idx, &cfg, None).unwrap();
+        prefixes.push((lvl, out_prefix));
+    }
+
+    for suf in [
+        ".psi.gz",
+        ".gene.tpm.gz",
+        ".isoform.tpm.gz",
+        ".jnc.gz",
+        ".map.gz",
+    ] {
+        let p0 = std::path::PathBuf::from(format!("{}{suf}", prefixes[0].1.display()));
+        let p1 = std::path::PathBuf::from(format!("{}{suf}", prefixes[1].1.display()));
+        let p6 = std::path::PathBuf::from(format!("{}{suf}", prefixes[2].1.display()));
+        let d0 = read_gz_bytes(&p0);
+        let d1 = read_gz_bytes(&p1);
+        let d6 = read_gz_bytes(&p6);
+        assert_eq!(d0, d1, "gzip_level 0 vs 1 decompressed mismatch for {suf}");
+        assert_eq!(d1, d6, "gzip_level 1 vs 6 decompressed mismatch for {suf}");
+        let sz0 = std::fs::metadata(&p0).unwrap().len();
+        let sz1 = std::fs::metadata(&p1).unwrap().len();
+        let sz6 = std::fs::metadata(&p6).unwrap().len();
+        assert!(
+            sz1 < sz0 && sz6 <= sz1,
+            "expected gz sizes lvl6 ({sz6}) <= lvl1 ({sz1}) < lvl0 ({sz0}) for {suf}"
+        );
+    }
 }

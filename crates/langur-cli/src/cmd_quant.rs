@@ -36,6 +36,10 @@ pub struct QuantArgs {
     #[arg(long = "sam", help_heading = "Inputs & Outputs")]
     pub sam: bool,
 
+    /// Gzip compression level (0-9) for output .gz tables (default: 1 = fast; 0 = uncompressed RFC 1952 gzip)
+    #[arg(long = "gzip-level", default_value_t = 1, help_heading = "Inputs & Outputs")]
+    pub gzip_level: u32,
+
     /// Library strandedness: auto (default), fr, rf, or unstranded (bare --stranded sets fr)
     #[arg(
         long = "stranded",
@@ -199,6 +203,12 @@ pub fn run(mut args: QuantArgs) -> Result<()> {
             "--max-frag-len must be >= 1".into(),
         ));
     }
+    if args.gzip_level > 9 {
+        return Err(LangurError::InvalidParam(format!(
+            "--gzip-level must be in 0..=9, got {}",
+            args.gzip_level
+        )));
+    }
     if !args.pas_min_score.is_finite() || args.pas_min_score < 0.0 {
         return Err(LangurError::InvalidParam(format!(
             "--pas-min-score must be finite and >= 0, got {}",
@@ -280,6 +290,7 @@ pub fn run(mut args: QuantArgs) -> Result<()> {
         vbem: vbem_cfg,
         events: event_cfg,
         apa: apa_cfg,
+        gzip_level: args.gzip_level,
         ..Default::default()
     };
 

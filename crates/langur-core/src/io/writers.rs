@@ -19,20 +19,29 @@ use std::path::Path;
 /// blocks in parallel and immediately releases raw & compressed buffers after writing.
 pub struct StreamingParallelGzWriter {
     out: BufWriter<File>,
+    compression: Compression,
 }
 
 impl StreamingParallelGzWriter {
     pub fn create(path: &Path, header: &[u8]) -> Result<Self> {
+        Self::create_with_compression(path, header, Compression::fast())
+    }
+
+    pub fn create_with_compression(
+        path: &Path,
+        header: &[u8],
+        compression: Compression,
+    ) -> Result<Self> {
         let file = File::create(path).map_err(|source| LangurError::IoPath {
             path: path.to_path_buf(),
             source,
         })?;
         let mut out = BufWriter::with_capacity(512 * 1024, file);
-        let mut hdr_enc = GzEncoder::new(Vec::new(), Compression::fast());
+        let mut hdr_enc = GzEncoder::new(Vec::new(), compression);
         hdr_enc.write_all(header)?;
         let hdr_gz = hdr_enc.finish()?;
         out.write_all(&hdr_gz)?;
-        Ok(Self { out })
+        Ok(Self { out, compression })
     }
 
     pub fn write_blocks_parallel<T: Sync, F>(&mut self, chunks: &[&[T]], fmt_chunk: F) -> Result<()>
@@ -43,6 +52,7 @@ impl StreamingParallelGzWriter {
             return Ok(());
         }
         const BATCH_BLOCKS: usize = 16;
+        let compression = self.compression;
         for batch in chunks.chunks(BATCH_BLOCKS) {
             let compressed: Vec<std::io::Result<Vec<u8>>> = batch
                 .par_iter()
@@ -51,8 +61,7 @@ impl StreamingParallelGzWriter {
                     if raw.is_empty() {
                         return Ok(Vec::new());
                     }
-                    let mut enc =
-                        GzEncoder::new(Vec::with_capacity(raw.len() / 3), Compression::fast());
+                    let mut enc = GzEncoder::new(Vec::with_capacity(raw.len() / 3), compression);
                     enc.write_all(&raw)?;
                     enc.finish()
                 })
@@ -78,7 +87,7 @@ impl StreamingParallelGzWriter {
         if raw.is_empty() {
             return Ok(());
         }
-        let mut enc = GzEncoder::new(Vec::with_capacity(raw.len() / 3), Compression::fast());
+        let mut enc = GzEncoder::new(Vec::with_capacity(raw.len() / 3), self.compression);
         enc.write_all(&raw)?;
         let gz_bytes = enc.finish()?;
         if !gz_bytes.is_empty() {
@@ -142,8 +151,16 @@ pub struct StreamingPsiGzWriter {
 
 impl StreamingPsiGzWriter {
     pub fn create(path: &Path) -> Result<Self> {
+        Self::create_with_compression(path, Compression::fast())
+    }
+
+    pub fn create_with_compression(path: &Path, compression: Compression) -> Result<Self> {
         Ok(Self {
-            gz: StreamingParallelGzWriter::create(path, PSI_GZ_HEADER)?,
+            gz: StreamingParallelGzWriter::create_with_compression(
+                path,
+                PSI_GZ_HEADER,
+                compression,
+            )?,
             pending: Vec::with_capacity(PSI_GZ_CHUNK_SIZE * 2),
         })
     }
@@ -153,7 +170,7 @@ impl StreamingPsiGzWriter {
         let full_chunks = self.pending.len() / PSI_GZ_CHUNK_SIZE;
         if full_chunks > 0 {
             let flush_n = full_chunks * PSI_GZ_CHUNK_SIZE;
-            for chunk in self.pending[..flush_n].chunks_exact(PSI_GZ_CHUNK_SIZE) {
+            for chunk in self.pending[..flush_n].chunks(PSI_GZ_CHUNK_SIZE) {
                 self.gz
                     .write_block_serial(chunk, |c| format_psi_chunk(idx, c))?;
             }
@@ -175,7 +192,21 @@ impl StreamingPsiGzWriter {
 
 /// Write `.psi.gz` with exact 14 Whippet2 columns + column 15 `Inf_Var`.
 pub fn write_psi_gz(path: &Path, idx: &MmapIndex, events: &[EventRecord]) -> Result<()> {
-    let mut gz = StreamingParallelGzWriter::create(path, PSI_GZ_HEADER)?;
+    write_psi_gz_with_compression(path, idx, events, Compression::fast())
+}
+
+/// Write `.psi.gz` with configurable RFC 1952 gzip compression level.
+pub fn write_psi_gz_with_compression(
+    path: &Path,
+    idx: &MmapIndex,
+    events: &[EventRecord],
+    compression: Compression,
+) -> Result<()> {
+    let mut gz = StreamingParallelGzWriter::create_with_compression(
+        path,
+        PSI_GZ_HEADER,
+        compression,
+    )?;
     let slices: Vec<&[EventRecord]> = events.chunks(PSI_GZ_CHUNK_SIZE).collect();
     gz.write_blocks_parallel(&slices, |c| format_psi_chunk(idx, c))?;
     gz.finish()
@@ -215,6 +246,16 @@ fn write_edge_list(buf: &mut String, edges: &[(u16, u16, f64)]) {
 
 /// Write `.gene.tpm.gz` (`Gene\tTpM\tRead_Counts`).
 pub fn write_gene_tpm_gz(path: &Path, idx: &MmapIndex, vbem: &VbemResult) -> Result<()> {
+    write_gene_tpm_gz_with_compression(path, idx, vbem, Compression::fast())
+}
+
+/// Write `.gene.tpm.gz` with configurable gzip compression level.
+pub fn write_gene_tpm_gz_with_compression(
+    path: &Path,
+    idx: &MmapIndex,
+    vbem: &VbemResult,
+    compression: Compression,
+) -> Result<()> {
     let header = b"Gene\tTpM\tRead_Counts\n";
     let genes = idx.genes();
     let chunk_size = 4096usize;
@@ -222,7 +263,7 @@ pub fn write_gene_tpm_gz(path: &Path, idx: &MmapIndex, vbem: &VbemResult) -> Res
         .step_by(chunk_size)
         .map(|s| s..(s + chunk_size).min(genes.len()))
         .collect();
-    let mut gz = StreamingParallelGzWriter::create(path, header)?;
+    let mut gz = StreamingParallelGzWriter::create_with_compression(path, header, compression)?;
     let slices: Vec<&[std::ops::Range<usize>]> = ranges.chunks(1).collect();
     gz.write_blocks_parallel(&slices, |rs| {
         let r = rs[0].clone();
@@ -241,6 +282,16 @@ pub fn write_gene_tpm_gz(path: &Path, idx: &MmapIndex, vbem: &VbemResult) -> Res
 /// `tximport` compatibility (`type = "none"`, `txIdCol = "Isoform"`, `abundanceCol = "TpM"`,
 /// `countsCol = "Read_Counts"`, `lengthCol = "EffectiveLength"`).
 pub fn write_isoform_tpm_gz(path: &Path, idx: &MmapIndex, vbem: &VbemResult) -> Result<()> {
+    write_isoform_tpm_gz_with_compression(path, idx, vbem, Compression::fast())
+}
+
+/// Write `.isoform.tpm.gz` with configurable gzip compression level.
+pub fn write_isoform_tpm_gz_with_compression(
+    path: &Path,
+    idx: &MmapIndex,
+    vbem: &VbemResult,
+    compression: Compression,
+) -> Result<()> {
     let header = b"Isoform\tTpM\tRead_Counts\tLength\tEffectiveLength\n";
     let txs = idx.transcripts();
     let chunk_size = 8192usize;
@@ -248,7 +299,7 @@ pub fn write_isoform_tpm_gz(path: &Path, idx: &MmapIndex, vbem: &VbemResult) -> 
         .step_by(chunk_size)
         .map(|s| s..(s + chunk_size).min(txs.len()))
         .collect();
-    let mut gz = StreamingParallelGzWriter::create(path, header)?;
+    let mut gz = StreamingParallelGzWriter::create_with_compression(path, header, compression)?;
     let slices: Vec<&[std::ops::Range<usize>]> = ranges.chunks(1).collect();
     gz.write_blocks_parallel(&slices, |rs| {
         let r = rs[0].clone();
@@ -279,6 +330,16 @@ pub fn write_jnc_gz(
     idx: &MmapIndex,
     final_edges: &FxHashMap<(u32, u16, u16), (f64, u32, u32)>,
 ) -> Result<()> {
+    write_jnc_gz_with_compression(path, idx, final_edges, Compression::fast())
+}
+
+/// Write `.jnc.gz` with configurable gzip compression level.
+pub fn write_jnc_gz_with_compression(
+    path: &Path,
+    idx: &MmapIndex,
+    final_edges: &FxHashMap<(u32, u16, u16), (f64, u32, u32)>,
+    compression: Compression,
+) -> Result<()> {
     let header = b"CHROM\tDONOR_COORD\tACCEPTOR_COORD\tGENEID:NODES:TYPE\tREADCOUNT\tSTRAND\tDistinct_Pos\tMax_Stack\n";
 
     let mut rows: Vec<(u32, u16, u16, f64, u32, u32)> = final_edges
@@ -289,7 +350,7 @@ pub fn write_jnc_gz(
     rows.sort_unstable_by_key(|&(gid, u, v, _, _, _)| (gid, u, v));
 
     let chunk_size = 4096usize;
-    let mut gz = StreamingParallelGzWriter::create(path, header)?;
+    let mut gz = StreamingParallelGzWriter::create_with_compression(path, header, compression)?;
     let slices: Vec<&[(u32, u16, u16, f64, u32, u32)]> = rows.chunks(chunk_size).collect();
     gz.write_blocks_parallel(&slices, |chunk| {
         let mut buf = String::with_capacity(chunk.len() * 80);
@@ -360,6 +421,34 @@ pub fn write_map_gz(
     final_edges: &FxHashMap<(u32, u16, u16), (f64, u32, u32)>,
     idx: &MmapIndex,
     qc: &SampleQcMetrics,
+) -> Result<()> {
+    write_map_gz_with_compression(
+        path,
+        index_name,
+        stats,
+        fld,
+        vbem,
+        final_nodes,
+        final_edges,
+        idx,
+        qc,
+        Compression::fast(),
+    )
+}
+
+/// Write `.map.gz` summary mapping statistics with configurable gzip compression level.
+#[allow(clippy::too_many_arguments)]
+pub fn write_map_gz_with_compression(
+    path: &Path,
+    index_name: &str,
+    stats: &SampleMapStats,
+    fld: Option<&FragLenDist>,
+    vbem: &VbemResult,
+    final_nodes: &FxHashMap<(u32, u16), f64>,
+    final_edges: &FxHashMap<(u32, u16, u16), (f64, u32, u32)>,
+    idx: &MmapIndex,
+    qc: &SampleQcMetrics,
+    compression: Compression,
 ) -> Result<()> {
     let total = stats.total_reads.max(1);
     let mapped = stats.mapped_reads;
@@ -496,7 +585,7 @@ pub fn write_map_gz(
         path: path.to_path_buf(),
         source,
     })?;
-    let mut enc = GzEncoder::new(BufWriter::new(file), Compression::fast());
+    let mut enc = GzEncoder::new(BufWriter::new(file), compression);
     enc.write_all(s.as_bytes())?;
     let mut bw = enc.finish()?;
     bw.flush()?;

@@ -6709,13 +6709,21 @@ fn extract_clips_from_aligned_mate(
 /// - **Fast skip (`0 ns` on ~80–85% of reads):** When `outcome` is `Mapped` and neither mate has
 ///   a qualifying soft-clip (or short `< 8 bp` terminal splice overhang), returns immediately
 ///   without touching `scratch` or re-aligning.
+/// - **Zero-hit `Unmapped` fast-skip:** When `outcome` is `Unmapped` and `pass1_gene_counts`
+///   supplies `Some((primary_scratch.seed.pass1_gene_count, primary_scratch.seed_r2.pass1_gene_count))`
+///   from the primary `align_paired_reads` call (using the same resolved strand polarity as
+///   `align_cfg1`/`align_cfg2`), any mate with `pass1_gene_count == 0` skips redundant fallback
+///   re-alignment (skipping both mates when `(0, 0)`, or skipping only the 0-hit mate when the
+///   other mate had `> 0` hits, as in intronic/cryptic-exon pairs). `DecoyFiltered` pairs always
+///   run full discovery fallback on both mates because discovery disables decoys.
 /// - **Full sensitivity on clipped / `Unmapped` / `DecoyFiltered` reads:** Extracts clips directly
 ///   from uniquely mapped clipped mates (or runs the `min_anno_overhang = 8`, `min_score_frac = 0.05`,
 ///   `max_decoy_candidates = 0` discovery fallback when a terminal splice overhang `< 8 bp`,
-///   adapter rescue, multimap, `Unmapped`, or `DecoyFiltered` occurred).
+///   adapter rescue, multimap, `Unmapped` with `> 0` Pass-1 hits, or `DecoyFiltered` occurred).
 ///
-/// Call this *after* any downstream consumer (such as Loris) has finished reading `scratch.seed`
-/// / `scratch.seed_r2`, or pass a separate `AlignScratch`.
+/// Pass a separate `scratch` (and pass the primary `pass1_gene_counts` explicitly) so discovery
+/// fallback alignments never clobber the primary `AlignScratch::seed` / `seed_r2` needed by
+/// downstream callers such as Loris.
 #[allow(clippy::too_many_arguments)]
 #[inline]
 pub fn observe_paired_outcome_for_discover(
@@ -6726,6 +6734,7 @@ pub fn observe_paired_outcome_for_discover(
     discover_cfg: &DiscoverConfig,
     align_cfg1: &AlignConfig,
     align_cfg2: &AlignConfig,
+    pass1_gene_counts: Option<(u32, u32)>,
     scratch: &mut AlignScratch,
     worker: &mut SinglePassDiscoverWorker,
 ) {
@@ -6920,12 +6929,31 @@ pub fn observe_paired_outcome_for_discover(
                     discover_cfg,
                     min_len,
                     min_len_pas,
+                    true,
+                    true,
                     scratch,
                     worker,
                 );
             }
         }
-        PairedAlignOutcome::Unmapped | PairedAlignOutcome::DecoyFiltered => {
+        PairedAlignOutcome::Unmapped => {
+            // `align_paired_reads` returns `Unmapped` before seeding if either mate is shorter
+            // than `MIN_RESCUE_MATE_LEN` (12 bp); only trust `pass1_gene_counts == 0` when both
+            // mates cleared that guard so a long mate paired with a <12 bp mate is never skipped.
+            const MIN_RESCUE_MATE_LEN: usize = 12;
+            let (try_r1, try_r2) = if s1.len() >= MIN_RESCUE_MATE_LEN
+                && s2.len() >= MIN_RESCUE_MATE_LEN
+            {
+                match pass1_gene_counts {
+                    Some((p1, p2)) => (p1 > 0, p2 > 0),
+                    None => (true, true),
+                }
+            } else {
+                (true, true)
+            };
+            if !try_r1 && !try_r2 {
+                return;
+            }
             observe_paired_fallback_both(
                 idx,
                 s1,
@@ -6935,6 +6963,24 @@ pub fn observe_paired_outcome_for_discover(
                 discover_cfg,
                 min_len,
                 min_len_pas,
+                try_r1,
+                try_r2,
+                scratch,
+                worker,
+            );
+        }
+        PairedAlignOutcome::DecoyFiltered => {
+            observe_paired_fallback_both(
+                idx,
+                s1,
+                s2,
+                align_cfg1,
+                align_cfg2,
+                discover_cfg,
+                min_len,
+                min_len_pas,
+                true,
+                true,
                 scratch,
                 worker,
             );
@@ -6952,15 +6998,17 @@ fn observe_paired_fallback_both(
     cfg: &DiscoverConfig,
     min_len: usize,
     min_len_pas: usize,
+    try_r1: bool,
+    try_r2: bool,
     scratch: &mut AlignScratch,
     worker: &mut SinglePassDiscoverWorker,
 ) {
-    let o1 = if raw1.len() >= cfg.min_anchor as usize {
+    let o1 = if try_r1 && raw1.len() >= cfg.min_anchor as usize {
         align_single_read(idx, raw1, cfg1, scratch)
     } else {
         SingleAlignOutcome::Unmapped
     };
-    let o2 = if raw2.len() >= cfg.min_anchor as usize {
+    let o2 = if try_r2 && raw2.len() >= cfg.min_anchor as usize {
         align_single_read(idx, raw2, cfg2, scratch)
     } else {
         SingleAlignOutcome::Unmapped
@@ -7031,6 +7079,11 @@ fn observe_paired_fallback_both(
 }
 
 /// Single-end equivalent of [`observe_paired_outcome_for_discover`].
+///
+/// When `outcome` is `SingleAlignOutcome::Unmapped` and `pass1_gene_count` is `Some(0)` (from the
+/// primary `align_single_read` call under the same resolved strand polarity as `align_cfg`), skips
+/// redundant fallback re-alignment immediately. `DecoyFiltered` reads always run full discovery
+/// fallback because discovery disables decoys.
 #[allow(clippy::too_many_arguments)]
 #[inline]
 pub fn observe_single_outcome_for_discover(
@@ -7039,6 +7092,7 @@ pub fn observe_single_outcome_for_discover(
     seq: &[u8],
     discover_cfg: &DiscoverConfig,
     align_cfg: &AlignConfig,
+    pass1_gene_count: Option<u32>,
     scratch: &mut AlignScratch,
     worker: &mut SinglePassDiscoverWorker,
 ) {
@@ -7096,7 +7150,12 @@ pub fn observe_single_outcome_for_discover(
                 return;
             }
         }
-        SingleAlignOutcome::Unmapped | SingleAlignOutcome::DecoyFiltered => {}
+        SingleAlignOutcome::Unmapped => {
+            if pass1_gene_count == Some(0) {
+                return;
+            }
+        }
+        SingleAlignOutcome::DecoyFiltered => {}
     }
 
     // Fallback single-read discovery alignment (`min_anno_overhang = 8`, `max_decoy_candidates = 0`)
