@@ -1,4 +1,6 @@
-# Langur <img src="docs/figures/langur_logo.png" align="right" width="160" alt="Langur logo" />
+# Langur
+
+<img src="docs/figures/langur_logo.png" align="right" width="165" alt="Langur logo" />
 
 [![CI](https://github.com/koensci/langur/actions/workflows/ci.yml/badge.svg)](https://github.com/koensci/langur/actions/workflows/ci.yml)
 [![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.24615835.svg)](https://doi.org/10.5281/zenodo.24615835)
