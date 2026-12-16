@@ -210,7 +210,7 @@ pub fn quantify_all_events_with_double_jnc(
     out
 }
 
-/// Bounded-memory streaming Stage-2 event quantifier: schedules 64-gene units in ascending order
+/// Bounded-memory streaming Stage-2 event quantifier: schedules 16-gene units in ascending order
 /// across Rayon workers with zero batch barriers (preventing straggler genes like TTN from
 /// stalling other cores), reorders completed units in real time on the calling thread, invokes
 /// `on_batch` in exact `0..n_genes` order, and returns the exact QC summary without ever holding
@@ -283,9 +283,14 @@ where
         on_batch(batch_events)
     };
 
-    const UNIT_GENES: usize = 64;
+    const UNIT_GENES: usize = 16;
     let n_workers = rayon::current_num_threads().max(1);
-    if n_workers <= 1 || n_genes <= UNIT_GENES {
+    let target_workers = if rayon::current_thread_index().is_some() {
+        n_workers.saturating_sub(1)
+    } else {
+        n_workers
+    };
+    if target_workers <= 1 || n_genes <= UNIT_GENES {
         let mut g_start = 0usize;
         while g_start < n_genes {
             let g_end = (g_start + UNIT_GENES).min(n_genes);
@@ -309,6 +314,14 @@ where
 
     let num_units = n_genes.div_ceil(UNIT_GENES);
     let next_unit = AtomicUsize::new(0);
+    // Defer intra-gene `par_iter()` until every spawned worker loop has started so a nested
+    // Rayon work-steal can never pull an unclaimed outer worker loop onto an inner task's stack.
+    let started_workers = AtomicUsize::new(0);
+    // Count very large genes currently running intra-gene `par_iter()`; when the ordered flush
+    // buffer backs up behind one, other workers cooperatively yield to steal its remaining nodes.
+    let heavy_active = AtomicUsize::new(0);
+    let ready_len = AtomicUsize::new(0);
+    let yield_ready_threshold = 4 * target_workers;
     let (tx, rx) = mpsc::channel::<(usize, Vec<EventRecord>)>();
     let mut first_err: Option<E> = None;
 
@@ -316,31 +329,50 @@ where
     let ge_ref = &gene_edges;
     let dj_ref = &gene_dj;
     let next_ref = &next_unit;
+    let started_ref = &started_workers;
+    let heavy_ref = &heavy_active;
+    let ready_ref = &ready_len;
 
     rayon::in_place_scope(|s| {
-        for _ in 0..n_workers {
+        for _ in 0..target_workers {
             let tx_w = tx.clone();
-            s.spawn(move |_| loop {
-                let u = next_ref.fetch_add(1, Ordering::Relaxed);
-                if u >= num_units {
-                    break;
-                }
-                let g_start = u * UNIT_GENES;
-                let g_end = (g_start + UNIT_GENES).min(n_genes);
-                let mut evs = Vec::new();
-                for gidx in g_start..g_end {
-                    let gid = gidx as u32;
-                    evs.extend(quantify_gene_events(
-                        idx,
-                        gid,
-                        gn_ref.get(gidx),
-                        ge_ref.get(gidx),
-                        dj_ref.get(gidx),
-                        cfg,
-                    ));
-                }
-                if tx_w.send((u, evs)).is_err() {
-                    break;
+            s.spawn(move |_| {
+                started_ref.fetch_add(1, Ordering::AcqRel);
+                loop {
+                    if started_ref.load(Ordering::Acquire) >= target_workers
+                        && ready_ref.load(Ordering::Relaxed) >= yield_ready_threshold
+                    {
+                        while heavy_ref.load(Ordering::Acquire) > 0 {
+                            if rayon::yield_now() != Some(rayon::Yield::Executed) {
+                                break;
+                            }
+                        }
+                    }
+                    let u = next_ref.fetch_add(1, Ordering::Relaxed);
+                    if u >= num_units {
+                        break;
+                    }
+                    let g_start = u * UNIT_GENES;
+                    let g_end = (g_start + UNIT_GENES).min(n_genes);
+                    let mut evs = Vec::new();
+                    for gidx in g_start..g_end {
+                        let gid = gidx as u32;
+                        let allow_intra_par =
+                            started_ref.load(Ordering::Acquire) >= target_workers;
+                        evs.extend(quantify_gene_events_inner(
+                            idx,
+                            gid,
+                            gn_ref.get(gidx),
+                            ge_ref.get(gidx),
+                            dj_ref.get(gidx),
+                            cfg,
+                            allow_intra_par,
+                            Some(heavy_ref),
+                        ));
+                    }
+                    if tx_w.send((u, evs)).is_err() {
+                        break;
+                    }
                 }
             });
         }
@@ -360,6 +392,7 @@ where
                     pending_batch.extend(more);
                     next_flush += 1;
                 }
+                ready_ref.store(ready.len(), Ordering::Relaxed);
                 if pending_batch.len() >= 2048 {
                     let to_flush = std::mem::take(&mut pending_batch);
                     if let Err(e) = flush_events(to_flush, &mut summary, &mut on_batch) {
@@ -368,6 +401,7 @@ where
                 }
             } else {
                 ready.insert(u, evs);
+                ready_ref.store(ready.len(), Ordering::Relaxed);
             }
         }
         if first_err.is_none() && !pending_batch.is_empty() {
@@ -621,6 +655,51 @@ pub fn edge_effective_length_with_jncs(
     (avail / ref_span).max(0.15)
 }
 
+/// Minimum active forward edges in a gene before exposing per-node intra-gene Rayon parallelism.
+const INTRA_GENE_PAR_MIN_EDGES: usize = 16;
+/// Minimum active forward edges in a gene before marking it as heavy for cooperative worker yielding.
+const HEAVY_GENE_YIELD_MIN_EDGES: usize = 64;
+
+#[derive(Clone, Copy)]
+enum GeneNodeTask {
+    Empty(usize),
+    TandemUtr { start_idx: usize, motif: EdgeMotif },
+    Spliced { node: u16, motif: EdgeMotif },
+}
+
+enum GeneTaskOutput {
+    One(EventRecord),
+    Many(Vec<EventRecord>),
+}
+
+struct ActiveCounterGuard<'a>(&'a std::sync::atomic::AtomicUsize);
+
+impl Drop for ActiveCounterGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::Release);
+    }
+}
+
+#[inline]
+fn tandem_utr_span(
+    nodes: &[NodeRecord],
+    start_idx: usize,
+    motif: EdgeMotif,
+) -> (usize, bool, usize) {
+    let n_nodes = nodes.len();
+    let mut cur = start_idx;
+    while cur < n_nodes && nodes[cur].motif() == motif {
+        cur += 1;
+    }
+    let emit_anchor_ts = motif == EdgeMotif::TS
+        && cur < n_nodes
+        && nodes[cur].motif() == EdgeMotif::NA
+        && !(cur + 1 < n_nodes && nodes[cur + 1].motif() == EdgeMotif::TE);
+    let next_i = if emit_anchor_ts { cur + 1 } else { cur };
+    (cur, emit_anchor_ts, next_i)
+}
+
 fn quantify_gene_events(
     idx: &MmapIndex,
     gene_id: u32,
@@ -628,6 +707,29 @@ fn quantify_gene_events(
     edge_counts_raw: &[(u16, u16, f64, u32, u32)],
     node_double_jnc_raw: &[(u16, f64)],
     cfg: &EventConfig,
+) -> Vec<EventRecord> {
+    quantify_gene_events_inner(
+        idx,
+        gene_id,
+        node_counts_raw,
+        edge_counts_raw,
+        node_double_jnc_raw,
+        cfg,
+        true,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn quantify_gene_events_inner(
+    idx: &MmapIndex,
+    gene_id: u32,
+    node_counts_raw: &[(u16, f64)],
+    edge_counts_raw: &[(u16, u16, f64, u32, u32)],
+    node_double_jnc_raw: &[(u16, f64)],
+    cfg: &EventConfig,
+    allow_intra_par: bool,
+    heavy_active: Option<&std::sync::atomic::AtomicUsize>,
 ) -> Vec<EventRecord> {
     let gene = &idx.genes()[gene_id as usize];
     let nodes = idx.gene_nodes(gene_id);
@@ -708,52 +810,199 @@ fn quantify_gene_events(
         .map(|e| e.count)
         .fold(0.0f64, f64::max);
 
-    let mut out = Vec::new();
-    let mut i = 0usize;
-
-    while i < n_nodes {
-        let motif = nodes[i].motif();
-        let next_is_te = i + 1 < n_nodes && nodes[i + 1].motif() == EdgeMotif::TE;
-
-        match motif {
-            EdgeMotif::NA => {
-                if !next_is_te {
-                    out.push(empty_event(gene_id, gene, nodes, i, motif.as_str()));
+    let mut out = if allow_intra_par
+        && linear_edges.len() >= INTRA_GENE_PAR_MIN_EDGES
+        && max_edge_val > 0.0
+        && n_nodes >= 4
+        && rayon::current_num_threads() > 1
+    {
+        let mut tasks: Vec<GeneNodeTask> = Vec::with_capacity(n_nodes);
+        let mut active_tasks = 0usize;
+        let mut i = 0usize;
+        while i < n_nodes {
+            let motif = nodes[i].motif();
+            let next_is_te = i + 1 < n_nodes && nodes[i + 1].motif() == EdgeMotif::TE;
+            match motif {
+                EdgeMotif::NA => {
+                    if !next_is_te {
+                        tasks.push(GeneNodeTask::Empty(i));
+                    }
+                    i += 1;
                 }
-                i += 1;
-            }
-            EdgeMotif::TS | EdgeMotif::TE => {
-                let (evts, next_i) = quantify_tandem_utr(
-                    gene_id,
-                    gene,
-                    nodes,
-                    &local_node_cnt,
-                    &linear_edges,
-                    i,
-                    motif,
-                    cfg,
-                );
-                out.extend(evts);
-                i = next_i.max(i + 1);
-            }
-            _ => {
-                // Spliced / boundary event: CE, AA, AD, RI, AF, AL, IPA
-                let evt = quantify_spliced_node(
-                    gene_id,
-                    gene,
-                    nodes,
-                    &linear_edges,
-                    max_edge_val,
-                    i as u16,
-                    motif,
-                    local_double_jnc[i],
-                    cfg,
-                );
-                out.push(evt);
-                i += 1;
+                EdgeMotif::TS | EdgeMotif::TE => {
+                    tasks.push(GeneNodeTask::TandemUtr {
+                        start_idx: i,
+                        motif,
+                    });
+                    active_tasks += 1;
+                    let (_, _, next_i) = tandem_utr_span(nodes, i, motif);
+                    i = next_i.max(i + 1);
+                }
+                _ => {
+                    tasks.push(GeneNodeTask::Spliced {
+                        node: i as u16,
+                        motif,
+                    });
+                    active_tasks += 1;
+                    i += 1;
+                }
             }
         }
-    }
+        if active_tasks >= 2 {
+            let _guard = if linear_edges.len() >= HEAVY_GENE_YIELD_MIN_EDGES {
+                heavy_active.map(|h| {
+                    h.fetch_add(1, std::sync::atomic::Ordering::Release);
+                    ActiveCounterGuard(h)
+                })
+            } else {
+                None
+            };
+            let results: Vec<GeneTaskOutput> = tasks
+                .par_iter()
+                .with_max_len(1)
+                .map(|&task| match task {
+                    GeneNodeTask::Empty(idx_i) => GeneTaskOutput::One(empty_event(
+                        gene_id,
+                        gene,
+                        nodes,
+                        idx_i,
+                        EdgeMotif::NA.as_str(),
+                    )),
+                    GeneNodeTask::TandemUtr { start_idx, motif } => {
+                        let (evts, _) = quantify_tandem_utr(
+                            gene_id,
+                            gene,
+                            nodes,
+                            &local_node_cnt,
+                            &linear_edges,
+                            start_idx,
+                            motif,
+                            cfg,
+                        );
+                        GeneTaskOutput::Many(evts)
+                    }
+                    GeneNodeTask::Spliced { node, motif } => {
+                        GeneTaskOutput::One(quantify_spliced_node(
+                            gene_id,
+                            gene,
+                            nodes,
+                            &linear_edges,
+                            max_edge_val,
+                            node,
+                            motif,
+                            local_double_jnc[node as usize],
+                            cfg,
+                        ))
+                    }
+                })
+                .collect();
+            let total_evts: usize = results
+                .iter()
+                .map(|r| match r {
+                    GeneTaskOutput::One(_) => 1,
+                    GeneTaskOutput::Many(v) => v.len(),
+                })
+                .sum();
+            let mut v = Vec::with_capacity(total_evts + circ_edges.len());
+            for r in results {
+                match r {
+                    GeneTaskOutput::One(evt) => v.push(evt),
+                    GeneTaskOutput::Many(evts) => v.extend(evts),
+                }
+            }
+            v
+        } else {
+            let mut v = Vec::with_capacity(n_nodes);
+            for task in tasks {
+                match task {
+                    GeneNodeTask::Empty(idx_i) => {
+                        v.push(empty_event(
+                            gene_id,
+                            gene,
+                            nodes,
+                            idx_i,
+                            EdgeMotif::NA.as_str(),
+                        ));
+                    }
+                    GeneNodeTask::TandemUtr { start_idx, motif } => {
+                        let (evts, _) = quantify_tandem_utr(
+                            gene_id,
+                            gene,
+                            nodes,
+                            &local_node_cnt,
+                            &linear_edges,
+                            start_idx,
+                            motif,
+                            cfg,
+                        );
+                        v.extend(evts);
+                    }
+                    GeneNodeTask::Spliced { node, motif } => {
+                        v.push(quantify_spliced_node(
+                            gene_id,
+                            gene,
+                            nodes,
+                            &linear_edges,
+                            max_edge_val,
+                            node,
+                            motif,
+                            local_double_jnc[node as usize],
+                            cfg,
+                        ));
+                    }
+                }
+            }
+            v
+        }
+    } else {
+        let mut v = Vec::new();
+        let mut i = 0usize;
+
+        while i < n_nodes {
+            let motif = nodes[i].motif();
+            let next_is_te = i + 1 < n_nodes && nodes[i + 1].motif() == EdgeMotif::TE;
+
+            match motif {
+                EdgeMotif::NA => {
+                    if !next_is_te {
+                        v.push(empty_event(gene_id, gene, nodes, i, motif.as_str()));
+                    }
+                    i += 1;
+                }
+                EdgeMotif::TS | EdgeMotif::TE => {
+                    let (evts, next_i) = quantify_tandem_utr(
+                        gene_id,
+                        gene,
+                        nodes,
+                        &local_node_cnt,
+                        &linear_edges,
+                        i,
+                        motif,
+                        cfg,
+                    );
+                    v.extend(evts);
+                    i = next_i.max(i + 1);
+                }
+                _ => {
+                    // Spliced / boundary event: CE, AA, AD, RI, AF, AL, IPA
+                    let evt = quantify_spliced_node(
+                        gene_id,
+                        gene,
+                        nodes,
+                        &linear_edges,
+                        max_edge_val,
+                        i as u16,
+                        motif,
+                        local_double_jnc[i],
+                        cfg,
+                    );
+                    v.push(evt);
+                    i += 1;
+                }
+            }
+        }
+        v
+    };
 
     // Emit back-splicing (BS) events when `--circ` is enabled
     if cfg.allow_circ && !circ_edges.is_empty() {
@@ -1714,10 +1963,7 @@ fn quantify_tandem_utr(
         start_idx
     };
 
-    let mut cur = start_idx;
-    while cur < n_nodes && nodes[cur].motif() == motif {
-        cur += 1;
-    }
+    let (cur, emit_anchor_ts, next_i) = tandem_utr_span(nodes, start_idx, motif);
     let end_n = if motif == EdgeMotif::TS && cur < n_nodes {
         cur
     } else {
@@ -1730,12 +1976,8 @@ fn quantify_tandem_utr(
     //   return `next_i = cur` so the outer loop quantifies it under its own motif.
     // - For `TE`: `nodes[start_n]` was skipped in the outer loop iff its motif was `NA` (`next_is_te`);
     //   if it had an active motif, it was already emitted at `i = start_idx - 1`, so omit duplicating it!
-    let emit_anchor_ts = motif == EdgeMotif::TS
-        && cur < n_nodes
-        && nodes[cur].motif() == EdgeMotif::NA
-        && !(cur + 1 < n_nodes && nodes[cur + 1].motif() == EdgeMotif::TE);
-    let emit_anchor_te = motif == EdgeMotif::TE && start_idx > 0 && nodes[start_n].motif() == EdgeMotif::NA;
-    let next_i = if emit_anchor_ts { cur + 1 } else { cur };
+    let emit_anchor_te =
+        motif == EdgeMotif::TE && start_idx > 0 && nodes[start_n].motif() == EdgeMotif::NA;
 
     let should_emit_node = |n_idx: usize| -> bool {
         if motif == EdgeMotif::TS && cur < n_nodes && n_idx == cur {
