@@ -395,12 +395,23 @@ pub(crate) fn lookup_minimizer_batch(
     raw_slots: &mut [u64; LOOKUP_BATCH],
     hit_orig: &mut [u8; LOOKUP_BATCH],
 ) -> (usize, usize) {
+    lookup_minimizer_batch_n::<LOOKUP_BATCH>(table, mins_a, mins_b, raw_slots, hit_orig)
+}
+
+#[inline]
+pub(crate) fn lookup_minimizer_batch_n<const N: usize>(
+    table: &MinimizerTable<'_>,
+    mins_a: &[ReadMinimizer],
+    mins_b: &[ReadMinimizer],
+    raw_slots: &mut [u64; N],
+    hit_orig: &mut [u8; N],
+) -> (usize, usize) {
     let offsets = table.bucket_offsets;
     let max_bucket = offsets.len().saturating_sub(1);
     let na = mins_a.len();
     let nb = mins_b.len();
     let n = na + nb;
-    debug_assert!(n <= LOOKUP_BATCH);
+    debug_assert!(n <= N);
     if n == 0 || max_bucket == 0 || table.buckets.is_empty() {
         return (0, 0);
     }
@@ -409,12 +420,12 @@ pub(crate) fn lookup_minimizer_batch(
         return lookup_minimizer_batch_u32(table, mins_a, mins_b, raw_slots, hit_orig);
     }
 
-    let mut key_base_arr = [0usize; LOOKUP_BATCH];
-    let mut base_arr = [0usize; LOOKUP_BATCH];
-    let mut slot_base_arr = [0usize; LOOKUP_BATCH];
-    let mut size_arr = [0u32; LOOKUP_BATCH];
-    let mut key_arr = [0u16; LOOKUP_BATCH];
-    let mut orig_arr = [0u8; LOOKUP_BATCH];
+    let mut key_base_arr = [0usize; N];
+    let mut base_arr = [0usize; N];
+    let mut slot_base_arr = [0usize; N];
+    let mut size_arr = [0u32; N];
+    let mut key_arr = [0u16; N];
+    let mut orig_arr = [0u8; N];
 
     // Pass 1: load (lo, hi) bucket ranges to overlap min_bucket_offsets misses and compact
     // out empty buckets before Pass 2.
@@ -583,8 +594,8 @@ fn lookup_minimizer_batch_u32(
     table: &MinimizerTable<'_>,
     mins_a: &[ReadMinimizer],
     mins_b: &[ReadMinimizer],
-    raw_slots: &mut [u64; LOOKUP_BATCH],
-    hit_orig: &mut [u8; LOOKUP_BATCH],
+    raw_slots: &mut [u64],
+    hit_orig: &mut [u8],
 ) -> (usize, usize) {
     let offsets = table.bucket_offsets;
     let buckets = table.buckets;

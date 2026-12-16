@@ -13,7 +13,8 @@ use crate::align::extend::{
     min_valid_score, score_single_decoy_min_score, score_tolerance, AlignScratch,
 };
 use crate::align::seed::{
-    collect_decoy_seeds, collect_decoy_seeds_pair, collect_paired_seeds_from_mins, GeneAnchor,
+    collect_decoy_seeds, collect_decoy_seeds_pair, collect_paired_seeds_from_mins,
+    lookup_minimizer_batch_n, GeneAnchor,
 };
 use crate::align::{
     AlignConfig, PairedAlignOutcome, PairedAlignment, ReadAlignment, StrandMode,
@@ -168,80 +169,309 @@ fn try_fast_inline_pair(
     let mut r1_anchors: SmallVec<[GeneAnchor; 8]> = SmallVec::new();
     let mut r1_nonov = 0usize;
     let mut r1_zero_decoy = 0usize;
-    let mut last_end = 0u32;
-    let mut r1_misses = 0usize;
-    let r1_max_pos = r1_len.saturating_sub(k + w);
-    for &m in m1 {
-        let mpos = m.pos as usize;
-        if mpos < w || mpos > r1_max_pos {
-            continue;
-        }
-        if r1_nonov > 0 && m.pos < last_end {
-            continue;
-        }
-        let Some((hit, zero_decoy)) = lookup_unique_csg(m.hash) else {
-            r1_misses += 1;
-            if r1_misses >= 2 {
-                return None;
-            }
-            continue;
-        };
-        let (gid, sense, anc) =
-            decode_inline(hit, m, r1_len as u32, r1_allow_sense, r1_allow_anti)?;
-        if let Some((tg, ts)) = target_gene {
-            if gid != tg || sense != ts {
-                return None;
-            }
-        } else {
-            target_gene = Some((gid, sense));
-        }
-        r1_anchors.push(anc);
-        r1_nonov += 1;
-        if zero_decoy {
-            r1_zero_decoy += 1;
-        }
-        last_end = m.pos + min_spacing;
-        if r1_nonov >= target_per_mate {
-            break;
-        }
-    }
-    let (gene_id, r1_sense) = target_gene?;
-    let expected_r2_sense = if cfg.pair_is_rc { !r1_sense } else { r1_sense };
-
     let mut r2_anchors: SmallVec<[GeneAnchor; 8]> = SmallVec::new();
     let mut r2_nonov = 0usize;
     let mut r2_zero_decoy = 0usize;
-    let mut last_end2 = 0u32;
-    let mut r2_misses = 0usize;
+    let r1_max_pos = r1_len.saturating_sub(k + w);
     let r2_max_pos = r2_len.saturating_sub(k + w);
-    for &m in m2 {
-        let mpos = m.pos as usize;
-        if mpos < w || mpos > r2_max_pos {
-            continue;
-        }
-        if r2_nonov > 0 && m.pos < last_end2 {
-            continue;
-        }
-        let Some((hit, zero_decoy)) = lookup_unique_csg(m.hash) else {
-            r2_misses += 1;
-            if r2_misses >= 2 {
+
+    let gene_id: u32;
+    let r1_sense: bool;
+    let expected_r2_sense: bool;
+
+    if target_per_mate <= 7 {
+        let build_plan = |mins: &[ReadMinimizer],
+                          r_max_pos: usize,
+                          chain_idx: &mut [usize; 8],
+                          probe_mins: &mut [ReadMinimizer; 8]|
+         -> Option<(usize, usize, usize, usize)> {
+            let mut i0 = 0usize;
+            while i0 < mins.len() && (mins[i0].pos as usize) < w {
+                i0 += 1;
+            }
+            if i0 >= mins.len() || (mins[i0].pos as usize) > r_max_pos {
                 return None;
             }
-            continue;
+            let mut n_chain = 1usize;
+            chain_idx[0] = i0;
+            probe_mins[0] = mins[i0];
+            let mut next_end = mins[i0].pos + min_spacing;
+            let mut idx = i0 + 1;
+            while n_chain < target_per_mate && idx < mins.len() {
+                let m = mins[idx];
+                if (m.pos as usize) > r_max_pos {
+                    break;
+                }
+                if m.pos >= next_end {
+                    chain_idx[n_chain] = idx;
+                    probe_mins[n_chain] = m;
+                    n_chain += 1;
+                    next_end = m.pos + min_spacing;
+                }
+                idx += 1;
+            }
+            let mut n_probe = n_chain;
+            let backup_slot = if i0 + 1 < mins.len() && (mins[i0 + 1].pos as usize) <= r_max_pos {
+                if n_chain >= 2 && chain_idx[1] == i0 + 1 {
+                    1usize
+                } else {
+                    probe_mins[n_probe] = mins[i0 + 1];
+                    let s = n_probe;
+                    n_probe += 1;
+                    s
+                }
+            } else {
+                usize::MAX
+            };
+            Some((i0, n_chain, n_probe, backup_slot))
         };
-        let (gid, sense, anc) =
-            decode_inline(hit, m, r2_len as u32, r2_allow_sense, r2_allow_anti)?;
-        if gid != gene_id || sense != expected_r2_sense {
+
+        let dummy = ReadMinimizer {
+            hash: 0,
+            pos: 0,
+            is_rc: false,
+        };
+        let mut c1_idx = [0usize; 8];
+        let mut p1 = [dummy; 8];
+        let (i0_1, nc1, np1, bslot1) = build_plan(m1, r1_max_pos, &mut c1_idx, &mut p1)?;
+        let mut c2_idx = [0usize; 8];
+        let mut p2 = [dummy; 8];
+        let (i0_2, nc2, np2, bslot2) = build_plan(m2, r2_max_pos, &mut c2_idx, &mut p2)?;
+
+        let mut raw_slots = [0u64; 16];
+        let mut hit_orig = [0u8; 16];
+        let (n_hits1, n_hits_total) = lookup_minimizer_batch_n::<16>(
+            &min_table,
+            &p1[..np1],
+            &p2[..np2],
+            &mut raw_slots,
+            &mut hit_orig,
+        );
+
+        let replay = |mins: &[ReadMinimizer],
+                      r_len: usize,
+                      r_max_pos: usize,
+                      allow_s: bool,
+                      allow_a: bool,
+                      i0: usize,
+                      n_chain: usize,
+                      chain_idx: &[usize; 8],
+                      backup_slot: usize,
+                      slots_slice: &[u64],
+                      orig_slice: &[u8],
+                      target_g: &mut Option<(u32, bool)>,
+                      anchors: &mut SmallVec<[GeneAnchor; 8]>,
+                      nonov: &mut usize,
+                      zero_decoy: &mut usize|
+         -> bool {
+            let mut unique_hit: [Option<(PackedSeedHit, bool)>; 8] = [None; 8];
+            for (&slot, &orig) in slots_slice.iter().zip(orig_slice.iter()) {
+                if (slot >> 63) == 0 {
+                    unique_hit[orig as usize] = Some((
+                        PackedSeedHit(slot & !SLOT_HAS_DECOY_BIT),
+                        (slot & SLOT_HAS_DECOY_BIT) == 0,
+                    ));
+                }
+            }
+            if unique_hit[0].is_none()
+                && backup_slot != usize::MAX
+                && unique_hit[backup_slot].is_none()
+            {
+                return false;
+            }
+            let mut last_end = 0u32;
+            let mut resume_from = usize::MAX;
+            for ci in 0..n_chain {
+                let m_idx = chain_idx[ci];
+                let m = mins[m_idx];
+                let Some((hit, zd)) = unique_hit[ci] else {
+                    resume_from = m_idx + 1;
+                    break;
+                };
+                let Some((gid, sense, anc)) =
+                    decode_inline(hit, m, r_len as u32, allow_s, allow_a)
+                else {
+                    return false;
+                };
+                if let Some((tg, ts)) = *target_g {
+                    if gid != tg || sense != ts {
+                        return false;
+                    }
+                } else {
+                    *target_g = Some((gid, sense));
+                }
+                anchors.push(anc);
+                *nonov += 1;
+                if zd {
+                    *zero_decoy += 1;
+                }
+                last_end = m.pos + min_spacing;
+            }
+            if resume_from == usize::MAX {
+                return true;
+            }
+            let mut misses = 1usize;
+            for (mi, &m) in mins.iter().enumerate().skip(resume_from) {
+                let mpos = m.pos as usize;
+                if mpos > r_max_pos {
+                    break;
+                }
+                if *nonov > 0 && m.pos < last_end {
+                    continue;
+                }
+                let hit_opt = if mi == i0 + 1 && backup_slot != usize::MAX {
+                    unique_hit[backup_slot]
+                } else {
+                    lookup_unique_csg(m.hash)
+                };
+                let Some((hit, zd)) = hit_opt else {
+                    misses += 1;
+                    if misses >= 2 {
+                        return false;
+                    }
+                    continue;
+                };
+                let Some((gid, sense, anc)) =
+                    decode_inline(hit, m, r_len as u32, allow_s, allow_a)
+                else {
+                    return false;
+                };
+                if let Some((tg, ts)) = *target_g {
+                    if gid != tg || sense != ts {
+                        return false;
+                    }
+                } else {
+                    *target_g = Some((gid, sense));
+                }
+                anchors.push(anc);
+                *nonov += 1;
+                if zd {
+                    *zero_decoy += 1;
+                }
+                last_end = m.pos + min_spacing;
+                if *nonov >= target_per_mate {
+                    break;
+                }
+            }
+            true
+        };
+
+        if !replay(
+            m1,
+            r1_len,
+            r1_max_pos,
+            r1_allow_sense,
+            r1_allow_anti,
+            i0_1,
+            nc1,
+            &c1_idx,
+            bslot1,
+            &raw_slots[..n_hits1],
+            &hit_orig[..n_hits1],
+            &mut target_gene,
+            &mut r1_anchors,
+            &mut r1_nonov,
+            &mut r1_zero_decoy,
+        ) {
             return None;
         }
-        r2_anchors.push(anc);
-        r2_nonov += 1;
-        if zero_decoy {
-            r2_zero_decoy += 1;
+        let (gid0, s0) = target_gene?;
+        gene_id = gid0;
+        r1_sense = s0;
+        expected_r2_sense = if cfg.pair_is_rc { !r1_sense } else { r1_sense };
+        let mut r2_target = Some((gene_id, expected_r2_sense));
+        if !replay(
+            m2,
+            r2_len,
+            r2_max_pos,
+            r2_allow_sense,
+            r2_allow_anti,
+            i0_2,
+            nc2,
+            &c2_idx,
+            bslot2,
+            &raw_slots[n_hits1..n_hits_total],
+            &hit_orig[n_hits1..n_hits_total],
+            &mut r2_target,
+            &mut r2_anchors,
+            &mut r2_nonov,
+            &mut r2_zero_decoy,
+        ) {
+            return None;
         }
-        last_end2 = m.pos + min_spacing;
-        if r2_nonov >= target_per_mate {
-            break;
+    } else {
+        let mut last_end = 0u32;
+        let mut r1_misses = 0usize;
+        for &m in m1 {
+            let mpos = m.pos as usize;
+            if mpos < w || mpos > r1_max_pos {
+                continue;
+            }
+            if r1_nonov > 0 && m.pos < last_end {
+                continue;
+            }
+            let Some((hit, zero_decoy)) = lookup_unique_csg(m.hash) else {
+                r1_misses += 1;
+                if r1_misses >= 2 {
+                    return None;
+                }
+                continue;
+            };
+            let (gid, sense, anc) =
+                decode_inline(hit, m, r1_len as u32, r1_allow_sense, r1_allow_anti)?;
+            if let Some((tg, ts)) = target_gene {
+                if gid != tg || sense != ts {
+                    return None;
+                }
+            } else {
+                target_gene = Some((gid, sense));
+            }
+            r1_anchors.push(anc);
+            r1_nonov += 1;
+            if zero_decoy {
+                r1_zero_decoy += 1;
+            }
+            last_end = m.pos + min_spacing;
+            if r1_nonov >= target_per_mate {
+                break;
+            }
+        }
+        let (gid0, s0) = target_gene?;
+        gene_id = gid0;
+        r1_sense = s0;
+        expected_r2_sense = if cfg.pair_is_rc { !r1_sense } else { r1_sense };
+
+        let mut last_end2 = 0u32;
+        let mut r2_misses = 0usize;
+        for &m in m2 {
+            let mpos = m.pos as usize;
+            if mpos < w || mpos > r2_max_pos {
+                continue;
+            }
+            if r2_nonov > 0 && m.pos < last_end2 {
+                continue;
+            }
+            let Some((hit, zero_decoy)) = lookup_unique_csg(m.hash) else {
+                r2_misses += 1;
+                if r2_misses >= 2 {
+                    return None;
+                }
+                continue;
+            };
+            let (gid, sense, anc) =
+                decode_inline(hit, m, r2_len as u32, r2_allow_sense, r2_allow_anti)?;
+            if gid != gene_id || sense != expected_r2_sense {
+                return None;
+            }
+            r2_anchors.push(anc);
+            r2_nonov += 1;
+            if zero_decoy {
+                r2_zero_decoy += 1;
+            }
+            last_end2 = m.pos + min_spacing;
+            if r2_nonov >= target_per_mate {
+                break;
+            }
         }
     }
     let total_nonov = r1_nonov + r2_nonov;
@@ -249,6 +479,7 @@ fn try_fast_inline_pair(
         return None;
     }
 
+    let can_certify_1mm = total_nonov >= need_1mm && r1_zero_decoy >= 1 && r2_zero_decoy >= 1;
     let q1: &[u8] = if r1_sense {
         if r1_clean { r1_raw } else { &scratch.fwd_norm }
     } else {
@@ -258,7 +489,11 @@ fn try_fast_inline_pair(
     };
     let max_r1 = (r1_len as i32) * cfg.match_score;
     let min_r1 = min_valid_score(r1_len, cfg);
-    let min_req_r1 = min_r1.max(max_r1 - mm_drop);
+    let min_req_r1 = if can_certify_1mm {
+        min_r1.max(max_r1 - mm_drop)
+    } else {
+        min_r1.max(max_r1)
+    };
     let aln1 = extend_gene_candidate_min_score(
         idx,
         gene_id,
@@ -282,7 +517,7 @@ fn try_fast_inline_pair(
         &scratch.r2_rc_norm
     };
     let min_r2 = min_valid_score(r2_len, cfg);
-    let pair_floor = if total_nonov >= need_1mm {
+    let pair_floor = if can_certify_1mm {
         max_possible_pair - mm_drop
     } else {
         max_possible_pair
