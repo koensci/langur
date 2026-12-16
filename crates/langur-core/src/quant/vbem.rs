@@ -1228,59 +1228,68 @@ fn eval_comp_objective_serial(
 /// (prevents deadlock if multiple OS threads invoke `solve_cc_vbem` concurrently on the shared rayon pool).
 static PERSISTENT_SOLVER_LOCK: Mutex<()> = Mutex::new(());
 
-/// Lightweight generation-based spin barrier with `yield_now()` fallback for oversubscribed
-/// systems and panic-abort wakeups so remaining workers never deadlock if one panics.
+/// Cache-line padding wrapper (128 bytes to cover both Apple Silicon 128 B and x86_64/ARM64 64 B
+/// cache lines) preventing false sharing between hot atomic cursors and barrier counters.
+#[repr(align(128))]
+struct CachePadded<T>(T);
+
+/// Lightweight generation-based spin barrier with a `yield_now()` tier before `sleep(20us)`
+/// fallback for oversubscribed systems and panic-abort wakeups so remaining workers never
+/// deadlock if one panics.
 struct SpinBarrier {
     n: usize,
-    arrived: AtomicUsize,
-    gen: AtomicUsize,
-    aborted: AtomicBool,
+    arrived: CachePadded<AtomicUsize>,
+    gen: CachePadded<AtomicUsize>,
+    aborted: CachePadded<AtomicBool>,
 }
 
 impl SpinBarrier {
     fn new(n: usize) -> Self {
         Self {
             n,
-            arrived: AtomicUsize::new(0),
-            gen: AtomicUsize::new(0),
-            aborted: AtomicBool::new(false),
+            arrived: CachePadded(AtomicUsize::new(0)),
+            gen: CachePadded(AtomicUsize::new(0)),
+            aborted: CachePadded(AtomicBool::new(false)),
         }
     }
 
     #[inline]
     fn abort(&self) {
-        self.aborted.store(true, Ordering::Release);
-        self.gen.fetch_add(1, Ordering::Release);
+        self.aborted.0.store(true, Ordering::Release);
+        self.gen.0.fetch_add(1, Ordering::Release);
     }
 
     /// Wait for all workers. Returns `false` if the barrier was aborted (panic unwind).
     #[inline]
     fn wait(&self) -> bool {
-        if self.aborted.load(Ordering::Acquire) {
+        if self.aborted.0.load(Ordering::Acquire) {
             return false;
         }
         if self.n <= 1 {
             return true;
         }
-        let g = self.gen.load(Ordering::Acquire);
-        if self.arrived.fetch_add(1, Ordering::AcqRel) + 1 == self.n {
-            self.arrived.store(0, Ordering::Relaxed);
-            self.gen.store(g.wrapping_add(1), Ordering::Release);
+        let g = self.gen.0.load(Ordering::Acquire);
+        if self.arrived.0.fetch_add(1, Ordering::AcqRel) + 1 == self.n {
+            self.arrived.0.store(0, Ordering::Relaxed);
+            self.gen.0.store(g.wrapping_add(1), Ordering::Release);
         } else {
             let mut spins = 0u32;
-            while self.gen.load(Ordering::Acquire) == g {
-                if self.aborted.load(Ordering::Acquire) {
+            while self.gen.0.load(Ordering::Acquire) == g {
+                if self.aborted.0.load(Ordering::Acquire) {
                     return false;
                 }
                 if spins < 4096 {
                     std::hint::spin_loop();
+                    spins += 1;
+                } else if spins < 4096 + 128 {
+                    std::thread::yield_now();
                     spins += 1;
                 } else {
                     std::thread::sleep(std::time::Duration::from_micros(20));
                 }
             }
         }
-        !self.aborted.load(Ordering::Acquire)
+        !self.aborted.0.load(Ordering::Acquire)
     }
 
     /// Wait for all workers, with the last arriving worker resetting `next_cursor` to 0
@@ -1288,33 +1297,36 @@ impl SpinBarrier {
     /// Returns `false` without resetting `next_cursor` if the barrier was aborted.
     #[inline]
     fn wait_reset(&self, next_cursor: &AtomicUsize) -> bool {
-        if self.aborted.load(Ordering::Acquire) {
+        if self.aborted.0.load(Ordering::Acquire) {
             return false;
         }
         if self.n <= 1 {
             next_cursor.store(0, Ordering::Relaxed);
             return true;
         }
-        let g = self.gen.load(Ordering::Acquire);
-        if self.arrived.fetch_add(1, Ordering::AcqRel) + 1 == self.n {
+        let g = self.gen.0.load(Ordering::Acquire);
+        if self.arrived.0.fetch_add(1, Ordering::AcqRel) + 1 == self.n {
             next_cursor.store(0, Ordering::Relaxed);
-            self.arrived.store(0, Ordering::Relaxed);
-            self.gen.store(g.wrapping_add(1), Ordering::Release);
+            self.arrived.0.store(0, Ordering::Relaxed);
+            self.gen.0.store(g.wrapping_add(1), Ordering::Release);
         } else {
             let mut spins = 0u32;
-            while self.gen.load(Ordering::Acquire) == g {
-                if self.aborted.load(Ordering::Acquire) {
+            while self.gen.0.load(Ordering::Acquire) == g {
+                if self.aborted.0.load(Ordering::Acquire) {
                     return false;
                 }
                 if spins < 4096 {
                     std::hint::spin_loop();
+                    spins += 1;
+                } else if spins < 4096 + 128 {
+                    std::thread::yield_now();
                     spins += 1;
                 } else {
                     std::thread::sleep(std::time::Duration::from_micros(20));
                 }
             }
         }
-        !self.aborted.load(Ordering::Acquire)
+        !self.aborted.0.load(Ordering::Acquire)
     }
 }
 
@@ -1343,10 +1355,89 @@ fn new_atomic_f64_vec(len: usize) -> Vec<AtomicU64> {
     (0..len).map(|_| AtomicU64::new(0)).collect()
 }
 
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn csc_gather_pos_atomic(
+    wt: f64,
+    uniq: f64,
+    ts: usize,
+    tu: usize,
+    te: usize,
+    t: usize,
+    tx_ecs: &[u32],
+    tx_ec_aux_weights: &[f32],
+    tx_w_offsets: &[usize],
+    ec_scale: &[AtomicU64],
+    ec_mask: usize,
+) -> f64 {
+    let mut acc = uniq;
+    for &e in &tx_ecs[ts..tu] {
+        acc += wt * f64::from_bits(ec_scale[(e as usize) & ec_mask].load(Ordering::Relaxed));
+    }
+    if tu < te {
+        let ws = tx_w_offsets[t];
+        let we = tx_w_offsets[t + 1];
+        for (&e, &aw) in tx_ecs[tu..te]
+            .iter()
+            .zip(tx_ec_aux_weights[ws..we].iter())
+        {
+            let aw_f = aw as f64;
+            acc += (wt * aw_f)
+                * f64::from_bits(ec_scale[(e as usize) & ec_mask].load(Ordering::Relaxed));
+        }
+    }
+    acc
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn csc_gather_signed_atomic(
+    wt: f64,
+    uniq: f64,
+    ts: usize,
+    tu: usize,
+    te: usize,
+    t: usize,
+    tx_ecs: &[u32],
+    tx_ec_aux_weights: &[f32],
+    tx_w_offsets: &[usize],
+    ec_scale: &[AtomicU64],
+    ec_mask: usize,
+) -> f64 {
+    let mut acc = uniq;
+    for &e in &tx_ecs[ts..tu] {
+        let s = f64::from_bits(ec_scale[(e as usize) & ec_mask].load(Ordering::Relaxed));
+        if s.is_sign_positive() {
+            acc += wt * s;
+        } else {
+            acc += -s;
+        }
+    }
+    if tu < te {
+        let ws = tx_w_offsets[t];
+        let we = tx_w_offsets[t + 1];
+        for (&e, &aw) in tx_ecs[tu..te]
+            .iter()
+            .zip(tx_ec_aux_weights[ws..we].iter())
+        {
+            let aw_f = aw as f64;
+            let s = f64::from_bits(ec_scale[(e as usize) & ec_mask].load(Ordering::Relaxed));
+            if s.is_sign_positive() {
+                acc += (wt * aw_f) * s;
+            } else {
+                acc += aw_f * (-s);
+            }
+        }
+    }
+    acc
+}
+
 /// Solve a single large connected component using persistent rayon workers synchronized via
 /// `SpinBarrier` and dynamic atomic work chunks (auto-balancing across P/E cores and skewed
-/// transcript degrees), with CSC-transposed exact-order EC accumulation and fused dual objective
-/// evaluation (100% bit-identical to the serial algorithm, zero `unsafe`).
+/// transcript degrees), with power-of-2 bounds-masked SpMV indexing, branchless positive-scale
+/// CSC gathers, interleaved dual-objective transcript weights, folded convergence max-diff, and
+/// concurrent exact-order `r_sq`/`v_sq` and objective reductions (100% bit-identical to the
+/// serial algorithm, zero `unsafe`).
 fn solve_single_component_par(
     comp: &ComponentGraph,
     tx_eff_len: &[f64],
@@ -1389,6 +1480,10 @@ fn solve_single_component_par(
     }
     let tx_chunk = (m / (n_workers * 8)).clamp(32, 256);
     let ec_chunk = (n_ecs / (n_workers * 8)).clamp(32, 256);
+    let m_pow2 = m.max(1).next_power_of_two();
+    let ec_pow2 = n_ecs.max(1).next_power_of_two();
+    let all_cnt_pos = comp.ec_counts.iter().all(|&c| c > 0.0);
+    let all_pos_alpha = !cfg.use_em && cfg.vb_prior > 1e-12;
 
     let zero = VbZeroCache::new(cfg);
     let mut eff_lens = vec![0.0f64; m];
@@ -1403,13 +1498,20 @@ fn solve_single_component_par(
     } else {
         vec![0.0f64; m]
     };
+    let mut zero_w_mul = if cfg.use_em {
+        Vec::new()
+    } else {
+        vec![0.0f64; m]
+    };
     for i in 0..m {
         let el = tx_eff_len[comp.tx_ids[i] as usize].max(1.0);
+        let inv_l = 1.0 / el;
         eff_lens[i] = el;
-        inv_eff_lens[i] = 1.0 / el;
+        inv_eff_lens[i] = inv_l;
         if !cfg.use_em {
             ln_eff_lens[i] = el.ln();
             zero_w_div[i] = zero.ep / el;
+            zero_w_mul[i] = zero.ep * inv_l;
         }
     }
 
@@ -1457,11 +1559,13 @@ fn solve_single_component_par(
         new_atomic_f64_vec(m),
     ];
     let x1_buf = new_atomic_f64_vec(m);
-    let wbuf = new_atomic_f64_vec(m);
-    let ec_scale = new_atomic_f64_vec(n_ecs);
-
-    let w_cache_a = new_atomic_f64_vec(m);
-    let w_cache_b = new_atomic_f64_vec(m);
+    // Power-of-2 padded SpMV tables allow safe `& mask` indexing with zero per-edge bounds checks.
+    let wbuf = new_atomic_f64_vec(m_pow2);
+    let ec_scale = new_atomic_f64_vec(ec_pow2);
+    // Interleaved [w_cache_a, w_cache_b] halves random cache misses in dual-objective EC sums.
+    let w_cache_ab: Vec<[AtomicU64; 2]> = (0..m_pow2)
+        .map(|_| [AtomicU64::new(0), AtomicU64::new(0)])
+        .collect();
     let tx_t1_a = new_atomic_f64_vec(m);
     let tx_t2_a = new_atomic_f64_vec(m);
     let tx_flg_a: Vec<AtomicU8> = (0..m).map(|_| AtomicU8::new(0)).collect();
@@ -1483,17 +1587,22 @@ fn solve_single_component_par(
     };
 
     let barrier = SpinBarrier::new(n_workers);
-    let tx_cursor = AtomicUsize::new(0);
-    let ec_cursor = AtomicUsize::new(0);
+    let tx_cursor = CachePadded(AtomicUsize::new(0));
+    let ec_cursor = CachePadded(AtomicUsize::new(0));
+    let any_neg_scale = CachePadded(AtomicBool::new(!all_cnt_pos));
 
-    // Shared control variables written by designated workers before barriers.
-    const ACT_TRY_CAND: u8 = 0;
-    const ACT_CONT_X2: u8 = 1;
-    const ACT_DONE_X2: u8 = 2;
-
-    let phase_action = AtomicU8::new(0);
-    let alpha_bits = AtomicU64::new(0);
+    // Shared control variables written before barriers.
+    let worker_md: Vec<CachePadded<AtomicU64>> = (0..n_workers)
+        .map(|_| CachePadded(AtomicU64::new(0)))
+        .collect();
+    let r_sq_bits = AtomicU64::new(0);
+    let v_sq_bits = AtomicU64::new(0);
+    let md_bits = AtomicU64::new(0);
     let cand_invalid = AtomicBool::new(false);
+    let tx_err_a = AtomicBool::new(false);
+    let tx_err_b = AtomicBool::new(false);
+    let ec_neg_a = AtomicBool::new(false);
+    let ec_neg_b = AtomicBool::new(false);
     let obj_next_bits = AtomicU64::new(0);
     let obj_next_psi_ok = AtomicBool::new(false);
     let obj_x2_bits = AtomicU64::new(0);
@@ -1503,31 +1612,38 @@ fn solve_single_component_par(
     let final_x_slot = AtomicUsize::new(0);
     let final_iters = AtomicUsize::new(0);
 
-    let eff_lens_ref = &eff_lens;
-    let inv_eff_lens_ref = &inv_eff_lens;
-    let ln_eff_lens_ref = &ln_eff_lens;
-    let zero_w_div_ref = &zero_w_div;
+    let eff_lens_ref = eff_lens.as_slice();
+    let inv_eff_lens_ref = inv_eff_lens.as_slice();
+    let ln_eff_lens_ref = ln_eff_lens.as_slice();
+    let zero_w_div_ref = zero_w_div.as_slice();
+    let zero_w_mul_ref = zero_w_mul.as_slice();
     let state_bufs_ref = &state_bufs;
-    let x1_ref = &x1_buf;
-    let wbuf_ref = &wbuf;
-    let ec_scale_ref = &ec_scale;
-    let w_cache_a_ref = &w_cache_a;
-    let w_cache_b_ref = &w_cache_b;
-    let tx_t1_a_ref = &tx_t1_a;
-    let tx_t2_a_ref = &tx_t2_a;
-    let tx_flg_a_ref = &tx_flg_a;
-    let tx_t1_b_ref = &tx_t1_b;
-    let tx_t2_b_ref = &tx_t2_b;
-    let tx_flg_b_ref = &tx_flg_b;
-    let ec_term_a_ref = &ec_term_a;
-    let ec_term_b_ref = &ec_term_b;
+    let x1_ref = x1_buf.as_slice();
+    let wbuf_ref = wbuf.as_slice();
+    let ec_scale_ref = ec_scale.as_slice();
+    let w_cache_ab_ref = w_cache_ab.as_slice();
+    let tx_t1_a_ref = tx_t1_a.as_slice();
+    let tx_t2_a_ref = tx_t2_a.as_slice();
+    let tx_flg_a_ref = tx_flg_a.as_slice();
+    let tx_t1_b_ref = tx_t1_b.as_slice();
+    let tx_t2_b_ref = tx_t2_b.as_slice();
+    let tx_flg_b_ref = tx_flg_b.as_slice();
+    let ec_term_a_ref = ec_term_a.as_slice();
+    let ec_term_b_ref = ec_term_b.as_slice();
     let psi_bufs_ref = &psi_bufs;
     let barrier_ref = &barrier;
-    let tx_cursor_ref = &tx_cursor;
-    let ec_cursor_ref = &ec_cursor;
-    let phase_action_ref = &phase_action;
-    let alpha_bits_ref = &alpha_bits;
+    let tx_cursor_ref = &tx_cursor.0;
+    let ec_cursor_ref = &ec_cursor.0;
+    let any_neg_scale_ref = &any_neg_scale.0;
+    let worker_md_ref = worker_md.as_slice();
+    let r_sq_bits_ref = &r_sq_bits;
+    let v_sq_bits_ref = &v_sq_bits;
+    let md_bits_ref = &md_bits;
     let cand_invalid_ref = &cand_invalid;
+    let tx_err_a_ref = &tx_err_a;
+    let tx_err_b_ref = &tx_err_b;
+    let ec_neg_a_ref = &ec_neg_a;
+    let ec_neg_b_ref = &ec_neg_b;
     let obj_next_bits_ref = &obj_next_bits;
     let obj_next_psi_ok_ref = &obj_next_psi_ok;
     let obj_x2_bits_ref = &obj_x2_bits;
@@ -1539,18 +1655,18 @@ fn solve_single_component_par(
 
     let run_worker = move |wid: usize| {
         let _abort_guard = BarrierAbortGuard(barrier_ref);
-        let ec_members = &comp.ec_members;
+        let ec_members = comp.ec_members.as_slice();
         let n_u_ecs = comp.n_unweighted_ecs;
         let w_base = comp.weighted_member_base;
-        let ec_aux_weights = &comp.ec_aux_weights;
-        let ec_offsets = &comp.ec_offsets;
-        let ec_counts = &comp.ec_counts;
-        let uniq_counts = &comp.uniq_counts;
-        let tx_ecs = &comp.tx_ecs;
-        let tx_ec_offsets = &comp.tx_ec_offsets;
-        let tx_ec_unweighted_end = &comp.tx_ec_unweighted_end;
-        let tx_ec_aux_weights = &comp.tx_ec_aux_weights;
-        let tx_w_offsets = &comp.tx_w_offsets;
+        let ec_aux_weights = comp.ec_aux_weights.as_slice();
+        let ec_offsets = comp.ec_offsets.as_slice();
+        let ec_counts = comp.ec_counts.as_slice();
+        let uniq_counts = comp.uniq_counts.as_slice();
+        let tx_ecs = comp.tx_ecs.as_slice();
+        let tx_ec_offsets = comp.tx_ec_offsets.as_slice();
+        let tx_ec_unweighted_end = comp.tx_ec_unweighted_end.as_slice();
+        let tx_ec_aux_weights = comp.tx_ec_aux_weights.as_slice();
+        let tx_w_offsets = comp.tx_w_offsets.as_slice();
         let use_em = cfg.use_em;
         let vb_prior = cfg.vb_prior;
         let rel_tol = cfg.rel_tol;
@@ -1558,6 +1674,11 @@ fn solve_single_component_par(
         let zero_psi = zero.psi;
         let zero_ep = zero.ep;
         let zero_lg = zero.lg;
+
+        assert!(!wbuf_ref.is_empty() && !ec_scale_ref.is_empty() && !w_cache_ab_ref.is_empty());
+        let tx_mask = wbuf_ref.len() - 1;
+        let ec_mask = ec_scale_ref.len() - 1;
+        let wab_mask = w_cache_ab_ref.len() - 1;
 
         let mut x_slot: usize = 0;
         let mut x2_slot: usize = 1;
@@ -1567,31 +1688,40 @@ fn solve_single_component_par(
         let mut psi_b_slot: usize = 2;
 
         // Initial wbuf computation for iteration 1 (`x` in slot 0).
-        loop {
-            let start = tx_cursor_ref.fetch_add(tx_chunk, Ordering::Relaxed);
-            if start >= m {
-                break;
-            }
-            let end = (start + tx_chunk).min(m);
-            let x_arr = &state_bufs_ref[x_slot];
-            if use_em {
-                for (off, &inv_l) in inv_eff_lens_ref[start..end].iter().enumerate() {
-                    let i = start + off;
-                    let w = load_f64(x_arr, i).max(0.0) * inv_l;
-                    store_f64(wbuf_ref, i, w);
+        {
+            let x_arr = state_bufs_ref[x_slot].as_slice();
+            loop {
+                let start = tx_cursor_ref.fetch_add(tx_chunk, Ordering::Relaxed);
+                if start >= m {
+                    break;
                 }
-            } else {
-                for (off, &inv_l) in inv_eff_lens_ref[start..end].iter().enumerate() {
-                    let i = start + off;
-                    let alpha = vb_prior + load_f64(x_arr, i).max(0.0);
-                    let w = if alpha == alpha0 {
-                        zero_ep * inv_l
-                    } else if alpha > 1e-12 {
-                        digamma(alpha).exp() * inv_l
-                    } else {
-                        0.0
-                    };
-                    store_f64(wbuf_ref, i, w);
+                let end = (start + tx_chunk).min(m);
+                if use_em {
+                    for ((ws, xa), &inv_l) in wbuf_ref[start..end]
+                        .iter()
+                        .zip(&x_arr[start..end])
+                        .zip(&inv_eff_lens_ref[start..end])
+                    {
+                        let w = f64::from_bits(xa.load(Ordering::Relaxed)).max(0.0) * inv_l;
+                        ws.store(w.to_bits(), Ordering::Relaxed);
+                    }
+                } else {
+                    for (((ws, xa), &inv_l), &zwm) in wbuf_ref[start..end]
+                        .iter()
+                        .zip(&x_arr[start..end])
+                        .zip(&inv_eff_lens_ref[start..end])
+                        .zip(&zero_w_mul_ref[start..end])
+                    {
+                        let alpha = vb_prior + f64::from_bits(xa.load(Ordering::Relaxed)).max(0.0);
+                        let w = if alpha == alpha0 {
+                            zwm
+                        } else if alpha > 1e-12 {
+                            digamma(alpha).exp() * inv_l
+                        } else {
+                            0.0
+                        };
+                        ws.store(w.to_bits(), Ordering::Relaxed);
+                    }
                 }
             }
         }
@@ -1599,11 +1729,8 @@ fn solve_single_component_par(
             return;
         }
 
-        let mut iters = 0usize;
-        for it in 1..=cfg.max_iters {
-            iters = it;
-
-            // --- em_step 1 (x -> x1): Phase A (EC scales) ---
+        let run_phase_a = || {
+            let mut local_neg = false;
             loop {
                 let start = ec_cursor_ref.fetch_add(ec_chunk, Ordering::Relaxed);
                 if start >= n_ecs {
@@ -1611,49 +1738,78 @@ fn solve_single_component_par(
                 }
                 let end = (start + ec_chunk).min(n_ecs);
                 let u_split = end.min(n_u_ecs);
-                for e in start..u_split {
-                    let members = &ec_members[ec_offsets[e]..ec_offsets[e + 1]];
-                    let cnt = ec_counts[e];
-                    let mut denom = 0.0f64;
-                    for &t in members {
-                        denom += load_f64(wbuf_ref, t as usize);
-                    }
-                    let sc = if denom > 0.0 {
-                        cnt / denom
-                    } else {
-                        -(cnt / (members.len() as f64))
-                    };
-                    store_f64(ec_scale_ref, e, sc);
-                }
-                for e in start.max(n_u_ecs)..end {
-                    let es = ec_offsets[e];
-                    let ee = ec_offsets[e + 1];
-                    let members = &ec_members[es..ee];
-                    let aux = &ec_aux_weights[es - w_base..ee - w_base];
-                    let cnt = ec_counts[e];
-                    let mut denom = 0.0f64;
-                    for (&t, &aw) in members.iter().zip(aux.iter()) {
-                        denom += load_f64(wbuf_ref, t as usize) * (aw as f64);
-                    }
-                    let sc = if denom > 0.0 {
-                        cnt / denom
-                    } else {
-                        let mut aw_sum = 0.0f64;
-                        for &aw in aux {
-                            aw_sum += aw as f64;
+                if start < u_split {
+                    for ((offs, &cnt), sc_slot) in ec_offsets[start..=u_split]
+                        .windows(2)
+                        .zip(&ec_counts[start..u_split])
+                        .zip(&ec_scale_ref[start..u_split])
+                    {
+                        let members = &ec_members[offs[0]..offs[1]];
+                        let mut denom = 0.0f64;
+                        for &t in members {
+                            denom += f64::from_bits(
+                                wbuf_ref[(t as usize) & tx_mask].load(Ordering::Relaxed),
+                            );
                         }
-                        if aw_sum > 0.0 {
-                            -(cnt / aw_sum)
+                        let sc = if denom > 0.0 {
+                            cnt / denom
                         } else {
+                            local_neg = true;
                             -(cnt / (members.len() as f64))
+                        };
+                        sc_slot.store(sc.to_bits(), Ordering::Relaxed);
+                    }
+                }
+                let w_start = start.max(n_u_ecs);
+                if w_start < end {
+                    for ((offs, &cnt), sc_slot) in ec_offsets[w_start..=end]
+                        .windows(2)
+                        .zip(&ec_counts[w_start..end])
+                        .zip(&ec_scale_ref[w_start..end])
+                    {
+                        let es = offs[0];
+                        let ee = offs[1];
+                        let members = &ec_members[es..ee];
+                        let aux = &ec_aux_weights[es - w_base..ee - w_base];
+                        let mut denom = 0.0f64;
+                        for (&t, &aw) in members.iter().zip(aux.iter()) {
+                            denom += f64::from_bits(
+                                wbuf_ref[(t as usize) & tx_mask].load(Ordering::Relaxed),
+                            ) * (aw as f64);
                         }
-                    };
-                    store_f64(ec_scale_ref, e, sc);
+                        let sc = if denom > 0.0 {
+                            cnt / denom
+                        } else {
+                            local_neg = true;
+                            let mut aw_sum = 0.0f64;
+                            for &aw in aux {
+                                aw_sum += aw as f64;
+                            }
+                            if aw_sum > 0.0 {
+                                -(cnt / aw_sum)
+                            } else {
+                                -(cnt / (members.len() as f64))
+                            }
+                        };
+                        sc_slot.store(sc.to_bits(), Ordering::Relaxed);
+                    }
                 }
             }
+            if local_neg {
+                any_neg_scale_ref.store(true, Ordering::Relaxed);
+            }
+        };
+
+        let mut iters = 0usize;
+        for it in 1..=cfg.max_iters {
+            iters = it;
+
+            // --- em_step 1 (x -> x1): Phase A (EC scales) ---
+            run_phase_a();
             if !barrier_ref.wait_reset(tx_cursor_ref) {
                 return;
             }
+            let neg1 = any_neg_scale_ref.load(Ordering::Relaxed);
 
             // --- em_step 1 Phase B (CSC -> x1) FUSED with em_step 2 wbuf(x1) ---
             loop {
@@ -1662,195 +1818,277 @@ fn solve_single_component_par(
                     break;
                 }
                 let end = (start + tx_chunk).min(m);
-                for t in start..end {
-                    let mut acc = uniq_counts[t];
-                    let wt = load_f64(wbuf_ref, t);
-                    let ts = tx_ec_offsets[t];
-                    let tu = tx_ec_unweighted_end[t];
-                    let te = tx_ec_offsets[t + 1];
-                    for &e in &tx_ecs[ts..tu] {
-                        let s = load_f64(ec_scale_ref, e as usize);
-                        if s.is_sign_positive() {
-                            acc += wt * s;
-                        } else {
-                            acc += -s;
-                        }
-                    }
-                    if tu < te {
-                        let ws = tx_w_offsets[t];
-                        let we = tx_w_offsets[t + 1];
-                        for (&e, &aw) in tx_ecs[tu..te].iter().zip(tx_ec_aux_weights[ws..we].iter())
+                if !neg1 {
+                    if !use_em {
+                        for (off, ((((offs, &tu), &u), (w_slot, x1_slot)), (&inv_l, &zwm))) in
+                            tx_ec_offsets[start..=end]
+                                .windows(2)
+                                .zip(&tx_ec_unweighted_end[start..end])
+                                .zip(&uniq_counts[start..end])
+                                .zip(wbuf_ref[start..end].iter().zip(&x1_ref[start..end]))
+                                .zip(inv_eff_lens_ref[start..end].iter().zip(&zero_w_mul_ref[start..end]))
+                                .enumerate()
                         {
-                            let aw_f = aw as f64;
-                            let s = load_f64(ec_scale_ref, e as usize);
-                            if s.is_sign_positive() {
-                                acc += (wt * aw_f) * s;
+                            let wt = f64::from_bits(w_slot.load(Ordering::Relaxed));
+                            let acc = csc_gather_pos_atomic(
+                                wt,
+                                u,
+                                offs[0],
+                                tu,
+                                offs[1],
+                                start + off,
+                                tx_ecs,
+                                tx_ec_aux_weights,
+                                tx_w_offsets,
+                                ec_scale_ref,
+                                ec_mask,
+                            );
+                            x1_slot.store(acc.to_bits(), Ordering::Relaxed);
+                            let alpha = vb_prior + acc.max(0.0);
+                            let w_next = if alpha == alpha0 {
+                                zwm
+                            } else if alpha > 1e-12 {
+                                digamma(alpha).exp() * inv_l
                             } else {
-                                acc += aw_f * (-s);
-                            }
+                                0.0
+                            };
+                            w_slot.store(w_next.to_bits(), Ordering::Relaxed);
+                        }
+                    } else {
+                        for (off, ((((offs, &tu), &u), (w_slot, x1_slot)), &inv_l)) in
+                            tx_ec_offsets[start..=end]
+                                .windows(2)
+                                .zip(&tx_ec_unweighted_end[start..end])
+                                .zip(&uniq_counts[start..end])
+                                .zip(wbuf_ref[start..end].iter().zip(&x1_ref[start..end]))
+                                .zip(&inv_eff_lens_ref[start..end])
+                                .enumerate()
+                        {
+                            let wt = f64::from_bits(w_slot.load(Ordering::Relaxed));
+                            let acc = csc_gather_pos_atomic(
+                                wt,
+                                u,
+                                offs[0],
+                                tu,
+                                offs[1],
+                                start + off,
+                                tx_ecs,
+                                tx_ec_aux_weights,
+                                tx_w_offsets,
+                                ec_scale_ref,
+                                ec_mask,
+                            );
+                            x1_slot.store(acc.to_bits(), Ordering::Relaxed);
+                            w_slot.store((acc.max(0.0) * inv_l).to_bits(), Ordering::Relaxed);
                         }
                     }
-                    store_f64(x1_ref, t, acc);
-                    let w_next = if use_em {
-                        acc.max(0.0) * inv_eff_lens_ref[t]
-                    } else {
+                } else if !use_em {
+                    for (off, ((((offs, &tu), &u), (w_slot, x1_slot)), (&inv_l, &zwm))) in
+                        tx_ec_offsets[start..=end]
+                            .windows(2)
+                            .zip(&tx_ec_unweighted_end[start..end])
+                            .zip(&uniq_counts[start..end])
+                            .zip(wbuf_ref[start..end].iter().zip(&x1_ref[start..end]))
+                            .zip(inv_eff_lens_ref[start..end].iter().zip(&zero_w_mul_ref[start..end]))
+                            .enumerate()
+                    {
+                        let wt = f64::from_bits(w_slot.load(Ordering::Relaxed));
+                        let acc = csc_gather_signed_atomic(
+                            wt,
+                            u,
+                            offs[0],
+                            tu,
+                            offs[1],
+                            start + off,
+                            tx_ecs,
+                            tx_ec_aux_weights,
+                            tx_w_offsets,
+                            ec_scale_ref,
+                            ec_mask,
+                        );
+                        x1_slot.store(acc.to_bits(), Ordering::Relaxed);
                         let alpha = vb_prior + acc.max(0.0);
-                        if alpha == alpha0 {
-                            zero_ep * inv_eff_lens_ref[t]
+                        let w_next = if alpha == alpha0 {
+                            zwm
                         } else if alpha > 1e-12 {
-                            digamma(alpha).exp() * inv_eff_lens_ref[t]
+                            digamma(alpha).exp() * inv_l
                         } else {
                             0.0
-                        }
-                    };
-                    store_f64(wbuf_ref, t, w_next);
+                        };
+                        w_slot.store(w_next.to_bits(), Ordering::Relaxed);
+                    }
+                } else {
+                    for (off, ((((offs, &tu), &u), (w_slot, x1_slot)), &inv_l)) in
+                        tx_ec_offsets[start..=end]
+                            .windows(2)
+                            .zip(&tx_ec_unweighted_end[start..end])
+                            .zip(&uniq_counts[start..end])
+                            .zip(wbuf_ref[start..end].iter().zip(&x1_ref[start..end]))
+                            .zip(&inv_eff_lens_ref[start..end])
+                            .enumerate()
+                    {
+                        let wt = f64::from_bits(w_slot.load(Ordering::Relaxed));
+                        let acc = csc_gather_signed_atomic(
+                            wt,
+                            u,
+                            offs[0],
+                            tu,
+                            offs[1],
+                            start + off,
+                            tx_ecs,
+                            tx_ec_aux_weights,
+                            tx_w_offsets,
+                            ec_scale_ref,
+                            ec_mask,
+                        );
+                        x1_slot.store(acc.to_bits(), Ordering::Relaxed);
+                        w_slot.store((acc.max(0.0) * inv_l).to_bits(), Ordering::Relaxed);
+                    }
                 }
+            }
+            if wid == 0 {
+                any_neg_scale_ref.store(!all_cnt_pos, Ordering::Relaxed);
             }
             if !barrier_ref.wait_reset(ec_cursor_ref) {
                 return;
             }
 
             // --- em_step 2 (x1 -> x2): Phase A (EC scales) ---
-            loop {
-                let start = ec_cursor_ref.fetch_add(ec_chunk, Ordering::Relaxed);
-                if start >= n_ecs {
-                    break;
-                }
-                let end = (start + ec_chunk).min(n_ecs);
-                let u_split = end.min(n_u_ecs);
-                for e in start..u_split {
-                    let members = &ec_members[ec_offsets[e]..ec_offsets[e + 1]];
-                    let cnt = ec_counts[e];
-                    let mut denom = 0.0f64;
-                    for &t in members {
-                        denom += load_f64(wbuf_ref, t as usize);
-                    }
-                    let sc = if denom > 0.0 {
-                        cnt / denom
-                    } else {
-                        -(cnt / (members.len() as f64))
-                    };
-                    store_f64(ec_scale_ref, e, sc);
-                }
-                for e in start.max(n_u_ecs)..end {
-                    let es = ec_offsets[e];
-                    let ee = ec_offsets[e + 1];
-                    let members = &ec_members[es..ee];
-                    let aux = &ec_aux_weights[es - w_base..ee - w_base];
-                    let cnt = ec_counts[e];
-                    let mut denom = 0.0f64;
-                    for (&t, &aw) in members.iter().zip(aux.iter()) {
-                        denom += load_f64(wbuf_ref, t as usize) * (aw as f64);
-                    }
-                    let sc = if denom > 0.0 {
-                        cnt / denom
-                    } else {
-                        let mut aw_sum = 0.0f64;
-                        for &aw in aux {
-                            aw_sum += aw as f64;
-                        }
-                        if aw_sum > 0.0 {
-                            -(cnt / aw_sum)
-                        } else {
-                            -(cnt / (members.len() as f64))
-                        }
-                    };
-                    store_f64(ec_scale_ref, e, sc);
-                }
-            }
+            run_phase_a();
             if !barrier_ref.wait_reset(tx_cursor_ref) {
                 return;
             }
+            let neg2 = any_neg_scale_ref.load(Ordering::Relaxed);
 
-            // --- em_step 2 Phase B (CSC -> x2) ---
-            let x2_arr = &state_bufs_ref[x2_slot];
+            // --- em_step 2 Phase B (CSC -> x2) FUSED with associative max_rel_diff(x1, x2) ---
+            let x2_arr = state_bufs_ref[x2_slot].as_slice();
+            let mut local_md = 0.0f64;
             loop {
                 let start = tx_cursor_ref.fetch_add(tx_chunk, Ordering::Relaxed);
                 if start >= m {
                     break;
                 }
                 let end = (start + tx_chunk).min(m);
-                for t in start..end {
-                    let mut acc = uniq_counts[t];
-                    let wt = load_f64(wbuf_ref, t);
-                    let ts = tx_ec_offsets[t];
-                    let tu = tx_ec_unweighted_end[t];
-                    let te = tx_ec_offsets[t + 1];
-                    for &e in &tx_ecs[ts..tu] {
-                        let s = load_f64(ec_scale_ref, e as usize);
-                        if s.is_sign_positive() {
-                            acc += wt * s;
-                        } else {
-                            acc += -s;
+                if !neg2 {
+                    for (off, ((((offs, &tu), &u), (w_slot, x1_slot)), x2_slot_a)) in
+                        tx_ec_offsets[start..=end]
+                            .windows(2)
+                            .zip(&tx_ec_unweighted_end[start..end])
+                            .zip(&uniq_counts[start..end])
+                            .zip(wbuf_ref[start..end].iter().zip(&x1_ref[start..end]))
+                            .zip(&x2_arr[start..end])
+                            .enumerate()
+                    {
+                        let wt = f64::from_bits(w_slot.load(Ordering::Relaxed));
+                        let acc = csc_gather_pos_atomic(
+                            wt,
+                            u,
+                            offs[0],
+                            tu,
+                            offs[1],
+                            start + off,
+                            tx_ecs,
+                            tx_ec_aux_weights,
+                            tx_w_offsets,
+                            ec_scale_ref,
+                            ec_mask,
+                        );
+                        x2_slot_a.store(acc.to_bits(), Ordering::Relaxed);
+                        let x1t = f64::from_bits(x1_slot.load(Ordering::Relaxed));
+                        let d = (x1t - acc).abs() / x1t.max(acc).max(1.0);
+                        if d > local_md {
+                            local_md = d;
                         }
                     }
-                    if tu < te {
-                        let ws = tx_w_offsets[t];
-                        let we = tx_w_offsets[t + 1];
-                        for (&e, &aw) in tx_ecs[tu..te].iter().zip(tx_ec_aux_weights[ws..we].iter())
-                        {
-                            let aw_f = aw as f64;
-                            let s = load_f64(ec_scale_ref, e as usize);
-                            if s.is_sign_positive() {
-                                acc += (wt * aw_f) * s;
-                            } else {
-                                acc += aw_f * (-s);
-                            }
+                } else {
+                    for (off, ((((offs, &tu), &u), (w_slot, x1_slot)), x2_slot_a)) in
+                        tx_ec_offsets[start..=end]
+                            .windows(2)
+                            .zip(&tx_ec_unweighted_end[start..end])
+                            .zip(&uniq_counts[start..end])
+                            .zip(wbuf_ref[start..end].iter().zip(&x1_ref[start..end]))
+                            .zip(&x2_arr[start..end])
+                            .enumerate()
+                    {
+                        let wt = f64::from_bits(w_slot.load(Ordering::Relaxed));
+                        let acc = csc_gather_signed_atomic(
+                            wt,
+                            u,
+                            offs[0],
+                            tu,
+                            offs[1],
+                            start + off,
+                            tx_ecs,
+                            tx_ec_aux_weights,
+                            tx_w_offsets,
+                            ec_scale_ref,
+                            ec_mask,
+                        );
+                        x2_slot_a.store(acc.to_bits(), Ordering::Relaxed);
+                        let x1t = f64::from_bits(x1_slot.load(Ordering::Relaxed));
+                        let d = (x1t - acc).abs() / x1t.max(acc).max(1.0);
+                        if d > local_md {
+                            local_md = d;
                         }
                     }
-                    store_f64(x2_arr, t, acc);
                 }
             }
+            worker_md_ref[wid]
+                .0
+                .store(local_md.to_bits(), Ordering::Relaxed);
             if !barrier_ref.wait() {
                 return;
             }
 
-            // --- SQUAREM r_sq / v_sq / converged_inner (exact 0..m order on Worker 0) ---
+            // --- Concurrent exact 0..m SQUAREM r_sq (Worker 0) and v_sq (Worker 1) ---
+            let x_arr = state_bufs_ref[x_slot].as_slice();
             if wid == 0 {
-                let x_arr = &state_bufs_ref[x_slot];
                 let mut r_sq = 0.0f64;
-                let mut v_sq = 0.0f64;
-                let mut md = 0.0f64;
-                for i in 0..m {
-                    let xi = load_f64(x_arr, i);
-                    let x1i = load_f64(x1_ref, i);
-                    let x2i = load_f64(x2_arr, i);
-                    let r = x1i - xi;
-                    let v = (x2i - x1i) - r;
+                for (xa, x1a) in x_arr.iter().zip(x1_ref.iter()) {
+                    let r = f64::from_bits(x1a.load(Ordering::Relaxed))
+                        - f64::from_bits(xa.load(Ordering::Relaxed));
                     r_sq += r * r;
-                    v_sq += v * v;
-                    let d = (x1i - x2i).abs() / x1i.max(x2i).max(1.0);
+                }
+                let mut md = 0.0f64;
+                for slot in worker_md_ref {
+                    let d = f64::from_bits(slot.0.load(Ordering::Relaxed));
                     if d > md {
                         md = d;
                     }
                 }
-                let converged_inner = md < rel_tol;
-                if converged_inner {
-                    phase_action_ref.store(ACT_DONE_X2, Ordering::Relaxed);
-                } else if v_sq <= 1e-30 {
-                    phase_action_ref.store(ACT_CONT_X2, Ordering::Relaxed);
-                } else {
-                    let alpha = -(r_sq / v_sq).sqrt().clamp(1.0, 100.0);
-                    alpha_bits_ref.store(alpha.to_bits(), Ordering::Relaxed);
-                    cand_invalid_ref.store(false, Ordering::Relaxed);
-                    phase_action_ref.store(ACT_TRY_CAND, Ordering::Relaxed);
+                r_sq_bits_ref.store(r_sq.to_bits(), Ordering::Relaxed);
+                md_bits_ref.store(md.to_bits(), Ordering::Relaxed);
+                cand_invalid_ref.store(false, Ordering::Relaxed);
+            } else if wid == 1 {
+                let mut v_sq = 0.0f64;
+                for ((xa, x1a), x2a) in x_arr.iter().zip(x1_ref.iter()).zip(x2_arr.iter()) {
+                    let xi = f64::from_bits(xa.load(Ordering::Relaxed));
+                    let x1i = f64::from_bits(x1a.load(Ordering::Relaxed));
+                    let x2i = f64::from_bits(x2a.load(Ordering::Relaxed));
+                    let r = x1i - xi;
+                    let v = (x2i - x1i) - r;
+                    v_sq += v * v;
                 }
+                v_sq_bits_ref.store(v_sq.to_bits(), Ordering::Relaxed);
             }
             if !barrier_ref.wait_reset(tx_cursor_ref) {
                 return;
             }
 
-            let act = phase_action_ref.load(Ordering::Relaxed);
-            if act == ACT_DONE_X2 {
+            // All workers read the exact same (md, r_sq, v_sq) without an extra barrier.
+            let md = f64::from_bits(md_bits_ref.load(Ordering::Relaxed));
+            let r_sq = f64::from_bits(r_sq_bits_ref.load(Ordering::Relaxed));
+            let v_sq = f64::from_bits(v_sq_bits_ref.load(Ordering::Relaxed));
+            if md < rel_tol {
                 std::mem::swap(&mut x_slot, &mut x2_slot);
                 break;
             }
-            if act == ACT_CONT_X2 {
+            if v_sq <= 1e-30 {
                 std::mem::swap(&mut x_slot, &mut x2_slot);
                 if it == cfg.max_iters {
                     break;
                 }
-                let x_arr = &state_bufs_ref[x_slot];
+                let x_cur = state_bufs_ref[x_slot].as_slice();
                 loop {
                     let start = tx_cursor_ref.fetch_add(tx_chunk, Ordering::Relaxed);
                     if start >= m {
@@ -1858,24 +2096,38 @@ fn solve_single_component_par(
                     }
                     let end = (start + tx_chunk).min(m);
                     if use_em {
-                        for (off, &inv_l) in inv_eff_lens_ref[start..end].iter().enumerate() {
-                            let i = start + off;
-                            store_f64(wbuf_ref, i, load_f64(x_arr, i).max(0.0) * inv_l);
+                        for ((ws, xa), &inv_l) in wbuf_ref[start..end]
+                            .iter()
+                            .zip(&x_cur[start..end])
+                            .zip(&inv_eff_lens_ref[start..end])
+                        {
+                            ws.store(
+                                (f64::from_bits(xa.load(Ordering::Relaxed)).max(0.0) * inv_l)
+                                    .to_bits(),
+                                Ordering::Relaxed,
+                            );
                         }
                     } else {
-                        for (off, &inv_l) in inv_eff_lens_ref[start..end].iter().enumerate() {
-                            let i = start + off;
-                            let alpha = vb_prior + load_f64(x_arr, i).max(0.0);
-                            let w = if alpha == alpha0 {
-                                zero_ep * inv_l
-                            } else if alpha > 1e-12 {
-                                digamma(alpha).exp() * inv_l
+                        for (((ws, xa), &inv_l), &zwm) in wbuf_ref[start..end]
+                            .iter()
+                            .zip(&x_cur[start..end])
+                            .zip(&inv_eff_lens_ref[start..end])
+                            .zip(&zero_w_mul_ref[start..end])
+                        {
+                            let a = vb_prior + f64::from_bits(xa.load(Ordering::Relaxed)).max(0.0);
+                            let w = if a == alpha0 {
+                                zwm
+                            } else if a > 1e-12 {
+                                digamma(a).exp() * inv_l
                             } else {
                                 0.0
                             };
-                            store_f64(wbuf_ref, i, w);
+                            ws.store(w.to_bits(), Ordering::Relaxed);
                         }
                     }
+                }
+                if wid == 0 {
+                    any_neg_scale_ref.store(!all_cnt_pos, Ordering::Relaxed);
                 }
                 if !barrier_ref.wait_reset(ec_cursor_ref) {
                     return;
@@ -1884,8 +2136,9 @@ fn solve_single_component_par(
             }
 
             // --- Build x_cand FUSED with wbuf(x_cand) ---
-            let alpha = f64::from_bits(alpha_bits_ref.load(Ordering::Relaxed));
-            let x_arr = &state_bufs_ref[x_slot];
+            let alpha = -(r_sq / v_sq).sqrt().clamp(1.0, 100.0);
+            let two_alpha = 2.0 * alpha;
+            let alpha_sq = alpha * alpha;
             loop {
                 let start = tx_cursor_ref.fetch_add(tx_chunk, Ordering::Relaxed);
                 if start >= m {
@@ -1893,36 +2146,64 @@ fn solve_single_component_par(
                 }
                 let end = (start + tx_chunk).min(m);
                 let mut local_invalid = false;
-                for (off, &inv_l) in inv_eff_lens_ref[start..end].iter().enumerate() {
-                    let i = start + off;
-                    let xi = load_f64(x_arr, i);
-                    let x1i = load_f64(x1_ref, i);
-                    let x2i = load_f64(x2_arr, i);
-                    let r = x1i - xi;
-                    let v = (x2i - x1i) - r;
-                    let val = xi - 2.0 * alpha * r + alpha * alpha * v;
-                    if !val.is_finite() || (use_em && val <= 0.0 && x2i > 1e-12) {
-                        local_invalid = true;
-                        break;
-                    }
-                    let xc = val.max(0.0);
-                    let w = if use_em {
-                        xc * inv_l
-                    } else {
-                        let a = vb_prior + xc;
-                        if a == alpha0 {
-                            zero_ep * inv_l
+                if !use_em {
+                    for ((((xa, x1a), x2a), (ws, &inv_l)), &zwm) in x_arr[start..end]
+                        .iter()
+                        .zip(&x1_ref[start..end])
+                        .zip(&x2_arr[start..end])
+                        .zip(wbuf_ref[start..end].iter().zip(&inv_eff_lens_ref[start..end]))
+                        .zip(&zero_w_mul_ref[start..end])
+                    {
+                        let xi = f64::from_bits(xa.load(Ordering::Relaxed));
+                        let x1i = f64::from_bits(x1a.load(Ordering::Relaxed));
+                        let x2i = f64::from_bits(x2a.load(Ordering::Relaxed));
+                        let r = x1i - xi;
+                        let v = (x2i - x1i) - r;
+                        let val = xi - two_alpha * r + alpha_sq * v;
+                        if !val.is_finite() {
+                            local_invalid = true;
+                            break;
+                        }
+                        let a = vb_prior + val.max(0.0);
+                        let w = if a == alpha0 {
+                            zwm
                         } else if a > 1e-12 {
                             digamma(a).exp() * inv_l
                         } else {
                             0.0
+                        };
+                        ws.store(w.to_bits(), Ordering::Relaxed);
+                    }
+                } else {
+                    for (((xa, x1a), x2a), (ws, &inv_l)) in x_arr[start..end]
+                        .iter()
+                        .zip(&x1_ref[start..end])
+                        .zip(&x2_arr[start..end])
+                        .zip(wbuf_ref[start..end].iter().zip(&inv_eff_lens_ref[start..end]))
+                    {
+                        let xi = f64::from_bits(xa.load(Ordering::Relaxed));
+                        let x1i = f64::from_bits(x1a.load(Ordering::Relaxed));
+                        let x2i = f64::from_bits(x2a.load(Ordering::Relaxed));
+                        let r = x1i - xi;
+                        let v = (x2i - x1i) - r;
+                        let val = xi - two_alpha * r + alpha_sq * v;
+                        if !val.is_finite() || (val <= 0.0 && x2i > 1e-12) {
+                            local_invalid = true;
+                            break;
                         }
-                    };
-                    store_f64(wbuf_ref, i, w);
+                        ws.store((val.max(0.0) * inv_l).to_bits(), Ordering::Relaxed);
+                    }
                 }
                 if local_invalid {
                     cand_invalid_ref.store(true, Ordering::Relaxed);
                 }
+            }
+            if wid == 0 {
+                any_neg_scale_ref.store(!all_cnt_pos, Ordering::Relaxed);
+                tx_err_a_ref.store(false, Ordering::Relaxed);
+                tx_err_b_ref.store(false, Ordering::Relaxed);
+                ec_neg_a_ref.store(false, Ordering::Relaxed);
+                ec_neg_b_ref.store(false, Ordering::Relaxed);
             }
             if !barrier_ref.wait_reset(ec_cursor_ref) {
                 return;
@@ -1930,16 +2211,16 @@ fn solve_single_component_par(
 
             if cand_invalid_ref.load(Ordering::Relaxed) {
                 if wid == 0 {
-                    let mut md = 0.0f64;
-                    for i in 0..m {
-                        let a = load_f64(x_arr, i);
-                        let b = load_f64(x2_arr, i);
-                        let d = (a - b).abs() / a.max(b).max(1.0);
-                        if d > md {
-                            md = d;
+                    let mut md2 = 0.0f64;
+                    for (a, b) in x_arr.iter().zip(x2_arr.iter()) {
+                        let va = f64::from_bits(a.load(Ordering::Relaxed));
+                        let vb = f64::from_bits(b.load(Ordering::Relaxed));
+                        let d = (va - vb).abs() / va.max(vb).max(1.0);
+                        if d > md2 {
+                            md2 = d;
                         }
                     }
-                    diff_x2_bits_ref.store(md.to_bits(), Ordering::Relaxed);
+                    diff_x2_bits_ref.store(md2.to_bits(), Ordering::Relaxed);
                 }
                 if !barrier_ref.wait_reset(tx_cursor_ref) {
                     return;
@@ -1949,7 +2230,7 @@ fn solve_single_component_par(
                 if diff < rel_tol || it == cfg.max_iters {
                     break;
                 }
-                let x_new = &state_bufs_ref[x_slot];
+                let x_new = state_bufs_ref[x_slot].as_slice();
                 loop {
                     let start = tx_cursor_ref.fetch_add(tx_chunk, Ordering::Relaxed);
                     if start >= m {
@@ -1957,24 +2238,38 @@ fn solve_single_component_par(
                     }
                     let end = (start + tx_chunk).min(m);
                     if use_em {
-                        for (off, &inv_l) in inv_eff_lens_ref[start..end].iter().enumerate() {
-                            let i = start + off;
-                            store_f64(wbuf_ref, i, load_f64(x_new, i).max(0.0) * inv_l);
+                        for ((ws, xa), &inv_l) in wbuf_ref[start..end]
+                            .iter()
+                            .zip(&x_new[start..end])
+                            .zip(&inv_eff_lens_ref[start..end])
+                        {
+                            ws.store(
+                                (f64::from_bits(xa.load(Ordering::Relaxed)).max(0.0) * inv_l)
+                                    .to_bits(),
+                                Ordering::Relaxed,
+                            );
                         }
                     } else {
-                        for (off, &inv_l) in inv_eff_lens_ref[start..end].iter().enumerate() {
-                            let i = start + off;
-                            let a = vb_prior + load_f64(x_new, i).max(0.0);
+                        for (((ws, xa), &inv_l), &zwm) in wbuf_ref[start..end]
+                            .iter()
+                            .zip(&x_new[start..end])
+                            .zip(&inv_eff_lens_ref[start..end])
+                            .zip(&zero_w_mul_ref[start..end])
+                        {
+                            let a = vb_prior + f64::from_bits(xa.load(Ordering::Relaxed)).max(0.0);
                             let w = if a == alpha0 {
-                                zero_ep * inv_l
+                                zwm
                             } else if a > 1e-12 {
                                 digamma(a).exp() * inv_l
                             } else {
                                 0.0
                             };
-                            store_f64(wbuf_ref, i, w);
+                            ws.store(w.to_bits(), Ordering::Relaxed);
                         }
                     }
+                }
+                if wid == 0 {
+                    any_neg_scale_ref.store(!all_cnt_pos, Ordering::Relaxed);
                 }
                 if !barrier_ref.wait_reset(ec_cursor_ref) {
                     return;
@@ -1983,141 +2278,63 @@ fn solve_single_component_par(
             }
 
             // --- em_step 3 (x_cand -> x_next): Phase A (EC scales) ---
-            loop {
-                let start = ec_cursor_ref.fetch_add(ec_chunk, Ordering::Relaxed);
-                if start >= n_ecs {
-                    break;
-                }
-                let end = (start + ec_chunk).min(n_ecs);
-                let u_split = end.min(n_u_ecs);
-                for e in start..u_split {
-                    let members = &ec_members[ec_offsets[e]..ec_offsets[e + 1]];
-                    let cnt = ec_counts[e];
-                    let mut denom = 0.0f64;
-                    for &t in members {
-                        denom += load_f64(wbuf_ref, t as usize);
-                    }
-                    let sc = if denom > 0.0 {
-                        cnt / denom
-                    } else {
-                        -(cnt / (members.len() as f64))
-                    };
-                    store_f64(ec_scale_ref, e, sc);
-                }
-                for e in start.max(n_u_ecs)..end {
-                    let es = ec_offsets[e];
-                    let ee = ec_offsets[e + 1];
-                    let members = &ec_members[es..ee];
-                    let aux = &ec_aux_weights[es - w_base..ee - w_base];
-                    let cnt = ec_counts[e];
-                    let mut denom = 0.0f64;
-                    for (&t, &aw) in members.iter().zip(aux.iter()) {
-                        denom += load_f64(wbuf_ref, t as usize) * (aw as f64);
-                    }
-                    let sc = if denom > 0.0 {
-                        cnt / denom
-                    } else {
-                        let mut aw_sum = 0.0f64;
-                        for &aw in aux {
-                            aw_sum += aw as f64;
-                        }
-                        if aw_sum > 0.0 {
-                            -(cnt / aw_sum)
-                        } else {
-                            -(cnt / (members.len() as f64))
-                        }
-                    };
-                    store_f64(ec_scale_ref, e, sc);
-                }
-            }
+            run_phase_a();
             if !barrier_ref.wait_reset(tx_cursor_ref) {
                 return;
             }
+            let neg3 = any_neg_scale_ref.load(Ordering::Relaxed);
 
             // --- em_step 3 Phase B (CSC -> x_next) FUSED with dual objective tx pass ---
-            let xnext_arr = &state_bufs_ref[xnext_slot];
+            let xnext_arr = state_bufs_ref[xnext_slot].as_slice();
+            let mut loc_err_a = false;
+            let mut loc_err_b = false;
             loop {
                 let start = tx_cursor_ref.fetch_add(tx_chunk, Ordering::Relaxed);
                 if start >= m {
                     break;
                 }
                 let end = (start + tx_chunk).min(m);
-                for t in start..end {
-                    let mut acc = uniq_counts[t];
-                    let wt = load_f64(wbuf_ref, t);
-                    let ts = tx_ec_offsets[t];
-                    let tu = tx_ec_unweighted_end[t];
-                    let te = tx_ec_offsets[t + 1];
-                    for &e in &tx_ecs[ts..tu] {
-                        let s = load_f64(ec_scale_ref, e as usize);
-                        if s.is_sign_positive() {
-                            acc += wt * s;
+                if !use_em {
+                    let psi_a_arr = psi_bufs_ref[psi_a_slot].as_slice();
+                    let psi_b_arr = psi_bufs_ref[psi_b_slot].as_slice();
+                    for t in start..end {
+                        let wt = load_f64(wbuf_ref, t);
+                        let u = uniq_counts[t];
+                        let ts = tx_ec_offsets[t];
+                        let tu = tx_ec_unweighted_end[t];
+                        let te = tx_ec_offsets[t + 1];
+                        let acc = if !neg3 {
+                            csc_gather_pos_atomic(
+                                wt,
+                                u,
+                                ts,
+                                tu,
+                                te,
+                                t,
+                                tx_ecs,
+                                tx_ec_aux_weights,
+                                tx_w_offsets,
+                                ec_scale_ref,
+                                ec_mask,
+                            )
                         } else {
-                            acc += -s;
-                        }
-                    }
-                    if tu < te {
-                        let ws = tx_w_offsets[t];
-                        let we = tx_w_offsets[t + 1];
-                        for (&e, &aw) in tx_ecs[tu..te].iter().zip(tx_ec_aux_weights[ws..we].iter())
-                        {
-                            let aw_f = aw as f64;
-                            let s = load_f64(ec_scale_ref, e as usize);
-                            if s.is_sign_positive() {
-                                acc += (wt * aw_f) * s;
-                            } else {
-                                acc += aw_f * (-s);
-                            }
-                        }
-                    }
-                    store_f64(xnext_arr, t, acc);
-
-                    let u = uniq_counts[t];
-                    let x2t = load_f64(x2_arr, t);
-                    if use_em {
-                        let el = eff_lens_ref[t];
-                        let xia = acc.max(0.0);
-                        let va = xia / el;
-                        store_f64(w_cache_a_ref, t, va);
-                        let mut t1_a = 0.0f64;
-                        let flg_a = if u > 0.0 {
-                            if va <= 0.0 {
-                                3u8
-                            } else {
-                                t1_a = u * va.ln();
-                                store_f64(tx_t1_a_ref, t, t1_a);
-                                1u8
-                            }
-                        } else {
-                            0u8
+                            csc_gather_signed_atomic(
+                                wt,
+                                u,
+                                ts,
+                                tu,
+                                te,
+                                t,
+                                tx_ecs,
+                                tx_ec_aux_weights,
+                                tx_w_offsets,
+                                ec_scale_ref,
+                                ec_mask,
+                            )
                         };
-                        tx_flg_a_ref[t].store(flg_a, Ordering::Relaxed);
+                        store_f64(xnext_arr, t, acc);
 
-                        let xib = x2t.max(0.0);
-                        if xib == xia {
-                            store_f64(w_cache_b_ref, t, va);
-                            if flg_a == 1 {
-                                store_f64(tx_t1_b_ref, t, t1_a);
-                            }
-                            tx_flg_b_ref[t].store(flg_a, Ordering::Relaxed);
-                        } else {
-                            let vb = xib / el;
-                            store_f64(w_cache_b_ref, t, vb);
-                            if u > 0.0 {
-                                if vb <= 0.0 {
-                                    tx_flg_b_ref[t].store(3, Ordering::Relaxed);
-                                } else {
-                                    store_f64(tx_t1_b_ref, t, u * vb.ln());
-                                    tx_flg_b_ref[t].store(1, Ordering::Relaxed);
-                                }
-                            } else {
-                                tx_flg_b_ref[t].store(0, Ordering::Relaxed);
-                            }
-                        }
-                    } else {
-                        let psi_a_arr = &psi_bufs_ref[psi_a_slot];
-                        let psi_b_arr = &psi_bufs_ref[psi_b_slot];
-
+                        let x2t = load_f64(x2_arr, t);
                         let xia = acc.max(0.0);
                         let alpha_a = vb_prior + xia;
                         let xib = x2t.max(0.0);
@@ -2129,8 +2346,8 @@ fn solve_single_component_par(
                             store_f64(tx_t1_b_ref, t, zero_lg - xib * zero_psi);
                             store_f64(psi_a_arr, t, zero_ep);
                             store_f64(psi_b_arr, t, zero_ep);
-                            store_f64(w_cache_a_ref, t, wa);
-                            store_f64(w_cache_b_ref, t, wa);
+                            w_cache_ab_ref[t][0].store(wa.to_bits(), Ordering::Relaxed);
+                            w_cache_ab_ref[t][1].store(wa.to_bits(), Ordering::Relaxed);
                             if u > 0.0 {
                                 let t2 = u * (zero_psi - ln_eff_lens_ref[t]);
                                 store_f64(tx_t2_a_ref, t, t2);
@@ -2151,7 +2368,7 @@ fn solve_single_component_par(
                             };
                             store_f64(tx_t1_a_ref, t, lg_a - xia * psi_a);
                             store_f64(psi_a_arr, t, ep_a);
-                            store_f64(w_cache_a_ref, t, wa);
+                            w_cache_ab_ref[t][0].store(wa.to_bits(), Ordering::Relaxed);
                             let mut t2_a = 0.0f64;
                             let flg_a = if u > 0.0 {
                                 t2_a = u * (psi_a - ln_eff_lens_ref[t]);
@@ -2165,7 +2382,7 @@ fn solve_single_component_par(
                             if alpha_b == alpha_a {
                                 store_f64(tx_t1_b_ref, t, lg_a - xib * psi_a);
                                 store_f64(psi_b_arr, t, ep_a);
-                                store_f64(w_cache_b_ref, t, wa);
+                                w_cache_ab_ref[t][1].store(wa.to_bits(), Ordering::Relaxed);
                                 if u > 0.0 {
                                     store_f64(tx_t2_b_ref, t, t2_a);
                                 }
@@ -2173,7 +2390,8 @@ fn solve_single_component_par(
                             } else if alpha_b == alpha0 {
                                 store_f64(tx_t1_b_ref, t, zero_lg - xib * zero_psi);
                                 store_f64(psi_b_arr, t, zero_ep);
-                                store_f64(w_cache_b_ref, t, zero_w_div_ref[t]);
+                                w_cache_ab_ref[t][1]
+                                    .store(zero_w_div_ref[t].to_bits(), Ordering::Relaxed);
                                 if u > 0.0 {
                                     store_f64(tx_t2_b_ref, t, u * (zero_psi - ln_eff_lens_ref[t]));
                                     tx_flg_b_ref[t].store(2, Ordering::Relaxed);
@@ -2185,7 +2403,8 @@ fn solve_single_component_par(
                                 store_f64(tx_t1_b_ref, t, ln_gamma(alpha_b) - xib * psi_b);
                                 let ep_b = psi_b.exp();
                                 store_f64(psi_b_arr, t, ep_b);
-                                store_f64(w_cache_b_ref, t, ep_b / eff_lens_ref[t]);
+                                w_cache_ab_ref[t][1]
+                                    .store((ep_b / eff_lens_ref[t]).to_bits(), Ordering::Relaxed);
                                 if u > 0.0 {
                                     store_f64(tx_t2_b_ref, t, u * (psi_b - ln_eff_lens_ref[t]));
                                     tx_flg_b_ref[t].store(2, Ordering::Relaxed);
@@ -2194,19 +2413,29 @@ fn solve_single_component_par(
                                 }
                             } else {
                                 store_f64(psi_b_arr, t, 0.0);
-                                store_f64(w_cache_b_ref, t, 0.0);
-                                tx_flg_b_ref[t]
-                                    .store(if u > 0.0 { 3 } else { 0 }, Ordering::Relaxed);
+                                w_cache_ab_ref[t][1].store(0.0f64.to_bits(), Ordering::Relaxed);
+                                if u > 0.0 {
+                                    loc_err_b = true;
+                                    tx_flg_b_ref[t].store(3, Ordering::Relaxed);
+                                } else {
+                                    tx_flg_b_ref[t].store(0, Ordering::Relaxed);
+                                }
                             }
                         } else {
                             store_f64(psi_a_arr, t, 0.0);
-                            store_f64(w_cache_a_ref, t, 0.0);
-                            tx_flg_a_ref[t].store(if u > 0.0 { 3 } else { 0 }, Ordering::Relaxed);
+                            w_cache_ab_ref[t][0].store(0.0f64.to_bits(), Ordering::Relaxed);
+                            if u > 0.0 {
+                                loc_err_a = true;
+                                tx_flg_a_ref[t].store(3, Ordering::Relaxed);
+                            } else {
+                                tx_flg_a_ref[t].store(0, Ordering::Relaxed);
+                            }
 
                             if alpha_b == alpha0 {
                                 store_f64(tx_t1_b_ref, t, zero_lg - xib * zero_psi);
                                 store_f64(psi_b_arr, t, zero_ep);
-                                store_f64(w_cache_b_ref, t, zero_w_div_ref[t]);
+                                w_cache_ab_ref[t][1]
+                                    .store(zero_w_div_ref[t].to_bits(), Ordering::Relaxed);
                                 if u > 0.0 {
                                     store_f64(tx_t2_b_ref, t, u * (zero_psi - ln_eff_lens_ref[t]));
                                     tx_flg_b_ref[t].store(2, Ordering::Relaxed);
@@ -2218,7 +2447,8 @@ fn solve_single_component_par(
                                 store_f64(tx_t1_b_ref, t, ln_gamma(alpha_b) - xib * psi_b);
                                 let ep_b = psi_b.exp();
                                 store_f64(psi_b_arr, t, ep_b);
-                                store_f64(w_cache_b_ref, t, ep_b / eff_lens_ref[t]);
+                                w_cache_ab_ref[t][1]
+                                    .store((ep_b / eff_lens_ref[t]).to_bits(), Ordering::Relaxed);
                                 if u > 0.0 {
                                     store_f64(tx_t2_b_ref, t, u * (psi_b - ln_eff_lens_ref[t]));
                                     tx_flg_b_ref[t].store(2, Ordering::Relaxed);
@@ -2227,19 +2457,114 @@ fn solve_single_component_par(
                                 }
                             } else {
                                 store_f64(psi_b_arr, t, 0.0);
-                                store_f64(w_cache_b_ref, t, 0.0);
-                                tx_flg_b_ref[t]
-                                    .store(if u > 0.0 { 3 } else { 0 }, Ordering::Relaxed);
+                                w_cache_ab_ref[t][1].store(0.0f64.to_bits(), Ordering::Relaxed);
+                                if u > 0.0 {
+                                    loc_err_b = true;
+                                    tx_flg_b_ref[t].store(3, Ordering::Relaxed);
+                                } else {
+                                    tx_flg_b_ref[t].store(0, Ordering::Relaxed);
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    for t in start..end {
+                        let wt = load_f64(wbuf_ref, t);
+                        let u = uniq_counts[t];
+                        let ts = tx_ec_offsets[t];
+                        let tu = tx_ec_unweighted_end[t];
+                        let te = tx_ec_offsets[t + 1];
+                        let acc = if !neg3 {
+                            csc_gather_pos_atomic(
+                                wt,
+                                u,
+                                ts,
+                                tu,
+                                te,
+                                t,
+                                tx_ecs,
+                                tx_ec_aux_weights,
+                                tx_w_offsets,
+                                ec_scale_ref,
+                                ec_mask,
+                            )
+                        } else {
+                            csc_gather_signed_atomic(
+                                wt,
+                                u,
+                                ts,
+                                tu,
+                                te,
+                                t,
+                                tx_ecs,
+                                tx_ec_aux_weights,
+                                tx_w_offsets,
+                                ec_scale_ref,
+                                ec_mask,
+                            )
+                        };
+                        store_f64(xnext_arr, t, acc);
+
+                        let x2t = load_f64(x2_arr, t);
+                        let el = eff_lens_ref[t];
+                        let xia = acc.max(0.0);
+                        let va = xia / el;
+                        w_cache_ab_ref[t][0].store(va.to_bits(), Ordering::Relaxed);
+                        let mut t1_a = 0.0f64;
+                        let flg_a = if u > 0.0 {
+                            if va <= 0.0 {
+                                loc_err_a = true;
+                                3u8
+                            } else {
+                                t1_a = u * va.ln();
+                                store_f64(tx_t1_a_ref, t, t1_a);
+                                1u8
+                            }
+                        } else {
+                            0u8
+                        };
+                        tx_flg_a_ref[t].store(flg_a, Ordering::Relaxed);
+
+                        let xib = x2t.max(0.0);
+                        if xib == xia {
+                            w_cache_ab_ref[t][1].store(va.to_bits(), Ordering::Relaxed);
+                            if flg_a == 1 {
+                                store_f64(tx_t1_b_ref, t, t1_a);
+                            } else if flg_a == 3 {
+                                loc_err_b = true;
+                            }
+                            tx_flg_b_ref[t].store(flg_a, Ordering::Relaxed);
+                        } else {
+                            let vb = xib / el;
+                            w_cache_ab_ref[t][1].store(vb.to_bits(), Ordering::Relaxed);
+                            if u > 0.0 {
+                                if vb <= 0.0 {
+                                    loc_err_b = true;
+                                    tx_flg_b_ref[t].store(3, Ordering::Relaxed);
+                                } else {
+                                    store_f64(tx_t1_b_ref, t, u * vb.ln());
+                                    tx_flg_b_ref[t].store(1, Ordering::Relaxed);
+                                }
+                            } else {
+                                tx_flg_b_ref[t].store(0, Ordering::Relaxed);
                             }
                         }
                     }
                 }
             }
+            if loc_err_a {
+                tx_err_a_ref.store(true, Ordering::Relaxed);
+            }
+            if loc_err_b {
+                tx_err_b_ref.store(true, Ordering::Relaxed);
+            }
             if !barrier_ref.wait_reset(ec_cursor_ref) {
                 return;
             }
 
-            // --- Dual objective EC pass (reads ec_members once for both x_next and x2) ---
+            // --- Dual objective EC pass (reads interleaved w_cache_ab once for x_next and x2) ---
+            let mut loc_na = false;
+            let mut loc_nb = false;
             loop {
                 let start = ec_cursor_ref.fetch_add(ec_chunk, Ordering::Relaxed);
                 if start >= n_ecs {
@@ -2247,60 +2572,89 @@ fn solve_single_component_par(
                 }
                 let end = (start + ec_chunk).min(n_ecs);
                 let u_split = end.min(n_u_ecs);
-                for e in start..u_split {
-                    let members = &ec_members[ec_offsets[e]..ec_offsets[e + 1]];
-                    let cnt = ec_counts[e];
-                    let mut sa = 0.0f64;
-                    let mut sb = 0.0f64;
-                    for &t in members {
-                        let ti = t as usize;
-                        sa += load_f64(w_cache_a_ref, ti);
-                        sb += load_f64(w_cache_b_ref, ti);
+                if start < u_split {
+                    for (((offs, &cnt), ta_slot), tb_slot) in ec_offsets[start..=u_split]
+                        .windows(2)
+                        .zip(&ec_counts[start..u_split])
+                        .zip(&ec_term_a_ref[start..u_split])
+                        .zip(&ec_term_b_ref[start..u_split])
+                    {
+                        let members = &ec_members[offs[0]..offs[1]];
+                        let mut sa = 0.0f64;
+                        let mut sb = 0.0f64;
+                        for &t in members {
+                            let pair = &w_cache_ab_ref[(t as usize) & wab_mask];
+                            sa += f64::from_bits(pair[0].load(Ordering::Relaxed));
+                            sb += f64::from_bits(pair[1].load(Ordering::Relaxed));
+                        }
+                        let ta = if sa <= 0.0 {
+                            loc_na = true;
+                            f64::NEG_INFINITY
+                        } else {
+                            cnt * sa.ln()
+                        };
+                        ta_slot.store(ta.to_bits(), Ordering::Relaxed);
+                        let tb = if sb == sa {
+                            if sa <= 0.0 {
+                                loc_nb = true;
+                            }
+                            ta
+                        } else if sb <= 0.0 {
+                            loc_nb = true;
+                            f64::NEG_INFINITY
+                        } else {
+                            cnt * sb.ln()
+                        };
+                        tb_slot.store(tb.to_bits(), Ordering::Relaxed);
                     }
-                    let ta = if sa <= 0.0 {
-                        f64::NEG_INFINITY
-                    } else {
-                        cnt * sa.ln()
-                    };
-                    store_f64(ec_term_a_ref, e, ta);
-                    let tb = if sb == sa {
-                        ta
-                    } else if sb <= 0.0 {
-                        f64::NEG_INFINITY
-                    } else {
-                        cnt * sb.ln()
-                    };
-                    store_f64(ec_term_b_ref, e, tb);
                 }
-                for e in start.max(n_u_ecs)..end {
-                    let es = ec_offsets[e];
-                    let ee = ec_offsets[e + 1];
-                    let members = &ec_members[es..ee];
-                    let aux = &ec_aux_weights[es - w_base..ee - w_base];
-                    let cnt = ec_counts[e];
-                    let mut sa = 0.0f64;
-                    let mut sb = 0.0f64;
-                    for (&t, &aw) in members.iter().zip(aux.iter()) {
-                        let ti = t as usize;
-                        let aw_f = aw as f64;
-                        sa += load_f64(w_cache_a_ref, ti) * aw_f;
-                        sb += load_f64(w_cache_b_ref, ti) * aw_f;
+                let w_start = start.max(n_u_ecs);
+                if w_start < end {
+                    for (((offs, &cnt), ta_slot), tb_slot) in ec_offsets[w_start..=end]
+                        .windows(2)
+                        .zip(&ec_counts[w_start..end])
+                        .zip(&ec_term_a_ref[w_start..end])
+                        .zip(&ec_term_b_ref[w_start..end])
+                    {
+                        let es = offs[0];
+                        let ee = offs[1];
+                        let members = &ec_members[es..ee];
+                        let aux = &ec_aux_weights[es - w_base..ee - w_base];
+                        let mut sa = 0.0f64;
+                        let mut sb = 0.0f64;
+                        for (&t, &aw) in members.iter().zip(aux.iter()) {
+                            let pair = &w_cache_ab_ref[(t as usize) & wab_mask];
+                            let aw_f = aw as f64;
+                            sa += f64::from_bits(pair[0].load(Ordering::Relaxed)) * aw_f;
+                            sb += f64::from_bits(pair[1].load(Ordering::Relaxed)) * aw_f;
+                        }
+                        let ta = if sa <= 0.0 {
+                            loc_na = true;
+                            f64::NEG_INFINITY
+                        } else {
+                            cnt * sa.ln()
+                        };
+                        ta_slot.store(ta.to_bits(), Ordering::Relaxed);
+                        let tb = if sb == sa {
+                            if sa <= 0.0 {
+                                loc_nb = true;
+                            }
+                            ta
+                        } else if sb <= 0.0 {
+                            loc_nb = true;
+                            f64::NEG_INFINITY
+                        } else {
+                            cnt * sb.ln()
+                        };
+                        tb_slot.store(tb.to_bits(), Ordering::Relaxed);
                     }
-                    let ta = if sa <= 0.0 {
-                        f64::NEG_INFINITY
-                    } else {
-                        cnt * sa.ln()
-                    };
-                    store_f64(ec_term_a_ref, e, ta);
-                    let tb = if sb == sa {
-                        ta
-                    } else if sb <= 0.0 {
-                        f64::NEG_INFINITY
-                    } else {
-                        cnt * sb.ln()
-                    };
-                    store_f64(ec_term_b_ref, e, tb);
                 }
+            }
+            if loc_na {
+                ec_neg_a_ref.store(true, Ordering::Relaxed);
+            }
+            if loc_nb {
+                ec_neg_b_ref.store(true, Ordering::Relaxed);
             }
             if !barrier_ref.wait() {
                 return;
@@ -2310,34 +2664,47 @@ fn solve_single_component_par(
             let sum_obj = |t1: &[AtomicU64],
                            t2: &[AtomicU64],
                            flg: &[AtomicU8],
-                           ec_t: &[AtomicU64]|
+                           ec_t: &[AtomicU64],
+                           has_err: bool,
+                           has_ec_neg: bool|
              -> (f64, bool) {
+                if has_err {
+                    return (f64::NEG_INFINITY, false);
+                }
+                if has_ec_neg {
+                    return (f64::NEG_INFINITY, !use_em);
+                }
                 let mut obj = 0.0f64;
-                for (i, fl) in flg.iter().enumerate() {
-                    match fl.load(Ordering::Relaxed) {
-                        0 => {}
-                        1 => obj += load_f64(t1, i),
-                        2 => {
-                            obj += load_f64(t1, i);
-                            obj += load_f64(t2, i);
+                if all_pos_alpha {
+                    for ((fl, v1), v2) in flg.iter().zip(t1.iter()).zip(t2.iter()) {
+                        obj += f64::from_bits(v1.load(Ordering::Relaxed));
+                        if fl.load(Ordering::Relaxed) == 2 {
+                            obj += f64::from_bits(v2.load(Ordering::Relaxed));
                         }
-                        _ => return (f64::NEG_INFINITY, false),
+                    }
+                } else {
+                    for ((fl, v1), v2) in flg.iter().zip(t1.iter()).zip(t2.iter()) {
+                        match fl.load(Ordering::Relaxed) {
+                            0 => {}
+                            1 => obj += f64::from_bits(v1.load(Ordering::Relaxed)),
+                            2 => {
+                                obj += f64::from_bits(v1.load(Ordering::Relaxed));
+                                obj += f64::from_bits(v2.load(Ordering::Relaxed));
+                            }
+                            _ => return (f64::NEG_INFINITY, false),
+                        }
                     }
                 }
-                for e in 0..n_ecs {
-                    let term = load_f64(ec_t, e);
-                    if term == f64::NEG_INFINITY {
-                        return (f64::NEG_INFINITY, !use_em);
-                    }
-                    obj += term;
+                for term in ec_t {
+                    obj += f64::from_bits(term.load(Ordering::Relaxed));
                 }
                 (obj, !use_em)
             };
             let rel_diff_atomic = |a: &[AtomicU64], b: &[AtomicU64]| -> f64 {
                 let mut md = 0.0f64;
-                for i in 0..m {
-                    let va = load_f64(a, i);
-                    let vb = load_f64(b, i);
+                for (va_a, vb_a) in a.iter().zip(b.iter()) {
+                    let va = f64::from_bits(va_a.load(Ordering::Relaxed));
+                    let vb = f64::from_bits(vb_a.load(Ordering::Relaxed));
                     let d = (va - vb).abs() / va.max(vb).max(1.0);
                     if d > md {
                         md = d;
@@ -2349,12 +2716,26 @@ fn solve_single_component_par(
             if n_workers >= 4 {
                 match wid {
                     0 => {
-                        let (o, ok) = sum_obj(tx_t1_a_ref, tx_t2_a_ref, tx_flg_a_ref, ec_term_a_ref);
+                        let (o, ok) = sum_obj(
+                            tx_t1_a_ref,
+                            tx_t2_a_ref,
+                            tx_flg_a_ref,
+                            ec_term_a_ref,
+                            tx_err_a_ref.load(Ordering::Relaxed),
+                            ec_neg_a_ref.load(Ordering::Relaxed),
+                        );
                         obj_next_bits_ref.store(o.to_bits(), Ordering::Relaxed);
                         obj_next_psi_ok_ref.store(ok, Ordering::Relaxed);
                     }
                     1 => {
-                        let (o, ok) = sum_obj(tx_t1_b_ref, tx_t2_b_ref, tx_flg_b_ref, ec_term_b_ref);
+                        let (o, ok) = sum_obj(
+                            tx_t1_b_ref,
+                            tx_t2_b_ref,
+                            tx_flg_b_ref,
+                            ec_term_b_ref,
+                            tx_err_b_ref.load(Ordering::Relaxed),
+                            ec_neg_b_ref.load(Ordering::Relaxed),
+                        );
                         obj_x2_bits_ref.store(o.to_bits(), Ordering::Relaxed);
                         obj_x2_psi_ok_ref.store(ok, Ordering::Relaxed);
                     }
@@ -2368,29 +2749,64 @@ fn solve_single_component_par(
                     }
                     _ => {}
                 }
-            } else if n_workers >= 2 {
-                if wid == 0 {
-                    let (o, ok) = sum_obj(tx_t1_a_ref, tx_t2_a_ref, tx_flg_a_ref, ec_term_a_ref);
-                    obj_next_bits_ref.store(o.to_bits(), Ordering::Relaxed);
-                    obj_next_psi_ok_ref.store(ok, Ordering::Relaxed);
-                    diff_next_bits_ref
-                        .store(rel_diff_atomic(x_arr, xnext_arr).to_bits(), Ordering::Relaxed);
-                } else if wid == 1 {
-                    let (o, ok) = sum_obj(tx_t1_b_ref, tx_t2_b_ref, tx_flg_b_ref, ec_term_b_ref);
-                    obj_x2_bits_ref.store(o.to_bits(), Ordering::Relaxed);
-                    obj_x2_psi_ok_ref.store(ok, Ordering::Relaxed);
-                    diff_x2_bits_ref
-                        .store(rel_diff_atomic(x_arr, x2_arr).to_bits(), Ordering::Relaxed);
+            } else if n_workers == 3 {
+                match wid {
+                    0 => {
+                        let (o, ok) = sum_obj(
+                            tx_t1_a_ref,
+                            tx_t2_a_ref,
+                            tx_flg_a_ref,
+                            ec_term_a_ref,
+                            tx_err_a_ref.load(Ordering::Relaxed),
+                            ec_neg_a_ref.load(Ordering::Relaxed),
+                        );
+                        obj_next_bits_ref.store(o.to_bits(), Ordering::Relaxed);
+                        obj_next_psi_ok_ref.store(ok, Ordering::Relaxed);
+                    }
+                    1 => {
+                        let (o, ok) = sum_obj(
+                            tx_t1_b_ref,
+                            tx_t2_b_ref,
+                            tx_flg_b_ref,
+                            ec_term_b_ref,
+                            tx_err_b_ref.load(Ordering::Relaxed),
+                            ec_neg_b_ref.load(Ordering::Relaxed),
+                        );
+                        obj_x2_bits_ref.store(o.to_bits(), Ordering::Relaxed);
+                        obj_x2_psi_ok_ref.store(ok, Ordering::Relaxed);
+                    }
+                    2 => {
+                        diff_next_bits_ref
+                            .store(rel_diff_atomic(x_arr, xnext_arr).to_bits(), Ordering::Relaxed);
+                        diff_x2_bits_ref
+                            .store(rel_diff_atomic(x_arr, x2_arr).to_bits(), Ordering::Relaxed);
+                    }
+                    _ => {}
                 }
             } else if wid == 0 {
-                let (oa, oka) = sum_obj(tx_t1_a_ref, tx_t2_a_ref, tx_flg_a_ref, ec_term_a_ref);
-                obj_next_bits_ref.store(oa.to_bits(), Ordering::Relaxed);
-                obj_next_psi_ok_ref.store(oka, Ordering::Relaxed);
-                let (ob, okb) = sum_obj(tx_t1_b_ref, tx_t2_b_ref, tx_flg_b_ref, ec_term_b_ref);
-                obj_x2_bits_ref.store(ob.to_bits(), Ordering::Relaxed);
-                obj_x2_psi_ok_ref.store(okb, Ordering::Relaxed);
+                let (o, ok) = sum_obj(
+                    tx_t1_a_ref,
+                    tx_t2_a_ref,
+                    tx_flg_a_ref,
+                    ec_term_a_ref,
+                    tx_err_a_ref.load(Ordering::Relaxed),
+                    ec_neg_a_ref.load(Ordering::Relaxed),
+                );
+                obj_next_bits_ref.store(o.to_bits(), Ordering::Relaxed);
+                obj_next_psi_ok_ref.store(ok, Ordering::Relaxed);
                 diff_next_bits_ref
                     .store(rel_diff_atomic(x_arr, xnext_arr).to_bits(), Ordering::Relaxed);
+            } else if wid == 1 {
+                let (o, ok) = sum_obj(
+                    tx_t1_b_ref,
+                    tx_t2_b_ref,
+                    tx_flg_b_ref,
+                    ec_term_b_ref,
+                    tx_err_b_ref.load(Ordering::Relaxed),
+                    ec_neg_b_ref.load(Ordering::Relaxed),
+                );
+                obj_x2_bits_ref.store(o.to_bits(), Ordering::Relaxed);
+                obj_x2_psi_ok_ref.store(ok, Ordering::Relaxed);
                 diff_x2_bits_ref
                     .store(rel_diff_atomic(x_arr, x2_arr).to_bits(), Ordering::Relaxed);
             }
@@ -2398,7 +2814,7 @@ fn solve_single_component_par(
                 return;
             }
 
-            // All workers agree identically on accept/reject and convergence without another barrier!
+            // All workers agree identically on accept/reject and convergence without another barrier.
             let obj_next = f64::from_bits(obj_next_bits_ref.load(Ordering::Relaxed));
             let obj_x2 = f64::from_bits(obj_x2_bits_ref.load(Ordering::Relaxed));
             let accept_next =
@@ -2423,8 +2839,8 @@ fn solve_single_component_par(
                 break;
             }
 
-            // Prepare wbuf for next iteration's em_step 1 (reusing cached exp(digamma)!).
-            let x_cur = &state_bufs_ref[x_slot];
+            // Prepare wbuf for next iteration's em_step 1 (reusing cached exp(digamma)).
+            let x_cur = state_bufs_ref[x_slot].as_slice();
             loop {
                 let start = tx_cursor_ref.fetch_add(tx_chunk, Ordering::Relaxed);
                 if start >= m {
@@ -2432,30 +2848,49 @@ fn solve_single_component_par(
                 }
                 let end = (start + tx_chunk).min(m);
                 if use_em {
-                    for (off, &inv_l) in inv_eff_lens_ref[start..end].iter().enumerate() {
-                        let i = start + off;
-                        store_f64(wbuf_ref, i, load_f64(x_cur, i).max(0.0) * inv_l);
+                    for ((ws, xa), &inv_l) in wbuf_ref[start..end]
+                        .iter()
+                        .zip(&x_cur[start..end])
+                        .zip(&inv_eff_lens_ref[start..end])
+                    {
+                        ws.store(
+                            (f64::from_bits(xa.load(Ordering::Relaxed)).max(0.0) * inv_l).to_bits(),
+                            Ordering::Relaxed,
+                        );
                     }
                 } else if has_cached_psi {
-                    let psi_arr = &psi_bufs_ref[psi_cur_slot];
-                    for (off, &inv_l) in inv_eff_lens_ref[start..end].iter().enumerate() {
-                        let i = start + off;
-                        store_f64(wbuf_ref, i, load_f64(psi_arr, i) * inv_l);
+                    let psi_arr = psi_bufs_ref[psi_cur_slot].as_slice();
+                    for ((ws, pa), &inv_l) in wbuf_ref[start..end]
+                        .iter()
+                        .zip(&psi_arr[start..end])
+                        .zip(&inv_eff_lens_ref[start..end])
+                    {
+                        ws.store(
+                            (f64::from_bits(pa.load(Ordering::Relaxed)) * inv_l).to_bits(),
+                            Ordering::Relaxed,
+                        );
                     }
                 } else {
-                    for (off, &inv_l) in inv_eff_lens_ref[start..end].iter().enumerate() {
-                        let i = start + off;
-                        let a = vb_prior + load_f64(x_cur, i).max(0.0);
+                    for (((ws, xa), &inv_l), &zwm) in wbuf_ref[start..end]
+                        .iter()
+                        .zip(&x_cur[start..end])
+                        .zip(&inv_eff_lens_ref[start..end])
+                        .zip(&zero_w_mul_ref[start..end])
+                    {
+                        let a = vb_prior + f64::from_bits(xa.load(Ordering::Relaxed)).max(0.0);
                         let w = if a == alpha0 {
-                            zero_ep * inv_l
+                            zwm
                         } else if a > 1e-12 {
                             digamma(a).exp() * inv_l
                         } else {
                             0.0
                         };
-                        store_f64(wbuf_ref, i, w);
+                        ws.store(w.to_bits(), Ordering::Relaxed);
                     }
                 }
+            }
+            if wid == 0 {
+                any_neg_scale_ref.store(!all_cnt_pos, Ordering::Relaxed);
             }
             if !barrier_ref.wait_reset(ec_cursor_ref) {
                 return;
