@@ -57,7 +57,7 @@ impl AlignScratch {
                 decoy_buf: Vec::with_capacity(512),
                 rev_q_buf: Vec::with_capacity(256),
                 rev_r_buf: Vec::with_capacity(256),
-                dp_trace: Vec::with_capacity(160 * 33),
+                dp_trace: Vec::with_capacity(576 + 160 * 33),
             },
         }
     }
@@ -499,7 +499,7 @@ where
                 node_id,
                 node_offset,
                 oriented_read_pos,
-            } => extend_from_node_anchor(
+            } => extend_from_node_anchor_inner(
                 gene_id,
                 read_is_sense,
                 is_pos_strand,
@@ -512,6 +512,7 @@ where
                 oriented_read_pos,
                 q,
                 q_has_n,
+                true,
                 cur_min_req,
                 eff_cfg,
                 work,
@@ -592,7 +593,7 @@ where
                 if can_prune && std_bounds && cur_min_req > max_possible + gapped_drop {
                     local_cfg.enable_gapped = false;
                 }
-                let res = extend_from_node_anchor(
+                let res = extend_from_node_anchor_inner(
                     gene_id,
                     read_is_sense,
                     is_pos_strand,
@@ -605,6 +606,7 @@ where
                     oriented_read_pos,
                     q,
                     q_has_n,
+                    true,
                     eff_min_req,
                     &local_cfg,
                     work,
@@ -1177,6 +1179,7 @@ struct ExtBranch {
     has_circ: bool,
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn extend_from_node_anchor(
     gene_id: u32,
@@ -1191,6 +1194,45 @@ fn extend_from_node_anchor(
     anchor_rpos: u32,
     q: &[u8],
     q_has_n: bool,
+    min_req: i32,
+    cfg: &AlignConfig,
+    work: &mut AlignWorkBuf,
+) -> Option<ReadAlignment> {
+    extend_from_node_anchor_inner(
+        gene_id,
+        read_is_sense,
+        is_pos_strand,
+        nodes,
+        gene_seq,
+        anno_jncs,
+        anno_jncs_by_dst,
+        anchor_node,
+        anchor_node_off,
+        anchor_rpos,
+        q,
+        q_has_n,
+        false,
+        min_req,
+        cfg,
+        work,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn extend_from_node_anchor_inner(
+    gene_id: u32,
+    read_is_sense: bool,
+    is_pos_strand: bool,
+    nodes: &[NodeRecord],
+    gene_seq: &[u8],
+    anno_jncs: &[crate::index::AnnoJunctionRecord],
+    anno_jncs_by_dst: &[crate::index::AnnoJunctionRecord],
+    anchor_node: u16,
+    anchor_node_off: u32,
+    anchor_rpos: u32,
+    q: &[u8],
+    q_has_n: bool,
+    trust_node_ambig: bool,
     min_req: i32,
     cfg: &AlignConfig,
     work: &mut AlignWorkBuf,
@@ -1250,7 +1292,7 @@ fn extend_from_node_anchor(
 
     let (fwd, rev) = if min_req > 0 && anchor_rpos > 0 && max_fwd < min_req {
         let min_rev = min_req.saturating_sub(max_fwd).max(0);
-        let rev = extend_backward(
+        let rev = extend_backward_inner(
             is_pos_strand,
             nodes,
             gene_seq,
@@ -1260,6 +1302,7 @@ fn extend_from_node_anchor(
             anchor_rpos,
             q,
             q_has_n,
+            trust_node_ambig,
             min_rev,
             cfg,
             work,
@@ -1269,7 +1312,7 @@ fn extend_from_node_anchor(
             return None;
         }
         let min_fwd = min_req.saturating_sub(rev.score).max(0);
-        let fwd = extend_forward(
+        let fwd = extend_forward_inner(
             is_pos_strand,
             nodes,
             gene_seq,
@@ -1279,6 +1322,7 @@ fn extend_from_node_anchor(
             anchor_rpos,
             q,
             q_has_n,
+            trust_node_ambig,
             min_fwd,
             cfg,
             work,
@@ -1292,7 +1336,7 @@ fn extend_from_node_anchor(
             -1
         };
 
-        let fwd = extend_forward(
+        let fwd = extend_forward_inner(
             is_pos_strand,
             nodes,
             gene_seq,
@@ -1302,6 +1346,7 @@ fn extend_from_node_anchor(
             anchor_rpos,
             q,
             q_has_n,
+            trust_node_ambig,
             min_fwd,
             cfg,
             work,
@@ -1318,7 +1363,7 @@ fn extend_from_node_anchor(
             } else {
                 -1
             };
-            extend_backward(
+            extend_backward_inner(
                 is_pos_strand,
                 nodes,
                 gene_seq,
@@ -1328,6 +1373,7 @@ fn extend_from_node_anchor(
                 anchor_rpos,
                 q,
                 q_has_n,
+                trust_node_ambig,
                 min_rev,
                 cfg,
                 work,
@@ -1419,7 +1465,7 @@ fn extend_from_jnc_anchor(
     };
 
     let src_len = nodes[src_node as usize].len;
-    let rev = extend_backward(
+    let rev = extend_backward_inner(
         is_pos_strand,
         nodes,
         gene_seq,
@@ -1429,6 +1475,7 @@ fn extend_from_jnc_anchor(
         jnc_rpos,
         q,
         q_has_n,
+        true,
         min_rev,
         cfg,
         work,
@@ -1447,7 +1494,7 @@ fn extend_from_jnc_anchor(
     } else {
         -1
     };
-    let fwd = extend_forward(
+    let fwd = extend_forward_inner(
         is_pos_strand,
         nodes,
         gene_seq,
@@ -1457,6 +1504,7 @@ fn extend_from_jnc_anchor(
         jnc_rpos,
         q,
         q_has_n,
+        true,
         min_fwd,
         cfg,
         work,
@@ -1605,7 +1653,7 @@ fn extend_from_node_anchor_rescue(
             has_circ: false,
         }
     } else if read_is_sense {
-        extend_backward(
+        extend_backward_inner(
             is_pos_strand,
             nodes,
             gene_seq,
@@ -1615,13 +1663,14 @@ fn extend_from_node_anchor_rescue(
             anchor_rpos,
             q,
             q_has_n,
+            true,
             min_5p,
             cfg,
             work,
             0,
         )
     } else {
-        extend_forward(
+        extend_forward_inner(
             is_pos_strand,
             nodes,
             gene_seq,
@@ -1631,6 +1680,7 @@ fn extend_from_node_anchor_rescue(
             anchor_rpos,
             q,
             q_has_n,
+            true,
             min_5p,
             cfg,
             work,
@@ -1693,7 +1743,7 @@ fn extend_from_node_anchor_rescue(
             has_circ: false,
         }
     } else if read_is_sense {
-        extend_forward(
+        extend_forward_inner(
             is_pos_strand,
             nodes,
             gene_seq,
@@ -1703,13 +1753,14 @@ fn extend_from_node_anchor_rescue(
             anchor_rpos,
             q,
             q_has_n,
+            true,
             min_3p,
             cfg,
             work,
             0,
         )
     } else {
-        extend_backward(
+        extend_backward_inner(
             is_pos_strand,
             nodes,
             gene_seq,
@@ -1719,6 +1770,7 @@ fn extend_from_node_anchor_rescue(
             anchor_rpos,
             q,
             q_has_n,
+            true,
             min_3p,
             cfg,
             work,
@@ -1837,7 +1889,7 @@ fn extend_from_jnc_anchor_rescue(
 
     let src_len = nodes[src_node as usize].len;
     let branch_5p = if read_is_sense {
-        extend_backward(
+        extend_backward_inner(
             is_pos_strand,
             nodes,
             gene_seq,
@@ -1847,13 +1899,14 @@ fn extend_from_jnc_anchor_rescue(
             jnc_rpos,
             q,
             q_has_n,
+            true,
             min_5p,
             cfg,
             work,
             0,
         )
     } else {
-        extend_forward(
+        extend_forward_inner(
             is_pos_strand,
             nodes,
             gene_seq,
@@ -1863,6 +1916,7 @@ fn extend_from_jnc_anchor_rescue(
             jnc_rpos,
             q,
             q_has_n,
+            true,
             min_5p,
             cfg,
             work,
@@ -1924,7 +1978,7 @@ fn extend_from_jnc_anchor_rescue(
     }
 
     let branch_3p = if read_is_sense {
-        extend_forward(
+        extend_forward_inner(
             is_pos_strand,
             nodes,
             gene_seq,
@@ -1934,13 +1988,14 @@ fn extend_from_jnc_anchor_rescue(
             jnc_rpos,
             q,
             q_has_n,
+            true,
             min_3p,
             cfg,
             work,
             0,
         )
     } else {
-        extend_backward(
+        extend_backward_inner(
             is_pos_strand,
             nodes,
             gene_seq,
@@ -1950,6 +2005,7 @@ fn extend_from_jnc_anchor_rescue(
             jnc_rpos,
             q,
             q_has_n,
+            true,
             min_3p,
             cfg,
             work,
@@ -2517,11 +2573,37 @@ fn scan_ungapped_fallback_rev(
 /// When `r_slice.len() <= q_slice.len()` and a SNP 1–3 bp before the exon boundary caused
 /// `peak_prefix.ref_used < r_slice.len()` (with boundary score within 12 of peak), `optional_to_boundary`
 /// provides the full-to-boundary segment so the caller can evaluate crossing the splice junction!
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn align_node_segment_fwd(
     q_slice: &[u8],
     r_slice: &[u8],
     q_has_n: bool,
+    need_counts: bool,
+    allow_gapped: bool,
+    min_branch: i32,
+    cfg: &AlignConfig,
+    dp_trace: &mut Vec<u8>,
+) -> (SegResult, Option<SegResult>) {
+    align_node_segment_fwd_inner(
+        q_slice,
+        r_slice,
+        q_has_n,
+        true,
+        need_counts,
+        allow_gapped,
+        min_branch,
+        cfg,
+        dp_trace,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn align_node_segment_fwd_inner(
+    q_slice: &[u8],
+    r_slice: &[u8],
+    q_has_n: bool,
+    r_may_have_n: bool,
     need_counts: bool,
     allow_gapped: bool,
     min_branch: i32,
@@ -2843,18 +2925,22 @@ fn align_node_segment_fwd(
                 (ungapped_peak, 0)
             };
             let g_opt = if need_counts {
-                banded_gapped_prefix::<true>(
+                banded_gapped_prefix_impl::<true, false>(
                     q_sub,
                     r_sub,
+                    q_has_n,
+                    r_may_have_n,
                     cfg,
                     min_beat,
                     min_branch_rem,
                     dp_trace,
                 )
             } else {
-                banded_gapped_prefix::<false>(
+                banded_gapped_prefix_impl::<false, false>(
                     q_sub,
                     r_sub,
+                    q_has_n,
+                    r_may_have_n,
                     cfg,
                     min_beat,
                     min_branch_rem,
@@ -2904,27 +2990,22 @@ fn banded_fits_i16(qlen: usize, rlen: usize, cfg: &AlignConfig) -> bool {
         .max(-cfg.ambig_score)
         .max(-cfg.gap_open)
         .max(-cfg.gap_extend);
-    max_mag <= 250 && ((qlen + rlen + 32) as i64) * (max_mag as i64) <= 10_000
+    max_mag <= 250
+        && qlen <= 240
+        && rlen <= 240
+        && ((qlen + rlen + 32) as i64) * (max_mag as i64) <= 10_000
 }
 
-/// Find the first lane index in an 8-element slice equal to `target`.
-fn find_first_eq_8(b: &[i16], target: i16) -> Option<usize> {
-    for (k, &v) in b.iter().enumerate() {
-        if v == target {
-            return Some(k);
-        }
-    }
-    None
-}
-
-fn banded_gapped_traceback(
+fn banded_gapped_traceback<const REV: bool>(
     q_slice: &[u8],
-    r_slice: &[u8],
+    r_active: &[u8],
     dp_trace: &[u8],
     best_score: i32,
     best_i: usize,
     best_j: usize,
 ) -> SegResult {
+    let qlen = q_slice.len();
+    let rlen = r_active.len();
     let mut matches: u32 = 0;
     let mut mismatches: u32 = 0;
     let mut indels: u32 = 0;
@@ -2938,8 +3019,16 @@ fn banded_gapped_traceback(
         if state == 0 {
             let h_src = tb & 3;
             if h_src == 0 {
-                let qb = q_slice[ci - 1];
-                let rb = r_slice[cj - 1];
+                let qb = if REV {
+                    q_slice[qlen - ci]
+                } else {
+                    q_slice[ci - 1]
+                };
+                let rb = if REV {
+                    r_active[rlen - cj]
+                } else {
+                    r_active[cj - 1]
+                };
                 if qb == b'N' || rb == b'N' {
                     // Ambiguous 'N' bases are neither matches nor mismatches (matching ungapped scans)
                 } else if qb == rb {
@@ -2981,7 +3070,7 @@ fn banded_gapped_traceback(
 
 /// General `i32` in-place fallback for arbitrary scoring configs (e.g. `gap_extend < gap_open`
 /// or large scores/lengths exceeding `banded_fits_i16`).
-fn banded_gapped_prefix_i32<const NEED_COUNTS: bool>(
+fn banded_gapped_prefix_i32<const NEED_COUNTS: bool, const REV: bool>(
     q_slice: &[u8],
     r_slice: &[u8],
     cfg: &AlignConfig,
@@ -2990,10 +3079,16 @@ fn banded_gapped_prefix_i32<const NEED_COUNTS: bool>(
     dp_trace: &mut Vec<u8>,
 ) -> Option<SegResult> {
     let qlen = q_slice.len();
-    let rlen = r_slice.len().min(qlen + BANDED_HALF_BAND);
+    let r_full_len = r_slice.len();
+    let rlen = r_full_len.min(qlen + BANDED_HALF_BAND);
     if qlen == 0 || rlen == 0 {
         return None;
     }
+    let r_active = if REV {
+        &r_slice[r_full_len - rlen..]
+    } else {
+        &r_slice[..rlen]
+    };
 
     let match_sc = cfg.match_score;
     let mm_pen = cfg.mismatch_penalty;
@@ -3032,7 +3127,11 @@ fn banded_gapped_prefix_i32<const NEED_COUNTS: bool>(
     let mut tb_row = [0u8; BANDED_BW];
 
     for i in 1..=qlen {
-        let qb = q_slice[i - 1];
+        let qb = if REV {
+            q_slice[qlen - i]
+        } else {
+            q_slice[i - 1]
+        };
         let j_lo = i.saturating_sub(BANDED_HALF_BAND);
         let j_hi = (i + BANDED_HALF_BAND).min(rlen);
         if j_lo > j_hi {
@@ -3058,7 +3157,6 @@ fn banded_gapped_prefix_i32<const NEED_COUNTS: bool>(
 
         if start_off <= off_hi {
             let len = off_hi + 1 - start_off;
-            let r_sub = &r_slice[start_j - 1..start_j - 1 + len];
             if qb == b'N' {
                 for off in start_off..=off_hi {
                     let diag = h[off] + ambig_sc;
@@ -3075,8 +3173,13 @@ fn banded_gapped_prefix_i32<const NEED_COUNTS: bool>(
                     }
                 }
             } else {
-                for (k, &rb) in r_sub.iter().enumerate() {
+                for k in 0..len {
                     let off = start_off + k;
+                    let rb = if REV {
+                        r_active[rlen - (start_j + k)]
+                    } else {
+                        r_active[start_j - 1 + k]
+                    };
                     let mut sub = if rb == qb { match_sc } else { mm_pen };
                     if rb == b'N' {
                         sub = ambig_sc;
@@ -3168,7 +3271,7 @@ fn banded_gapped_prefix_i32<const NEED_COUNTS: bool>(
             break;
         }
         if std_bounds && min_branch_rem > 0 && row_max + rem_max < min_branch_rem {
-            let best_pot = if best_j == r_slice.len() {
+            let best_pot = if best_j == r_full_len {
                 best_score + ((qlen - best_i) as i32) * match_sc
             } else {
                 best_score
@@ -3183,7 +3286,7 @@ fn banded_gapped_prefix_i32<const NEED_COUNTS: bool>(
         return None;
     }
     if std_bounds && min_branch_rem > 0 {
-        let best_pot = if best_j == r_slice.len() {
+        let best_pot = if best_j == r_full_len {
             best_score + ((qlen - best_i) as i32) * match_sc
         } else {
             best_score
@@ -3202,14 +3305,15 @@ fn banded_gapped_prefix_i32<const NEED_COUNTS: bool>(
             indels: 0,
         });
     }
-    Some(banded_gapped_traceback(
-        q_slice, r_slice, dp_trace, best_score, best_i, best_j,
+    Some(banded_gapped_traceback::<REV>(
+        q_slice, r_active, dp_trace, best_score, best_i, best_j,
     ))
 }
 
 /// Zero-allocation stack-banded Gotoh affine-gap X-drop prefix aligner (`HALF_BAND = 12`,
 /// band width `25`, X-drop `24`). Uses the exact `open + (len - 1) * extend` affine gap penalty.
 /// Runs traceback ONLY when `NEED_COUNTS` is true AND `best_score > min_beat`.
+#[cfg(test)]
 fn banded_gapped_prefix<const NEED_COUNTS: bool>(
     q_slice: &[u8],
     r_slice: &[u8],
@@ -3218,13 +3322,37 @@ fn banded_gapped_prefix<const NEED_COUNTS: bool>(
     min_branch_rem: i32,
     dp_trace: &mut Vec<u8>,
 ) -> Option<SegResult> {
+    banded_gapped_prefix_impl::<NEED_COUNTS, false>(
+        q_slice,
+        r_slice,
+        true,
+        true,
+        cfg,
+        min_beat,
+        min_branch_rem,
+        dp_trace,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn banded_gapped_prefix_impl<const NEED_COUNTS: bool, const REV: bool>(
+    q_slice: &[u8],
+    r_slice: &[u8],
+    q_may_have_n: bool,
+    r_may_have_n: bool,
+    cfg: &AlignConfig,
+    min_beat: i32,
+    min_branch_rem: i32,
+    dp_trace: &mut Vec<u8>,
+) -> Option<SegResult> {
     let qlen = q_slice.len();
-    let rlen = r_slice.len().min(qlen + BANDED_HALF_BAND);
+    let r_full_len = r_slice.len();
+    let rlen = r_full_len.min(qlen + BANDED_HALF_BAND);
     if qlen == 0 || rlen == 0 {
         return None;
     }
     if !banded_fits_i16(qlen, rlen, cfg) {
-        return banded_gapped_prefix_i32::<NEED_COUNTS>(
+        return banded_gapped_prefix_i32::<NEED_COUNTS, REV>(
             q_slice,
             r_slice,
             cfg,
@@ -3234,22 +3362,29 @@ fn banded_gapped_prefix<const NEED_COUNTS: bool>(
         );
     }
 
-    let has_n = r_slice[..rlen].contains(&b'N') || q_slice.contains(&b'N');
+    let r_active = if REV {
+        &r_slice[r_full_len - rlen..]
+    } else {
+        &r_slice[..rlen]
+    };
+
+    let has_n = (q_may_have_n && q_slice.contains(&b'N'))
+        || (r_may_have_n && r_active.contains(&b'N'));
     if !has_n {
-        banded_gapped_prefix_i16::<NEED_COUNTS, false>(
+        banded_gapped_prefix_i16::<NEED_COUNTS, false, REV>(
             q_slice,
-            r_slice,
-            rlen,
+            r_active,
+            r_full_len,
             cfg,
             min_beat,
             min_branch_rem,
             dp_trace,
         )
     } else {
-        banded_gapped_prefix_i16::<NEED_COUNTS, true>(
+        banded_gapped_prefix_i16::<NEED_COUNTS, true, REV>(
             q_slice,
-            r_slice,
-            rlen,
+            r_active,
+            r_full_len,
             cfg,
             min_beat,
             min_branch_rem,
@@ -3258,293 +3393,632 @@ fn banded_gapped_prefix<const NEED_COUNTS: bool>(
     }
 }
 
+#[inline]
+fn shift_left_1_i16x8(a: [i16; 8], b: [i16; 8]) -> [i16; 8] {
+    let mut out = [0i16; 8];
+    out[..7].copy_from_slice(&a[1..8]);
+    out[7] = b[0];
+    out
+}
+
+#[inline]
+fn shift_right_1_i16x8(a: [i16; 8], b: [i16; 8]) -> [i16; 8] {
+    let mut out = [0i16; 8];
+    out[0] = a[7];
+    out[1..8].copy_from_slice(&b[..7]);
+    out
+}
+
+/// Single-pass anti-diagonal (`t = i + j`) banded Gotoh DP over 2×8 `i16` SIMD vectors
+/// (12 odd / 13 even active lanes, zero horizontal `E` dependency and zero Kogge-Stone prefix-max
+/// shuffles). Reuses the leading 576 bytes of `dp_trace` as padded `(q_buf, r_buf)` scratch so
+/// there is zero per-call stack zero-initialization; for backward extension (`REV = true`),
+/// `r_active` is copied directly in forward order (its reverse-logical orientation) without
+/// byte-reversal. Retires completed rows in exact sequential order `i = 1..=max_i` with strict `>`
+/// preserving smallest-`j` tie-breaking, exact row-by-row X-drop, and `min_beat`/`min_branch_rem`.
 #[allow(clippy::too_many_arguments)]
-fn banded_gapped_prefix_i16<const NEED_COUNTS: bool, const HAS_N: bool>(
+fn banded_gapped_prefix_i16<const NEED_COUNTS: bool, const HAS_N: bool, const REV: bool>(
     q_slice: &[u8],
-    r_slice: &[u8],
-    rlen: usize,
+    r_active: &[u8],
+    r_full_len: usize,
     cfg: &AlignConfig,
     min_beat: i32,
     min_branch_rem: i32,
     dp_trace: &mut Vec<u8>,
 ) -> Option<SegResult> {
+    const SCRATCH_BYTES: usize = 576;
+    const NEG_VEC: [i16; 8] = [BANDED_NEG_INF_I16; 8];
+    // Diagonal offset `j - i + BANDED_HALF_BAND` is constant in `m` for every lane `k`:
+    // odd `j - i + 12 = 23 - 2k`, even `j - i + 12 = 24 - 2k`.
+    const OFF_ODD_0: [i16; 8] = [23, 21, 19, 17, 15, 13, 11, 9];
+    const OFF_ODD_1: [i16; 8] = [7, 5, 3, 1, 0, 0, 0, 0];
+    const OFF_EVEN_0: [i16; 8] = [24, 22, 20, 18, 16, 14, 12, 10];
+    const OFF_EVEN_1: [i16; 8] = [8, 6, 4, 2, 0, 0, 0, 0];
+    const ODD_HI_MASK: [i16; 8] = [-1, -1, -1, -1, 0, 0, 0, 0];
+
     let qlen = q_slice.len();
+    let rlen = r_active.len();
+    let rlen_i16 = rlen as i16;
     let match_sc = cfg.match_score as i16;
     let mm_pen = cfg.mismatch_penalty as i16;
     let ambig_sc = cfg.ambig_score as i16;
     let gap_open = cfg.gap_open as i16;
     let gap_ext = cfg.gap_extend as i16;
-    let g1 = gap_ext;
-    let g2 = gap_ext * 2;
-    let g4 = gap_ext * 4;
-    let g8 = gap_ext * 8;
 
-    if NEED_COUNTS {
-        let needed = (qlen + 1) * BANDED_BW;
-        if dp_trace.len() < needed {
-            dp_trace.resize(needed, 0);
+    let max_i = qlen.min(rlen + BANDED_HALF_BAND);
+    let max_m_dp = (rlen + 5).min(max_i + 5);
+    let needed = if NEED_COUNTS {
+        SCRATCH_BYTES + (2 * max_m_dp + 3) * 16
+    } else {
+        SCRATCH_BYTES
+    };
+    if dp_trace.len() < needed {
+        dp_trace.resize(needed, 0);
+    }
+
+    let (qr_scratch, trace_buf) = dp_trace.split_at_mut(SCRATCH_BYTES);
+    let (q_buf, r_buf) = qr_scratch.split_at_mut(288);
+
+    // Prepare padded contiguous `(q_buf, r_buf)` windows (sentinels 0xFF != 0xFE != b'N').
+    q_buf[..6].fill(0xFF);
+    if !REV {
+        q_buf[6..6 + qlen].copy_from_slice(q_slice);
+    } else {
+        for (k, &b) in q_slice.iter().rev().enumerate() {
+            q_buf[6 + k] = b;
         }
     }
+    q_buf[6 + qlen..6 + qlen + 20].fill(0xFF);
 
-    let mut h = [BANDED_NEG_INF_I16; BANDED_BW];
-    let mut f = [BANDED_NEG_INF_I16; BANDED_BW];
-
-    // Row 0: (0, 0) = 0, (0, j) = gap_open + (j - 1) * gap_ext
-    h[BANDED_HALF_BAND] = 0;
-    if NEED_COUNTS {
-        dp_trace[BANDED_HALF_BAND] = 0;
-    }
-    let j0_hi = rlen.min(BANDED_HALF_BAND);
-    for j in 1..=j0_hi {
-        let off = BANDED_HALF_BAND + j;
-        h[off] = gap_open + ((j - 1) as i16) * gap_ext;
-        if NEED_COUNTS {
-            dp_trace[off] = 1 | if j > 1 { 4 } else { 0 };
+    r_buf[..16].fill(0xFE);
+    if !REV {
+        for (k, &b) in r_active.iter().rev().enumerate() {
+            r_buf[16 + k] = b;
         }
+    } else {
+        // For backward extension, `r_active` in forward memory order is already the reverse of
+        // logical backward reference `r_log`, which is the exact order anti-diagonal DP reads.
+        r_buf[16..16 + rlen].copy_from_slice(r_active);
+    }
+    r_buf[16 + rlen..16 + rlen + 20].fill(0xFE);
+
+    if NEED_COUNTS {
+        trace_buf[6] = 0;
     }
 
-    // Small stack-padded leading/trailing reference windows (<= 24 bytes each) so every row
-    // reads a fixed `&[u8; 25]` slice with zero per-row copies or variable-length loops.
-    let mut r_top = [0u8; 37];
-    let top_copy = rlen.min(24);
-    r_top[BANDED_HALF_BAND..BANDED_HALF_BAND + top_copy].copy_from_slice(&r_slice[..top_copy]);
-
-    let mut r_bot = [0u8; 49];
-    let bot_r_start = rlen.saturating_sub(24);
-    if rlen < qlen + BANDED_HALF_BAND {
-        let bot_copy = rlen - bot_r_start;
-        r_bot[..bot_copy].copy_from_slice(&r_slice[bot_r_start..rlen]);
-    }
-
-    let mut df = [0i16; BANDED_BW];
-    let mut df_f_mask = [0i16; BANDED_BW];
-    let mut f_ext = [0u8; BANDED_BW];
+    let (mut he0, mut he1) = (NEG_VEC, NEG_VEC);
+    let (mut fe0, mut fe1) = (NEG_VEC, NEG_VEC);
+    let (mut ee0, mut ee1) = (NEG_VEC, NEG_VEC);
+    he0[6] = 0;
+    let (mut ho0, mut ho1) = (NEG_VEC, NEG_VEC);
+    let (mut fo0, mut fo1) = (NEG_VEC, NEG_VEC);
+    let (mut eo0, mut eo1) = (NEG_VEC, NEG_VEC);
+    let (mut rm0, mut rm1) = (NEG_VEC, NEG_VEC);
+    let (mut ro0, mut ro1) = ([0i16; 8], [0i16; 8]);
 
     let mut best_score = 0i32;
     let mut best_i = 0usize;
     let mut best_j = 0usize;
 
-    let mut trace_rows = if NEED_COUNTS {
-        dp_trace[BANDED_BW..(qlen + 1) * BANDED_BW].chunks_exact_mut(BANDED_BW)
+    let main_end = if rlen >= 7 {
+        (rlen - 7).min(max_m_dp) + 1
     } else {
-        [].chunks_exact_mut(BANDED_BW)
+        0
+    };
+    let mut stopped_early = false;
+    let mut dummy_slot = [0u8; 32];
+    let mut trace_pairs = if NEED_COUNTS {
+        trace_buf[16..16 + (max_m_dp + 1) * 32].chunks_exact_mut(32)
+    } else {
+        [].chunks_exact_mut(32)
     };
 
-    for (i0, &qb) in q_slice.iter().enumerate() {
-        let i = i0 + 1;
-        let j_lo = i.saturating_sub(BANDED_HALF_BAND);
-        let j_hi = (i + BANDED_HALF_BAND).min(rlen);
-        if j_lo > j_hi {
-            break;
-        }
-        let off_lo = (j_lo + BANDED_HALF_BAND) - i;
-        let off_hi = (j_hi + BANDED_HALF_BAND) - i;
-        let is_full = i > BANDED_HALF_BAND && i + BANDED_HALF_BAND <= rlen;
-
-        let r_row: &[u8; BANDED_BW] = if is_full {
-            r_slice[j_lo - 1..j_lo - 1 + BANDED_BW].try_into().unwrap()
-        } else if i <= BANDED_HALF_BAND {
-            r_top[i - 1..i - 1 + BANDED_BW].try_into().unwrap()
+    // Loop 1: `m + 7 <= rlen` — all active lanes strictly satisfy `j <= rlen`.
+    for m in 0..main_end {
+        let q0: &[u8; 8] = q_buf[m..m + 8].try_into().unwrap();
+        let q1: &[u8; 8] = q_buf[m + 8..m + 16].try_into().unwrap();
+        let r_off = rlen + 9 - m;
+        let ro_0_s: &[u8; 8] = r_buf[r_off + 1..r_off + 9].try_into().unwrap();
+        let ro_1_s: &[u8; 8] = r_buf[r_off + 9..r_off + 17].try_into().unwrap();
+        let re_0_s: &[u8; 8] = r_buf[r_off..r_off + 8].try_into().unwrap();
+        let re_1_s: &[u8; 8] = r_buf[r_off + 8..r_off + 16].try_into().unwrap();
+        let tb_slot: &mut [u8; 32] = if NEED_COUNTS {
+            trace_pairs.next().unwrap().try_into().unwrap()
         } else {
-            let shift = (j_lo - 1) - bot_r_start;
-            r_bot[shift..shift + BANDED_BW].try_into().unwrap()
+            &mut dummy_slot
         };
 
-        // Pass 1: branchless vectorizable diagonal + vertical F recurrence (in-place `f[k]`
-        // since each `k` reads `f[k + 1]` and `f[24]` stays constant `BANDED_NEG_INF_I16`).
+        // Step A: Odd anti-diagonal `t = 2m + 1` (12 active lanes: `0..8` and `8..12`).
+        let her0 = shift_left_1_i16x8(he0, he1);
+        let her1 = shift_left_1_i16x8(he1, NEG_VEC);
+        let eer0 = shift_left_1_i16x8(ee0, ee1);
+        let eer1 = shift_left_1_i16x8(ee1, NEG_VEC);
+
+        let mut sub0 = [0i16; 8];
+        let mut sub1 = [0i16; 8];
         if !HAS_N {
-            for k in 0..24 {
-                let sub = if r_row[k] == qb { match_sc } else { mm_pen };
-                let diag = h[k] + sub;
-                let open_f = h[k + 1] + gap_open;
-                let ext_f = f[k + 1] + gap_ext;
-                let f_sc = ext_f.max(open_f);
-                f[k] = f_sc;
-                df[k] = diag.max(f_sc);
-                if NEED_COUNTS {
-                    df_f_mask[k] = if f_sc > diag { -1 } else { 0 };
-                    f_ext[k] = if ext_f >= open_f { 8 } else { 0 };
-                }
+            for k in 0..8 {
+                sub0[k] = if q0[k] == ro_0_s[k] { match_sc } else { mm_pen };
             }
-            let sub24 = if r_row[24] == qb { match_sc } else { mm_pen };
-            df[24] = h[24] + sub24;
-        } else if qb == b'N' {
-            for k in 0..24 {
-                let diag = h[k] + ambig_sc;
-                let open_f = h[k + 1] + gap_open;
-                let ext_f = f[k + 1] + gap_ext;
-                let f_sc = ext_f.max(open_f);
-                f[k] = f_sc;
-                df[k] = diag.max(f_sc);
-                if NEED_COUNTS {
-                    df_f_mask[k] = if f_sc > diag { -1 } else { 0 };
-                    f_ext[k] = if ext_f >= open_f { 8 } else { 0 };
-                }
+            for k in 0..8 {
+                sub1[k] = if q1[k] == ro_1_s[k] { match_sc } else { mm_pen };
             }
-            df[24] = h[24] + ambig_sc;
         } else {
-            for k in 0..24 {
-                let rb = r_row[k];
-                let mut sub = if rb == qb { match_sc } else { mm_pen };
-                if rb == b'N' {
+            for k in 0..8 {
+                let qb = q0[k];
+                let rb = ro_0_s[k];
+                let mut s = if qb == rb { match_sc } else { mm_pen };
+                if qb == b'N' || rb == b'N' {
+                    s = ambig_sc;
+                }
+                sub0[k] = s;
+            }
+            for k in 0..8 {
+                let qb = q1[k];
+                let rb = ro_1_s[k];
+                let mut s = if qb == rb { match_sc } else { mm_pen };
+                if qb == b'N' || rb == b'N' {
+                    s = ambig_sc;
+                }
+                sub1[k] = s;
+            }
+        }
+
+        let mut tbo = [0u8; 16];
+        for k in 0..8 {
+            let of = he0[k].saturating_add(gap_open);
+            let ef = fe0[k].saturating_add(gap_ext);
+            let f = ef.max(of);
+            let oe = her0[k].saturating_add(gap_open);
+            let ee = eer0[k].saturating_add(gap_ext);
+            let e = ee.max(oe);
+            let d = ho0[k].saturating_add(sub0[k]);
+            let df = d.max(f);
+            let h = df.max(e);
+            fo0[k] = f;
+            eo0[k] = e;
+            ho0[k] = h;
+            let cur = rm0[k];
+            let gt = -((h > cur) as i16);
+            rm0[k] = cur.max(h);
+            ro0[k] = (ro0[k] & !gt) | (OFF_ODD_0[k] & gt);
+            if NEED_COUNTS {
+                let mf = if f > d { -1i16 } else { 0 };
+                let ew = e > df.wrapping_add(mf);
+                tbo[k] = (if ew { 1u8 } else { (mf as u8) & 2 })
+                    | (if ee >= oe { 4u8 } else { 0u8 })
+                    | (if ef >= of { 8u8 } else { 0u8 });
+            }
+        }
+        for k in 0..8 {
+            let of = he1[k].saturating_add(gap_open);
+            let ef = fe1[k].saturating_add(gap_ext);
+            let f = ef.max(of);
+            let oe = her1[k].saturating_add(gap_open);
+            let ee = eer1[k].saturating_add(gap_ext);
+            let e = ee.max(oe);
+            let d = ho1[k].saturating_add(sub1[k]);
+            let df = d.max(f);
+            let h = df.max(e);
+            fo1[k] = f;
+            eo1[k] = e;
+            ho1[k] = h;
+            if NEED_COUNTS {
+                let mf = if f > d { -1i16 } else { 0 };
+                let ew = e > df.wrapping_add(mf);
+                tbo[8 + k] = (if ew { 1u8 } else { (mf as u8) & 2 })
+                    | (if ee >= oe { 4u8 } else { 0u8 })
+                    | (if ef >= of { 8u8 } else { 0u8 });
+            }
+        }
+        if NEED_COUNTS {
+            tb_slot[..16].copy_from_slice(&tbo);
+        }
+        for k in 0..8 {
+            let m_mask = ODD_HI_MASK[k];
+            fo1[k] = (fo1[k] & m_mask) | (BANDED_NEG_INF_I16 & !m_mask);
+            eo1[k] = (eo1[k] & m_mask) | (BANDED_NEG_INF_I16 & !m_mask);
+            ho1[k] = (ho1[k] & m_mask) | (BANDED_NEG_INF_I16 & !m_mask);
+            let cur = rm1[k];
+            let h = ho1[k];
+            let gt = -((h > cur) as i16);
+            rm1[k] = cur.max(h);
+            ro1[k] = (ro1[k] & !gt) | (OFF_ODD_1[k] & gt);
+        }
+
+        // Step B: Even anti-diagonal `t = 2m + 2` (13 active lanes: `0..8` and `8..13`).
+        let hol0 = shift_right_1_i16x8(NEG_VEC, ho0);
+        let hol1 = shift_right_1_i16x8(ho0, ho1);
+        let fol0 = shift_right_1_i16x8(NEG_VEC, fo0);
+        let fol1 = shift_right_1_i16x8(fo0, fo1);
+
+        if !HAS_N {
+            for k in 0..8 {
+                sub0[k] = if q0[k] == re_0_s[k] { match_sc } else { mm_pen };
+            }
+            for k in 0..8 {
+                sub1[k] = if q1[k] == re_1_s[k] { match_sc } else { mm_pen };
+            }
+        } else {
+            for k in 0..8 {
+                let qb = q0[k];
+                let rb = re_0_s[k];
+                let mut s = if qb == rb { match_sc } else { mm_pen };
+                if qb == b'N' || rb == b'N' {
+                    s = ambig_sc;
+                }
+                sub0[k] = s;
+            }
+            for k in 0..8 {
+                let qb = q1[k];
+                let rb = re_1_s[k];
+                let mut s = if qb == rb { match_sc } else { mm_pen };
+                if qb == b'N' || rb == b'N' {
+                    s = ambig_sc;
+                }
+                sub1[k] = s;
+            }
+        }
+
+        let mut tbe = [0u8; 16];
+        for k in 0..8 {
+            let of = hol0[k].saturating_add(gap_open);
+            let ef = fol0[k].saturating_add(gap_ext);
+            let f = ef.max(of);
+            let oe = ho0[k].saturating_add(gap_open);
+            let ee = eo0[k].saturating_add(gap_ext);
+            let e = ee.max(oe);
+            let d = he0[k].saturating_add(sub0[k]);
+            let df = d.max(f);
+            let h = df.max(e);
+            fe0[k] = f;
+            ee0[k] = e;
+            he0[k] = h;
+            let cur = rm0[k];
+            let gt = -((h > cur) as i16);
+            rm0[k] = cur.max(h);
+            ro0[k] = (ro0[k] & !gt) | (OFF_EVEN_0[k] & gt);
+            if NEED_COUNTS {
+                let mf = if f > d { -1i16 } else { 0 };
+                let ew = e > df.wrapping_add(mf);
+                tbe[k] = (if ew { 1u8 } else { (mf as u8) & 2 })
+                    | (if ee >= oe { 4u8 } else { 0u8 })
+                    | (if ef >= of { 8u8 } else { 0u8 });
+            }
+        }
+        for k in 0..8 {
+            let of = hol1[k].saturating_add(gap_open);
+            let ef = fol1[k].saturating_add(gap_ext);
+            let f = ef.max(of);
+            let oe = ho1[k].saturating_add(gap_open);
+            let ee = eo1[k].saturating_add(gap_ext);
+            let e = ee.max(oe);
+            let d = he1[k].saturating_add(sub1[k]);
+            let df = d.max(f);
+            let h = df.max(e);
+            fe1[k] = f;
+            ee1[k] = e;
+            he1[k] = h;
+            let cur = rm1[k];
+            let gt = -((h > cur) as i16);
+            rm1[k] = cur.max(h);
+            ro1[k] = (ro1[k] & !gt) | (OFF_EVEN_1[k] & gt);
+            if NEED_COUNTS {
+                let mf = if f > d { -1i16 } else { 0 };
+                let ew = e > df.wrapping_add(mf);
+                tbe[8 + k] = (if ew { 1u8 } else { (mf as u8) & 2 })
+                    | (if ee >= oe { 4u8 } else { 0u8 })
+                    | (if ef >= of { 8u8 } else { 0u8 });
+            }
+        }
+        if NEED_COUNTS {
+            tb_slot[16..32].copy_from_slice(&tbe);
+        }
+
+        // Retire completed row `i = m - 5` at `rm0[0]`.
+        if m >= 6 {
+            let i = m - 5;
+            let row_max = rm0[0] as i32;
+            if row_max > best_score {
+                best_score = row_max;
+                best_i = i;
+                best_j = i + (ro0[0] as usize) - BANDED_HALF_BAND;
+            }
+            let rem_max = ((qlen - i) as i32) * cfg.match_score;
+            if row_max < best_score - BANDED_X_DROP
+                || (best_score <= min_beat && row_max + rem_max <= min_beat)
+            {
+                stopped_early = true;
+                break;
+            }
+            if min_branch_rem > 0 && row_max + rem_max < min_branch_rem {
+                let best_pot = if best_j == r_full_len {
+                    best_score + ((qlen - best_i) as i32) * cfg.match_score
+                } else {
+                    best_score
+                };
+                if best_pot < min_branch_rem {
+                    return None;
+                }
+            }
+        }
+
+        rm0 = shift_left_1_i16x8(rm0, rm1);
+        rm1 = [
+            rm1[1],
+            rm1[2],
+            rm1[3],
+            rm1[4],
+            BANDED_NEG_INF_I16,
+            BANDED_NEG_INF_I16,
+            BANDED_NEG_INF_I16,
+            BANDED_NEG_INF_I16,
+        ];
+        ro0 = shift_left_1_i16x8(ro0, ro1);
+        ro1 = [ro1[1], ro1[2], ro1[3], ro1[4], 0, 0, 0, 0];
+    }
+
+    // Loop 2 (short tail where `m + 7 > rlen`, at most 12 iterations; skipped on early X-drop).
+    if !stopped_early && main_end <= max_m_dp {
+        const J_ODD_0: [i16; 8] = [6, 5, 4, 3, 2, 1, 0, -1];
+        const J_ODD_1: [i16; 8] = [-2, -3, -4, -5, -6, -7, -8, -9];
+        const J_EVEN_0: [i16; 8] = [7, 6, 5, 4, 3, 2, 1, 0];
+        const J_EVEN_1: [i16; 8] = [-1, -2, -3, -4, -5, -6, -7, -8];
+        let odd_hi_cap = [
+            rlen_i16,
+            rlen_i16,
+            rlen_i16,
+            rlen_i16,
+            i16::MIN,
+            i16::MIN,
+            i16::MIN,
+            i16::MIN,
+        ];
+
+        for m in main_end..=max_m_dp {
+            let m_i16 = m as i16;
+            let q0: &[u8; 8] = q_buf[m..m + 8].try_into().unwrap();
+            let q1: &[u8; 8] = q_buf[m + 8..m + 16].try_into().unwrap();
+            let r_off = rlen + 9 - m;
+            let ro_0_s: &[u8; 8] = r_buf[r_off + 1..r_off + 9].try_into().unwrap();
+            let ro_1_s: &[u8; 8] = r_buf[r_off + 9..r_off + 17].try_into().unwrap();
+            let re_0_s: &[u8; 8] = r_buf[r_off..r_off + 8].try_into().unwrap();
+            let re_1_s: &[u8; 8] = r_buf[r_off + 8..r_off + 16].try_into().unwrap();
+            let tb_slot: &mut [u8; 32] = if NEED_COUNTS {
+                trace_pairs.next().unwrap().try_into().unwrap()
+            } else {
+                &mut dummy_slot
+            };
+
+            let her0 = shift_left_1_i16x8(he0, he1);
+            let her1 = shift_left_1_i16x8(he1, NEG_VEC);
+            let eer0 = shift_left_1_i16x8(ee0, ee1);
+            let eer1 = shift_left_1_i16x8(ee1, NEG_VEC);
+
+            let mut tbo = [0u8; 16];
+            for k in 0..8 {
+                let ok = -((m_i16.wrapping_add(J_ODD_0[k]) <= rlen_i16) as i16);
+                let of = he0[k].saturating_add(gap_open);
+                let ef = fe0[k].saturating_add(gap_ext);
+                let f = ef.max(of);
+                let oe = her0[k].saturating_add(gap_open);
+                let ee = eer0[k].saturating_add(gap_ext);
+                let e = ee.max(oe);
+                let qb = q0[k];
+                let rb = ro_0_s[k];
+                let mut sub = if qb == rb { match_sc } else { mm_pen };
+                if HAS_N && (qb == b'N' || rb == b'N') {
                     sub = ambig_sc;
                 }
-                let diag = h[k] + sub;
-                let open_f = h[k + 1] + gap_open;
-                let ext_f = f[k + 1] + gap_ext;
-                let f_sc = ext_f.max(open_f);
-                f[k] = f_sc;
-                df[k] = diag.max(f_sc);
+                let d = ho0[k].saturating_add(sub);
+                let df = d.max(f);
+                let h = df.max(e);
+                fo0[k] = (f & ok) | (BANDED_NEG_INF_I16 & !ok);
+                eo0[k] = (e & ok) | (BANDED_NEG_INF_I16 & !ok);
+                ho0[k] = (h & ok) | (BANDED_NEG_INF_I16 & !ok);
+                let cur = rm0[k];
+                let hv = ho0[k];
+                let gt = -((hv > cur) as i16);
+                rm0[k] = cur.max(hv);
+                ro0[k] = (ro0[k] & !gt) | (OFF_ODD_0[k] & gt);
                 if NEED_COUNTS {
-                    df_f_mask[k] = if f_sc > diag { -1 } else { 0 };
-                    f_ext[k] = if ext_f >= open_f { 8 } else { 0 };
+                    let mf = if f > d { -1i16 } else { 0 };
+                    let ew = e > df.wrapping_add(mf);
+                    tbo[k] = (if ew { 1u8 } else { (mf as u8) & 2 })
+                        | (if ee >= oe { 4u8 } else { 0u8 })
+                        | (if ef >= of { 8u8 } else { 0u8 });
                 }
             }
-            let rb24 = r_row[24];
-            let mut sub24 = if rb24 == qb { match_sc } else { mm_pen };
-            if rb24 == b'N' {
-                sub24 = ambig_sc;
+            for k in 0..8 {
+                let ok = -((m_i16.wrapping_add(J_ODD_1[k]) <= odd_hi_cap[k]) as i16);
+                let of = he1[k].saturating_add(gap_open);
+                let ef = fe1[k].saturating_add(gap_ext);
+                let f = ef.max(of);
+                let oe = her1[k].saturating_add(gap_open);
+                let ee = eer1[k].saturating_add(gap_ext);
+                let e = ee.max(oe);
+                let qb = q1[k];
+                let rb = ro_1_s[k];
+                let mut sub = if qb == rb { match_sc } else { mm_pen };
+                if HAS_N && (qb == b'N' || rb == b'N') {
+                    sub = ambig_sc;
+                }
+                let d = ho1[k].saturating_add(sub);
+                let df = d.max(f);
+                let h = df.max(e);
+                fo1[k] = (f & ok) | (BANDED_NEG_INF_I16 & !ok);
+                eo1[k] = (e & ok) | (BANDED_NEG_INF_I16 & !ok);
+                ho1[k] = (h & ok) | (BANDED_NEG_INF_I16 & !ok);
+                let cur = rm1[k];
+                let hv = ho1[k];
+                let gt = -((hv > cur) as i16);
+                rm1[k] = cur.max(hv);
+                ro1[k] = (ro1[k] & !gt) | (OFF_ODD_1[k] & gt);
+                if NEED_COUNTS {
+                    let mf = if f > d { -1i16 } else { 0 };
+                    let ew = e > df.wrapping_add(mf);
+                    tbo[8 + k] = (if ew { 1u8 } else { (mf as u8) & 2 })
+                        | (if ee >= oe { 4u8 } else { 0u8 })
+                        | (if ef >= of { 8u8 } else { 0u8 });
+                }
             }
-            df[24] = h[24] + sub24;
-        }
-        if NEED_COUNTS {
-            df_f_mask[24] = 0;
-            f_ext[24] = 0;
-        }
-
-        // Top-edge left boundary (`j == 0`): hoisted out of inner loop; right edge `> off_hi` is
-        // never read by subsequent rows since `off_hi(i)` is monotonically non-increasing.
-        if !is_full && j_lo == 0 {
-            let f0 = gap_open + ((i - 1) as i16) * gap_ext;
-            for k in 0..off_lo {
-                df[k] = BANDED_NEG_INF_I16;
-                f[k] = BANDED_NEG_INF_I16;
+            if NEED_COUNTS {
+                tb_slot[..16].copy_from_slice(&tbo);
             }
-            df[off_lo] = f0;
-            f[off_lo] = f0;
-        }
 
-        // Pass 2: fused in-register 3x8 Kogge-Stone affine prefix-max over 24 lanes for `E[1..25]`
-        // (exact when `gap_extend >= gap_open`: E[k] = max(DF[k-1] + gap_open, E[k-1] + gap_ext)).
-        let mut a = [0i16; 24];
-        for k in 0..24 {
-            a[k] = df[k] + gap_open;
-        }
+            let hol0 = shift_right_1_i16x8(NEG_VEC, ho0);
+            let hol1 = shift_right_1_i16x8(ho0, ho1);
+            let fol0 = shift_right_1_i16x8(NEG_VEC, fo0);
+            let fol1 = shift_right_1_i16x8(fo0, fo1);
 
-        let mut x0: [i16; 8] = a[0..8].try_into().unwrap();
-        let mut x1: [i16; 8] = a[8..16].try_into().unwrap();
-        let mut x2: [i16; 8] = a[16..24].try_into().unwrap();
-
-        // Shift 1 (self-pad lane 0 with `x0[0]`: since `g1 <= 0`, `x0[0].max(x0[0] + g1) == x0[0]`).
-        let s0 = [x0[0], x0[0], x0[1], x0[2], x0[3], x0[4], x0[5], x0[6]];
-        let s1 = [x0[7], x1[0], x1[1], x1[2], x1[3], x1[4], x1[5], x1[6]];
-        let s2 = [x1[7], x2[0], x2[1], x2[2], x2[3], x2[4], x2[5], x2[6]];
-        for k in 0..8 {
-            x0[k] = x0[k].max(s0[k].saturating_add(g1));
-            x1[k] = x1[k].max(s1[k].saturating_add(g1));
-            x2[k] = x2[k].max(s2[k].saturating_add(g1));
-        }
-
-        // Shift 2
-        let s0 = [x0[0], x0[1], x0[0], x0[1], x0[2], x0[3], x0[4], x0[5]];
-        let s1 = [x0[6], x0[7], x1[0], x1[1], x1[2], x1[3], x1[4], x1[5]];
-        let s2 = [x1[6], x1[7], x2[0], x2[1], x2[2], x2[3], x2[4], x2[5]];
-        for k in 0..8 {
-            x0[k] = x0[k].max(s0[k].saturating_add(g2));
-            x1[k] = x1[k].max(s1[k].saturating_add(g2));
-            x2[k] = x2[k].max(s2[k].saturating_add(g2));
-        }
-
-        // Shift 4
-        let s0 = [x0[0], x0[1], x0[2], x0[3], x0[0], x0[1], x0[2], x0[3]];
-        let s1 = [x0[4], x0[5], x0[6], x0[7], x1[0], x1[1], x1[2], x1[3]];
-        let s2 = [x1[4], x1[5], x1[6], x1[7], x2[0], x2[1], x2[2], x2[3]];
-        for k in 0..8 {
-            x0[k] = x0[k].max(s0[k].saturating_add(g4));
-            x1[k] = x1[k].max(s1[k].saturating_add(g4));
-            x2[k] = x2[k].max(s2[k].saturating_add(g4));
-        }
-
-        // Shift 8 across the 3 blocks (`x1` from `x0`, then `x2` from updated `x1`).
-        for k in 0..8 {
-            x1[k] = x1[k].max(x0[k].saturating_add(g8));
-        }
-        for k in 0..8 {
-            x2[k] = x2[k].max(x1[k].saturating_add(g8));
-        }
-
-        let mut e = [0i16; BANDED_BW];
-        e[0] = BANDED_NEG_INF_I16;
-        e[1..9].copy_from_slice(&x0);
-        e[9..17].copy_from_slice(&x1);
-        e[17..25].copy_from_slice(&x2);
-
-        // Update `h` before `u8` traceback packing so the loop-carried `h -> df -> e -> h`
-        // dependency finishes without waiting on traceback bit-packing or stores.
-        // Note: when `j_lo == 0`, `df[..off_lo] == NEG_INF` and `e[..=off_lo] <= NEG_INF`,
-        // so `h[..off_lo] == NEG_INF` and `h[off_lo] == df[off_lo]` automatically.
-        h[0] = df[0];
-        for k in 0..24 {
-            h[k + 1] = df[k + 1].max(e[1 + k]);
-        }
-
-        if NEED_COUNTS {
-            let trace_row = trace_rows.next().unwrap();
-            trace_row[0] = ((df_f_mask[0] as u8) & 2) | f_ext[0];
-            for k in 0..24 {
-                let e_sc = e[1 + k];
-                let d_sc = df[k + 1];
-                let m = df_f_mask[k + 1];
-                // Exact tie-breaking: diag (m=0) beats E on tie; E beats F (m=-1) on tie.
-                let e_wins = e_sc > d_sc + m;
-                let e_is_ext = e[k].saturating_add(gap_ext) >= a[k];
-                trace_row[k + 1] = (if e_wins { 1u8 } else { (m as u8) & 2 })
-                    | (if e_is_ext { 4u8 } else { 0u8 })
-                    | f_ext[k + 1];
+            let mut tbe = [0u8; 16];
+            for k in 0..8 {
+                let ok = -((m_i16.wrapping_add(J_EVEN_0[k]) <= rlen_i16) as i16);
+                let of = hol0[k].saturating_add(gap_open);
+                let ef = fol0[k].saturating_add(gap_ext);
+                let f = ef.max(of);
+                let oe = ho0[k].saturating_add(gap_open);
+                let ee = eo0[k].saturating_add(gap_ext);
+                let e = ee.max(oe);
+                let qb = q0[k];
+                let rb = re_0_s[k];
+                let mut sub = if qb == rb { match_sc } else { mm_pen };
+                if HAS_N && (qb == b'N' || rb == b'N') {
+                    sub = ambig_sc;
+                }
+                let d = he0[k].saturating_add(sub);
+                let df = d.max(f);
+                let h = df.max(e);
+                fe0[k] = (f & ok) | (BANDED_NEG_INF_I16 & !ok);
+                ee0[k] = (e & ok) | (BANDED_NEG_INF_I16 & !ok);
+                he0[k] = (h & ok) | (BANDED_NEG_INF_I16 & !ok);
+                let cur = rm0[k];
+                let hv = he0[k];
+                let gt = -((hv > cur) as i16);
+                rm0[k] = cur.max(hv);
+                ro0[k] = (ro0[k] & !gt) | (OFF_EVEN_0[k] & gt);
+                if NEED_COUNTS {
+                    let mf = if f > d { -1i16 } else { 0 };
+                    let ew = e > df.wrapping_add(mf);
+                    tbe[k] = (if ew { 1u8 } else { (mf as u8) & 2 })
+                        | (if ee >= oe { 4u8 } else { 0u8 })
+                        | (if ef >= of { 8u8 } else { 0u8 });
+                }
             }
-            if !is_full && j_lo == 0 {
-                trace_row[off_lo] = 2 | if i > 1 { 8 } else { 0 };
+            for k in 0..8 {
+                let ok = -((m_i16.wrapping_add(J_EVEN_1[k]) <= rlen_i16) as i16);
+                let of = hol1[k].saturating_add(gap_open);
+                let ef = fol1[k].saturating_add(gap_ext);
+                let f = ef.max(of);
+                let oe = ho1[k].saturating_add(gap_open);
+                let ee = eo1[k].saturating_add(gap_ext);
+                let e = ee.max(oe);
+                let qb = q1[k];
+                let rb = re_1_s[k];
+                let mut sub = if qb == rb { match_sc } else { mm_pen };
+                if HAS_N && (qb == b'N' || rb == b'N') {
+                    sub = ambig_sc;
+                }
+                let d = he1[k].saturating_add(sub);
+                let df = d.max(f);
+                let h = df.max(e);
+                fe1[k] = (f & ok) | (BANDED_NEG_INF_I16 & !ok);
+                ee1[k] = (e & ok) | (BANDED_NEG_INF_I16 & !ok);
+                he1[k] = (h & ok) | (BANDED_NEG_INF_I16 & !ok);
+                let cur = rm1[k];
+                let hv = he1[k];
+                let gt = -((hv > cur) as i16);
+                rm1[k] = cur.max(hv);
+                ro1[k] = (ro1[k] & !gt) | (OFF_EVEN_1[k] & gt);
+                if NEED_COUNTS {
+                    let mf = if f > d { -1i16 } else { 0 };
+                    let ew = e > df.wrapping_add(mf);
+                    tbe[8 + k] = (if ew { 1u8 } else { (mf as u8) & 2 })
+                        | (if ee >= oe { 4u8 } else { 0u8 })
+                        | (if ef >= of { 8u8 } else { 0u8 });
+                }
             }
-        }
+            if NEED_COUNTS {
+                tb_slot[16..32].copy_from_slice(&tbe);
+            }
 
-        // Reduce `h[1..25]` (matching the exact 3x8 vectors written above) before folding `h[0]`.
-        let mut row_max = BANDED_NEG_INF_I16;
-        if off_hi == BANDED_BW - 1 {
-            for &hv in &h[1..BANDED_BW] {
-                row_max = row_max.max(hv);
+            if m >= 6 {
+                let i = m - 5;
+                let row_max = rm0[0] as i32;
+                if row_max > best_score {
+                    best_score = row_max;
+                    best_i = i;
+                    best_j = i + (ro0[0] as usize) - BANDED_HALF_BAND;
+                }
+                let rem_max = ((qlen - i) as i32) * cfg.match_score;
+                if row_max < best_score - BANDED_X_DROP
+                    || (best_score <= min_beat && row_max + rem_max <= min_beat)
+                {
+                    stopped_early = true;
+                    break;
+                }
+                if min_branch_rem > 0 && row_max + rem_max < min_branch_rem {
+                    let best_pot = if best_j == r_full_len {
+                        best_score + ((qlen - best_i) as i32) * cfg.match_score
+                    } else {
+                        best_score
+                    };
+                    if best_pot < min_branch_rem {
+                        return None;
+                    }
+                }
             }
-            row_max = row_max.max(h[0]);
-        } else {
-            for &hv in &h[off_lo..=off_hi] {
-                row_max = row_max.max(hv);
-            }
-        }
 
-        if (row_max as i32) > best_score {
-            best_score = row_max as i32;
-            best_i = i;
-            let start_off = if j_lo == 0 { off_lo + 1 } else { off_lo };
-            if let Some(rel) = find_first_eq_8(&h[start_off..=off_hi], row_max) {
-                best_j = start_off + rel + i - BANDED_HALF_BAND;
-            }
+            rm0 = shift_left_1_i16x8(rm0, rm1);
+            rm1 = [
+                rm1[1],
+                rm1[2],
+                rm1[3],
+                rm1[4],
+                BANDED_NEG_INF_I16,
+                BANDED_NEG_INF_I16,
+                BANDED_NEG_INF_I16,
+                BANDED_NEG_INF_I16,
+            ];
+            ro0 = shift_left_1_i16x8(ro0, ro1);
+            ro1 = [ro1[1], ro1[2], ro1[3], ro1[4], 0, 0, 0, 0];
         }
+    }
 
-        // Exact mathematical upper-bound pruning: if even matching every remaining query base
-        // from `row_max` cannot strictly beat `min_beat` (or reach `min_branch_rem`), terminate DP immediately.
-        let rem_max = ((qlen - i) as i32) * cfg.match_score;
-        if (row_max as i32) < best_score - BANDED_X_DROP
-            || (best_score <= min_beat && (row_max as i32) + rem_max <= min_beat)
-        {
-            break;
-        }
-        if min_branch_rem > 0 && (row_max as i32) + rem_max < min_branch_rem {
-            let best_pot = if best_j == r_slice.len() {
-                best_score + ((qlen - best_i) as i32) * cfg.match_score
-            } else {
-                best_score
-            };
-            if best_pot < min_branch_rem {
-                return None;
+    // Drain any remaining completed rows `rlen + 1 ..= max_i` when `qlen > rlen`.
+    let last_i = max_m_dp - 5;
+    if !stopped_early && last_i < max_i {
+        let rm_all = [
+            rm0[0], rm0[1], rm0[2], rm0[3], rm0[4], rm0[5], rm0[6], rm0[7], rm1[0], rm1[1], rm1[2],
+            rm1[3], rm1[4], rm1[5], rm1[6], rm1[7],
+        ];
+        let ro_all = [
+            ro0[0], ro0[1], ro0[2], ro0[3], ro0[4], ro0[5], ro0[6], ro0[7], ro1[0], ro1[1], ro1[2],
+            ro1[3], ro1[4], ro1[5], ro1[6], ro1[7],
+        ];
+        for idx in 0..(max_i - last_i) {
+            let i = last_i + 1 + idx;
+            let row_max = rm_all[idx] as i32;
+            if row_max > best_score {
+                best_score = row_max;
+                best_i = i;
+                best_j = i + (ro_all[idx] as usize) - BANDED_HALF_BAND;
+            }
+            let rem_max = ((qlen - i) as i32) * cfg.match_score;
+            if row_max < best_score - BANDED_X_DROP
+                || (best_score <= min_beat && row_max + rem_max <= min_beat)
+            {
+                break;
+            }
+            if min_branch_rem > 0 && row_max + rem_max < min_branch_rem {
+                let best_pot = if best_j == r_full_len {
+                    best_score + ((qlen - best_i) as i32) * cfg.match_score
+                } else {
+                    best_score
+                };
+                if best_pot < min_branch_rem {
+                    return None;
+                }
             }
         }
     }
@@ -3553,7 +4027,7 @@ fn banded_gapped_prefix_i16<const NEED_COUNTS: bool, const HAS_N: bool>(
         return None;
     }
     if min_branch_rem > 0 {
-        let best_pot = if best_j == r_slice.len() {
+        let best_pot = if best_j == r_full_len {
             best_score + ((qlen - best_i) as i32) * cfg.match_score
         } else {
             best_score
@@ -3562,7 +4036,6 @@ fn banded_gapped_prefix_i16<const NEED_COUNTS: bool, const HAS_N: bool>(
             return None;
         }
     }
-
     if !NEED_COUNTS {
         return Some(SegResult {
             score: best_score,
@@ -3574,13 +4047,71 @@ fn banded_gapped_prefix_i16<const NEED_COUNTS: bool, const HAS_N: bool>(
         });
     }
 
-    Some(banded_gapped_traceback(
-        q_slice, r_slice, dp_trace, best_score, best_i, best_j,
-    ))
+    let mut matches: u32 = 0;
+    let mut mismatches: u32 = 0;
+    let mut indels: u32 = 0;
+    let mut ci = best_i;
+    let mut cj = best_j;
+    let mut state = 0u8; // 0 = H, 1 = E, 2 = F
+
+    while ci > 0 || cj > 0 {
+        let t = ci + cj;
+        let k = ((ci + BANDED_HALF_BAND) - cj) >> 1;
+        let tb = trace_buf[t * 16 + k];
+        if state == 0 {
+            let h_src = tb & 3;
+            if h_src == 0 {
+                let qb = if REV {
+                    q_slice[qlen - ci]
+                } else {
+                    q_slice[ci - 1]
+                };
+                let rb = if REV {
+                    r_active[rlen - cj]
+                } else {
+                    r_active[cj - 1]
+                };
+                if HAS_N && (qb == b'N' || rb == b'N') {
+                    // Ambiguous 'N' bases are neither matches nor mismatches (matching ungapped scans)
+                } else if qb == rb {
+                    matches += 1;
+                } else {
+                    mismatches += 1;
+                }
+                ci -= 1;
+                cj -= 1;
+            } else if h_src == 1 {
+                state = 1;
+            } else {
+                state = 2;
+            }
+        } else if state == 1 {
+            indels += 1;
+            cj -= 1;
+            if (tb & 4) == 0 {
+                state = 0;
+            }
+        } else {
+            indels += 1;
+            ci -= 1;
+            if (tb & 8) == 0 {
+                state = 0;
+            }
+        }
+    }
+
+    Some(SegResult {
+        score: best_score,
+        ref_used: best_j as u32,
+        read_used: best_i as u32,
+        matches,
+        mismatches,
+        indels,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
-fn extend_forward(
+fn extend_forward_inner(
     is_pos_strand: bool,
     nodes: &[NodeRecord],
     gene_seq: &[u8],
@@ -3590,6 +4121,7 @@ fn extend_forward(
     rpos: u32,
     q: &[u8],
     q_has_n: bool,
+    trust_node_ambig: bool,
     min_branch: i32,
     cfg: &AlignConfig,
     work: &mut AlignWorkBuf,
@@ -3620,10 +4152,12 @@ fn extend_forward(
     let (peak, to_boundary) = if avail_ref > 0 {
         let s0 = (nd.gene_seq_offset + node_off) as usize;
         let r_slice = &gene_seq[s0..s0 + avail_ref];
-        align_node_segment_fwd(
+        let r_may_have_n = !trust_node_ambig || nd.has_ambig();
+        align_node_segment_fwd_inner(
             q_slice,
             r_slice,
             q_has_n,
+            r_may_have_n,
             true,
             true,
             min_branch,
@@ -3712,7 +4246,7 @@ fn extend_forward(
         } else {
             -1
         };
-        let sub = extend_forward(
+        let sub = extend_forward_inner(
             is_pos_strand,
             nodes,
             gene_seq,
@@ -3722,6 +4256,7 @@ fn extend_forward(
             next_rpos,
             q,
             q_has_n,
+            trust_node_ambig,
             sub_min,
             cfg,
             work,
@@ -3783,7 +4318,7 @@ fn extend_forward(
             } else {
                 -1
             };
-            let sub = extend_forward(
+            let sub = extend_forward_inner(
                 is_pos_strand,
                 nodes,
                 gene_seq,
@@ -3793,6 +4328,7 @@ fn extend_forward(
                 next_rpos,
                 q,
                 q_has_n,
+                trust_node_ambig,
                 sub_min,
                 cfg,
                 work,
@@ -3867,7 +4403,7 @@ fn extend_forward(
                 } else {
                     -1
                 };
-                let sub = extend_forward(
+                let sub = extend_forward_inner(
                     is_pos_strand,
                     nodes,
                     gene_seq,
@@ -3877,6 +4413,7 @@ fn extend_forward(
                     next_rpos,
                     q,
                     q_has_n,
+                    trust_node_ambig,
                     sub_min,
                     cfg,
                     work,
@@ -3904,6 +4441,7 @@ fn extend_forward(
 }
 
 /// Backward extension (right-to-left) ending just before `(node_id, node_end_off, rpos_end)`.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn extend_backward(
     is_pos_strand: bool,
@@ -3915,6 +4453,41 @@ fn extend_backward(
     rpos_end: u32,
     q: &[u8],
     q_has_n: bool,
+    min_branch: i32,
+    cfg: &AlignConfig,
+    work: &mut AlignWorkBuf,
+    depth: usize,
+) -> ExtBranch {
+    extend_backward_inner(
+        is_pos_strand,
+        nodes,
+        gene_seq,
+        anno_jncs,
+        node_id,
+        node_end_off,
+        rpos_end,
+        q,
+        q_has_n,
+        false,
+        min_branch,
+        cfg,
+        work,
+        depth,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn extend_backward_inner(
+    is_pos_strand: bool,
+    nodes: &[NodeRecord],
+    gene_seq: &[u8],
+    anno_jncs: &[crate::index::AnnoJunctionRecord],
+    node_id: u16,
+    node_end_off: u32,
+    rpos_end: u32,
+    q: &[u8],
+    q_has_n: bool,
+    trust_node_ambig: bool,
     min_branch: i32,
     cfg: &AlignConfig,
     work: &mut AlignWorkBuf,
@@ -4253,16 +4826,6 @@ fn extend_backward(
                         &gene_seq[s0..s0 + avail_ref - div],
                     )
                 {
-                    work.rev_q_buf.clear();
-                    work.rev_q_buf.extend(q[..q_rem].iter().rev().copied());
-                    work.rev_r_buf.clear();
-                    let r_take = r_rem.min(q_rem + 32);
-                    work.rev_r_buf.extend(
-                        gene_seq[s0 + r_rem - r_take..s0 + r_rem]
-                            .iter()
-                            .rev()
-                            .copied(),
-                    );
                     let pref_score = (prefix as i32) * cfg.match_score;
                     let ungapped_peak = pk.score - pref_score;
                     let (min_beat, min_branch_rem) = if min_branch > 0 {
@@ -4287,9 +4850,12 @@ fn extend_backward(
                     } else {
                         (ungapped_peak, 0)
                     };
-                    if let Some(mut g) = banded_gapped_prefix::<true>(
-                        &work.rev_q_buf,
-                        &work.rev_r_buf,
+                    let r_may_have_n = !trust_node_ambig || nd.has_ambig();
+                    if let Some(mut g) = banded_gapped_prefix_impl::<true, true>(
+                        &q[..q_rem],
+                        &gene_seq[s0..s0 + r_rem],
+                        q_has_n,
+                        r_may_have_n,
                         cfg,
                         min_beat,
                         min_branch_rem,
@@ -4391,7 +4957,7 @@ fn extend_backward(
             } else {
                 -1
             };
-            let sub = extend_backward(
+            let sub = extend_backward_inner(
                 is_pos_strand,
                 nodes,
                 gene_seq,
@@ -4401,6 +4967,7 @@ fn extend_backward(
                 rem_left,
                 q,
                 q_has_n,
+                trust_node_ambig,
                 sub_min,
                 cfg,
                 work,
@@ -4465,7 +5032,7 @@ fn extend_backward(
             } else {
                 -1
             };
-            let sub = extend_backward(
+            let sub = extend_backward_inner(
                 is_pos_strand,
                 nodes,
                 gene_seq,
@@ -4475,6 +5042,7 @@ fn extend_backward(
                 rem_left,
                 q,
                 q_has_n,
+                trust_node_ambig,
                 sub_min,
                 cfg,
                 work,
@@ -4551,7 +5119,7 @@ fn extend_backward(
                 } else {
                     -1
                 };
-                let sub = extend_backward(
+                let sub = extend_backward_inner(
                     is_pos_strand,
                     nodes,
                     gene_seq,
@@ -4561,6 +5129,7 @@ fn extend_backward(
                     rem_left,
                     q,
                     q_has_n,
+                    trust_node_ambig,
                     sub_min,
                     cfg,
                     work,
@@ -4909,9 +5478,16 @@ fn score_decoy_seg_fwd(
             } else {
                 ungapped_peak
             };
-            if let Some(g) =
-                banded_gapped_prefix::<false>(q_sub, r_sub, cfg, min_beat, 0, dp_trace)
-            {
+            if let Some(g) = banded_gapped_prefix_impl::<false, false>(
+                q_sub,
+                r_sub,
+                q_has_n,
+                false,
+                cfg,
+                min_beat,
+                0,
+                dp_trace,
+            ) {
                 let g_total = g.score + pref_score;
                 if g_total > best_score {
                     best_score = g_total;
@@ -4924,7 +5500,7 @@ fn score_decoy_seg_fwd(
 }
 
 /// Zero-copy backward decoy segment scorer (`r_slice` comes from 2-bit unpack so it never contains
-/// `'N'`). Only reverses slices into `rev_q_buf`/`rev_r_buf` if banded gapped DP actually triggers.
+/// `'N'`). Uses direct reverse anti-diagonal slicing without copying into scratch buffers.
 #[allow(clippy::too_many_arguments)]
 fn score_decoy_seg_rev(
     q_slice: &[u8],
@@ -4933,8 +5509,6 @@ fn score_decoy_seg_rev(
     allow_gapped: bool,
     min_branch: i32,
     cfg: &AlignConfig,
-    rev_q_buf: &mut Vec<u8>,
-    rev_r_buf: &mut Vec<u8>,
     dp_trace: &mut Vec<u8>,
 ) -> i32 {
     let qlen = q_slice.len();
@@ -5112,19 +5686,22 @@ fn score_decoy_seg_rev(
             let pref_score = (prefix as i32) * match_sc;
             let q_rem = qlen - prefix;
             let r_rem = rlen - prefix;
-            rev_q_buf.clear();
-            rev_q_buf.extend(q_slice[..q_rem].iter().rev().copied());
-            rev_r_buf.clear();
-            rev_r_buf.extend(r_slice[..r_rem].iter().rev().copied());
             let ungapped_peak = best_score - pref_score;
             let min_beat = if min_branch > 0 {
                 ungapped_peak.max(min_branch.saturating_sub(pref_score).saturating_sub(1))
             } else {
                 ungapped_peak
             };
-            if let Some(g) =
-                banded_gapped_prefix::<false>(rev_q_buf, rev_r_buf, cfg, min_beat, 0, dp_trace)
-            {
+            if let Some(g) = banded_gapped_prefix_impl::<false, true>(
+                &q_slice[..q_rem],
+                &r_slice[..r_rem],
+                q_has_n,
+                false,
+                cfg,
+                min_beat,
+                0,
+                dp_trace,
+            ) {
                 let g_total = g.score + pref_score;
                 if g_total > best_score {
                     best_score = g_total;
@@ -5297,8 +5874,6 @@ pub fn score_single_decoy_min_score(
             rev_gapped,
             min_rev,
             cfg,
-            &mut work.rev_q_buf,
-            &mut work.rev_r_buf,
             &mut work.dp_trace,
         )
     } else {
@@ -5799,7 +6374,7 @@ pub(crate) fn verify_no_clip_slot(
                 //    `align_single_read`, since gapped DP can alter `to_boundary` crossing decisions)
                 if allow_mismatches && spliced_ext_tries < 2 {
                     spliced_ext_tries += 1;
-                    if let Some(aln) = extend_from_node_anchor(
+                    if let Some(aln) = extend_from_node_anchor_inner(
                         gene_id,
                         read_is_sense,
                         is_pos,
@@ -5812,6 +6387,7 @@ pub(crate) fn verify_no_clip_slot(
                         oriented_read_pos,
                         q,
                         false,
+                        true,
                         no_clip_thresh,
                         cfg,
                         work,
