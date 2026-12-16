@@ -85,25 +85,37 @@ pub const ASCII_RC_NORM: [u8; 256] = {
     lut
 };
 
-/// Lookup table: `0` for clean uppercase `A/C/G/T`, `1` for any lowercase/ambiguous/other byte.
-const NOT_CLEAN_UPPER_ACGT: [u8; 256] = {
-    let mut lut = [1u8; 256];
-    lut[b'A' as usize] = 0;
-    lut[b'C' as usize] = 0;
-    lut[b'G' as usize] = 0;
-    lut[b'T' as usize] = 0;
-    lut
-};
-
 /// Returns `true` iff every byte in `seq` is strictly uppercase `A`, `C`, `G`, or `T`
 /// (allowing callers to borrow `seq` directly without copying into a normalization buffer).
 #[inline]
 pub fn is_clean_upper_acgt(seq: &[u8]) -> bool {
-    let mut bad = 0u8;
-    for &b in seq {
-        bad |= NOT_CLEAN_UPPER_ACGT[b as usize];
+    let (chunks, rem) = seq.as_chunks::<16>();
+    if chunks.is_empty() {
+        let mut ok = true;
+        for &b in rem {
+            ok &= (b == b'A') | (b == b'C') | (b == b'G') | (b == b'T');
+        }
+        return ok;
     }
-    bad == 0
+    let mut acc = [1u8; 16];
+    for ch in chunks {
+        for i in 0..16 {
+            let b = ch[i];
+            acc[i] &= ((b == b'A') | (b == b'C') | (b == b'G') | (b == b'T')) as u8;
+        }
+    }
+    if !rem.is_empty() {
+        let tail: &[u8; 16] = seq[seq.len() - 16..].try_into().unwrap();
+        for i in 0..16 {
+            let b = tail[i];
+            acc[i] &= ((b == b'A') | (b == b'C') | (b == b'G') | (b == b'T')) as u8;
+        }
+    }
+    let mut min_ok = 1u8;
+    for b in acc {
+        min_ok = min_ok.min(b);
+    }
+    min_ok != 0
 }
 
 #[inline]
@@ -130,18 +142,80 @@ pub fn append_normalized(seq: &[u8], dst: &mut Vec<u8>) -> bool {
     has_ambig
 }
 
+#[inline]
+fn complement_clean_upper_acgt(b: u8) -> u8 {
+    b ^ if (b & 2) == 0 { 0x15 } else { 0x04 }
+}
+
+#[inline]
+fn revcomp_clean_chunk16(src: &[u8; 16], dst: &mut [u8; 16]) {
+    let mut tmp = *src;
+    tmp.reverse();
+    for i in 0..16 {
+        dst[i] = complement_clean_upper_acgt(tmp[i]);
+    }
+}
+
+fn revcomp_clean_upper_acgt_into(seq: &[u8], out: &mut [u8]) {
+    debug_assert_eq!(seq.len(), out.len());
+    debug_assert!(is_clean_upper_acgt(seq));
+    let len = seq.len();
+    let (src_chunks, src_tail) = seq.as_chunks::<16>();
+    if src_chunks.is_empty() {
+        for (&b, d) in src_tail.iter().rev().zip(out.iter_mut()) {
+            *d = complement_clean_upper_acgt(b);
+        }
+        return;
+    }
+    let rem = src_tail.len();
+    if rem != 0 {
+        let last16: &[u8; 16] = seq[len - 16..].try_into().unwrap();
+        let first16: &mut [u8; 16] = (&mut out[..16]).try_into().unwrap();
+        revcomp_clean_chunk16(last16, first16);
+    }
+    let (dst_chunks, _) = out[rem..].as_chunks_mut::<16>();
+    for (sc, dc) in src_chunks.iter().rev().zip(dst_chunks.iter_mut()) {
+        revcomp_clean_chunk16(sc, dc);
+    }
+}
+
+fn revcomp_normalized_into(seq: &[u8], out: &mut [u8]) -> bool {
+    let mut has_ambig = 0u8;
+    for (&b, d) in seq.iter().rev().zip(out.iter_mut()) {
+        let cb = ASCII_RC_NORM[b as usize];
+        has_ambig |= (cb == b'N') as u8;
+        *d = cb;
+    }
+    has_ambig != 0
+}
+
+/// Overwrite `dst` with the uppercase-normalized reverse complement of `seq`.
+/// When `is_clean` is `true`, uses the branchless 16-byte clean `A/C/G/T` path.
+pub(crate) fn write_revcomp_maybe_clean(seq: &[u8], is_clean: bool, dst: &mut Vec<u8>) {
+    let len = seq.len();
+    if dst.len() < len {
+        dst.resize(len, 0);
+    } else {
+        dst.truncate(len);
+    }
+    let out = &mut dst[..len];
+    if is_clean {
+        revcomp_clean_upper_acgt_into(seq, out);
+    } else {
+        revcomp_normalized_into(seq, out);
+    }
+}
+
 /// Append uppercase reverse-complemented (`A/C/G/T/N`) sequence to `dst`. Returns `true` if any ambiguous base was seen.
 pub fn append_revcomp_normalized(seq: &[u8], dst: &mut Vec<u8>) -> bool {
-    let mut has_ambig = false;
-    dst.reserve(seq.len());
-    for &b in seq.iter().rev() {
-        let cb = ASCII_RC_NORM[b as usize];
-        if cb == b'N' {
-            has_ambig = true;
-        }
-        dst.push(cb);
+    let start = dst.len();
+    dst.resize(start + seq.len(), 0);
+    let out = &mut dst[start..];
+    if seq.len() >= 16 && is_clean_upper_acgt(seq) {
+        revcomp_clean_upper_acgt_into(seq, out);
+        return false;
     }
-    has_ambig
+    revcomp_normalized_into(seq, out)
 }
 
 /// Return uppercase reverse complement of `seq`.
@@ -669,6 +743,45 @@ pub fn extract_read_minimizers_clean(
     extract_clean_run_append(seq, 0, k, w, hash_bits, scratch, out);
 }
 
+/// Single-pass strict uppercase `{A,C,G,T}` validation + `w == 8` minimizer extraction.
+///
+/// - Returns `None` if `(k, w, hash_bits)` is not eligible for the `w == 8` SWAR path
+///   (caller should use `is_clean_upper_acgt` + `extract_read_minimizers*`).
+/// - Returns `Some(true)` iff every byte in `seq` is strictly uppercase `A/C/G/T` and `out`
+///   holds the exact minimizers of `seq`.
+/// - Returns `Some(false)` if any non-uppercase-ACGT byte was seen (leaving `out` empty so
+///   the caller falls back to `append_normalized` + `extract_read_minimizers`).
+pub(crate) fn try_extract_clean_upper_minimizers_w8(
+    seq: &[u8],
+    k: usize,
+    w: usize,
+    hash_bits: u32,
+    scratch: &mut Vec<u64>,
+    out: &mut Vec<ReadMinimizer>,
+) -> Option<bool> {
+    if !(w == 8 && k <= 24 && is_bijective_hash(k, hash_bits) && hash_bits <= 54) {
+        return None;
+    }
+    debug_assert!((1..=31).contains(&k) && k % 2 == 1, "k must be odd in 1..=31");
+    out.clear();
+    if seq.len() < k {
+        return Some(is_clean_upper_acgt(seq));
+    }
+    let clean = match (hash_bits, k) {
+        (38, 17) => extract_clean_run_w8::<38, 17, true>(seq, 0, k, hash_bits, scratch, out),
+        (54, 17) => extract_clean_run_w8::<54, 17, true>(seq, 0, k, hash_bits, scratch, out),
+        (38, 19) => extract_clean_run_w8::<38, 19, true>(seq, 0, k, hash_bits, scratch, out),
+        (54, 19) => extract_clean_run_w8::<54, 19, true>(seq, 0, k, hash_bits, scratch, out),
+        (38, _) => extract_clean_run_w8::<38, 0, true>(seq, 0, k, hash_bits, scratch, out),
+        (54, _) => extract_clean_run_w8::<54, 0, true>(seq, 0, k, hash_bits, scratch, out),
+        _ => extract_clean_run_w8::<0, 0, true>(seq, 0, k, hash_bits, scratch, out),
+    };
+    if !clean {
+        out.clear();
+    }
+    Some(clean)
+}
+
 /// Extract the single canonical minimizer of the clean DNA window
 /// `seq[win_start..win_start + w + k - 1]`, matching the exact window minimum
 /// (minimum hash, rightmost tie-break) emitted by [`extract_read_minimizers_clean`].
@@ -686,8 +799,10 @@ pub(crate) fn extract_window_minimizer_clean(
     if w == 8 && k <= 24 && is_bijective_hash(k, hash_bits) && hash_bits <= 54 {
         let keys = match (hash_bits, k) {
             (38, 17) => extract_window_keys_w8::<38, 17>(win, k, hash_bits),
-            (38, _) => extract_window_keys_w8::<38, 0>(win, k, hash_bits),
             (54, 17) => extract_window_keys_w8::<54, 17>(win, k, hash_bits),
+            (38, 19) => extract_window_keys_w8::<38, 19>(win, k, hash_bits),
+            (54, 19) => extract_window_keys_w8::<54, 19>(win, k, hash_bits),
+            (38, _) => extract_window_keys_w8::<38, 0>(win, k, hash_bits),
             (54, _) => extract_window_keys_w8::<54, 0>(win, k, hash_bits),
             _ => extract_window_keys_w8::<0, 0>(win, k, hash_bits),
         };
@@ -744,71 +859,94 @@ macro_rules! hash_8_wide_keys {
         $hash_bits_const:expr,
         $hash_mask:expr,
         $s1:expr,
-        $s2:expr
+        $s2:expr,
+        $check_upper:expr
     ) => {{
-        let (p8, r8) = decode_8_swar($ch);
+        let (p8, r8, bad_w) = if $check_upper {
+            decode_8_swar_checked($ch)
+        } else {
+            let (p, r) = decode_8_swar($ch);
+            (p, r, 0u64)
+        };
         let fw = ($fwd << 16) | p8;
         let rw = $rc | (r8 << $rc_shift2);
         let next_fwd = fw & $kmer_mask;
         let next_rc = (rw >> 16) & $kmer_mask;
 
-        let f0 = (fw >> 14) & $kmer_mask;
-        let r0 = (rw >> 2) & $kmer_mask;
-        let f1 = (fw >> 12) & $kmer_mask;
-        let r1 = (rw >> 4) & $kmer_mask;
-        let f2 = (fw >> 10) & $kmer_mask;
-        let r2 = (rw >> 6) & $kmer_mask;
-        let f3 = (fw >> 8) & $kmer_mask;
-        let r3 = (rw >> 8) & $kmer_mask;
-        let f4 = (fw >> 6) & $kmer_mask;
-        let r4 = (rw >> 10) & $kmer_mask;
-        let f5 = (fw >> 4) & $kmer_mask;
-        let r5 = (rw >> 12) & $kmer_mask;
-        let f6 = (fw >> 2) & $kmer_mask;
-        let r6 = (rw >> 14) & $kmer_mask;
-        let f7 = next_fwd;
-        let r7 = next_rc;
-
-        let mix = |x: u64| -> u64 {
-            if $hash_bits_const == 38 {
-                mix_bits_38(x)
-            } else if $hash_bits_const == 54 {
-                mix_bits_54(x)
-            } else {
-                mix_bits_hoisted(x, $hash_mask, $s1, $s2)
+        let mut h_arr = [0u64; 8];
+        let mut rc_arr = [false; 8];
+        for j in 0..8 {
+            let f = (fw >> (14 - 2 * j)) & $kmer_mask;
+            let r = (rw >> (2 + 2 * j)) & $kmer_mask;
+            rc_arr[j] = r < f;
+            h_arr[j] = if rc_arr[j] { r } else { f };
+        }
+        if $hash_bits_const == 38 {
+            const MASK38: u64 = (1u64 << 38) - 1;
+            for j in 0..8 {
+                h_arr[j] ^= h_arr[j] >> 19;
             }
-        };
-
-        let rc0 = r0 < f0;
-        let h0 = mix(if rc0 { r0 } else { f0 });
-        let rc1 = r1 < f1;
-        let h1 = mix(if rc1 { r1 } else { f1 });
-        let rc2 = r2 < f2;
-        let h2 = mix(if rc2 { r2 } else { f2 });
-        let rc3 = r3 < f3;
-        let h3 = mix(if rc3 { r3 } else { f3 });
-        let rc4 = r4 < f4;
-        let h4 = mix(if rc4 { r4 } else { f4 });
-        let rc5 = r5 < f5;
-        let h5 = mix(if rc5 { r5 } else { f5 });
-        let rc6 = r6 < f6;
-        let h6 = mix(if rc6 { r6 } else { f6 });
-        let rc7 = r7 < f7;
-        let h7 = mix(if rc7 { r7 } else { f7 });
+            for j in 0..8 {
+                h_arr[j] = h_arr[j].wrapping_mul(0x3C79_AC49_2BA7_B653) & MASK38;
+            }
+            for j in 0..8 {
+                h_arr[j] ^= h_arr[j] >> 15;
+            }
+            for j in 0..8 {
+                h_arr[j] = h_arr[j].wrapping_mul(0x1C69_B3F7_4AC4_AE35) & MASK38;
+            }
+            for j in 0..8 {
+                h_arr[j] ^= h_arr[j] >> 19;
+            }
+        } else if $hash_bits_const == 54 {
+            const MASK54: u64 = (1u64 << 54) - 1;
+            for j in 0..8 {
+                h_arr[j] ^= h_arr[j] >> 27;
+            }
+            for j in 0..8 {
+                h_arr[j] = h_arr[j].wrapping_mul(0x3C79_AC49_2BA7_B653) & MASK54;
+            }
+            for j in 0..8 {
+                h_arr[j] ^= h_arr[j] >> 23;
+            }
+            for j in 0..8 {
+                h_arr[j] = h_arr[j].wrapping_mul(0x1C69_B3F7_4AC4_AE35) & MASK54;
+            }
+            for j in 0..8 {
+                h_arr[j] ^= h_arr[j] >> 27;
+            }
+        } else {
+            for j in 0..8 {
+                h_arr[j] ^= h_arr[j] >> $s1;
+            }
+            for j in 0..8 {
+                h_arr[j] = h_arr[j].wrapping_mul(0x3C79_AC49_2BA7_B653) & $hash_mask;
+            }
+            for j in 0..8 {
+                h_arr[j] ^= h_arr[j] >> $s2;
+            }
+            for j in 0..8 {
+                h_arr[j] = h_arr[j].wrapping_mul(0x1C69_B3F7_4AC4_AE35) & $hash_mask;
+            }
+            for j in 0..8 {
+                h_arr[j] ^= h_arr[j] >> $s1;
+            }
+        }
 
         (
             next_fwd,
             next_rc,
             [
-                pack_read_min_key(h0, $idx0, rc0),
-                pack_read_min_key(h1, $idx0 + 1, rc1),
-                pack_read_min_key(h2, $idx0 + 2, rc2),
-                pack_read_min_key(h3, $idx0 + 3, rc3),
-                pack_read_min_key(h4, $idx0 + 4, rc4),
-                pack_read_min_key(h5, $idx0 + 5, rc5),
-                pack_read_min_key(h6, $idx0 + 6, rc6),
-                pack_read_min_key(h7, $idx0 + 7, rc7),
+                pack_read_min_key(h_arr[0], $idx0, rc_arr[0]),
+                pack_read_min_key(h_arr[1], $idx0 + 1, rc_arr[1]),
+                pack_read_min_key(h_arr[2], $idx0 + 2, rc_arr[2]),
+                pack_read_min_key(h_arr[3], $idx0 + 3, rc_arr[3]),
+                pack_read_min_key(h_arr[4], $idx0 + 4, rc_arr[4]),
+                pack_read_min_key(h_arr[5], $idx0 + 5, rc_arr[5]),
+                pack_read_min_key(h_arr[6], $idx0 + 6, rc_arr[6]),
+                pack_read_min_key(h_arr[7], $idx0 + 7, rc_arr[7]),
             ],
+            bad_w,
         )
     }};
 }
@@ -830,10 +968,10 @@ fn extract_window_keys_w8<const HASH_BITS: u32, const K: usize>(
     let hash_mask = (1u64 << hash_bits) - 1;
     let s1_h = hash_bits / 2;
     let s2_h = (hash_bits / 2).saturating_sub(4).max(1);
-    let (fwd, rc) = warmup_clean_swar::<K>(win, k);
+    let (fwd, rc, _) = warmup_clean_swar::<K, false>(win, k);
     let ch: &[u8; 8] = win[k - 1..k + 7].try_into().unwrap();
-    let (_, _, keys) = hash_8_wide_keys!(
-        fwd, rc, ch, 0, kmer_mask, rc_shift2, HASH_BITS, hash_mask, s1_h, s2_h
+    let (_, _, keys, _) = hash_8_wide_keys!(
+        fwd, rc, ch, 0, kmer_mask, rc_shift2, HASH_BITS, hash_mask, s1_h, s2_h, false
     );
     keys
 }
@@ -905,12 +1043,66 @@ fn decode_8_swar(chunk: &[u8; 8]) -> (u64, u64) {
     (p8, r8)
 }
 
+/// Decode 8 bytes via SWAR AND return a non-zero `bad` mask iff any byte is not strictly
+/// uppercase `A`, `C`, `G`, or `T`.
 #[inline]
-fn warmup_clean_swar<const K: usize>(seq: &[u8], k_rt: usize) -> (u64, u64) {
+fn decode_8_swar_checked(chunk: &[u8; 8]) -> (u64, u64, u64) {
+    let w = u64::from_le_bytes(*chunk);
+    let t = ((w >> 1) ^ (w >> 2)) & 0x0303_0303_0303_0303;
+    let t_lo2 = (t << 1) & 0x0202_0202_0202_0202;
+    let t_hi = t & 0x0202_0202_0202_0202;
+    let both2 = t_hi & t_lo2;
+    let d = (t_hi ^ t_lo2) | (t_hi << 1) | (both2 >> 1) | (both2 << 3);
+    let bad = (w ^ 0x4141_4141_4141_4141) ^ d;
+    let p8 = compress_2bit_per_byte(t.swap_bytes());
+    let r8 = compress_2bit_per_byte(t ^ 0x0303_0303_0303_0303);
+    (p8, r8, bad)
+}
+
+#[inline]
+fn warmup_clean_swar<const K: usize, const CHECK_UPPER: bool>(
+    seq: &[u8],
+    k_rt: usize,
+) -> (u64, u64, u64) {
     if K == 17 {
-        let (p0, r0) = decode_8_swar(seq[0..8].try_into().unwrap());
-        let (p1, r1) = decode_8_swar(seq[8..16].try_into().unwrap());
-        return ((p0 << 16) | p1, (r0 << 2) | (r1 << 18));
+        let (p0, r0, b0) = if CHECK_UPPER {
+            decode_8_swar_checked(seq[0..8].try_into().unwrap())
+        } else {
+            let (p, r) = decode_8_swar(seq[0..8].try_into().unwrap());
+            (p, r, 0)
+        };
+        let (p1, r1, b1) = if CHECK_UPPER {
+            decode_8_swar_checked(seq[8..16].try_into().unwrap())
+        } else {
+            let (p, r) = decode_8_swar(seq[8..16].try_into().unwrap());
+            (p, r, 0)
+        };
+        return ((p0 << 16) | p1, (r0 << 2) | (r1 << 18), b0 | b1);
+    }
+    if K == 19 {
+        let (p0, r0, b0) = if CHECK_UPPER {
+            decode_8_swar_checked(seq[0..8].try_into().unwrap())
+        } else {
+            let (p, r) = decode_8_swar(seq[0..8].try_into().unwrap());
+            (p, r, 0)
+        };
+        let (p1, r1, b1) = if CHECK_UPPER {
+            decode_8_swar_checked(seq[8..16].try_into().unwrap())
+        } else {
+            let (p, r) = decode_8_swar(seq[8..16].try_into().unwrap());
+            (p, r, 0)
+        };
+        let (p2, r2, b2) = if CHECK_UPPER {
+            decode_8_swar_checked(seq[10..18].try_into().unwrap())
+        } else {
+            let (p, r) = decode_8_swar(seq[10..18].try_into().unwrap());
+            (p, r, 0)
+        };
+        return (
+            (p0 << 20) | (p1 << 4) | (p2 & 0xF),
+            (r0 << 2) | (r1 << 18) | ((r2 >> 12) << 34),
+            b0 | b1 | b2,
+        );
     }
     let k = if K != 0 { K } else { k_rt };
     let kmer_mask = (1u64 << (2 * k)) - 1;
@@ -918,40 +1110,63 @@ fn warmup_clean_swar<const K: usize>(seq: &[u8], k_rt: usize) -> (u64, u64) {
     let rc_shift2 = (2 * k) as u32;
     let mut fwd = 0u64;
     let mut rc = 0u64;
+    let mut bad = 0u64;
     let (chunks, rem) = seq[..k - 1].as_chunks::<8>();
     for ch in chunks {
-        let (p8, r8) = decode_8_swar(ch);
+        let (p8, r8, b) = if CHECK_UPPER {
+            decode_8_swar_checked(ch)
+        } else {
+            let (p, r) = decode_8_swar(ch);
+            (p, r, 0)
+        };
+        bad |= b;
         fwd = (fwd << 16) | p8;
         rc = ((rc | (r8 << rc_shift2)) >> 16) & kmer_mask;
     }
     for &b in rem {
-        let c = ASCII_TO_2BIT[b as usize] as u64;
+        let c = if CHECK_UPPER {
+            bad |= u64::from(!((b == b'A') | (b == b'C') | (b == b'G') | (b == b'T')));
+            (((b >> 1) ^ (b >> 2)) & 3) as u64
+        } else {
+            ASCII_TO_2BIT[b as usize] as u64
+        };
         fwd = (fwd << 2) | c;
         rc = (rc >> 2) | ((3 ^ c) << rc_shift);
     }
-    (fwd, rc)
+    (fwd, rc, bad)
 }
 
-fn extract_clean_run_w8<const HASH_BITS: u32, const K: usize>(
+fn extract_clean_run_w8<const HASH_BITS: u32, const K: usize, const CHECK_UPPER: bool>(
     run: &[u8],
     base_pos: u32,
     k_rt: usize,
     hash_bits_rt: u32,
     scratch: &mut Vec<u64>,
     out: &mut Vec<ReadMinimizer>,
-) {
+) -> bool {
     let k = if K != 0 { K } else { k_rt };
     let n_kmers = run.len() - k + 1;
     // Chunk by 512 k-mers (with w-1 = 7 k-mer overlap) so local_idx fits in 9 bits of the packed u64 key.
     const MAX_CHUNK_KMERS: usize = 512;
     const CHUNK_STRIDE: usize = MAX_CHUNK_KMERS - 7;
-    let mut kmer_start = 0usize;
     let mut last_emitted_pos = u32::MAX;
+    if n_kmers <= MAX_CHUNK_KMERS {
+        return extract_clean_chunk_w8::<HASH_BITS, K, CHECK_UPPER, true>(
+            run,
+            base_pos,
+            k,
+            hash_bits_rt,
+            &mut last_emitted_pos,
+            scratch,
+            out,
+        );
+    }
+    let mut kmer_start = 0usize;
     loop {
         let chunk_kmers = (n_kmers - kmer_start).min(MAX_CHUNK_KMERS);
         let chunk_seq = &run[kmer_start..kmer_start + chunk_kmers + k - 1];
         let chunk_base = base_pos + kmer_start as u32;
-        extract_clean_chunk_w8::<HASH_BITS, K>(
+        if !extract_clean_chunk_w8::<HASH_BITS, K, CHECK_UPPER, false>(
             chunk_seq,
             chunk_base,
             k,
@@ -959,12 +1174,15 @@ fn extract_clean_run_w8<const HASH_BITS: u32, const K: usize>(
             &mut last_emitted_pos,
             scratch,
             out,
-        );
+        ) {
+            return false;
+        }
         if kmer_start + chunk_kmers >= n_kmers {
             break;
         }
         kmer_start += CHUNK_STRIDE;
     }
+    true
 }
 
 fn extract_clean_run_append(
@@ -979,11 +1197,27 @@ fn extract_clean_run_append(
     debug_assert!(run.len() >= k);
     if w == 8 && k <= 24 && is_bijective_hash(k, hash_bits) && hash_bits <= 54 {
         match (hash_bits, k) {
-            (38, 17) => extract_clean_run_w8::<38, 17>(run, base_pos, k, hash_bits, scratch, out),
-            (38, _) => extract_clean_run_w8::<38, 0>(run, base_pos, k, hash_bits, scratch, out),
-            (54, 17) => extract_clean_run_w8::<54, 17>(run, base_pos, k, hash_bits, scratch, out),
-            (54, _) => extract_clean_run_w8::<54, 0>(run, base_pos, k, hash_bits, scratch, out),
-            _ => extract_clean_run_w8::<0, 0>(run, base_pos, k, hash_bits, scratch, out),
+            (38, 17) => {
+                extract_clean_run_w8::<38, 17, false>(run, base_pos, k, hash_bits, scratch, out);
+            }
+            (54, 17) => {
+                extract_clean_run_w8::<54, 17, false>(run, base_pos, k, hash_bits, scratch, out);
+            }
+            (38, 19) => {
+                extract_clean_run_w8::<38, 19, false>(run, base_pos, k, hash_bits, scratch, out);
+            }
+            (54, 19) => {
+                extract_clean_run_w8::<54, 19, false>(run, base_pos, k, hash_bits, scratch, out);
+            }
+            (38, _) => {
+                extract_clean_run_w8::<38, 0, false>(run, base_pos, k, hash_bits, scratch, out);
+            }
+            (54, _) => {
+                extract_clean_run_w8::<54, 0, false>(run, base_pos, k, hash_bits, scratch, out);
+            }
+            _ => {
+                extract_clean_run_w8::<0, 0, false>(run, base_pos, k, hash_bits, scratch, out);
+            }
         }
         return;
     }
@@ -993,7 +1227,14 @@ fn extract_clean_run_append(
 
 /// Branchless streaming van Herk / Gil-Werman block-8 minimizer extractor over a clean chunk
 /// of `1..=512` k-mers (`w == 8`, `k <= 24`, bijective `hash_bits <= 54`).
-fn extract_clean_chunk_w8<const HASH_BITS: u32, const K: usize>(
+/// When `CHECK_UPPER` is `true`, validates strict uppercase `{A,C,G,T}` in the same pass and
+/// returns `false` without appending to `out` if any non-uppercase-ACGT byte is seen.
+fn extract_clean_chunk_w8<
+    const HASH_BITS: u32,
+    const K: usize,
+    const CHECK_UPPER: bool,
+    const SINGLE_CHUNK: bool,
+>(
     seq: &[u8],
     base_pos: u32,
     k_rt: usize,
@@ -1001,7 +1242,7 @@ fn extract_clean_chunk_w8<const HASH_BITS: u32, const K: usize>(
     last_emitted_pos: &mut u32,
     scratch: &mut Vec<u64>,
     out: &mut Vec<ReadMinimizer>,
-) {
+) -> bool {
     let k = if K != 0 { K } else { k_rt };
     let hash_bits = if HASH_BITS != 0 {
         HASH_BITS
@@ -1036,13 +1277,18 @@ fn extract_clean_chunk_w8<const HASH_BITS: u32, const K: usize>(
         (hash_bits / 2).saturating_sub(4).max(1)
     };
 
-    let (mut fwd, mut rc) = warmup_clean_swar::<K>(seq, k);
+    let (mut fwd, mut rc, mut bad) = warmup_clean_swar::<K, CHECK_UPPER>(seq, k);
     let rest = &seq[k - 1..];
 
     if n_kmers < 8 {
         let mut min_key = u64::MAX;
         for (idx, &b) in rest.iter().enumerate() {
-            let c = ASCII_TO_2BIT[b as usize] as u64;
+            let c = if CHECK_UPPER {
+                bad |= u64::from(!((b == b'A') | (b == b'C') | (b == b'G') | (b == b'T')));
+                (((b >> 1) ^ (b >> 2)) & 3) as u64
+            } else {
+                ASCII_TO_2BIT[b as usize] as u64
+            };
             fwd = ((fwd << 2) | c) & kmer_mask;
             rc = (rc >> 2) | ((3 ^ c) << rc_shift);
             let is_rc = rc < fwd;
@@ -1056,26 +1302,33 @@ fn extract_clean_chunk_w8<const HASH_BITS: u32, const K: usize>(
             };
             min_key = min_key.min(pack_read_min_key(h, idx, is_rc));
         }
-        let m = unpack_read_min_key(min_key, base_pos);
-        if m.pos != *last_emitted_pos {
-            out.push(m);
-            *last_emitted_pos = m.pos;
+        if CHECK_UPPER && bad != 0 {
+            return false;
         }
-        return;
+        let m = unpack_read_min_key(min_key, base_pos);
+        if SINGLE_CHUNK || m.pos != *last_emitted_pos {
+            out.push(m);
+            if !SINGLE_CHUNK {
+                *last_emitted_pos = m.pos;
+            }
+        }
+        return true;
     }
 
-    let n_win = n_kmers - 7;
-    if scratch.len() < n_win + 8 {
-        scratch.resize((n_win + 8).max(128), 0);
+    // `n_kmers <= 512` => `n_win = n_kmers - 7 <= 505 < 512`, so `out_len & 511 == out_len`
+    // and `buf[n]` for `n in (out_len & 511)..=(out_len & 511) + 7` is statically within `520`.
+    if scratch.len() < 520 {
+        scratch.resize(520, 0);
     }
-    let buf = &mut scratch[..n_win + 8];
+    let buf: &mut [u64; 520] = (&mut scratch[..520]).try_into().unwrap();
 
     let (chunks, rem) = rest.as_chunks::<8>();
-    let (nf, nr, k0) = hash_8_wide_keys!(
-        fwd, rc, &chunks[0], 0, kmer_mask, rc_shift2, HASH_BITS, hash_mask, s1_h, s2_h
+    let (nf, nr, k0, b0) = hash_8_wide_keys!(
+        fwd, rc, &chunks[0], 0, kmer_mask, rc_shift2, HASH_BITS, hash_mask, s1_h, s2_h, CHECK_UPPER
     );
     fwd = nf;
     rc = nr;
+    bad |= b0;
     let mut s7 = k0[7];
     let mut s6 = k0[6].min(s7);
     let mut s5 = k0[5].min(s6);
@@ -1090,46 +1343,46 @@ fn extract_clean_chunk_w8<const HASH_BITS: u32, const K: usize>(
 
     let mut idx = 8usize;
     for ch in &chunks[1..] {
-        let (nf, nr, kv) = hash_8_wide_keys!(
-            fwd, rc, ch, idx, kmer_mask, rc_shift2, HASH_BITS, hash_mask, s1_h, s2_h
+        let (nf, nr, kv, bc) = hash_8_wide_keys!(
+            fwd, rc, ch, idx, kmer_mask, rc_shift2, HASH_BITS, hash_mask, s1_h, s2_h, CHECK_UPPER
         );
         fwd = nf;
         rc = nr;
+        bad |= bc;
+
+        let mut n = out_len & 511;
         let p0 = kv[0];
         let w0 = s1.min(p0);
+        buf[n] = w0;
+        n += usize::from(w0 != prev);
         let p1 = p0.min(kv[1]);
         let w1 = s2.min(p1);
+        buf[n] = w1;
+        n += usize::from(w1 != w0);
         let p2 = p1.min(kv[2]);
         let w2 = s3.min(p2);
+        buf[n] = w2;
+        n += usize::from(w2 != w1);
         let p3 = p2.min(kv[3]);
         let w3 = s4.min(p3);
+        buf[n] = w3;
+        n += usize::from(w3 != w2);
         let p4 = p3.min(kv[4]);
         let w4 = s5.min(p4);
+        buf[n] = w4;
+        n += usize::from(w4 != w3);
         let p5 = p4.min(kv[5]);
         let w5 = s6.min(p5);
+        buf[n] = w5;
+        n += usize::from(w5 != w4);
         let p6 = p5.min(kv[6]);
         let w6 = s7.min(p6);
-        let w7 = p6.min(kv[7]);
-
-        let dst = &mut buf[out_len..out_len + 8];
-        let mut n = 0usize;
-        dst[n] = w0;
-        n += usize::from(w0 != prev);
-        dst[n] = w1;
-        n += usize::from(w1 != w0);
-        dst[n] = w2;
-        n += usize::from(w2 != w1);
-        dst[n] = w3;
-        n += usize::from(w3 != w2);
-        dst[n] = w4;
-        n += usize::from(w4 != w3);
-        dst[n] = w5;
-        n += usize::from(w5 != w4);
-        dst[n] = w6;
+        buf[n] = w6;
         n += usize::from(w6 != w5);
-        dst[n] = w7;
+        let w7 = p6.min(kv[7]);
+        buf[n] = w7;
         n += usize::from(w7 != w6);
-        out_len += n;
+        out_len = n;
         prev = w7;
 
         s7 = kv[7];
@@ -1143,16 +1396,28 @@ fn extract_clean_chunk_w8<const HASH_BITS: u32, const K: usize>(
     }
 
     if !rem.is_empty() {
+        let rlen = rem.len();
+        let last8: &[u8; 8] = rest[rest.len() - 8..].try_into().unwrap();
+        let (p8, r8, bc) = if CHECK_UPPER {
+            decode_8_swar_checked(last8)
+        } else {
+            let (p, r) = decode_8_swar(last8);
+            (p, r, 0)
+        };
+        bad |= bc;
+        let shift = 2 * rlen;
+        let p_tail = p8 & ((1u64 << shift) - 1);
+        let r_tail = r8 >> (16 - shift);
+        let fw = (fwd << shift) | p_tail;
+        let rw = rc | (r_tail << rc_shift2);
         let suff = [s1, s2, s3, s4, s5, s6, s7];
         let mut p = u64::MAX;
-        let dst = &mut buf[out_len..out_len + 8];
-        let mut n = 0usize;
-        for (j, &b) in rem.iter().enumerate() {
-            let c = ASCII_TO_2BIT[b as usize] as u64;
-            fwd = ((fwd << 2) | c) & kmer_mask;
-            rc = (rc >> 2) | ((3 ^ c) << rc_shift);
-            let is_rc = rc < fwd;
-            let canon = if is_rc { rc } else { fwd };
+        let mut n = out_len & 511;
+        for (j, &sv) in suff.iter().enumerate().take(rlen) {
+            let f = (fw >> (shift - 2 - 2 * j)) & kmer_mask;
+            let r = (rw >> (2 + 2 * j)) & kmer_mask;
+            let is_rc = r < f;
+            let canon = if is_rc { r } else { f };
             let h = if HASH_BITS == 38 {
                 mix_bits_38(canon)
             } else if HASH_BITS == 54 {
@@ -1161,24 +1426,37 @@ fn extract_clean_chunk_w8<const HASH_BITS: u32, const K: usize>(
                 mix_bits_hoisted(canon, hash_mask, s1_h, s2_h)
             };
             p = p.min(pack_read_min_key(h, idx + j, is_rc));
-            let wv = suff[j].min(p);
-            dst[n] = wv;
+            let wv = sv.min(p);
+            buf[n] = wv;
             n += usize::from(wv != prev);
             prev = wv;
         }
-        out_len += n;
+        out_len = n;
     }
 
-    let first_pos = unpack_read_min_key(buf[0], base_pos).pos;
-    let start_idx = usize::from(first_pos == *last_emitted_pos);
-    if start_idx < out_len {
+    if CHECK_UPPER && bad != 0 {
+        return false;
+    }
+
+    if SINGLE_CHUNK {
         out.extend(
-            buf[start_idx..out_len]
+            buf[..out_len]
                 .iter()
                 .map(|&key| unpack_read_min_key(key, base_pos)),
         );
-        *last_emitted_pos = unpack_read_min_key(buf[out_len - 1], base_pos).pos;
+    } else {
+        let first_pos = unpack_read_min_key(buf[0], base_pos).pos;
+        let start_idx = usize::from(first_pos == *last_emitted_pos);
+        if start_idx < out_len {
+            out.extend(
+                buf[start_idx..out_len]
+                    .iter()
+                    .map(|&key| unpack_read_min_key(key, base_pos)),
+            );
+            *last_emitted_pos = unpack_read_min_key(buf[out_len - 1], base_pos).pos;
+        }
     }
+    true
 }
 
 /// General compact monotonic-deque extractor over a clean run for arbitrary `(k, w, hash_bits)`.

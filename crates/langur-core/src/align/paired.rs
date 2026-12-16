@@ -22,7 +22,7 @@ use crate::align::{
 use crate::index::format::SLOT_HAS_DECOY_BIT;
 use crate::index::{MmapIndex, PackedSeedHit, SeedHitKind};
 use crate::seq::{
-    append_normalized, append_revcomp_normalized, is_clean_upper_acgt, ReadMinimizer,
+    append_normalized, is_clean_upper_acgt, write_revcomp_maybe_clean, ReadMinimizer,
 };
 use smallvec::SmallVec;
 
@@ -58,17 +58,8 @@ fn try_fast_inline_pair(
         return None;
     }
 
-    let hash_bits = idx.hash_bits();
-    let r1_seq = if r1_clean { r1_raw } else { &scratch.fwd_norm };
-    let r2_seq = if r2_clean { r2_raw } else { &scratch.r2_fwd_norm };
     scratch.seed.decoy_mins_fresh = false;
     scratch.seed_r2.decoy_mins_fresh = false;
-    scratch
-        .seed
-        .extract_minimizers(r1_seq, k, w, hash_bits, r1_has_n);
-    scratch
-        .seed_r2
-        .extract_minimizers(r2_seq, k, w, hash_bits, r2_has_n);
 
     let m1 = &scratch.seed.mins;
     let m2 = &scratch.seed_r2.mins;
@@ -483,8 +474,7 @@ fn try_fast_inline_pair(
     let q1: &[u8] = if r1_sense {
         if r1_clean { r1_raw } else { &scratch.fwd_norm }
     } else {
-        scratch.rc_norm.clear();
-        append_revcomp_normalized(r1_raw, &mut scratch.rc_norm);
+        write_revcomp_maybe_clean(r1_raw, r1_clean, &mut scratch.rc_norm);
         &scratch.rc_norm
     };
     let max_r1 = (r1_len as i32) * cfg.match_score;
@@ -512,8 +502,7 @@ fn try_fast_inline_pair(
     let q2: &[u8] = if expected_r2_sense {
         if r2_clean { r2_raw } else { &scratch.r2_fwd_norm }
     } else {
-        scratch.r2_rc_norm.clear();
-        append_revcomp_normalized(r2_raw, &mut scratch.r2_rc_norm);
+        write_revcomp_maybe_clean(r2_raw, r2_clean, &mut scratch.r2_rc_norm);
         &scratch.r2_rc_norm
     };
     let min_r2 = min_valid_score(r2_len, cfg);
@@ -586,6 +575,48 @@ fn try_fast_inline_pair(
     Some(PairedAlignOutcome::Mapped(pairs))
 }
 
+/// Validate strict uppercase `{A,C,G,T}` and extract read minimizers in one pass over `raw`
+/// on the `w == 8` SWAR fast path, falling back cleanly to `append_normalized` + general
+/// extraction on non-clean reads, short reads (`len < k`), or non-`w == 8` indexes.
+#[inline]
+fn extract_and_validate_mate(
+    raw: &[u8],
+    k: usize,
+    w: usize,
+    hash_bits: u32,
+    fwd_norm: &mut Vec<u8>,
+    seed: &mut crate::align::seed::SeedScratch,
+) -> (bool, bool) {
+    if raw.len() >= k {
+        if let Some(is_clean) = seed.try_extract_clean_upper_minimizers_w8(raw, k, w, hash_bits) {
+            if is_clean {
+                return (true, false);
+            }
+            fwd_norm.clear();
+            let has_n = append_normalized(raw, fwd_norm);
+            seed.extract_minimizers(fwd_norm, k, w, hash_bits, has_n);
+            return (false, has_n);
+        }
+        let (clean, has_n) = if is_clean_upper_acgt(raw) {
+            (true, false)
+        } else {
+            fwd_norm.clear();
+            (false, append_normalized(raw, fwd_norm))
+        };
+        let seq = if clean { raw } else { fwd_norm.as_slice() };
+        seed.extract_minimizers(seq, k, w, hash_bits, has_n);
+        (clean, has_n)
+    } else {
+        seed.mins.clear();
+        if is_clean_upper_acgt(raw) {
+            (true, false)
+        } else {
+            fwd_norm.clear();
+            (false, append_normalized(raw, fwd_norm))
+        }
+    }
+}
+
 /// Align a paired-end read pair `(r1_raw, r2_raw)` concordantly to the `.lidx` index
 /// with zero per-pair scratch clones or hash-map allocations.
 pub fn align_paired_reads(
@@ -595,7 +626,8 @@ pub fn align_paired_reads(
     cfg: &AlignConfig,
     scratch: &mut AlignScratch,
 ) -> PairedAlignOutcome {
-    let k = idx.header().minimizer_k as usize;
+    let h = idx.header();
+    let k = h.minimizer_k as usize;
     const MIN_RESCUE_MATE_LEN: usize = 12;
     if (r1_raw.len() < k && r2_raw.len() < k)
         || r1_raw.len() < MIN_RESCUE_MATE_LEN
@@ -606,18 +638,24 @@ pub fn align_paired_reads(
         return PairedAlignOutcome::Unmapped;
     }
 
-    let (r1_clean, r1_has_n) = if is_clean_upper_acgt(r1_raw) {
-        (true, false)
-    } else {
-        scratch.fwd_norm.clear();
-        (false, append_normalized(r1_raw, &mut scratch.fwd_norm))
-    };
-    let (r2_clean, r2_has_n) = if is_clean_upper_acgt(r2_raw) {
-        (true, false)
-    } else {
-        scratch.r2_fwd_norm.clear();
-        (false, append_normalized(r2_raw, &mut scratch.r2_fwd_norm))
-    };
+    let w = h.minimizer_w as usize;
+    let hash_bits = idx.hash_bits();
+    let (r1_clean, r1_has_n) = extract_and_validate_mate(
+        r1_raw,
+        k,
+        w,
+        hash_bits,
+        &mut scratch.fwd_norm,
+        &mut scratch.seed,
+    );
+    let (r2_clean, r2_has_n) = extract_and_validate_mate(
+        r2_raw,
+        k,
+        w,
+        hash_bits,
+        &mut scratch.r2_fwd_norm,
+        &mut scratch.seed_r2,
+    );
     let r1_len = if r1_clean { r1_raw.len() } else { scratch.fwd_norm.len() };
     let r2_len = if r2_clean { r2_raw.len() } else { scratch.r2_fwd_norm.len() };
 
@@ -640,7 +678,7 @@ pub fn align_paired_reads(
     };
 
     let probed = r1_len >= 80 && r2_len >= 80;
-    let n_matched = if probed {
+    if probed {
         if let Some(fast) = try_fast_inline_pair(
             idx,
             r1_raw,
@@ -658,52 +696,20 @@ pub fn align_paired_reads(
         ) {
             return fast;
         }
-        collect_paired_seeds_from_mins(
-            idx,
-            r1_len as u32,
-            r1_allow_sense,
-            r1_allow_anti,
-            r2_len as u32,
-            r2_allow_sense,
-            r2_allow_anti,
-            cfg.pair_is_rc,
-            cfg.max_gene_candidates,
-            &mut scratch.seed,
-            &mut scratch.seed_r2,
-        )
-    } else {
-        let w = idx.header().minimizer_w as usize;
-        let hash_bits = idx.hash_bits();
-        if r1_len >= k {
-            let r1_seq = if r1_clean { r1_raw } else { &scratch.fwd_norm };
-            scratch
-                .seed
-                .extract_minimizers(r1_seq, k, w, hash_bits, r1_has_n);
-        } else {
-            scratch.seed.mins.clear();
-        }
-        if r2_len >= k {
-            let r2_seq = if r2_clean { r2_raw } else { &scratch.r2_fwd_norm };
-            scratch
-                .seed_r2
-                .extract_minimizers(r2_seq, k, w, hash_bits, r2_has_n);
-        } else {
-            scratch.seed_r2.mins.clear();
-        }
-        collect_paired_seeds_from_mins(
-            idx,
-            r1_len as u32,
-            r1_allow_sense,
-            r1_allow_anti,
-            r2_len as u32,
-            r2_allow_sense,
-            r2_allow_anti,
-            cfg.pair_is_rc,
-            cfg.max_gene_candidates,
-            &mut scratch.seed,
-            &mut scratch.seed_r2,
-        )
-    };
+    }
+    let n_matched = collect_paired_seeds_from_mins(
+        idx,
+        r1_len as u32,
+        r1_allow_sense,
+        r1_allow_anti,
+        r2_len as u32,
+        r2_allow_sense,
+        r2_allow_anti,
+        cfg.pair_is_rc,
+        cfg.max_gene_candidates,
+        &mut scratch.seed,
+        &mut scratch.seed_r2,
+    );
     if scratch.seed.gene_candidates.is_empty() && scratch.seed_r2.gene_candidates.is_empty() {
         return PairedAlignOutcome::Unmapped;
     }
@@ -780,8 +786,7 @@ pub fn align_paired_reads(
                 if r2_clean { r2_raw } else { &scratch.r2_fwd_norm }
             } else {
                 if !r2_rc_ready {
-                    scratch.r2_rc_norm.clear();
-                    append_revcomp_normalized(r2_raw, &mut scratch.r2_rc_norm);
+                    write_revcomp_maybe_clean(r2_raw, r2_clean, &mut scratch.r2_rc_norm);
                     r2_rc_ready = true;
                 }
                 &scratch.r2_rc_norm
@@ -825,8 +830,7 @@ pub fn align_paired_reads(
                 if r1_clean { r1_raw } else { &scratch.fwd_norm }
             } else {
                 if !r1_rc_ready {
-                    scratch.rc_norm.clear();
-                    append_revcomp_normalized(r1_raw, &mut scratch.rc_norm);
+                    write_revcomp_maybe_clean(r1_raw, r1_clean, &mut scratch.rc_norm);
                     r1_rc_ready = true;
                 }
                 &scratch.rc_norm
@@ -870,8 +874,7 @@ pub fn align_paired_reads(
                 if r1_clean { r1_raw } else { &scratch.fwd_norm }
             } else {
                 if !r1_rc_ready {
-                    scratch.rc_norm.clear();
-                    append_revcomp_normalized(r1_raw, &mut scratch.rc_norm);
+                    write_revcomp_maybe_clean(r1_raw, r1_clean, &mut scratch.rc_norm);
                     r1_rc_ready = true;
                 }
                 &scratch.rc_norm
@@ -917,8 +920,7 @@ pub fn align_paired_reads(
                 if r2_clean { r2_raw } else { &scratch.r2_fwd_norm }
             } else {
                 if !r2_rc_ready {
-                    scratch.r2_rc_norm.clear();
-                    append_revcomp_normalized(r2_raw, &mut scratch.r2_rc_norm);
+                    write_revcomp_maybe_clean(r2_raw, r2_clean, &mut scratch.r2_rc_norm);
                     r2_rc_ready = true;
                 }
                 &scratch.r2_rc_norm
@@ -1164,8 +1166,7 @@ pub fn align_paired_reads(
                                 if r2_clean { r2_raw } else { &scratch.r2_fwd_norm }
                             } else {
                                 if !r2_rc_ready {
-                                    scratch.r2_rc_norm.clear();
-                                    append_revcomp_normalized(r2_raw, &mut scratch.r2_rc_norm);
+                                    write_revcomp_maybe_clean(r2_raw, r2_clean, &mut scratch.r2_rc_norm);
                                     r2_rc_ready = true;
                                 }
                                 &scratch.r2_rc_norm
@@ -1242,8 +1243,7 @@ pub fn align_paired_reads(
                                 if r1_clean { r1_raw } else { &scratch.fwd_norm }
                             } else {
                                 if !r1_rc_ready {
-                                    scratch.rc_norm.clear();
-                                    append_revcomp_normalized(r1_raw, &mut scratch.rc_norm);
+                                    write_revcomp_maybe_clean(r1_raw, r1_clean, &mut scratch.rc_norm);
                                     r1_rc_ready = true;
                                 }
                                 &scratch.rc_norm
@@ -1292,8 +1292,7 @@ pub fn align_paired_reads(
                                     if r2_clean { r2_raw } else { &scratch.r2_fwd_norm }
                                 } else {
                                     if !r2_rc_ready {
-                                        scratch.r2_rc_norm.clear();
-                                        append_revcomp_normalized(r2_raw, &mut scratch.r2_rc_norm);
+                                        write_revcomp_maybe_clean(r2_raw, r2_clean, &mut scratch.r2_rc_norm);
                                         r2_rc_ready = true;
                                     }
                                     &scratch.r2_rc_norm
@@ -1353,8 +1352,7 @@ pub fn align_paired_reads(
                                     if r1_clean { r1_raw } else { &scratch.fwd_norm }
                                 } else {
                                     if !r1_rc_ready {
-                                        scratch.rc_norm.clear();
-                                        append_revcomp_normalized(r1_raw, &mut scratch.rc_norm);
+                                        write_revcomp_maybe_clean(r1_raw, r1_clean, &mut scratch.rc_norm);
                                         r1_rc_ready = true;
                                     }
                                     &scratch.rc_norm
@@ -1398,8 +1396,7 @@ pub fn align_paired_reads(
                                     if r1_clean { r1_raw } else { &scratch.fwd_norm }
                                 } else {
                                     if !r1_rc_ready {
-                                        scratch.rc_norm.clear();
-                                        append_revcomp_normalized(r1_raw, &mut scratch.rc_norm);
+                                        write_revcomp_maybe_clean(r1_raw, r1_clean, &mut scratch.rc_norm);
                                         r1_rc_ready = true;
                                     }
                                     &scratch.rc_norm
@@ -1459,8 +1456,7 @@ pub fn align_paired_reads(
                                     if r2_clean { r2_raw } else { &scratch.r2_fwd_norm }
                                 } else {
                                     if !r2_rc_ready {
-                                        scratch.r2_rc_norm.clear();
-                                        append_revcomp_normalized(r2_raw, &mut scratch.r2_rc_norm);
+                                        write_revcomp_maybe_clean(r2_raw, r2_clean, &mut scratch.r2_rc_norm);
                                         r2_rc_ready = true;
                                     }
                                     &scratch.r2_rc_norm
@@ -1507,8 +1503,7 @@ pub fn align_paired_reads(
                                 if r2_clean { r2_raw } else { &scratch.r2_fwd_norm }
                             } else {
                                 if !r2_rc_ready {
-                                    scratch.r2_rc_norm.clear();
-                                    append_revcomp_normalized(r2_raw, &mut scratch.r2_rc_norm);
+                                    write_revcomp_maybe_clean(r2_raw, r2_clean, &mut scratch.r2_rc_norm);
                                     r2_rc_ready = true;
                                 }
                                 &scratch.r2_rc_norm
@@ -1606,8 +1601,7 @@ pub fn align_paired_reads(
                                 if r1_clean { r1_raw } else { &scratch.fwd_norm }
                             } else {
                                 if !r1_rc_ready {
-                                    scratch.rc_norm.clear();
-                                    append_revcomp_normalized(r1_raw, &mut scratch.rc_norm);
+                                    write_revcomp_maybe_clean(r1_raw, r1_clean, &mut scratch.rc_norm);
                                     r1_rc_ready = true;
                                 }
                                 &scratch.rc_norm
@@ -1701,8 +1695,7 @@ pub fn align_paired_reads(
                                 if r1_clean { r1_raw } else { &scratch.fwd_norm }
                             } else {
                                 if !r1_rc_ready {
-                                    scratch.rc_norm.clear();
-                                    append_revcomp_normalized(r1_raw, &mut scratch.rc_norm);
+                                    write_revcomp_maybe_clean(r1_raw, r1_clean, &mut scratch.rc_norm);
                                     r1_rc_ready = true;
                                 }
                                 &scratch.rc_norm
@@ -1801,8 +1794,7 @@ pub fn align_paired_reads(
                                 if r2_clean { r2_raw } else { &scratch.r2_fwd_norm }
                             } else {
                                 if !r2_rc_ready {
-                                    scratch.r2_rc_norm.clear();
-                                    append_revcomp_normalized(r2_raw, &mut scratch.r2_rc_norm);
+                                    write_revcomp_maybe_clean(r2_raw, r2_clean, &mut scratch.r2_rc_norm);
                                     r2_rc_ready = true;
                                 }
                                 &scratch.r2_rc_norm
@@ -2043,8 +2035,7 @@ pub fn align_paired_reads(
                                 if r1_clean { r1_raw } else { &scratch.fwd_norm }
                             } else {
                                 if !r1_rc_ready {
-                                    scratch.rc_norm.clear();
-                                    append_revcomp_normalized(r1_raw, &mut scratch.rc_norm);
+                                    write_revcomp_maybe_clean(r1_raw, r1_clean, &mut scratch.rc_norm);
                                     r1_rc_ready = true;
                                 }
                                 &scratch.rc_norm
@@ -2069,8 +2060,7 @@ pub fn align_paired_reads(
                             if r2_clean { r2_raw } else { &scratch.r2_fwd_norm }
                         } else {
                             if !r2_rc_ready {
-                                scratch.r2_rc_norm.clear();
-                                append_revcomp_normalized(r2_raw, &mut scratch.r2_rc_norm);
+                                write_revcomp_maybe_clean(r2_raw, r2_clean, &mut scratch.r2_rc_norm);
                                 r2_rc_ready = true;
                             }
                             &scratch.r2_rc_norm
@@ -2111,8 +2101,7 @@ pub fn align_paired_reads(
                         if r1_clean { r1_raw } else { &scratch.fwd_norm }
                     } else {
                         if !r1_rc_ready {
-                            scratch.rc_norm.clear();
-                            append_revcomp_normalized(r1_raw, &mut scratch.rc_norm);
+                            write_revcomp_maybe_clean(r1_raw, r1_clean, &mut scratch.rc_norm);
                             r1_rc_ready = true;
                         }
                         &scratch.rc_norm
@@ -2139,8 +2128,7 @@ pub fn align_paired_reads(
                         if r2_clean { r2_raw } else { &scratch.r2_fwd_norm }
                     } else {
                         if !r2_rc_ready {
-                            scratch.r2_rc_norm.clear();
-                            append_revcomp_normalized(r2_raw, &mut scratch.r2_rc_norm);
+                            write_revcomp_maybe_clean(r2_raw, r2_clean, &mut scratch.r2_rc_norm);
                             r2_rc_ready = true;
                         }
                         &scratch.r2_rc_norm
@@ -2173,8 +2161,7 @@ pub fn align_paired_reads(
                         if r2_clean { r2_raw } else { &scratch.r2_fwd_norm }
                     } else {
                         if !r2_rc_ready {
-                            scratch.r2_rc_norm.clear();
-                            append_revcomp_normalized(r2_raw, &mut scratch.r2_rc_norm);
+                            write_revcomp_maybe_clean(r2_raw, r2_clean, &mut scratch.r2_rc_norm);
                             r2_rc_ready = true;
                         }
                         &scratch.r2_rc_norm
@@ -2201,8 +2188,7 @@ pub fn align_paired_reads(
                         if r1_clean { r1_raw } else { &scratch.fwd_norm }
                     } else {
                         if !r1_rc_ready {
-                            scratch.rc_norm.clear();
-                            append_revcomp_normalized(r1_raw, &mut scratch.rc_norm);
+                            write_revcomp_maybe_clean(r1_raw, r1_clean, &mut scratch.rc_norm);
                             r1_rc_ready = true;
                         }
                         &scratch.rc_norm
@@ -3626,8 +3612,7 @@ fn try_rescue_unseeded_mate(
             if r1_clean { r1_raw } else { &scratch.fwd_norm }
         } else {
             if !*r1_rc_ready {
-                scratch.rc_norm.clear();
-                append_revcomp_normalized(r1_raw, &mut scratch.rc_norm);
+                write_revcomp_maybe_clean(r1_raw, r1_clean, &mut scratch.rc_norm);
                 *r1_rc_ready = true;
             }
             &scratch.rc_norm
@@ -3653,8 +3638,7 @@ fn try_rescue_unseeded_mate(
             if r2_clean { r2_raw } else { &scratch.r2_fwd_norm }
         } else {
             if !*r2_rc_ready {
-                scratch.r2_rc_norm.clear();
-                append_revcomp_normalized(r2_raw, &mut scratch.r2_rc_norm);
+                write_revcomp_maybe_clean(r2_raw, r2_clean, &mut scratch.r2_rc_norm);
                 *r2_rc_ready = true;
             }
             &scratch.r2_rc_norm
@@ -3722,8 +3706,7 @@ fn try_rescue_unseeded_mate(
             if r2_clean { r2_raw } else { &scratch.r2_fwd_norm }
         } else {
             if !*r2_rc_ready {
-                scratch.r2_rc_norm.clear();
-                append_revcomp_normalized(r2_raw, &mut scratch.r2_rc_norm);
+                write_revcomp_maybe_clean(r2_raw, r2_clean, &mut scratch.r2_rc_norm);
                 *r2_rc_ready = true;
             }
             &scratch.r2_rc_norm
@@ -3749,8 +3732,7 @@ fn try_rescue_unseeded_mate(
             if r1_clean { r1_raw } else { &scratch.fwd_norm }
         } else {
             if !*r1_rc_ready {
-                scratch.rc_norm.clear();
-                append_revcomp_normalized(r1_raw, &mut scratch.rc_norm);
+                write_revcomp_maybe_clean(r1_raw, r1_clean, &mut scratch.rc_norm);
                 *r1_rc_ready = true;
             }
             &scratch.rc_norm

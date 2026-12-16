@@ -5,7 +5,10 @@ use crate::index::format::{
     MinimizerTable, SLOT_HAS_DECOY_BIT,
 };
 use crate::index::{MmapIndex, PackedSeedHit};
-use crate::seq::{extract_read_minimizers, extract_read_minimizers_clean, ReadMinimizer};
+use crate::seq::{
+    extract_read_minimizers, extract_read_minimizers_clean,
+    try_extract_clean_upper_minimizers_w8, ReadMinimizer,
+};
 use smallvec::SmallVec;
 
 /// Maximum anchors retained per `(gene_id, read_is_sense)` candidate (in insertion order).
@@ -265,6 +268,28 @@ impl SeedScratch {
         } else {
             extract_read_minimizers_clean(seq, k, w, hash_bits, &mut self.min_keys, &mut self.mins);
         }
+    }
+
+    /// Single-pass strict uppercase `{A,C,G,T}` validation + `w == 8` minimizer extraction into
+    /// `self.mins`. Returns `None` if `(k, w, hash_bits)` is ineligible for the `w == 8` SWAR
+    /// path, `Some(true)` if `seq` is clean uppercase ACGT and `self.mins` is populated, or
+    /// `Some(false)` if any non-uppercase-ACGT byte was seen.
+    #[inline]
+    pub(crate) fn try_extract_clean_upper_minimizers_w8(
+        &mut self,
+        seq: &[u8],
+        k: usize,
+        w: usize,
+        hash_bits: u32,
+    ) -> Option<bool> {
+        try_extract_clean_upper_minimizers_w8(
+            seq,
+            k,
+            w,
+            hash_bits,
+            &mut self.min_keys,
+            &mut self.mins,
+        )
     }
 
     #[inline]
