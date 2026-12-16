@@ -574,6 +574,399 @@ fn region_contains_adapter(region: &[u8], adapter: &[u8]) -> bool {
     false
 }
 
+/// Fast 2-bit encoding via `(b >> 1) & 3`: `A/a=0, C/c=1, T/t/U/u=2, G/g=3` (N maps to 3,
+/// which only decreases or preserves Hamming distance, guaranteeing zero false negatives).
+#[inline]
+const fn base_2bit_fast(b: u8) -> u32 {
+    ((b >> 1) & 3) as u32
+}
+
+/// Pack 12 DNA bytes into a 24-bit integer (MSB-first, 2 bits per base via `base_2bit_fast`).
+const fn pack12_fast(seq: &[u8], off: usize) -> u32 {
+    let mut acc = 0u32;
+    let mut i = 0usize;
+    while i < 12 {
+        acc = (acc << 2) | base_2bit_fast(seq[off + i]);
+        i += 1;
+    }
+    acc
+}
+
+/// Pack 10 DNA bytes into a 20-bit integer (MSB-first, left-aligned in 24 bits).
+const fn pack10_fast_aligned24(seq: &[u8], off: usize) -> u32 {
+    let mut acc = 0u32;
+    let mut i = 0usize;
+    while i < 10 {
+        acc = (acc << 2) | base_2bit_fast(seq[off + i]);
+        i += 1;
+    }
+    acc << 4
+}
+
+/// Pack 11 DNA bytes into a 22-bit integer (MSB-first, left-aligned in 24 bits).
+const fn pack11_fast_aligned24(seq: &[u8], off: usize) -> u32 {
+    let mut acc = 0u32;
+    let mut i = 0usize;
+    while i < 11 {
+        acc = (acc << 2) | base_2bit_fast(seq[off + i]);
+        i += 1;
+    }
+    acc << 2
+}
+
+const KNOWN_12_SH0: [u32; 5] = [
+    pack12_fast(KNOWN_3P_ADAPTERS[0], 0),
+    pack12_fast(KNOWN_3P_ADAPTERS[1], 0),
+    pack12_fast(KNOWN_3P_ADAPTERS[2], 0),
+    pack12_fast(KNOWN_3P_ADAPTERS[3], 0),
+    pack12_fast(KNOWN_3P_ADAPTERS[4], 0),
+];
+const KNOWN_12_SH1: [u32; 5] = [
+    pack12_fast(KNOWN_3P_ADAPTERS[0], 1),
+    pack12_fast(KNOWN_3P_ADAPTERS[1], 1),
+    pack12_fast(KNOWN_3P_ADAPTERS[2], 1),
+    pack12_fast(KNOWN_3P_ADAPTERS[3], 1),
+    pack12_fast(KNOWN_3P_ADAPTERS[4], 1),
+];
+const KNOWN_12_SH2: [u32; 5] = [
+    pack11_fast_aligned24(KNOWN_3P_ADAPTERS[0], 2),
+    pack11_fast_aligned24(KNOWN_3P_ADAPTERS[1], 2),
+    pack11_fast_aligned24(KNOWN_3P_ADAPTERS[2], 2),
+    pack11_fast_aligned24(KNOWN_3P_ADAPTERS[3], 2),
+    pack12_fast(KNOWN_3P_ADAPTERS[4], 2),
+];
+const KNOWN_4_SH2_12: u32 = pack12_fast(KNOWN_3P_ADAPTERS[4], 2);
+
+/// Exact 2-bit Hamming distance over up to 12 bases (`0x0055_5555` mask).
+#[inline]
+fn hamming12(a: u32, b: u32) -> u32 {
+    let d = a ^ b;
+    ((d | (d >> 1)) & 0x0055_5555).count_ones()
+}
+
+/// Fast 8-byte SWAR poly-G suffix check (`require_anchored_head == false`): returns `true` iff
+/// ANY suffix `raw_seq[pos..]` with `pos >= min_start` and `len >= MIN_POLYG_LEN` has `>= 85%` `G`.
+#[inline]
+fn has_3p_polyg_suffix_fast(raw_seq: &[u8], min_start: usize) -> bool {
+    let n = raw_seq.len();
+    if n < MIN_POLYG_LEN || min_start + MIN_POLYG_LEN > n {
+        return false;
+    }
+    const G_UP: u64 = 0x4747_4747_4747_4747;
+    const G_LO: u64 = 0x6767_6767_6767_6767;
+    const LO: u64 = 0x0101_0101_0101_0101;
+    const HI: u64 = 0x8080_8080_8080_8080;
+
+    let mut g_cnt = 0usize;
+    let mut pos = n;
+    while pos >= min_start + 8 {
+        let next_pos = pos - 8;
+        let w = u64::from_le_bytes(raw_seq[next_pos..pos].try_into().unwrap());
+        let x1 = w ^ G_UP;
+        let m1 = x1.wrapping_sub(LO) & !x1 & HI;
+        let x2 = w ^ G_LO;
+        let m2 = x2.wrapping_sub(LO) & !x2 & HI;
+        let bg = (m1 | m2).count_ones() as usize;
+        let min_slen = (n - pos + 1).max(MIN_POLYG_LEN);
+        if (g_cnt + bg) * 100 >= min_slen * MIN_POLYG_PCT {
+            let mut cur_g = g_cnt;
+            for p in (next_pos..pos).rev() {
+                if matches!(raw_seq[p], b'G' | b'g') {
+                    cur_g += 1;
+                }
+                let slen = n - p;
+                if slen >= MIN_POLYG_LEN && cur_g * 100 >= slen * MIN_POLYG_PCT {
+                    return true;
+                }
+            }
+        }
+        g_cnt += bg;
+        pos = next_pos;
+    }
+    while pos > min_start {
+        pos -= 1;
+        if matches!(raw_seq[pos], b'G' | b'g') {
+            g_cnt += 1;
+        }
+        let slen = n - pos;
+        if slen >= MIN_POLYG_LEN && g_cnt * 100 >= slen * MIN_POLYG_PCT {
+            return true;
+        }
+    }
+    false
+}
+
+/// Fast mismatch check for `tail_sub` (normalized uppercase `A/C/G/T/N`) vs uppercase `adap_sub`.
+#[inline]
+fn prefix_match_fast_upper(tail_sub: &[u8], adap_sub: &[u8], allow_short_end: bool) -> bool {
+    let cmp_len = tail_sub.len().min(adap_sub.len());
+    let max_mm = if cmp_len >= 12 {
+        2usize
+    } else if cmp_len >= 9 {
+        1usize
+    } else if cmp_len >= 6 && allow_short_end && tail_sub.len() == cmp_len {
+        0usize
+    } else {
+        return false;
+    };
+    if cmp_len >= 8 {
+        const MASK_7F: u64 = 0x7F7F_7F7F_7F7F_7F7F;
+        const HI_BITS: u64 = 0x8080_8080_8080_8080;
+        let tw = u64::from_le_bytes(tail_sub[0..8].try_into().unwrap());
+        let aw = u64::from_le_bytes(adap_sub[0..8].try_into().unwrap());
+        let diff = tw ^ aw;
+        let mm8 = ((((diff & MASK_7F) + MASK_7F) | diff) & HI_BITS).count_ones() as usize;
+        if mm8 > max_mm {
+            return false;
+        }
+        let mut mm = mm8;
+        for i in 8..cmp_len {
+            if tail_sub[i] != adap_sub[i] {
+                mm += 1;
+                if mm > max_mm {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+    for i in 0..cmp_len {
+        if tail_sub[i] != adap_sub[i] {
+            return false;
+        }
+    }
+    true
+}
+
+#[cold]
+#[inline(never)]
+fn verify_window_known(
+    raw_seq: &[u8],
+    w: usize,
+    start: usize,
+    rolling: u32,
+    custom_known_idx: Option<usize>,
+) -> bool {
+    for ai in 0..5 {
+        if hamming12(rolling, KNOWN_12_SH0[ai]) <= 3 {
+            let adap = KNOWN_3P_ADAPTERS[ai];
+            let is_ck = custom_known_idx == Some(ai);
+            if w >= start
+                && (prefix_match_fast_upper(&raw_seq[w..], adap, true)
+                    || (is_ck && prefix_match_fast_upper(&raw_seq[w..], &adap[..12], true)))
+            {
+                return true;
+            }
+            if w + 1 >= start
+                && (prefix_match_fast_upper(&raw_seq[w + 1..], &adap[1..], true)
+                    || (is_ck && prefix_match_fast_upper(&raw_seq[w + 1..], &adap[1..12], true)))
+            {
+                return true;
+            }
+            if w + 2 >= start
+                && (prefix_match_fast_upper(&raw_seq[w + 2..], &adap[2..], false)
+                    || (is_ck && prefix_match_fast_upper(&raw_seq[w + 2..], &adap[2..12], false)))
+            {
+                return true;
+            }
+        }
+    }
+    w >= start
+        && hamming12(rolling, KNOWN_4_SH2_12) <= 2
+        && prefix_match_fast_upper(&raw_seq[w..], &KNOWN_3P_ADAPTERS[4][2..], false)
+}
+
+#[cold]
+#[inline(never)]
+fn verify_tail_pos(sub: &[u8], detected_custom: Option<&[u8; 12]>) -> bool {
+    for &adap in KNOWN_3P_ADAPTERS {
+        if prefix_match_fast_upper(sub, adap, true)
+            || prefix_match_fast_upper(sub, &adap[1..], true)
+            || prefix_match_fast_upper(sub, &adap[2..], false)
+        {
+            return true;
+        }
+    }
+    if let Some(custom) = detected_custom {
+        if prefix_match_fast_upper(sub, custom, true)
+            || prefix_match_fast_upper(sub, &custom[1..], true)
+            || prefix_match_fast_upper(sub, &custom[2..], false)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Single-pass branchless 24-bit rolling Hamming pre-filter for `verify_raw_3p_adapter_or_polyg_in_read`:
+/// mathematically zero false negatives across all `a_shift in 0..=2`, `t_shift in 0..=2`,
+/// `back in 0..=8`, short `6..=11 bp` ends, `'N'` bases, custom 12-mers, and 3' poly-G.
+/// Requires `raw_seq` to be normalized uppercase `A/C/G/T/N` (guaranteed in `align_paired_reads`).
+#[inline]
+pub(crate) fn has_exact_3p_adapter_or_polyg(
+    raw_seq: &[u8],
+    detected_custom: Option<&[u8; 12]>,
+) -> bool {
+    let n = raw_seq.len();
+    let start = MIN_RESCUE_ALIGNED_BP as usize;
+    if n < start + (MIN_RESCUE_CLIP_BP as usize) {
+        return false;
+    }
+    if has_3p_polyg_suffix_fast(raw_seq, start) {
+        return true;
+    }
+
+    // Very short reads (`36..=39 bp`): only `<= 4` candidate positions, check directly.
+    let scan_start = start - 2; // 28
+    if n < scan_start + 12 {
+        for p in start..=(n - (MIN_RESCUE_CLIP_BP as usize)) {
+            if verify_tail_pos(&raw_seq[p..], detected_custom) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    let custom_known_idx: Option<usize> = detected_custom.and_then(|c| {
+        KNOWN_3P_ADAPTERS
+            .iter()
+            .position(|k| k.len() >= 12 && &k[..12] == c.as_slice())
+    });
+    let extra_custom: Option<(&[u8; 12], u32)> = match (detected_custom, custom_known_idx) {
+        (Some(c), None) => {
+            if !c.iter().all(|b| matches!(b, b'A' | b'C' | b'G' | b'T')) {
+                return true;
+            }
+            Some((c, pack12_fast(c, 0)))
+        }
+        _ => None,
+    };
+
+    let mut rolling = 0u32;
+    for &b in &raw_seq[scan_start..scan_start + 11] {
+        rolling = (rolling << 2) | base_2bit_fast(b);
+    }
+
+    let k0 = KNOWN_12_SH0[0];
+    let k1 = KNOWN_12_SH0[1];
+    let k2 = KNOWN_12_SH0[2];
+    let k3 = KNOWN_12_SH0[3];
+    let k4 = KNOWN_12_SH0[4];
+    let k4_2 = KNOWN_4_SH2_12;
+
+    if let Some((custom, kc)) = extra_custom {
+        for (off, &b) in raw_seq[scan_start + 11..].iter().enumerate() {
+            rolling = ((rolling << 2) | base_2bit_fast(b)) & 0x00FF_FFFF;
+            let hit = (hamming12(rolling, k0) <= 3)
+                | (hamming12(rolling, k1) <= 3)
+                | (hamming12(rolling, k2) <= 3)
+                | (hamming12(rolling, k3) <= 3)
+                | (hamming12(rolling, k4) <= 3)
+                | (hamming12(rolling, k4_2) <= 2)
+                | (hamming12(rolling, kc) <= 3);
+            if hit {
+                let w = scan_start + off;
+                if verify_window_known(raw_seq, w, start, rolling, None) {
+                    return true;
+                }
+                if hamming12(rolling, kc) <= 3
+                    && ((w >= start && prefix_match_fast_upper(&raw_seq[w..], custom, true))
+                        || (w + 1 >= start
+                            && prefix_match_fast_upper(&raw_seq[w + 1..], &custom[1..], true))
+                        || (w + 2 >= start
+                            && prefix_match_fast_upper(&raw_seq[w + 2..], &custom[2..], false)))
+                {
+                    return true;
+                }
+            }
+        }
+    } else {
+        for (off, &b) in raw_seq[scan_start + 11..].iter().enumerate() {
+            rolling = ((rolling << 2) | base_2bit_fast(b)) & 0x00FF_FFFF;
+            let hit = (hamming12(rolling, k0) <= 3)
+                | (hamming12(rolling, k1) <= 3)
+                | (hamming12(rolling, k2) <= 3)
+                | (hamming12(rolling, k3) <= 3)
+                | (hamming12(rolling, k4) <= 3)
+                | (hamming12(rolling, k4_2) <= 2);
+            if hit {
+                let w = scan_start + off;
+                if verify_window_known(raw_seq, w, start, rolling, custom_known_idx) {
+                    return true;
+                }
+            }
+        }
+    }
+
+    // Check short 6..=8 bp tails (exact 0-mm match, `a_shift in 0..=1`) and 9..=11 bp tails
+    // (`<= 1 mm`, `a_shift in 0..=2`) using `rolling` (already holds `raw_seq[n - 12 .. n]`).
+    let custom_tails = extra_custom.map(|(_, c0)| {
+        let c = detected_custom.unwrap();
+        (c0, pack11_fast_aligned24(c, 1), pack10_fast_aligned24(c, 2))
+    });
+    for rem in 6..=8usize {
+        let p = n - rem;
+        if p < start {
+            continue;
+        }
+        let sh = 2 * (12 - rem);
+        let tail_bits = (rolling << sh) & 0x00FF_FFFF;
+        let mask = (0x00FF_FFFFu32 << sh) & 0x00FF_FFFF;
+        let mut hit = false;
+        for ai in 0..5 {
+            if tail_bits == (KNOWN_12_SH0[ai] & mask) || tail_bits == (KNOWN_12_SH1[ai] & mask) {
+                hit = true;
+                break;
+            }
+        }
+        if !hit {
+            if let Some((c0, c1, _)) = custom_tails {
+                if tail_bits == (c0 & mask) || tail_bits == (c1 & mask) {
+                    hit = true;
+                }
+            }
+        }
+        if hit && verify_tail_pos(&raw_seq[p..], detected_custom) {
+            return true;
+        }
+    }
+    for rem in 9..=11usize {
+        let p = n - rem;
+        if p < start {
+            continue;
+        }
+        let sh = 2 * (12 - rem);
+        let tail_bits = (rolling << sh) & 0x00FF_FFFF;
+        let mask = (0x00FF_FFFFu32 << sh) & 0x00FF_FFFF;
+        let mut hit = false;
+        for ai in 0..5 {
+            if (hamming12(tail_bits, KNOWN_12_SH0[ai] & mask) <= 1)
+                | (hamming12(tail_bits, KNOWN_12_SH1[ai] & mask) <= 1)
+                | (hamming12(tail_bits, KNOWN_12_SH2[ai] & mask) <= 1)
+            {
+                hit = true;
+                break;
+            }
+        }
+        if !hit {
+            if let Some((c0, c1, c2)) = custom_tails {
+                let mask10 = mask & 0x00FF_FFF0;
+                if (hamming12(tail_bits, c0 & mask) <= 1)
+                    | (hamming12(tail_bits, c1 & mask) <= 1)
+                    | (hamming12(tail_bits & mask10, c2 & mask10) <= 1)
+                {
+                    hit = true;
+                }
+            }
+        }
+        if hit && verify_tail_pos(&raw_seq[p..], detected_custom) {
+            return true;
+        }
+    }
+
+    false
+}
+
 /// Check whether an inward reverse-complement paired-end alignment (`mate_5p` sense, `mate_3p`
 /// antisense) is an exact read-through dovetail pair where both mates align to the same `[start, end]`
 /// CSG span (within `<= 2 bp`), have clean raw 5' ends (`<= 2 bp` clip), and both overhang into

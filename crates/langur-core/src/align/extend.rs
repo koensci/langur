@@ -721,6 +721,355 @@ where
     best
 }
 
+#[derive(Copy, Clone)]
+struct RescueBounds {
+    cur_min_req: i32,
+    normal_min: i32,
+    max_5p_clip: u32,
+    allow_normal_credit: bool,
+    base_rescue_floor: i32,
+    credit_1: i32,
+    credit_2: i32,
+    credit_5p_max: i32,
+    credit_3p_max: i32,
+}
+
+/// Internal 5'-side-first rescue extension for paired-end deferred adapter/dovetail rescue.
+/// Enforces exact `max_5p_clip` early abort and the algebraic 5' lower bound
+/// `min_valid_score(r_len - 6) - (r_len - 6 - len_5p) * match_score` (accounting for
+/// `credit_short_anno_overhang`) before extending the 3' side, with an exact fallback on
+/// multi-anchor candidates when a rescue-pruned anchor could have outscored the best-scoring anchor.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn extend_gene_candidate_rescue<I>(
+    idx: &MmapIndex,
+    gene_id: u32,
+    read_is_sense: bool,
+    anchors: I,
+    q: &[u8],
+    q_has_n: bool,
+    min_req: i32,
+    normal_min: i32,
+    max_5p_clip: u32,
+    allow_normal_via_credit: bool,
+    cfg: &AlignConfig,
+    work: &mut AlignWorkBuf,
+) -> Option<ReadAlignment>
+where
+    I: IntoIterator<Item = GeneAnchor>,
+{
+    let std_bounds = has_standard_score_bounds(cfg);
+    if !std_bounds
+        || cfg.match_score <= 0
+        || cfg.min_score_abs > 0
+        || cfg.min_score_frac > 1.0
+        || q.len() <= (MIN_RESCUE_CLIP_BP as usize)
+    {
+        return extend_gene_candidate_min_score(
+            idx,
+            gene_id,
+            read_is_sense,
+            anchors,
+            q,
+            q_has_n,
+            min_req,
+            cfg,
+            work,
+        );
+    }
+
+    let max_possible = (q.len() as i32) * cfg.match_score;
+    if min_req > max_possible {
+        return None;
+    }
+
+    let nodes = idx.gene_nodes(gene_id);
+    if nodes.is_empty() {
+        return None;
+    }
+    let gene_seq = idx.gene_seq(gene_id);
+    let anno_jncs = idx.gene_anno_junctions(gene_id);
+    let anno_jncs_by_dst = idx.gene_anno_junctions_by_dst(gene_id);
+    let is_pos_strand = idx.genes()[gene_id as usize].is_pos_strand();
+
+    let credit_1 = if cfg.min_anno_overhang > 1 {
+        ((cfg.min_anno_overhang - 1) as i32) * cfg.match_score
+    } else {
+        0
+    };
+    let credit_2 = 2 * credit_1;
+    let credit_5p_max = if cfg.min_anno_overhang > 1 {
+        ((cfg.min_anno_overhang - 1).min(max_5p_clip) as i32) * cfg.match_score
+    } else {
+        0
+    };
+    let credit_3p_max = if cfg.min_anno_overhang > MIN_RESCUE_CLIP_BP {
+        credit_1
+    } else {
+        0
+    };
+    let base_rescue_floor = min_valid_score(q.len() - (MIN_RESCUE_CLIP_BP as usize), cfg);
+    let mut rb = RescueBounds {
+        cur_min_req: min_req.max(0),
+        normal_min,
+        max_5p_clip,
+        allow_normal_credit: allow_normal_via_credit,
+        base_rescue_floor,
+        credit_1,
+        credit_2,
+        credit_5p_max,
+        credit_3p_max,
+    };
+
+    let gapped_drop = cfg.gap_open.max(-37);
+
+    let mut iter = anchors.into_iter();
+    let first_anchor = iter.next()?;
+    let second_anchor = iter.next();
+
+    let mut anc_list: SmallVec<[GeneAnchor; 16]> = SmallVec::new();
+    let mut seen_diags: SmallVec<[(u16, i32); 16]> = SmallVec::new();
+    let mut seen_jncs: SmallVec<[(u16, u16, u32); 8]> = SmallVec::new();
+
+    let single_anchor = if let Some(a2) = second_anchor {
+        for anc in [first_anchor, a2].into_iter().chain(iter) {
+            match anc {
+                GeneAnchor::CsgNode {
+                    node_id,
+                    node_offset,
+                    oriented_read_pos,
+                } => {
+                    let diag = (node_offset as i32) - (oriented_read_pos as i32);
+                    if !seen_diags.contains(&(node_id, diag)) {
+                        seen_diags.push((node_id, diag));
+                        anc_list.push(anc);
+                    }
+                }
+                GeneAnchor::AnnoJunction {
+                    local_jnc_idx,
+                    oriented_jnc_pos,
+                } => {
+                    let jnc = anno_jncs.get(local_jnc_idx as usize)?;
+                    let jkey = (jnc.src_node, jnc.dst_node, oriented_jnc_pos);
+                    if !seen_jncs.contains(&jkey) {
+                        seen_jncs.push(jkey);
+                        anc_list.push(anc);
+                    }
+                }
+            }
+        }
+        if anc_list.len() == 1 {
+            Some(anc_list[0])
+        } else {
+            None
+        }
+    } else {
+        Some(first_anchor)
+    };
+
+    if let Some(only_anchor) = single_anchor {
+        let disable_gap = rb.cur_min_req > max_possible + gapped_drop && cfg.enable_gapped;
+        let mut no_gap_cfg;
+        let eff_cfg: &AlignConfig = if disable_gap {
+            no_gap_cfg = cfg.clone();
+            no_gap_cfg.enable_gapped = false;
+            &no_gap_cfg
+        } else {
+            cfg
+        };
+        let mut aln_opt = match only_anchor {
+            GeneAnchor::CsgNode {
+                node_id,
+                node_offset,
+                oriented_read_pos,
+            } => extend_from_node_anchor_rescue(
+                gene_id,
+                read_is_sense,
+                is_pos_strand,
+                nodes,
+                gene_seq,
+                anno_jncs,
+                anno_jncs_by_dst,
+                node_id,
+                node_offset,
+                oriented_read_pos,
+                q,
+                q_has_n,
+                rb,
+                eff_cfg,
+                work,
+            ),
+            GeneAnchor::AnnoJunction {
+                local_jnc_idx,
+                oriented_jnc_pos,
+            } => {
+                let jnc = anno_jncs.get(local_jnc_idx as usize)?;
+                extend_from_jnc_anchor_rescue(
+                    gene_id,
+                    read_is_sense,
+                    is_pos_strand,
+                    nodes,
+                    gene_seq,
+                    anno_jncs,
+                    anno_jncs_by_dst,
+                    jnc.src_node,
+                    jnc.dst_node,
+                    oriented_jnc_pos,
+                    q,
+                    q_has_n,
+                    rb,
+                    eff_cfg,
+                    work,
+                )
+            }
+        };
+        if let Some(ref mut aln) = aln_opt {
+            credit_short_anno_overhang(aln, q, nodes, gene_seq, anno_jncs, anno_jncs_by_dst, cfg);
+        }
+        return aln_opt.filter(|aln| aln.score >= min_req);
+    }
+
+    seen_diags.clear();
+    seen_jncs.clear();
+    let mut best: Option<ReadAlignment> = None;
+    let mut any_pruned = false;
+    let mut local_cfg = cfg.clone();
+
+    for &anchor in &anc_list {
+        let aln_opt = match anchor {
+            GeneAnchor::CsgNode {
+                node_id,
+                node_offset,
+                oriented_read_pos,
+            } => {
+                let diag = (node_offset as i32) - (oriented_read_pos as i32);
+                if seen_diags.contains(&(node_id, diag)) {
+                    continue;
+                }
+                seen_diags.push((node_id, diag));
+                let prev_gapped = local_cfg.enable_gapped;
+                if rb.cur_min_req > max_possible + gapped_drop {
+                    local_cfg.enable_gapped = false;
+                }
+                let res = extend_from_node_anchor_rescue(
+                    gene_id,
+                    read_is_sense,
+                    is_pos_strand,
+                    nodes,
+                    gene_seq,
+                    anno_jncs,
+                    anno_jncs_by_dst,
+                    node_id,
+                    node_offset,
+                    oriented_read_pos,
+                    q,
+                    q_has_n,
+                    rb,
+                    &local_cfg,
+                    work,
+                );
+                local_cfg.enable_gapped = prev_gapped;
+                res
+            }
+            GeneAnchor::AnnoJunction {
+                local_jnc_idx,
+                oriented_jnc_pos,
+            } => {
+                let jnc = anno_jncs.get(local_jnc_idx as usize)?;
+                if seen_jncs.contains(&(jnc.src_node, jnc.dst_node, oriented_jnc_pos)) {
+                    continue;
+                }
+                seen_jncs.push((jnc.src_node, jnc.dst_node, oriented_jnc_pos));
+                let prev_gapped = local_cfg.enable_gapped;
+                if rb.cur_min_req > max_possible + gapped_drop {
+                    local_cfg.enable_gapped = false;
+                }
+                let res = extend_from_jnc_anchor_rescue(
+                    gene_id,
+                    read_is_sense,
+                    is_pos_strand,
+                    nodes,
+                    gene_seq,
+                    anno_jncs,
+                    anno_jncs_by_dst,
+                    jnc.src_node,
+                    jnc.dst_node,
+                    oriented_jnc_pos,
+                    q,
+                    q_has_n,
+                    rb,
+                    &local_cfg,
+                    work,
+                );
+                local_cfg.enable_gapped = prev_gapped;
+                res
+            }
+        };
+
+        if let Some(mut aln) = aln_opt {
+            credit_short_anno_overhang(
+                &mut aln,
+                q,
+                nodes,
+                gene_seq,
+                anno_jncs,
+                anno_jncs_by_dst,
+                cfg,
+            );
+            let allow_diag_cache = matches!(anchor, GeneAnchor::CsgNode { .. });
+            let mut rpos = aln.soft_left;
+            for (si, seg) in aln.segs.iter().enumerate() {
+                if allow_diag_cache && seg.indels == 0 && seg.read_len > 0 {
+                    let d = (seg.node_offset as i32) - (rpos as i32);
+                    if !seen_diags.contains(&(seg.node_id, d)) {
+                        seen_diags.push((seg.node_id, d));
+                    }
+                }
+                if si > 0 {
+                    let prev_node = aln.segs[si - 1].node_id;
+                    if !seen_jncs.contains(&(prev_node, seg.node_id, rpos)) {
+                        seen_jncs.push((prev_node, seg.node_id, rpos));
+                    }
+                }
+                rpos += seg.read_len;
+            }
+
+            let is_perfect = aln.score >= max_possible;
+            if aln.score >= min_req && best.as_ref().is_none_or(|b| aln.score > b.score) {
+                if aln.score >= max_possible + cfg.gap_open {
+                    local_cfg.enable_gapped = false;
+                }
+                rb.cur_min_req = rb.cur_min_req.max(aln.score.saturating_add(1));
+                best = Some(aln);
+            } else if best.as_ref().is_none_or(|b| aln.score > b.score)
+                && aln.score >= max_possible + cfg.gap_open
+            {
+                local_cfg.enable_gapped = false;
+            }
+            if is_perfect {
+                break;
+            }
+        } else {
+            any_pruned = true;
+        }
+    }
+
+    if best.as_ref().is_some_and(|b| b.score < max_possible) && any_pruned {
+        return extend_gene_candidate_min_score(
+            idx,
+            gene_id,
+            read_is_sense,
+            anc_list.iter().copied(),
+            q,
+            q_has_n,
+            min_req,
+            cfg,
+            work,
+        );
+    }
+
+    best
+}
+
 /// Credit exact-matching `1..(min_anno_overhang)` bp terminal soft-clips that lie flush against an
 /// annotated splice donor/acceptor and match an adjacent annotated exon across an annotated junction.
 ///
@@ -1121,6 +1470,507 @@ fn extend_from_jnc_anchor(
     let right_used: u32 = fwd.segs.iter().map(|s| s.read_len).sum();
     let total_score = rev.score + fwd.score;
     if right_used < min_ov || (min_req >= 0 && total_score < min_req) {
+        return None;
+    }
+
+    let mut segs: SmallVec<[AlignedNodeSeg; 4]> = SmallVec::new();
+    for s in rev.segs.into_iter().rev() {
+        segs.push(s);
+    }
+    for s in fwd.segs {
+        segs.push(s);
+    }
+
+    if !check_stitched_splice_overhangs(is_pos_strand, nodes, anno_jncs, &segs, cfg) {
+        return None;
+    }
+
+    Some(ReadAlignment {
+        gene_id,
+        read_is_sense,
+        soft_left: rev.soft_clip,
+        soft_right: fwd.soft_clip,
+        score: total_score,
+        segs,
+        has_circ: rev.has_circ || fwd.has_circ || dst_node <= src_node,
+        adapter_rescued: false,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn extend_from_node_anchor_rescue(
+    gene_id: u32,
+    read_is_sense: bool,
+    is_pos_strand: bool,
+    nodes: &[NodeRecord],
+    gene_seq: &[u8],
+    anno_jncs: &[crate::index::AnnoJunctionRecord],
+    anno_jncs_by_dst: &[crate::index::AnnoJunctionRecord],
+    anchor_node: u16,
+    anchor_node_off: u32,
+    anchor_rpos: u32,
+    q: &[u8],
+    q_has_n: bool,
+    rb: RescueBounds,
+    cfg: &AlignConfig,
+    work: &mut AlignWorkBuf,
+) -> Option<ReadAlignment> {
+    let q_len = q.len() as u32;
+    let match_sc = cfg.match_score;
+
+    // Single-exon contiguous exact-match fast path (identical to `extend_from_node_anchor`).
+    if q_len > 0 && !q_has_n && anchor_node_off >= anchor_rpos {
+        let start_off = anchor_node_off - anchor_rpos;
+        let nd = &nodes[anchor_node as usize];
+        if start_off + q_len <= nd.len {
+            let s0 = (nd.gene_seq_offset as usize) + (start_off as usize);
+            let max_total = (q_len as i32) * match_sc;
+            if q == &gene_seq[s0..s0 + (q_len as usize)] {
+                if rb.cur_min_req >= 0 && max_total < rb.cur_min_req {
+                    return None;
+                }
+                let mut segs: SmallVec<[AlignedNodeSeg; 4]> = SmallVec::new();
+                segs.push(AlignedNodeSeg {
+                    node_id: anchor_node,
+                    node_offset: start_off,
+                    ref_len: q_len,
+                    read_len: q_len,
+                    matches: q_len,
+                    mismatches: 0,
+                    indels: 0,
+                });
+                return Some(ReadAlignment {
+                    gene_id,
+                    read_is_sense,
+                    soft_left: 0,
+                    soft_right: 0,
+                    score: max_total,
+                    segs,
+                    has_circ: false,
+                    adapter_rescued: false,
+                });
+            }
+            if rb.cur_min_req >= max_total
+                && cfg.mismatch_penalty < match_sc
+                && cfg.ambig_score < match_sc
+                && cfg.gap_open < 0
+                && cfg.gap_extend <= 0
+                && cfg.novel_canonical_penalty <= 0
+                && cfg.novel_noncanonical_penalty <= 0
+            {
+                return None;
+            }
+        }
+    }
+
+    let (len_5p, len_3p) = if read_is_sense {
+        (anchor_rpos, q_len - anchor_rpos)
+    } else {
+        (q_len - anchor_rpos, anchor_rpos)
+    };
+    let can_rescue_len = len_3p >= MIN_RESCUE_CLIP_BP;
+    if !can_rescue_len && !rb.allow_normal_credit {
+        return None;
+    }
+
+    let max_3p = (len_3p as i32) * match_sc;
+    let max_3p_rescue = if can_rescue_len {
+        ((len_3p - MIN_RESCUE_CLIP_BP) as i32) * match_sc
+    } else {
+        0
+    };
+    let min_5p_rescue = if can_rescue_len {
+        let pre = rb.cur_min_req - max_3p_rescue;
+        let post = rb.base_rescue_floor - max_3p_rescue - rb.credit_5p_max - rb.credit_3p_max;
+        pre.max(post)
+    } else {
+        i32::MAX
+    };
+    let min_5p_normal = if rb.allow_normal_credit {
+        (rb.cur_min_req - max_3p).max(rb.normal_min - rb.credit_2 - max_3p)
+    } else {
+        i32::MAX
+    };
+    let min_5p = min_5p_rescue.min(min_5p_normal).max(0);
+    if (len_5p as i32) * match_sc < min_5p {
+        return None;
+    }
+
+    // Extend raw-5' side first.
+    let branch_5p = if len_5p == 0 {
+        ExtBranch {
+            score: 0,
+            segs: SmallVec::new(),
+            soft_clip: 0,
+            has_circ: false,
+        }
+    } else if read_is_sense {
+        extend_backward(
+            is_pos_strand,
+            nodes,
+            gene_seq,
+            anno_jncs_by_dst,
+            anchor_node,
+            anchor_node_off,
+            anchor_rpos,
+            q,
+            q_has_n,
+            min_5p,
+            cfg,
+            work,
+            0,
+        )
+    } else {
+        extend_forward(
+            is_pos_strand,
+            nodes,
+            gene_seq,
+            anno_jncs,
+            anchor_node,
+            anchor_node_off,
+            anchor_rpos,
+            q,
+            q_has_n,
+            min_5p,
+            cfg,
+            work,
+            0,
+        )
+    };
+
+    let c5 = if branch_5p.soft_clip > 0 && branch_5p.soft_clip < cfg.min_anno_overhang {
+        (branch_5p.soft_clip as i32) * match_sc
+    } else {
+        0
+    };
+    let mut rescue_ok = can_rescue_len
+        && branch_5p.soft_clip <= rb.max_5p_clip
+        && branch_5p.score + max_3p_rescue >= rb.cur_min_req
+        && branch_5p.score + c5 + max_3p_rescue + rb.credit_3p_max >= rb.base_rescue_floor;
+    if rescue_ok {
+        let read_5p = len_5p.saturating_sub(branch_5p.soft_clip);
+        let max_read_3p = len_3p - MIN_RESCUE_CLIP_BP;
+        if read_5p + max_read_3p < MIN_RESCUE_ALIGNED_BP {
+            rescue_ok = false;
+        } else {
+            let m5: u32 = branch_5p.segs.iter().map(|s| s.matches).sum();
+            if (m5 + max_read_3p).saturating_mul(100)
+                < (read_5p + max_read_3p).saturating_mul(MIN_RESCUE_IDENTITY_PCT)
+            {
+                rescue_ok = false;
+            }
+        }
+    }
+    let normal_ok = rb.allow_normal_credit
+        && branch_5p.score + max_3p >= rb.cur_min_req
+        && branch_5p.score + c5 + rb.credit_1 + max_3p >= rb.normal_min;
+    if !rescue_ok && !normal_ok {
+        return None;
+    }
+
+    let min_3p_rescue = if rescue_ok {
+        rb.cur_min_req.saturating_sub(branch_5p.score)
+    } else {
+        i32::MAX
+    };
+    let min_3p_normal = if normal_ok {
+        rb.cur_min_req
+            .saturating_sub(branch_5p.score)
+            .max(rb.normal_min.saturating_sub(branch_5p.score + c5 + rb.credit_1))
+    } else {
+        i32::MAX
+    };
+    let min_3p = min_3p_rescue.min(min_3p_normal).max(0);
+    if max_3p < min_3p {
+        return None;
+    }
+
+    let branch_3p = if len_3p == 0 {
+        ExtBranch {
+            score: 0,
+            segs: SmallVec::new(),
+            soft_clip: 0,
+            has_circ: false,
+        }
+    } else if read_is_sense {
+        extend_forward(
+            is_pos_strand,
+            nodes,
+            gene_seq,
+            anno_jncs,
+            anchor_node,
+            anchor_node_off,
+            anchor_rpos,
+            q,
+            q_has_n,
+            min_3p,
+            cfg,
+            work,
+            0,
+        )
+    } else {
+        extend_backward(
+            is_pos_strand,
+            nodes,
+            gene_seq,
+            anno_jncs_by_dst,
+            anchor_node,
+            anchor_node_off,
+            anchor_rpos,
+            q,
+            q_has_n,
+            min_3p,
+            cfg,
+            work,
+            0,
+        )
+    };
+
+    let (fwd, rev) = if read_is_sense {
+        (branch_3p, branch_5p)
+    } else {
+        (branch_5p, branch_3p)
+    };
+
+    let total_score = rev.score + fwd.score;
+    if total_score < rb.cur_min_req {
+        return None;
+    }
+
+    let mut segs: SmallVec<[AlignedNodeSeg; 4]> = SmallVec::new();
+    for s in rev.segs.into_iter().rev() {
+        segs.push(s);
+    }
+    for s in fwd.segs {
+        if let Some(last) = segs.last_mut() {
+            if last.node_id == s.node_id && last.node_offset + last.ref_len == s.node_offset {
+                last.ref_len += s.ref_len;
+                last.read_len += s.read_len;
+                last.matches += s.matches;
+                last.mismatches += s.mismatches;
+                last.indels += s.indels;
+                continue;
+            }
+        }
+        segs.push(s);
+    }
+
+    if segs.is_empty()
+        || !check_stitched_splice_overhangs(is_pos_strand, nodes, anno_jncs, &segs, cfg)
+    {
+        return None;
+    }
+
+    Some(ReadAlignment {
+        gene_id,
+        read_is_sense,
+        soft_left: rev.soft_clip,
+        soft_right: fwd.soft_clip,
+        score: total_score,
+        segs,
+        has_circ: rev.has_circ || fwd.has_circ,
+        adapter_rescued: false,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn extend_from_jnc_anchor_rescue(
+    gene_id: u32,
+    read_is_sense: bool,
+    is_pos_strand: bool,
+    nodes: &[NodeRecord],
+    gene_seq: &[u8],
+    anno_jncs: &[crate::index::AnnoJunctionRecord],
+    anno_jncs_by_dst: &[crate::index::AnnoJunctionRecord],
+    src_node: u16,
+    dst_node: u16,
+    jnc_rpos: u32,
+    q: &[u8],
+    q_has_n: bool,
+    rb: RescueBounds,
+    cfg: &AlignConfig,
+    work: &mut AlignWorkBuf,
+) -> Option<ReadAlignment> {
+    let min_ov = if dst_node <= src_node {
+        cfg.min_circ_overhang
+    } else {
+        cfg.min_anno_overhang
+    };
+    let rem_right = (q.len() as u32).saturating_sub(jnc_rpos);
+    if jnc_rpos < min_ov || rem_right < min_ov {
+        return None;
+    }
+
+    let match_sc = cfg.match_score;
+    let (len_5p, len_3p) = if read_is_sense {
+        (jnc_rpos, rem_right)
+    } else {
+        (rem_right, jnc_rpos)
+    };
+    let can_rescue_len = len_3p >= MIN_RESCUE_CLIP_BP;
+    if !can_rescue_len && !rb.allow_normal_credit {
+        return None;
+    }
+
+    let max_3p = (len_3p as i32) * match_sc;
+    let max_3p_rescue = if can_rescue_len {
+        ((len_3p - MIN_RESCUE_CLIP_BP) as i32) * match_sc
+    } else {
+        0
+    };
+    let min_5p_rescue = if can_rescue_len {
+        let pre = rb.cur_min_req - max_3p_rescue;
+        let post = rb.base_rescue_floor - max_3p_rescue - rb.credit_5p_max - rb.credit_3p_max;
+        pre.max(post)
+    } else {
+        i32::MAX
+    };
+    let min_5p_normal = if rb.allow_normal_credit {
+        (rb.cur_min_req - max_3p).max(rb.normal_min - rb.credit_2 - max_3p)
+    } else {
+        i32::MAX
+    };
+    let min_5p = min_5p_rescue.min(min_5p_normal).max(0);
+    if (len_5p as i32) * match_sc < min_5p {
+        return None;
+    }
+
+    let src_len = nodes[src_node as usize].len;
+    let branch_5p = if read_is_sense {
+        extend_backward(
+            is_pos_strand,
+            nodes,
+            gene_seq,
+            anno_jncs_by_dst,
+            src_node,
+            src_len,
+            jnc_rpos,
+            q,
+            q_has_n,
+            min_5p,
+            cfg,
+            work,
+            0,
+        )
+    } else {
+        extend_forward(
+            is_pos_strand,
+            nodes,
+            gene_seq,
+            anno_jncs,
+            dst_node,
+            0,
+            jnc_rpos,
+            q,
+            q_has_n,
+            min_5p,
+            cfg,
+            work,
+            0,
+        )
+    };
+    if branch_5p.segs.is_empty() {
+        return None;
+    }
+    let used_5p: u32 = branch_5p.segs.iter().map(|s| s.read_len).sum();
+    if used_5p < min_ov {
+        return None;
+    }
+
+    let c5 = if branch_5p.soft_clip > 0 && branch_5p.soft_clip < cfg.min_anno_overhang {
+        (branch_5p.soft_clip as i32) * match_sc
+    } else {
+        0
+    };
+    let mut rescue_ok = can_rescue_len
+        && branch_5p.soft_clip <= rb.max_5p_clip
+        && branch_5p.score + max_3p_rescue >= rb.cur_min_req
+        && branch_5p.score + c5 + max_3p_rescue + rb.credit_3p_max >= rb.base_rescue_floor;
+    if rescue_ok {
+        let max_read_3p = len_3p - MIN_RESCUE_CLIP_BP;
+        if used_5p + max_read_3p < MIN_RESCUE_ALIGNED_BP {
+            rescue_ok = false;
+        } else {
+            let m5: u32 = branch_5p.segs.iter().map(|s| s.matches).sum();
+            if (m5 + max_read_3p).saturating_mul(100)
+                < (used_5p + max_read_3p).saturating_mul(MIN_RESCUE_IDENTITY_PCT)
+            {
+                rescue_ok = false;
+            }
+        }
+    }
+    let normal_ok = rb.allow_normal_credit
+        && branch_5p.score + max_3p >= rb.cur_min_req
+        && branch_5p.score + c5 + rb.credit_1 + max_3p >= rb.normal_min;
+    if !rescue_ok && !normal_ok {
+        return None;
+    }
+
+    let min_3p_rescue = if rescue_ok {
+        rb.cur_min_req.saturating_sub(branch_5p.score)
+    } else {
+        i32::MAX
+    };
+    let min_3p_normal = if normal_ok {
+        rb.cur_min_req
+            .saturating_sub(branch_5p.score)
+            .max(rb.normal_min.saturating_sub(branch_5p.score + c5 + rb.credit_1))
+    } else {
+        i32::MAX
+    };
+    let min_3p = min_3p_rescue.min(min_3p_normal).max(0);
+    if max_3p < min_3p {
+        return None;
+    }
+
+    let branch_3p = if read_is_sense {
+        extend_forward(
+            is_pos_strand,
+            nodes,
+            gene_seq,
+            anno_jncs,
+            dst_node,
+            0,
+            jnc_rpos,
+            q,
+            q_has_n,
+            min_3p,
+            cfg,
+            work,
+            0,
+        )
+    } else {
+        extend_backward(
+            is_pos_strand,
+            nodes,
+            gene_seq,
+            anno_jncs_by_dst,
+            src_node,
+            src_len,
+            jnc_rpos,
+            q,
+            q_has_n,
+            min_3p,
+            cfg,
+            work,
+            0,
+        )
+    };
+    if branch_3p.segs.is_empty() {
+        return None;
+    }
+    let used_3p: u32 = branch_3p.segs.iter().map(|s| s.read_len).sum();
+    if used_3p < min_ov {
+        return None;
+    }
+
+    let (fwd, rev) = if read_is_sense {
+        (branch_3p, branch_5p)
+    } else {
+        (branch_5p, branch_3p)
+    };
+    let total_score = rev.score + fwd.score;
+    if total_score < rb.cur_min_req {
         return None;
     }
 

@@ -4,12 +4,13 @@
 //! zero per-pair scratch clones, and strict-inequality paired decoy validation.
 
 use crate::align::adapter::{
-    is_exact_paired_dovetail, verify_raw_3p_adapter_or_polyg_in_read, MAX_RESCUE_5P_CLIP_BP,
-    MIN_RESCUE_ALIGNED_BP, MIN_RESCUE_CLIP_BP, MIN_RESCUE_IDENTITY_PCT,
+    has_exact_3p_adapter_or_polyg, is_exact_paired_dovetail,
+    verify_raw_3p_adapter_or_polyg_in_read, MAX_RESCUE_5P_CLIP_BP, MIN_RESCUE_ALIGNED_BP,
+    MIN_RESCUE_CLIP_BP, MIN_RESCUE_IDENTITY_PCT,
 };
 use crate::align::extend::{
-    extend_gene_candidate_min_score, has_standard_score_bounds, min_valid_score,
-    score_single_decoy_min_score, score_tolerance, AlignScratch,
+    extend_gene_candidate_min_score, extend_gene_candidate_rescue, has_standard_score_bounds,
+    min_valid_score, score_single_decoy_min_score, score_tolerance, AlignScratch,
 };
 use crate::align::seed::{
     collect_decoy_seeds, collect_decoy_seeds_pair, collect_paired_seeds_from_mins, GeneAnchor,
@@ -480,11 +481,22 @@ pub fn align_paired_reads(
     let min_r2 = min_valid_score(r2_len, cfg);
     let pair_tol = score_tolerance(r1_len + r2_len, cfg);
 
+    const MAX_RESCUE_PAIRS: usize = 16;
+    const CAND_UNKNOWN: u8 = 0;
+    const CAND_R1_FAILED: u8 = 1;
+    const CAND_R2_FAILED: u8 = 2;
+    const CAND_R1_PASSED: u8 = 3;
+    const CAND_R2_PASSED: u8 = 4;
+    const CAND_BOTH_PASSED: u8 = 5;
+
     let mut pairs: SmallVec<[PairedAlignment; 2]> = SmallVec::new();
     let mut best_pair_score = i32::MIN;
     let mut best_c1_hits = 0u32;
     let mut r1_rc_ready = false;
     let mut r2_rc_ready = false;
+    let cache_for_rescue = cfg.adapter_rescue && cfg.match_score > 0 && std_bounds;
+    let mut normal_status = [CAND_UNKNOWN; MAX_RESCUE_PAIRS];
+    let mut saved_normal_alns: Vec<(u8, ReadAlignment)> = Vec::new();
 
     for i in 0..n_matched {
         let c1 = &scratch.seed.gene_candidates[i];
@@ -524,6 +536,7 @@ pub fn align_paired_reads(
         let c1_gene_id = c1.gene_id();
         let c1_is_sense = c1.read_is_sense();
         let c2_is_sense = c2.read_is_sense();
+        let record_cache = cache_for_rescue && best_pair_score == i32::MIN && i < MAX_RESCUE_PAIRS;
 
         // When R2 has strictly fewer seed hits than R1 under standard score bounds, extend R2 first
         // so false-positive paralogs with a single noise hit on R2 fail before paying for R1 extension.
@@ -558,9 +571,15 @@ pub fn align_paired_reads(
                 cand_cfg,
                 &mut scratch.work,
             ) else {
+                if record_cache {
+                    normal_status[i] = CAND_R2_FAILED;
+                }
                 continue;
             };
             if aln2.score < min_r2 {
+                if record_cache {
+                    normal_status[i] = CAND_R2_FAILED;
+                }
                 continue;
             }
             if best_pair_score != i32::MIN && aln2.score + max_r1 < best_pair_score - pair_tol {
@@ -597,9 +616,17 @@ pub fn align_paired_reads(
                 cand_cfg,
                 &mut scratch.work,
             ) else {
+                if record_cache {
+                    normal_status[i] = CAND_R2_PASSED;
+                    saved_normal_alns.push((i as u8, aln2));
+                }
                 continue;
             };
             if aln1.score < min_r1 {
+                if record_cache {
+                    normal_status[i] = CAND_R2_PASSED;
+                    saved_normal_alns.push((i as u8, aln2));
+                }
                 continue;
             }
             (aln1, aln2)
@@ -634,9 +661,15 @@ pub fn align_paired_reads(
                 cand_cfg,
                 &mut scratch.work,
             ) else {
+                if record_cache {
+                    normal_status[i] = CAND_R1_FAILED;
+                }
                 continue;
             };
             if aln1.score < min_r1 {
+                if record_cache {
+                    normal_status[i] = CAND_R1_FAILED;
+                }
                 continue;
             }
             // Exact mathematical upper-bound pruning: if even a perfect R2 alignment cannot reach
@@ -675,9 +708,17 @@ pub fn align_paired_reads(
                 cand_cfg,
                 &mut scratch.work,
             ) else {
+                if record_cache {
+                    normal_status[i] = CAND_R1_PASSED;
+                    saved_normal_alns.push((i as u8, aln1));
+                }
                 continue;
             };
             if aln2.score < min_r2 {
+                if record_cache {
+                    normal_status[i] = CAND_R1_PASSED;
+                    saved_normal_alns.push((i as u8, aln1));
+                }
                 continue;
             }
             (aln1, aln2)
@@ -704,6 +745,9 @@ pub fn align_paired_reads(
             &mate_3p,
             cfg.max_frag_len,
         ) else {
+            if record_cache {
+                normal_status[i] = CAND_BOTH_PASSED;
+            }
             continue;
         };
 
@@ -775,194 +819,922 @@ pub fn align_paired_reads(
     if pairs.is_empty() && cfg.adapter_rescue && cfg.match_score > 0 && std_bounds && n_matched > 0 {
         let min_rescue_score = (MIN_RESCUE_ALIGNED_BP as i32) * cfg.match_score;
         if min_r1 > min_rescue_score || min_r2 > min_rescue_score {
-            const MAX_RESCUE_PAIRS: usize = 16;
+            let r1_seq = if r1_clean { r1_raw } else { &scratch.fwd_norm };
+            let r2_seq = if r2_clean { r2_raw } else { &scratch.r2_fwd_norm };
+            let r1_has_adap = has_exact_3p_adapter_or_polyg(
+                r1_seq,
+                cfg.adapter_profile.detected_r1.as_ref(),
+            );
+            let r2_has_adap = has_exact_3p_adapter_or_polyg(
+                r2_seq,
+                cfg.adapter_profile.detected_r2.as_ref(),
+            );
 
-            let check_mate_core =
-                |aln: &ReadAlignment, r_len: usize, normal_min: i32| -> Option<(bool, u32)> {
-                    if aln.score >= normal_min {
-                        return Some((false, 0));
-                    }
-                    let aligned_bp: u32 = aln.segs.iter().map(|s| s.read_len).sum();
-                    let matches: u32 = aln.segs.iter().map(|s| s.matches).sum();
-                    let (raw_5p_clip, raw_3p_clip) = if aln.read_is_sense {
-                        (aln.soft_left, aln.soft_right)
-                    } else {
-                        (aln.soft_right, aln.soft_left)
+            if cfg.pair_is_rc || r1_has_adap || r2_has_adap {
+                let dovetail_only = !r1_has_adap && !r2_has_adap;
+                let credit_2 = if cfg.min_score_abs == 0 && cfg.min_anno_overhang > 1 {
+                    2 * ((cfg.min_anno_overhang - 1) as i32) * cfg.match_score
+                } else {
+                    0
+                };
+
+                let check_mate_core =
+                    |aln: &ReadAlignment, r_len: usize, normal_min: i32| -> Option<(bool, u32)> {
+                        if aln.score >= normal_min {
+                            return Some((false, 0));
+                        }
+                        let aligned_bp: u32 = aln.segs.iter().map(|s| s.read_len).sum();
+                        let matches: u32 = aln.segs.iter().map(|s| s.matches).sum();
+                        let (raw_5p_clip, raw_3p_clip) = if aln.read_is_sense {
+                            (aln.soft_left, aln.soft_right)
+                        } else {
+                            (aln.soft_right, aln.soft_left)
+                        };
+                        if aligned_bp < MIN_RESCUE_ALIGNED_BP
+                            || matches.saturating_mul(100)
+                                < aligned_bp.saturating_mul(MIN_RESCUE_IDENTITY_PCT)
+                            || raw_5p_clip > MAX_RESCUE_5P_CLIP_BP
+                            || raw_3p_clip < MIN_RESCUE_CLIP_BP
+                            || (raw_3p_clip as usize) >= r_len
+                        {
+                            return None;
+                        }
+                        let eff_len = r_len - (raw_3p_clip as usize);
+                        let eff_min = min_valid_score(eff_len, cfg).max(min_rescue_score);
+                        if aln.score < eff_min {
+                            return None;
+                        }
+                        Some((true, raw_3p_clip))
                     };
-                    if aligned_bp < MIN_RESCUE_ALIGNED_BP
-                        || matches.saturating_mul(100)
-                            < aligned_bp.saturating_mul(MIN_RESCUE_IDENTITY_PCT)
-                        || raw_5p_clip > MAX_RESCUE_5P_CLIP_BP
-                        || raw_3p_clip < MIN_RESCUE_CLIP_BP
-                        || (raw_3p_clip as usize) >= r_len
-                    {
-                        return None;
-                    }
-                    let eff_len = r_len - (raw_3p_clip as usize);
-                    let eff_min = min_valid_score(eff_len, cfg).max(min_rescue_score);
-                    if aln.score < eff_min {
-                        return None;
-                    }
-                    Some((true, raw_3p_clip))
-                };
 
-            for i in 0..n_matched.min(MAX_RESCUE_PAIRS) {
-                let c1 = &scratch.seed.gene_candidates[i];
-                let c2 = &scratch.seed_r2.gene_candidates[i];
-
-                let c1_gene_id = c1.gene_id();
-                let c1_is_sense = c1.read_is_sense();
-                let c2_is_sense = c2.read_is_sense();
-
-                let q1: &[u8] = if c1_is_sense {
-                    if r1_clean { r1_raw } else { &scratch.fwd_norm }
-                } else {
-                    if !r1_rc_ready {
-                        scratch.rc_norm.clear();
-                        append_revcomp_normalized(r1_raw, &mut scratch.rc_norm);
-                        r1_rc_ready = true;
-                    }
-                    &scratch.rc_norm
-                };
-                let min_req_r1 = if best_pair_score == i32::MIN {
-                    min_rescue_score
-                } else {
-                    min_rescue_score.max(
-                        best_pair_score
-                            .saturating_sub(pair_tol)
-                            .saturating_sub(max_r2),
-                    )
-                };
-                let Some(mut aln1) = extend_gene_candidate_min_score(
-                    idx,
-                    c1_gene_id,
-                    c1_is_sense,
-                    scratch.seed.candidate_anchors(c1),
-                    q1,
-                    r1_has_n,
-                    min_req_r1,
-                    cfg,
-                    &mut scratch.work,
-                ) else {
-                    continue;
-                };
-                let Some((r1_needed, r1_clip3)) = check_mate_core(&aln1, r1_len, min_r1) else {
-                    continue;
-                };
-                if best_pair_score != i32::MIN && aln1.score + max_r2 < best_pair_score - pair_tol {
-                    continue;
-                }
-
-                let q2: &[u8] = if c2_is_sense {
-                    if r2_clean { r2_raw } else { &scratch.r2_fwd_norm }
-                } else {
-                    if !r2_rc_ready {
-                        scratch.r2_rc_norm.clear();
-                        append_revcomp_normalized(r2_raw, &mut scratch.r2_rc_norm);
-                        r2_rc_ready = true;
-                    }
-                    &scratch.r2_rc_norm
-                };
-                let min_req_r2 = if best_pair_score == i32::MIN {
-                    min_rescue_score
-                } else {
-                    min_rescue_score.max(
-                        best_pair_score
-                            .saturating_sub(pair_tol)
-                            .saturating_sub(aln1.score),
-                    )
-                };
-                let Some(mut aln2) = extend_gene_candidate_min_score(
-                    idx,
-                    c2.gene_id(),
-                    c2_is_sense,
-                    scratch.seed_r2.candidate_anchors(c2),
-                    q2,
-                    r2_has_n,
-                    min_req_r2,
-                    cfg,
-                    &mut scratch.work,
-                ) else {
-                    continue;
-                };
-                let Some((r2_needed, r2_clip3)) = check_mate_core(&aln2, r2_len, min_r2) else {
-                    continue;
-                };
-                if !r1_needed && !r2_needed {
-                    continue;
-                }
-
-                // Orient pair before checking exact paired dovetail coordinates & FLD concordance.
-                let r1_is_5p = if cfg.pair_is_rc {
-                    c1_is_sense
-                } else {
-                    (aln1.first_node(), aln1.start_offset_in_first_node())
-                        <= (aln2.first_node(), aln2.start_offset_in_first_node())
-                };
-                let (m5_ref, m3_ref) = if r1_is_5p {
-                    (&aln1, &aln2)
-                } else {
-                    (&aln2, &aln1)
-                };
-                let dovetail_ok = cfg.pair_is_rc && is_exact_paired_dovetail(m5_ref, m3_ref);
-                if r1_needed && !dovetail_ok {
-                    let r1_seq = if r1_clean { r1_raw } else { &scratch.fwd_norm };
-                    if verify_raw_3p_adapter_or_polyg_in_read(
-                        r1_seq,
-                        r1_clip3,
-                        cfg.adapter_profile.detected_r1.as_ref(),
-                    )
-                    .is_none()
-                    {
+                for i in 0..n_matched.min(MAX_RESCUE_PAIRS) {
+                    let status = normal_status[i];
+                    if status == CAND_BOTH_PASSED {
                         continue;
                     }
-                }
-                if r2_needed && !dovetail_ok {
-                    let r2_seq = if r2_clean { r2_raw } else { &scratch.r2_fwd_norm };
-                    if verify_raw_3p_adapter_or_polyg_in_read(
-                        r2_seq,
-                        r2_clip3,
-                        cfg.adapter_profile.detected_r2.as_ref(),
-                    )
-                    .is_none()
-                    {
-                        continue;
-                    }
-                }
-                let Some((frag_len, compat_txs, compat_flens)) =
-                    compute_pair_fragment_length_with_flens(
-                        idx,
-                        c1_gene_id,
-                        m5_ref,
-                        m3_ref,
-                        cfg.max_frag_len,
-                    )
-                else {
-                    continue;
-                };
 
-                aln1.adapter_rescued = r1_needed;
-                aln2.adapter_rescued = r2_needed;
-                let (mate_5p, mate_3p) = if r1_is_5p { (aln1, aln2) } else { (aln2, aln1) };
-                let pair_score = mate_5p.score + mate_3p.score;
-                let pa = PairedAlignment {
-                    gene_id: c1_gene_id,
-                    mate_5p,
-                    mate_3p,
-                    r1_is_5p,
-                    score: pair_score,
-                    frag_len: Some(frag_len),
-                    compat_txs,
-                    compat_flens,
-                };
-                used_rescue = true;
-                push_scored_pair(
-                    &mut pairs,
-                    &mut best_pair_score,
-                    pa,
-                    pair_tol,
-                    cfg.max_multi_hits,
-                );
+                    let c1 = scratch.seed.gene_candidates[i];
+                    let c2 = scratch.seed_r2.gene_candidates[i];
+                    let c1_gene_id = c1.gene_id();
+                    let c1_is_sense = c1.read_is_sense();
+                    let c2_is_sense = c2.read_is_sense();
+
+                    let mut r1_adap_verified = false;
+                    let mut r2_adap_verified = false;
+
+                    let (mut aln1, r1_needed, r1_clip3, mut aln2, r2_needed, r2_clip3) =
+                        if status == CAND_R1_PASSED {
+                            let Some(pos) =
+                                saved_normal_alns.iter().position(|(idx_u8, _)| *idx_u8 == i as u8)
+                            else {
+                                continue;
+                            };
+                            let aln1 = saved_normal_alns.swap_remove(pos).1;
+                            let min_req_r1 = if best_pair_score == i32::MIN {
+                                min_rescue_score
+                            } else {
+                                min_rescue_score.max(
+                                    best_pair_score
+                                        .saturating_sub(pair_tol)
+                                        .saturating_sub(max_r2),
+                                )
+                            };
+                            if aln1.score < min_req_r1 {
+                                continue;
+                            }
+                            if best_pair_score != i32::MIN
+                                && aln1.score + max_r2 < best_pair_score - pair_tol
+                            {
+                                continue;
+                            }
+                            let (r1_clip5, r1_clip3_raw) = if aln1.read_is_sense {
+                                (aln1.soft_left, aln1.soft_right)
+                            } else {
+                                (aln1.soft_right, aln1.soft_left)
+                            };
+                            let r1_dov_ok =
+                                cfg.pair_is_rc && r1_clip5 <= 2 && r1_clip3_raw >= MIN_RESCUE_CLIP_BP;
+                            if !r2_has_adap
+                                && (!r1_dov_ok
+                                    || !has_dovetail_anchor_overlap(
+                                        idx,
+                                        c1_gene_id,
+                                        scratch.seed_r2.candidate_anchors(&c2),
+                                        &aln1.segs,
+                                    ))
+                            {
+                                continue;
+                            }
+                            let q2: &[u8] = if c2_is_sense {
+                                if r2_clean { r2_raw } else { &scratch.r2_fwd_norm }
+                            } else {
+                                if !r2_rc_ready {
+                                    scratch.r2_rc_norm.clear();
+                                    append_revcomp_normalized(r2_raw, &mut scratch.r2_rc_norm);
+                                    r2_rc_ready = true;
+                                }
+                                &scratch.r2_rc_norm
+                            };
+                            let min_req_r2 = if best_pair_score == i32::MIN {
+                                min_rescue_score
+                            } else {
+                                min_rescue_score.max(
+                                    best_pair_score
+                                        .saturating_sub(pair_tol)
+                                        .saturating_sub(aln1.score),
+                                )
+                            };
+                            let r2_max_5p = if !r2_has_adap { 2 } else { MAX_RESCUE_5P_CLIP_BP };
+                            let Some(aln2) = extend_gene_candidate_rescue(
+                                idx,
+                                c2.gene_id(),
+                                c2_is_sense,
+                                scratch.seed_r2.candidate_anchors(&c2),
+                                q2,
+                                r2_has_n,
+                                min_req_r2,
+                                min_r2,
+                                r2_max_5p,
+                                false,
+                                cfg,
+                                &mut scratch.work,
+                            ) else {
+                                continue;
+                            };
+                            let Some((r2_needed, r2_clip3)) =
+                                check_mate_core(&aln2, r2_len, min_r2)
+                            else {
+                                continue;
+                            };
+                            if !r2_needed {
+                                continue;
+                            }
+                            (aln1, false, 0, aln2, true, r2_clip3)
+                        } else if status == CAND_R2_PASSED {
+                            let Some(pos) =
+                                saved_normal_alns.iter().position(|(idx_u8, _)| *idx_u8 == i as u8)
+                            else {
+                                continue;
+                            };
+                            let aln2 = saved_normal_alns.swap_remove(pos).1;
+                            if aln2.score < min_rescue_score {
+                                continue;
+                            }
+                            if best_pair_score != i32::MIN
+                                && max_r1 + aln2.score < best_pair_score - pair_tol
+                            {
+                                continue;
+                            }
+                            let (r2_clip5, r2_clip3_raw) = if aln2.read_is_sense {
+                                (aln2.soft_left, aln2.soft_right)
+                            } else {
+                                (aln2.soft_right, aln2.soft_left)
+                            };
+                            let r2_dov_ok =
+                                cfg.pair_is_rc && r2_clip5 <= 2 && r2_clip3_raw >= MIN_RESCUE_CLIP_BP;
+                            if !r1_has_adap
+                                && (!r2_dov_ok
+                                    || !has_dovetail_anchor_overlap(
+                                        idx,
+                                        c1_gene_id,
+                                        scratch.seed.candidate_anchors(&c1),
+                                        &aln2.segs,
+                                    ))
+                            {
+                                continue;
+                            }
+                            let q1: &[u8] = if c1_is_sense {
+                                if r1_clean { r1_raw } else { &scratch.fwd_norm }
+                            } else {
+                                if !r1_rc_ready {
+                                    scratch.rc_norm.clear();
+                                    append_revcomp_normalized(r1_raw, &mut scratch.rc_norm);
+                                    r1_rc_ready = true;
+                                }
+                                &scratch.rc_norm
+                            };
+                            let min_req_r1 = if best_pair_score == i32::MIN {
+                                min_rescue_score
+                            } else {
+                                min_rescue_score.max(
+                                    best_pair_score
+                                        .saturating_sub(pair_tol)
+                                        .saturating_sub(aln2.score),
+                                )
+                            };
+                            let r1_max_5p = if !r1_has_adap { 2 } else { MAX_RESCUE_5P_CLIP_BP };
+                            let Some(aln1) = extend_gene_candidate_rescue(
+                                idx,
+                                c1_gene_id,
+                                c1_is_sense,
+                                scratch.seed.candidate_anchors(&c1),
+                                q1,
+                                r1_has_n,
+                                min_req_r1,
+                                min_r1,
+                                r1_max_5p,
+                                false,
+                                cfg,
+                                &mut scratch.work,
+                            ) else {
+                                continue;
+                            };
+                            let Some((r1_needed, r1_clip3)) =
+                                check_mate_core(&aln1, r1_len, min_r1)
+                            else {
+                                continue;
+                            };
+                            if !r1_needed {
+                                continue;
+                            }
+                            (aln1, true, r1_clip3, aln2, false, 0)
+                        } else if dovetail_only {
+                            // Neither mate has a known/custom adapter or poly-G tail: pair can ONLY
+                            // succeed via `is_exact_paired_dovetail` (`raw_5p_clip <= 2`,
+                            // `raw_3p_clip >= 6`, and identical `segs` nodes for both mates).
+                            if c2.hit_count() < c1.hit_count() {
+                                let q2: &[u8] = if c2_is_sense {
+                                    if r2_clean { r2_raw } else { &scratch.r2_fwd_norm }
+                                } else {
+                                    if !r2_rc_ready {
+                                        scratch.r2_rc_norm.clear();
+                                        append_revcomp_normalized(r2_raw, &mut scratch.r2_rc_norm);
+                                        r2_rc_ready = true;
+                                    }
+                                    &scratch.r2_rc_norm
+                                };
+                                let min_req_r2 = if best_pair_score == i32::MIN {
+                                    min_rescue_score
+                                } else {
+                                    min_rescue_score.max(
+                                        best_pair_score
+                                            .saturating_sub(pair_tol)
+                                            .saturating_sub(max_r1),
+                                    )
+                                };
+                                let Some(aln2) = extend_gene_candidate_rescue(
+                                    idx,
+                                    c2.gene_id(),
+                                    c2_is_sense,
+                                    scratch.seed_r2.candidate_anchors(&c2),
+                                    q2,
+                                    r2_has_n,
+                                    min_req_r2,
+                                    min_r2,
+                                    2,
+                                    false,
+                                    cfg,
+                                    &mut scratch.work,
+                                ) else {
+                                    continue;
+                                };
+                                let (r2_c5, r2_c3) = if aln2.read_is_sense {
+                                    (aln2.soft_left, aln2.soft_right)
+                                } else {
+                                    (aln2.soft_right, aln2.soft_left)
+                                };
+                                if r2_c5 > 2 || r2_c3 < MIN_RESCUE_CLIP_BP {
+                                    continue;
+                                }
+                                let Some((r2_needed, r2_clip3)) =
+                                    check_mate_core(&aln2, r2_len, min_r2)
+                                else {
+                                    continue;
+                                };
+                                if best_pair_score != i32::MIN
+                                    && aln2.score + max_r1 < best_pair_score - pair_tol
+                                {
+                                    continue;
+                                }
+                                if !has_dovetail_anchor_overlap(
+                                    idx,
+                                    c1_gene_id,
+                                    scratch.seed.candidate_anchors(&c1),
+                                    &aln2.segs,
+                                ) {
+                                    continue;
+                                }
+                                let q1: &[u8] = if c1_is_sense {
+                                    if r1_clean { r1_raw } else { &scratch.fwd_norm }
+                                } else {
+                                    if !r1_rc_ready {
+                                        scratch.rc_norm.clear();
+                                        append_revcomp_normalized(r1_raw, &mut scratch.rc_norm);
+                                        r1_rc_ready = true;
+                                    }
+                                    &scratch.rc_norm
+                                };
+                                let min_req_r1 = if best_pair_score == i32::MIN {
+                                    min_rescue_score
+                                } else {
+                                    min_rescue_score.max(
+                                        best_pair_score
+                                            .saturating_sub(pair_tol)
+                                            .saturating_sub(aln2.score),
+                                    )
+                                };
+                                let Some(aln1) = extend_gene_candidate_rescue(
+                                    idx,
+                                    c1_gene_id,
+                                    c1_is_sense,
+                                    scratch.seed.candidate_anchors(&c1),
+                                    q1,
+                                    r1_has_n,
+                                    min_req_r1,
+                                    min_r1,
+                                    2,
+                                    false,
+                                    cfg,
+                                    &mut scratch.work,
+                                ) else {
+                                    continue;
+                                };
+                                let Some((r1_needed, r1_clip3)) =
+                                    check_mate_core(&aln1, r1_len, min_r1)
+                                else {
+                                    continue;
+                                };
+                                if !r1_needed && !r2_needed {
+                                    continue;
+                                }
+                                (aln1, r1_needed, r1_clip3, aln2, r2_needed, r2_clip3)
+                            } else {
+                                let q1: &[u8] = if c1_is_sense {
+                                    if r1_clean { r1_raw } else { &scratch.fwd_norm }
+                                } else {
+                                    if !r1_rc_ready {
+                                        scratch.rc_norm.clear();
+                                        append_revcomp_normalized(r1_raw, &mut scratch.rc_norm);
+                                        r1_rc_ready = true;
+                                    }
+                                    &scratch.rc_norm
+                                };
+                                let min_req_r1 = if best_pair_score == i32::MIN {
+                                    min_rescue_score
+                                } else {
+                                    min_rescue_score.max(
+                                        best_pair_score
+                                            .saturating_sub(pair_tol)
+                                            .saturating_sub(max_r2),
+                                    )
+                                };
+                                let Some(aln1) = extend_gene_candidate_rescue(
+                                    idx,
+                                    c1_gene_id,
+                                    c1_is_sense,
+                                    scratch.seed.candidate_anchors(&c1),
+                                    q1,
+                                    r1_has_n,
+                                    min_req_r1,
+                                    min_r1,
+                                    2,
+                                    false,
+                                    cfg,
+                                    &mut scratch.work,
+                                ) else {
+                                    continue;
+                                };
+                                let (r1_c5, r1_c3) = if aln1.read_is_sense {
+                                    (aln1.soft_left, aln1.soft_right)
+                                } else {
+                                    (aln1.soft_right, aln1.soft_left)
+                                };
+                                if r1_c5 > 2 || r1_c3 < MIN_RESCUE_CLIP_BP {
+                                    continue;
+                                }
+                                let Some((r1_needed, r1_clip3)) =
+                                    check_mate_core(&aln1, r1_len, min_r1)
+                                else {
+                                    continue;
+                                };
+                                if best_pair_score != i32::MIN
+                                    && aln1.score + max_r2 < best_pair_score - pair_tol
+                                {
+                                    continue;
+                                }
+                                if !has_dovetail_anchor_overlap(
+                                    idx,
+                                    c1_gene_id,
+                                    scratch.seed_r2.candidate_anchors(&c2),
+                                    &aln1.segs,
+                                ) {
+                                    continue;
+                                }
+                                let q2: &[u8] = if c2_is_sense {
+                                    if r2_clean { r2_raw } else { &scratch.r2_fwd_norm }
+                                } else {
+                                    if !r2_rc_ready {
+                                        scratch.r2_rc_norm.clear();
+                                        append_revcomp_normalized(r2_raw, &mut scratch.r2_rc_norm);
+                                        r2_rc_ready = true;
+                                    }
+                                    &scratch.r2_rc_norm
+                                };
+                                let min_req_r2 = if best_pair_score == i32::MIN {
+                                    min_rescue_score
+                                } else {
+                                    min_rescue_score.max(
+                                        best_pair_score
+                                            .saturating_sub(pair_tol)
+                                            .saturating_sub(aln1.score),
+                                    )
+                                };
+                                let Some(aln2) = extend_gene_candidate_rescue(
+                                    idx,
+                                    c2.gene_id(),
+                                    c2_is_sense,
+                                    scratch.seed_r2.candidate_anchors(&c2),
+                                    q2,
+                                    r2_has_n,
+                                    min_req_r2,
+                                    min_r2,
+                                    2,
+                                    false,
+                                    cfg,
+                                    &mut scratch.work,
+                                ) else {
+                                    continue;
+                                };
+                                let Some((r2_needed, r2_clip3)) =
+                                    check_mate_core(&aln2, r2_len, min_r2)
+                                else {
+                                    continue;
+                                };
+                                if !r1_needed && !r2_needed {
+                                    continue;
+                                }
+                                (aln1, r1_needed, r1_clip3, aln2, r2_needed, r2_clip3)
+                            }
+                        } else if status == CAND_R2_FAILED {
+                            // At least one mate has a plausible adapter/poly-G, and R2 already
+                            // failed normal extension (and had fewer hits than R1): test R2 first.
+                            let q2: &[u8] = if c2_is_sense {
+                                if r2_clean { r2_raw } else { &scratch.r2_fwd_norm }
+                            } else {
+                                if !r2_rc_ready {
+                                    scratch.r2_rc_norm.clear();
+                                    append_revcomp_normalized(r2_raw, &mut scratch.r2_rc_norm);
+                                    r2_rc_ready = true;
+                                }
+                                &scratch.r2_rc_norm
+                            };
+                            let min_req_r2 = if best_pair_score == i32::MIN {
+                                min_rescue_score
+                            } else {
+                                min_rescue_score.max(
+                                    best_pair_score
+                                        .saturating_sub(pair_tol)
+                                        .saturating_sub(max_r1),
+                                )
+                            };
+                            let aln2_opt = if !cfg.pair_is_rc && !r2_has_adap {
+                                if credit_2 == 0 {
+                                    None
+                                } else {
+                                    extend_gene_candidate_min_score(
+                                        idx,
+                                        c2.gene_id(),
+                                        c2_is_sense,
+                                        scratch.seed_r2.candidate_anchors(&c2),
+                                        q2,
+                                        r2_has_n,
+                                        min_req_r2.max(min_r2.saturating_sub(credit_2)),
+                                        cfg,
+                                        &mut scratch.work,
+                                    )
+                                }
+                            } else {
+                                let r2_max_5p =
+                                    if !r2_has_adap { 2 } else { MAX_RESCUE_5P_CLIP_BP };
+                                extend_gene_candidate_rescue(
+                                    idx,
+                                    c2.gene_id(),
+                                    c2_is_sense,
+                                    scratch.seed_r2.candidate_anchors(&c2),
+                                    q2,
+                                    r2_has_n,
+                                    min_req_r2,
+                                    min_r2,
+                                    r2_max_5p,
+                                    true,
+                                    cfg,
+                                    &mut scratch.work,
+                                )
+                            };
+                            let Some(aln2) = aln2_opt else {
+                                continue;
+                            };
+                            let Some((r2_needed, r2_clip3)) =
+                                check_mate_core(&aln2, r2_len, min_r2)
+                            else {
+                                continue;
+                            };
+                            if best_pair_score != i32::MIN
+                                && aln2.score + max_r1 < best_pair_score - pair_tol
+                            {
+                                continue;
+                            }
+                            let (r2_c5, r2_c3) = if aln2.read_is_sense {
+                                (aln2.soft_left, aln2.soft_right)
+                            } else {
+                                (aln2.soft_right, aln2.soft_left)
+                            };
+                            let r2_dov_possible = cfg.pair_is_rc
+                                && r2_c5 <= 2
+                                && r2_c3 >= MIN_RESCUE_CLIP_BP
+                                && has_dovetail_anchor_overlap(
+                                    idx,
+                                    c1_gene_id,
+                                    scratch.seed.candidate_anchors(&c1),
+                                    &aln2.segs,
+                                );
+                            if r2_needed && !r2_dov_possible {
+                                if !r2_has_adap {
+                                    continue;
+                                }
+                                let r2_seq_v = if r2_clean { r2_raw } else { &scratch.r2_fwd_norm };
+                                if verify_raw_3p_adapter_or_polyg_in_read(
+                                    r2_seq_v,
+                                    r2_clip3,
+                                    cfg.adapter_profile.detected_r2.as_ref(),
+                                )
+                                .is_none()
+                                {
+                                    continue;
+                                }
+                                r2_adap_verified = true;
+                            }
+                            if !r2_needed && !r1_has_adap && !r2_dov_possible {
+                                continue;
+                            }
+                            let q1: &[u8] = if c1_is_sense {
+                                if r1_clean { r1_raw } else { &scratch.fwd_norm }
+                            } else {
+                                if !r1_rc_ready {
+                                    scratch.rc_norm.clear();
+                                    append_revcomp_normalized(r1_raw, &mut scratch.rc_norm);
+                                    r1_rc_ready = true;
+                                }
+                                &scratch.rc_norm
+                            };
+                            let min_req_r1 = if best_pair_score == i32::MIN {
+                                min_rescue_score
+                            } else {
+                                min_rescue_score.max(
+                                    best_pair_score
+                                        .saturating_sub(pair_tol)
+                                        .saturating_sub(aln2.score),
+                                )
+                            };
+                            let aln1_opt = if !r2_needed {
+                                let r1_max_5p =
+                                    if !r1_has_adap { 2 } else { MAX_RESCUE_5P_CLIP_BP };
+                                extend_gene_candidate_rescue(
+                                    idx,
+                                    c1_gene_id,
+                                    c1_is_sense,
+                                    scratch.seed.candidate_anchors(&c1),
+                                    q1,
+                                    r1_has_n,
+                                    min_req_r1,
+                                    min_r1,
+                                    r1_max_5p,
+                                    false,
+                                    cfg,
+                                    &mut scratch.work,
+                                )
+                            } else if !r2_has_adap {
+                                extend_gene_candidate_rescue(
+                                    idx,
+                                    c1_gene_id,
+                                    c1_is_sense,
+                                    scratch.seed.candidate_anchors(&c1),
+                                    q1,
+                                    r1_has_n,
+                                    min_req_r1,
+                                    min_r1,
+                                    2,
+                                    false,
+                                    cfg,
+                                    &mut scratch.work,
+                                )
+                            } else if !r1_has_adap && !r2_dov_possible {
+                                extend_gene_candidate_min_score(
+                                    idx,
+                                    c1_gene_id,
+                                    c1_is_sense,
+                                    scratch.seed.candidate_anchors(&c1),
+                                    q1,
+                                    r1_has_n,
+                                    min_req_r1.max(min_r1.saturating_sub(credit_2)),
+                                    cfg,
+                                    &mut scratch.work,
+                                )
+                            } else {
+                                let r1_max_5p =
+                                    if !r1_has_adap { 2 } else { MAX_RESCUE_5P_CLIP_BP };
+                                extend_gene_candidate_rescue(
+                                    idx,
+                                    c1_gene_id,
+                                    c1_is_sense,
+                                    scratch.seed.candidate_anchors(&c1),
+                                    q1,
+                                    r1_has_n,
+                                    min_req_r1,
+                                    min_r1,
+                                    r1_max_5p,
+                                    true,
+                                    cfg,
+                                    &mut scratch.work,
+                                )
+                            };
+                            let Some(aln1) = aln1_opt else {
+                                continue;
+                            };
+                            let Some((r1_needed, r1_clip3)) =
+                                check_mate_core(&aln1, r1_len, min_r1)
+                            else {
+                                continue;
+                            };
+                            if !r1_needed && !r2_needed {
+                                continue;
+                            }
+                            (aln1, r1_needed, r1_clip3, aln2, r2_needed, r2_clip3)
+                        } else {
+                            // `CAND_R1_FAILED` or `CAND_UNKNOWN` with at least one plausible adapter.
+                            let q1: &[u8] = if c1_is_sense {
+                                if r1_clean { r1_raw } else { &scratch.fwd_norm }
+                            } else {
+                                if !r1_rc_ready {
+                                    scratch.rc_norm.clear();
+                                    append_revcomp_normalized(r1_raw, &mut scratch.rc_norm);
+                                    r1_rc_ready = true;
+                                }
+                                &scratch.rc_norm
+                            };
+                            let min_req_r1 = if best_pair_score == i32::MIN {
+                                min_rescue_score
+                            } else {
+                                min_rescue_score.max(
+                                    best_pair_score
+                                        .saturating_sub(pair_tol)
+                                        .saturating_sub(max_r2),
+                                )
+                            };
+                            let aln1_opt = if !cfg.pair_is_rc && !r1_has_adap {
+                                if status == CAND_R1_FAILED && credit_2 == 0 {
+                                    None
+                                } else {
+                                    extend_gene_candidate_min_score(
+                                        idx,
+                                        c1_gene_id,
+                                        c1_is_sense,
+                                        scratch.seed.candidate_anchors(&c1),
+                                        q1,
+                                        r1_has_n,
+                                        min_req_r1.max(min_r1.saturating_sub(credit_2)),
+                                        cfg,
+                                        &mut scratch.work,
+                                    )
+                                }
+                            } else {
+                                let r1_max_5p =
+                                    if !r1_has_adap { 2 } else { MAX_RESCUE_5P_CLIP_BP };
+                                let allow_norm = status != CAND_R1_FAILED || credit_2 > 0;
+                                extend_gene_candidate_rescue(
+                                    idx,
+                                    c1_gene_id,
+                                    c1_is_sense,
+                                    scratch.seed.candidate_anchors(&c1),
+                                    q1,
+                                    r1_has_n,
+                                    min_req_r1,
+                                    min_r1,
+                                    r1_max_5p,
+                                    allow_norm,
+                                    cfg,
+                                    &mut scratch.work,
+                                )
+                            };
+                            let Some(aln1) = aln1_opt else {
+                                continue;
+                            };
+                            let Some((r1_needed, r1_clip3)) =
+                                check_mate_core(&aln1, r1_len, min_r1)
+                            else {
+                                continue;
+                            };
+                            if best_pair_score != i32::MIN
+                                && aln1.score + max_r2 < best_pair_score - pair_tol
+                            {
+                                continue;
+                            }
+                            let (r1_c5, r1_c3) = if aln1.read_is_sense {
+                                (aln1.soft_left, aln1.soft_right)
+                            } else {
+                                (aln1.soft_right, aln1.soft_left)
+                            };
+                            let r1_dov_possible = cfg.pair_is_rc
+                                && r1_c5 <= 2
+                                && r1_c3 >= MIN_RESCUE_CLIP_BP
+                                && has_dovetail_anchor_overlap(
+                                    idx,
+                                    c1_gene_id,
+                                    scratch.seed_r2.candidate_anchors(&c2),
+                                    &aln1.segs,
+                                );
+                            if r1_needed && !r1_dov_possible {
+                                if !r1_has_adap {
+                                    continue;
+                                }
+                                let r1_seq_v = if r1_clean { r1_raw } else { &scratch.fwd_norm };
+                                if verify_raw_3p_adapter_or_polyg_in_read(
+                                    r1_seq_v,
+                                    r1_clip3,
+                                    cfg.adapter_profile.detected_r1.as_ref(),
+                                )
+                                .is_none()
+                                {
+                                    continue;
+                                }
+                                r1_adap_verified = true;
+                            }
+                            if !r1_needed && !r2_has_adap && !r1_dov_possible {
+                                continue;
+                            }
+                            let q2: &[u8] = if c2_is_sense {
+                                if r2_clean { r2_raw } else { &scratch.r2_fwd_norm }
+                            } else {
+                                if !r2_rc_ready {
+                                    scratch.r2_rc_norm.clear();
+                                    append_revcomp_normalized(r2_raw, &mut scratch.r2_rc_norm);
+                                    r2_rc_ready = true;
+                                }
+                                &scratch.r2_rc_norm
+                            };
+                            let min_req_r2 = if best_pair_score == i32::MIN {
+                                min_rescue_score
+                            } else {
+                                min_rescue_score.max(
+                                    best_pair_score
+                                        .saturating_sub(pair_tol)
+                                        .saturating_sub(aln1.score),
+                                )
+                            };
+                            let aln2_opt = if !r1_needed {
+                                let r2_max_5p =
+                                    if !r2_has_adap { 2 } else { MAX_RESCUE_5P_CLIP_BP };
+                                extend_gene_candidate_rescue(
+                                    idx,
+                                    c2.gene_id(),
+                                    c2_is_sense,
+                                    scratch.seed_r2.candidate_anchors(&c2),
+                                    q2,
+                                    r2_has_n,
+                                    min_req_r2,
+                                    min_r2,
+                                    r2_max_5p,
+                                    false,
+                                    cfg,
+                                    &mut scratch.work,
+                                )
+                            } else if !r1_has_adap {
+                                extend_gene_candidate_rescue(
+                                    idx,
+                                    c2.gene_id(),
+                                    c2_is_sense,
+                                    scratch.seed_r2.candidate_anchors(&c2),
+                                    q2,
+                                    r2_has_n,
+                                    min_req_r2,
+                                    min_r2,
+                                    2,
+                                    false,
+                                    cfg,
+                                    &mut scratch.work,
+                                )
+                            } else if !r2_has_adap && !r1_dov_possible {
+                                extend_gene_candidate_min_score(
+                                    idx,
+                                    c2.gene_id(),
+                                    c2_is_sense,
+                                    scratch.seed_r2.candidate_anchors(&c2),
+                                    q2,
+                                    r2_has_n,
+                                    min_req_r2.max(min_r2.saturating_sub(credit_2)),
+                                    cfg,
+                                    &mut scratch.work,
+                                )
+                            } else {
+                                let r2_max_5p =
+                                    if !r2_has_adap { 2 } else { MAX_RESCUE_5P_CLIP_BP };
+                                extend_gene_candidate_rescue(
+                                    idx,
+                                    c2.gene_id(),
+                                    c2_is_sense,
+                                    scratch.seed_r2.candidate_anchors(&c2),
+                                    q2,
+                                    r2_has_n,
+                                    min_req_r2,
+                                    min_r2,
+                                    r2_max_5p,
+                                    true,
+                                    cfg,
+                                    &mut scratch.work,
+                                )
+                            };
+                            let Some(aln2) = aln2_opt else {
+                                continue;
+                            };
+                            let Some((r2_needed, r2_clip3)) =
+                                check_mate_core(&aln2, r2_len, min_r2)
+                            else {
+                                continue;
+                            };
+                            if !r1_needed && !r2_needed {
+                                continue;
+                            }
+                            (aln1, r1_needed, r1_clip3, aln2, r2_needed, r2_clip3)
+                        };
+
+                    // Orient pair before checking exact paired dovetail coordinates & FLD concordance.
+                    let r1_is_5p = if cfg.pair_is_rc {
+                        c1_is_sense
+                    } else {
+                        (aln1.first_node(), aln1.start_offset_in_first_node())
+                            <= (aln2.first_node(), aln2.start_offset_in_first_node())
+                    };
+                    let (m5_ref, m3_ref) = if r1_is_5p {
+                        (&aln1, &aln2)
+                    } else {
+                        (&aln2, &aln1)
+                    };
+                    let dovetail_ok = cfg.pair_is_rc && is_exact_paired_dovetail(m5_ref, m3_ref);
+                    if r1_needed && !dovetail_ok && !r1_adap_verified {
+                        if !r1_has_adap {
+                            continue;
+                        }
+                        let r1_seq_v = if r1_clean { r1_raw } else { &scratch.fwd_norm };
+                        if verify_raw_3p_adapter_or_polyg_in_read(
+                            r1_seq_v,
+                            r1_clip3,
+                            cfg.adapter_profile.detected_r1.as_ref(),
+                        )
+                        .is_none()
+                        {
+                            continue;
+                        }
+                    }
+                    if r2_needed && !dovetail_ok && !r2_adap_verified {
+                        if !r2_has_adap {
+                            continue;
+                        }
+                        let r2_seq_v = if r2_clean { r2_raw } else { &scratch.r2_fwd_norm };
+                        if verify_raw_3p_adapter_or_polyg_in_read(
+                            r2_seq_v,
+                            r2_clip3,
+                            cfg.adapter_profile.detected_r2.as_ref(),
+                        )
+                        .is_none()
+                        {
+                            continue;
+                        }
+                    }
+                    let Some((frag_len, compat_txs, compat_flens)) =
+                        compute_pair_fragment_length_with_flens(
+                            idx,
+                            c1_gene_id,
+                            m5_ref,
+                            m3_ref,
+                            cfg.max_frag_len,
+                        )
+                    else {
+                        continue;
+                    };
+
+                    aln1.adapter_rescued = r1_needed;
+                    aln2.adapter_rescued = r2_needed;
+                    let (mate_5p, mate_3p) = if r1_is_5p { (aln1, aln2) } else { (aln2, aln1) };
+                    let pair_score = mate_5p.score + mate_3p.score;
+                    let pa = PairedAlignment {
+                        gene_id: c1_gene_id,
+                        mate_5p,
+                        mate_3p,
+                        r1_is_5p,
+                        score: pair_score,
+                        frag_len: Some(frag_len),
+                        compat_txs,
+                        compat_flens,
+                    };
+                    used_rescue = true;
+                    push_scored_pair(
+                        &mut pairs,
+                        &mut best_pair_score,
+                        pa,
+                        pair_tol,
+                        cfg.max_multi_hits,
+                    );
+                }
             }
         }
     }
@@ -1217,6 +1989,49 @@ pub fn align_paired_reads(
     }
 
     PairedAlignOutcome::Mapped(pairs)
+}
+
+#[inline]
+fn has_dovetail_anchor_overlap<I>(
+    idx: &MmapIndex,
+    gene_id: u32,
+    anchors: I,
+    partner_segs: &[super::AlignedNodeSeg],
+) -> bool
+where
+    I: IntoIterator<Item = GeneAnchor>,
+{
+    let mut anno_jncs: Option<&[crate::index::AnnoJunctionRecord]> = None;
+    for anc in anchors {
+        match anc {
+            GeneAnchor::CsgNode {
+                node_id,
+                node_offset,
+                ..
+            } => {
+                for seg in partner_segs {
+                    if seg.node_id == node_id
+                        && node_offset >= seg.node_offset.saturating_sub(8)
+                        && node_offset <= seg.node_offset + seg.ref_len + 8
+                    {
+                        return true;
+                    }
+                }
+            }
+            GeneAnchor::AnnoJunction { local_jnc_idx, .. } => {
+                let jncs = *anno_jncs.get_or_insert_with(|| idx.gene_anno_junctions(gene_id));
+                if let Some(j) = jncs.get(local_jnc_idx as usize) {
+                    if partner_segs
+                        .windows(2)
+                        .any(|w| w[0].node_id == j.src_node && w[1].node_id == j.dst_node)
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
 }
 
 #[inline]
