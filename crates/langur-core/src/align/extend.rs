@@ -2176,6 +2176,81 @@ fn has_3_distinct_3bit(eq: u64, bases: u64) -> bool {
     (has_00 as u32) + (has_01 as u32) + (has_10 as u32) + (has_11 as u32) >= 3
 }
 
+#[inline]
+fn has_3_distinct_clean_12(a: &[u8], b: &[u8]) -> bool {
+    let mut seen = 0u8;
+    for i in 0..12 {
+        let bb = b[i];
+        if a[i] == bb {
+            seen |= 1u8 << ((bb >> 1) & 3);
+        }
+    }
+    seen.count_ones() >= 3
+}
+
+#[cold]
+#[inline(never)]
+fn verify_shifts_3_distinct_clean_20(
+    counts: &[u8; 16],
+    req: u8,
+    q_anc: &[u8; 12],
+    r_anc: &[u8; 12],
+    q_win: &[u8; 19],
+    r_win: &[u8; 19],
+) -> bool {
+    for s in 0..8 {
+        if counts[s] >= req && has_3_distinct_clean_12(&q_win[s..s + 12], r_anc) {
+            return true;
+        }
+    }
+    for s in 0..8 {
+        if counts[8 + s] >= req && has_3_distinct_clean_12(q_anc, &r_win[s..s + 12]) {
+            return true;
+        }
+    }
+    false
+}
+
+/// SIMD-friendly clean-DNA (`A/C/G/T`, no `'N'`) shift screening for `qn >= 20 && rn >= 20`.
+/// Compares anchor 12-mers (`q_anc`, `r_anc`) against all 16 shifted 12-mers inside the 19-byte
+/// shift windows (`q_win`, `r_win`) using shift-parallel `[u8; 16]` vector accumulation, avoiding
+/// 3-bit packing and reverse byte loads.
+#[inline]
+fn check_shifts_clean_20(
+    q_anc: &[u8; 12],
+    r_anc: &[u8; 12],
+    q_win: &[u8; 19],
+    r_win: &[u8; 19],
+) -> bool {
+    let mut m0 = 0u32;
+    for i in 0..12 {
+        m0 += (q_anc[i] == r_anc[i]) as u32;
+    }
+    if m0 >= 9 {
+        return false;
+    }
+    let req = 9u8.max((m0 + 4) as u8);
+    let mut counts = [0u8; 16];
+    for j in 0..12 {
+        let rb = r_anc[j];
+        let qb = q_anc[j];
+        let qw = &q_win[j..j + 8];
+        let rw = &r_win[j..j + 8];
+        for s in 0..8 {
+            counts[s] += (qw[s] == rb) as u8;
+            counts[8 + s] += (rw[s] == qb) as u8;
+        }
+    }
+    let mut max_c = 0u8;
+    for &c in &counts {
+        max_c = max_c.max(c);
+    }
+    if max_c < req {
+        return false;
+    }
+    verify_shifts_3_distinct_clean_20(&counts, req, q_anc, r_anc, q_win, r_win)
+}
+
 /// Evaluate all 16 shifts (`1..=8` in both directions) when both slices have `>= 20` bases
 /// (so every shift window has exact length 12 and uniform threshold `req = 9.max(m0 + 4)`).
 #[inline]
@@ -2250,18 +2325,10 @@ fn check_shifts_3bit_general(qw: u64, rw: u64, qn: usize, rn: usize, m0: u32) ->
     false
 }
 
-/// Fast O(1) small-indel pre-screen around a mismatch/divergence offset:
-/// returns `true` iff a 1–8 bp insertion or deletion shift yields a high-complexity
-/// match improvement (`>= 9/12` or `>= 7/len`, strictly beating unshifted matches by `>= 4`,
-/// with `>= 3` distinct nucleotides matched so homopolymer/poly-A/dinucleotide slices never
-/// trigger spurious gapped DP calls).
-#[inline]
-fn has_small_shift_support(q_slice: &[u8], r_slice: &[u8]) -> bool {
+#[inline(never)]
+fn has_small_shift_support_3bit(q_slice: &[u8], r_slice: &[u8]) -> bool {
     let qn = q_slice.len();
     let rn = r_slice.len();
-    if qn < 8 || rn < 8 || qn.max(rn) < 9 {
-        return false;
-    }
     if qn >= 20 && rn >= 20 {
         let qw12 = pack8_q_3bit(load_u64_le(&q_slice[0..8]))
             | (pack4_q_3bit(load_u32_le(&q_slice[8..12])) << 24);
@@ -2315,16 +2382,10 @@ fn has_small_shift_support(q_slice: &[u8], r_slice: &[u8]) -> bool {
     check_shifts_3bit_general(qw, rw, qn, rn, m0)
 }
 
-/// Backward counterpart of `has_small_shift_support`: packs up to 20 bases from the end of
-/// `q_slice` and `r_slice` directly in reverse via big-endian word loads so `extend_backward`
-/// only reverse-copies full slices when pre-screening actually passes.
-#[inline]
-fn has_small_shift_support_rev(q_slice: &[u8], r_slice: &[u8]) -> bool {
+#[inline(never)]
+fn has_small_shift_support_rev_3bit(q_slice: &[u8], r_slice: &[u8]) -> bool {
     let qn = q_slice.len();
     let rn = r_slice.len();
-    if qn < 8 || rn < 8 || qn.max(rn) < 9 {
-        return false;
-    }
     if qn >= 20 && rn >= 20 {
         let qw12 = pack8_q_3bit(load_u64_be(&q_slice[qn - 8..qn]))
             | (pack4_q_3bit(load_u32_be(&q_slice[qn - 12..qn - 8])) << 24);
@@ -2376,6 +2437,48 @@ fn has_small_shift_support_rev(q_slice: &[u8], r_slice: &[u8]) -> bool {
         r12
     };
     check_shifts_3bit_general(qw, rw, qn, rn, m0)
+}
+
+/// Fast O(1) small-indel pre-screen around a mismatch/divergence offset:
+/// returns `true` iff a 1–8 bp insertion or deletion shift yields a high-complexity
+/// match improvement (`>= 9/12` or `>= 7/len`, strictly beating unshifted matches by `>= 4`,
+/// with `>= 3` distinct nucleotides matched so homopolymer/poly-A/dinucleotide slices never
+/// trigger spurious gapped DP calls).
+#[inline]
+fn has_small_shift_support(q_slice: &[u8], r_slice: &[u8], clean: bool) -> bool {
+    let qn = q_slice.len();
+    let rn = r_slice.len();
+    if qn < 8 || rn < 8 || qn.max(rn) < 9 {
+        return false;
+    }
+    if clean && qn >= 20 && rn >= 20 {
+        let q_anc: &[u8; 12] = q_slice[0..12].try_into().unwrap();
+        let r_anc: &[u8; 12] = r_slice[0..12].try_into().unwrap();
+        let q_win: &[u8; 19] = q_slice[1..20].try_into().unwrap();
+        let r_win: &[u8; 19] = r_slice[1..20].try_into().unwrap();
+        return check_shifts_clean_20(q_anc, r_anc, q_win, r_win);
+    }
+    has_small_shift_support_3bit(q_slice, r_slice)
+}
+
+/// Backward counterpart of `has_small_shift_support`: when both slices are clean (`A/C/G/T`)
+/// and have `>= 20` bases, exploits order-invariance to compare forward slices directly
+/// without byte reversal; falls back to big-endian 3-bit packing otherwise.
+#[inline]
+fn has_small_shift_support_rev(q_slice: &[u8], r_slice: &[u8], clean: bool) -> bool {
+    let qn = q_slice.len();
+    let rn = r_slice.len();
+    if qn < 8 || rn < 8 || qn.max(rn) < 9 {
+        return false;
+    }
+    if clean && qn >= 20 && rn >= 20 {
+        let q_anc: &[u8; 12] = q_slice[qn - 12..qn].try_into().unwrap();
+        let r_anc: &[u8; 12] = r_slice[rn - 12..rn].try_into().unwrap();
+        let q_win: &[u8; 19] = q_slice[qn - 20..qn - 1].try_into().unwrap();
+        let r_win: &[u8; 19] = r_slice[rn - 20..rn - 1].try_into().unwrap();
+        return check_shifts_clean_20(q_anc, r_anc, q_win, r_win);
+    }
+    has_small_shift_support_rev_3bit(q_slice, r_slice)
 }
 
 struct UngappedScanOut {
@@ -2613,7 +2716,6 @@ fn align_node_segment_fwd_inner(
     let max_n = q_slice.len().min(r_slice.len());
     let match_sc = cfg.match_score;
     let mm_pen = cfg.mismatch_penalty;
-    let ambig_sc = cfg.ambig_score;
 
     // Single-pass 8-byte SWAR scan when `!q_has_n`: returns immediately on exact match, or jumps
     // straight to the first mismatch without discarding the scanned prefix.
@@ -2645,16 +2747,13 @@ fn align_node_segment_fwd_inner(
         && (min_branch <= 0 || max_q_score + gapped_drop >= min_branch);
     let ungapped_loss_prune = !gapped_possible && min_branch > 0;
 
-    let out = if let Some(fm) = first_mm_fast.filter(|&fm| {
-        match_sc >= 0 && mm_pen < 0 && ambig_sc < 0 && r_slice[fm] != b'N'
-    }) {
+    let out = if let Some(fm) = first_mm_fast.filter(|_| !r_may_have_n && match_sc >= 0 && mm_pen < 0)
+    {
         let mut score = (fm as i32) * match_sc;
         let mut best_score = score;
         let mut xdrop_floor = score - 36;
         let mut best_len = fm;
         let mut best_mm: u32 = 0;
-        let mut ambig_cnt: u32 = 0;
-        let mut best_ambig: u32 = 0;
 
         score += mm_pen;
         let mut mismatches: u32 = 1;
@@ -2663,7 +2762,6 @@ fn align_node_segment_fwd_inner(
         let mut stopped_early = false;
 
         let mm_drop = match_sc - mm_pen;
-        let amb_drop = match_sc - ambig_sc;
         let max_loss = if ungapped_loss_prune {
             max_q_score - min_branch
         } else {
@@ -2680,17 +2778,6 @@ fn align_node_segment_fwd_inner(
                 .zip(&r_slice[start..max_n])
                 .enumerate()
             {
-                if rb == b'N' {
-                    score += ambig_sc;
-                    ambig_cnt += 1;
-                    consec_mm = 0;
-                    loss += amb_drop;
-                    if loss > max_loss {
-                        stopped_early = true;
-                        break;
-                    }
-                    continue;
-                }
                 let eq = qb == rb;
                 score += if eq { match_sc } else { mm_pen };
                 mismatches += (!eq) as u32;
@@ -2702,16 +2789,13 @@ fn align_node_segment_fwd_inner(
                     xdrop_floor = score - 36;
                     best_len = start + off + 1;
                     best_mm = mismatches;
-                    best_ambig = ambig_cnt;
                 }
-                if !eq && (score < xdrop_floor || loss > max_loss) {
+                if score < xdrop_floor || loss > max_loss {
                     stopped_early = true;
                     break;
                 }
             }
         } else {
-            const N_BROADCAST: u64 = 0x4E4E_4E4E_4E4E_4E4E;
-            const LO_BITS: u64 = 0x0101_0101_0101_0101;
             const HI_BITS: u64 = 0x8080_8080_8080_8080;
             const MASK_7F: u64 = 0x7F7F_7F7F_7F7F_7F7F;
 
@@ -2733,48 +2817,36 @@ fn align_node_segment_fwd_inner(
                         xdrop_floor = score - 36;
                         best_len = pos;
                         best_mm = mismatches;
-                        best_ambig = ambig_cnt;
                     }
                     continue;
                 }
-                let n_xor = rw ^ N_BROADCAST;
-                if (n_xor.wrapping_sub(LO_BITS) & !n_xor & HI_BITS) == 0 {
-                    let nonzero = (((diff & MASK_7F) + MASK_7F) | diff) & HI_BITS;
-                    let k_mm = nonzero.count_ones() as i32;
-                    let k_m = 8 - k_mm;
-                    let lead_m = (nonzero.trailing_zeros() >> 3) as i32;
-                    let lead_peak = if lead_m > 0 {
-                        score + lead_m * match_sc
-                    } else {
-                        i32::MIN
-                    };
-                    let max_bound = lead_peak.max(score + mm_pen + k_m * match_sc);
-                    if max_bound < best_score {
-                        let score_end = score + eight_match - k_mm * mm_drop;
-                        if score_end < xdrop_floor {
-                            stopped_early = true;
-                            break 'chunks;
-                        }
-                        if score + k_mm * mm_pen >= xdrop_floor
-                            && mismatches + (k_mm as u32) >= 3
-                        {
-                            score = score_end;
-                            mismatches += k_mm as u32;
-                            pos += 8;
-                            continue;
-                        }
+                let nonzero = (((diff & MASK_7F) + MASK_7F) | diff) & HI_BITS;
+                let k_mm = nonzero.count_ones() as i32;
+                let k_m = 8 - k_mm;
+                let lead_m = (nonzero.trailing_zeros() >> 3) as i32;
+                let lead_peak = if lead_m > 0 {
+                    score + lead_m * match_sc
+                } else {
+                    i32::MIN
+                };
+                let max_bound = lead_peak.max(score + mm_pen + k_m * match_sc);
+                if max_bound < best_score {
+                    let score_end = score + eight_match - k_mm * mm_drop;
+                    if score_end < xdrop_floor {
+                        stopped_early = true;
+                        break 'chunks;
                     }
-                }
-                for k in 0..8 {
-                    let qb = qc[k];
-                    let rb = rc[k];
-                    if rb == b'N' {
-                        score += ambig_sc;
-                        ambig_cnt += 1;
-                        consec_mm = 0;
+                    if score + k_mm * mm_pen >= xdrop_floor && mismatches + (k_mm as u32) >= 3 {
+                        score = score_end;
+                        mismatches += k_mm as u32;
+                        pos += 8;
                         continue;
                     }
-                    let eq = qb == rb;
+                }
+                let mut d = diff;
+                for k in 0..8 {
+                    let eq = (d & 0xFF) == 0;
+                    d >>= 8;
                     score += if eq { match_sc } else { mm_pen };
                     mismatches += (!eq) as u32;
                     consec_mm = if eq { 0 } else { consec_mm + 1 };
@@ -2784,9 +2856,8 @@ fn align_node_segment_fwd_inner(
                         xdrop_floor = score - 36;
                         best_len = pos + k + 1;
                         best_mm = mismatches;
-                        best_ambig = ambig_cnt;
                     }
-                    if !eq && score < xdrop_floor {
+                    if score < xdrop_floor {
                         stopped_early = true;
                         break 'chunks;
                     }
@@ -2795,12 +2866,6 @@ fn align_node_segment_fwd_inner(
             }
             if !stopped_early {
                 for (k, (&qb, &rb)) in q_rem.iter().zip(r_rem.iter()).enumerate() {
-                    if rb == b'N' {
-                        score += ambig_sc;
-                        ambig_cnt += 1;
-                        consec_mm = 0;
-                        continue;
-                    }
                     let eq = qb == rb;
                     score += if eq { match_sc } else { mm_pen };
                     mismatches += (!eq) as u32;
@@ -2811,9 +2876,8 @@ fn align_node_segment_fwd_inner(
                         xdrop_floor = score - 36;
                         best_len = pos + k + 1;
                         best_mm = mismatches;
-                        best_ambig = ambig_cnt;
                     }
-                    if !eq && score < xdrop_floor {
+                    if score < xdrop_floor {
                         stopped_early = true;
                         break;
                     }
@@ -2827,10 +2891,10 @@ fn align_node_segment_fwd_inner(
             matches: if stopped_early {
                 0
             } else {
-                (max_n as u32) - mismatches - ambig_cnt
+                (max_n as u32) - mismatches
             },
             mismatches,
-            best_m: (best_len as u32) - best_mm - best_ambig,
+            best_m: (best_len as u32) - best_mm,
             best_mm,
             max_consec_mm,
             first_mm_pos: Some(fm),
@@ -2894,7 +2958,7 @@ fn align_node_segment_fwd_inner(
         } else {
             first_mm_pos.unwrap_or(0)
         };
-        if has_small_shift_support(&q_slice[div..], &r_slice[div..]) {
+        if has_small_shift_support(&q_slice[div..], &r_slice[div..], !q_has_n && !r_may_have_n) {
             // Skip exact-matching prefix (minus 4 bp margin) so Gotoh DP only runs around the indel!
             let prefix = first_non_match.unwrap_or(max_n).min(div).saturating_sub(4);
             let pref_score = (prefix as i32) * cfg.match_score;
@@ -4521,7 +4585,7 @@ fn extend_backward_inner(
         let r_seg = &gene_seq[s0 + avail_ref - max_n..s0 + avail_ref];
         let match_sc = cfg.match_score;
         let mm_pen = cfg.mismatch_penalty;
-        let ambig_sc = cfg.ambig_score;
+        let r_may_have_n = !trust_node_ambig || nd.has_ambig();
 
         let mut first_mm_fast: Option<usize> = None;
         let exact_match = if !q_has_n && max_n > 0 {
@@ -4558,16 +4622,14 @@ fn extend_backward_inner(
                 && (min_branch <= 0 || max_q_score + gapped_drop >= min_branch);
             let ungapped_loss_prune = !gapped_possible && min_branch > 0;
 
-            let out = if let Some(fm) = first_mm_fast.filter(|&fm| {
-                match_sc >= 0 && mm_pen < 0 && ambig_sc < 0 && r_seg[max_n - 1 - fm] != b'N'
-            }) {
+            let out = if let Some(fm) =
+                first_mm_fast.filter(|_| !r_may_have_n && match_sc >= 0 && mm_pen < 0)
+            {
                 let mut sc = (fm as i32) * match_sc;
                 let mut best_sc = sc;
                 let mut xdrop_floor = sc - 36;
                 let mut best_l = fm;
                 let mut best_mm: u32 = 0;
-                let mut ambig_cnt: u32 = 0;
-                let mut best_ambig: u32 = 0;
 
                 sc += mm_pen;
                 let mut mm_cnt: u32 = 1;
@@ -4576,7 +4638,6 @@ fn extend_backward_inner(
                 let mut stopped_early = false;
 
                 let mm_drop = match_sc - mm_pen;
-                let amb_drop = match_sc - ambig_sc;
                 let max_loss = if ungapped_loss_prune {
                     max_q_score - min_branch
                 } else {
@@ -4595,17 +4656,6 @@ fn extend_backward_inner(
                         .zip(r_seg[..rem_n].iter().rev())
                         .enumerate()
                     {
-                        if rb == b'N' {
-                            sc += ambig_sc;
-                            ambig_cnt += 1;
-                            consec_mm = 0;
-                            loss += amb_drop;
-                            if loss > max_loss {
-                                stopped_early = true;
-                                break;
-                            }
-                            continue;
-                        }
                         let eq = qb == rb;
                         sc += if eq { match_sc } else { mm_pen };
                         mm_cnt += (!eq) as u32;
@@ -4617,16 +4667,13 @@ fn extend_backward_inner(
                             xdrop_floor = sc - 36;
                             best_l = d_base + off;
                             best_mm = mm_cnt;
-                            best_ambig = ambig_cnt;
                         }
-                        if !eq && (sc < xdrop_floor || loss > max_loss) {
+                        if sc < xdrop_floor || loss > max_loss {
                             stopped_early = true;
                             break;
                         }
                     }
                 } else {
-                    const N_BROADCAST: u64 = 0x4E4E_4E4E_4E4E_4E4E;
-                    const LO_BITS: u64 = 0x0101_0101_0101_0101;
                     const HI_BITS: u64 = 0x8080_8080_8080_8080;
                     const MASK_7F: u64 = 0x7F7F_7F7F_7F7F_7F7F;
 
@@ -4649,48 +4696,36 @@ fn extend_backward_inner(
                                 xdrop_floor = sc - 36;
                                 best_l = cur_d;
                                 best_mm = mm_cnt;
-                                best_ambig = ambig_cnt;
                             }
                             continue;
                         }
-                        let n_xor = rw ^ N_BROADCAST;
-                        if (n_xor.wrapping_sub(LO_BITS) & !n_xor & HI_BITS) == 0 {
-                            let nonzero = (((diff & MASK_7F) + MASK_7F) | diff) & HI_BITS;
-                            let k_mm = nonzero.count_ones() as i32;
-                            let k_m = 8 - k_mm;
-                            let lead_m = (nonzero.leading_zeros() >> 3) as i32;
-                            let lead_peak = if lead_m > 0 {
-                                sc + lead_m * match_sc
-                            } else {
-                                i32::MIN
-                            };
-                            let max_bound = lead_peak.max(sc + mm_pen + k_m * match_sc);
-                            if max_bound < best_sc {
-                                let sc_end = sc + eight_match - k_mm * mm_drop;
-                                if sc_end < xdrop_floor {
-                                    stopped_early = true;
-                                    break 'rchunks;
-                                }
-                                if sc + k_mm * mm_pen >= xdrop_floor
-                                    && mm_cnt + (k_mm as u32) >= 3
-                                {
-                                    sc = sc_end;
-                                    mm_cnt += k_mm as u32;
-                                    cur_d += 8;
-                                    continue;
-                                }
+                        let nonzero = (((diff & MASK_7F) + MASK_7F) | diff) & HI_BITS;
+                        let k_mm = nonzero.count_ones() as i32;
+                        let k_m = 8 - k_mm;
+                        let lead_m = (nonzero.leading_zeros() >> 3) as i32;
+                        let lead_peak = if lead_m > 0 {
+                            sc + lead_m * match_sc
+                        } else {
+                            i32::MIN
+                        };
+                        let max_bound = lead_peak.max(sc + mm_pen + k_m * match_sc);
+                        if max_bound < best_sc {
+                            let sc_end = sc + eight_match - k_mm * mm_drop;
+                            if sc_end < xdrop_floor {
+                                stopped_early = true;
+                                break 'rchunks;
                             }
-                        }
-                        for k in 0..8 {
-                            let qb = qc[7 - k];
-                            let rb = rc[7 - k];
-                            if rb == b'N' {
-                                sc += ambig_sc;
-                                ambig_cnt += 1;
-                                consec_mm = 0;
+                            if sc + k_mm * mm_pen >= xdrop_floor && mm_cnt + (k_mm as u32) >= 3 {
+                                sc = sc_end;
+                                mm_cnt += k_mm as u32;
+                                cur_d += 8;
                                 continue;
                             }
-                            let eq = qb == rb;
+                        }
+                        let mut d = diff;
+                        for k in 0..8 {
+                            let eq = (d >> 56) == 0;
+                            d <<= 8;
                             sc += if eq { match_sc } else { mm_pen };
                             mm_cnt += (!eq) as u32;
                             consec_mm = if eq { 0 } else { consec_mm + 1 };
@@ -4700,9 +4735,8 @@ fn extend_backward_inner(
                                 xdrop_floor = sc - 36;
                                 best_l = cur_d + k + 1;
                                 best_mm = mm_cnt;
-                                best_ambig = ambig_cnt;
                             }
-                            if !eq && sc < xdrop_floor {
+                            if sc < xdrop_floor {
                                 stopped_early = true;
                                 break 'rchunks;
                             }
@@ -4713,12 +4747,6 @@ fn extend_backward_inner(
                         for (k, (&qb, &rb)) in
                             q_rem.iter().rev().zip(r_rem.iter().rev()).enumerate()
                         {
-                            if rb == b'N' {
-                                sc += ambig_sc;
-                                ambig_cnt += 1;
-                                consec_mm = 0;
-                                continue;
-                            }
                             let eq = qb == rb;
                             sc += if eq { match_sc } else { mm_pen };
                             mm_cnt += (!eq) as u32;
@@ -4729,9 +4757,8 @@ fn extend_backward_inner(
                                 xdrop_floor = sc - 36;
                                 best_l = cur_d + k + 1;
                                 best_mm = mm_cnt;
-                                best_ambig = ambig_cnt;
                             }
-                            if !eq && sc < xdrop_floor {
+                            if sc < xdrop_floor {
                                 stopped_early = true;
                                 break;
                             }
@@ -4745,10 +4772,10 @@ fn extend_backward_inner(
                     matches: if stopped_early {
                         0
                     } else {
-                        (max_n as u32) - mm_cnt - ambig_cnt
+                        (max_n as u32) - mm_cnt
                     },
                     mismatches: mm_cnt,
-                    best_m: (best_l as u32) - best_mm - best_ambig,
+                    best_m: (best_l as u32) - best_mm,
                     best_mm,
                     max_consec_mm,
                     first_mm_pos: Some(fm),
@@ -4824,6 +4851,7 @@ fn extend_backward_inner(
                     && has_small_shift_support_rev(
                         &q[..r_end - div],
                         &gene_seq[s0..s0 + avail_ref - div],
+                        !q_has_n && !r_may_have_n,
                     )
                 {
                     let pref_score = (prefix as i32) * cfg.match_score;
@@ -4850,7 +4878,6 @@ fn extend_backward_inner(
                     } else {
                         (ungapped_peak, 0)
                     };
-                    let r_may_have_n = !trust_node_ambig || nd.has_ambig();
                     if let Some(mut g) = banded_gapped_prefix_impl::<true, true>(
                         &q[..q_rem],
                         &gene_seq[s0..s0 + r_rem],
@@ -5467,7 +5494,7 @@ fn score_decoy_seg_fwd(
         } else {
             first_mm_pos.unwrap_or(0)
         };
-        if has_small_shift_support(&q_slice[div..], &r_slice[div..]) {
+        if has_small_shift_support(&q_slice[div..], &r_slice[div..], !q_has_n) {
             let prefix = first_non_match.unwrap_or(max_n).min(div).saturating_sub(4);
             let pref_score = (prefix as i32) * match_sc;
             let q_sub = &q_slice[prefix..];
@@ -5681,7 +5708,7 @@ fn score_decoy_seg_rev(
         } else {
             first_mm_dist.unwrap_or(0)
         };
-        if has_small_shift_support_rev(&q_slice[..qlen - div], &r_slice[..rlen - div]) {
+        if has_small_shift_support_rev(&q_slice[..qlen - div], &r_slice[..rlen - div], !q_has_n) {
             let prefix = first_non_match_dist.unwrap_or(max_n).min(div).saturating_sub(4);
             let pref_score = (prefix as i32) * match_sc;
             let q_rem = qlen - prefix;
