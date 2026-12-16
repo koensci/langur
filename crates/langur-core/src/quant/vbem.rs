@@ -1355,38 +1355,813 @@ fn new_atomic_f64_vec(len: usize) -> Vec<AtomicU64> {
     (0..len).map(|_| AtomicU64::new(0)).collect()
 }
 
-#[inline(always)]
+const MAX_PAR_CHUNK: usize = 256;
+
+fn ec_scale_zero_denom_unweighted(cnt: f64, len: usize) -> f64 {
+    -(cnt / (len as f64))
+}
+
+fn ec_scale_zero_denom_weighted(cnt: f64, aux: &[f32]) -> f64 {
+    let mut aw_sum = 0.0f64;
+    for &aw in aux {
+        aw_sum += aw as f64;
+    }
+    if aw_sum > 0.0 {
+        -(cnt / aw_sum)
+    } else {
+        -(cnt / (aux.len() as f64))
+    }
+}
+
+/// Degree-sorted 4-lane Sliced ELLPACK (SELL-4) storage for unweighted CSR/CSC SpMV.
+/// Items are sorted descending by degree so >98% of 4-item groups share identical length,
+/// packing 4 independent edge streams into a single contiguous `[u32; 4]` stream while
+/// preserving strict ascending `0..len` summation order per item (100% bit-identical).
+struct Sell4U {
+    ids: Vec<[u32; 4]>,
+    offs: Vec<usize>,
+    packed: Vec<[u32; 4]>,
+    tail_offs: Vec<u32>,
+    tail_lane_id: Vec<u8>,
+    tail_slice: Vec<(usize, usize)>,
+    rem_ids: Vec<u32>,
+}
+
+/// Degree-sorted 4-lane Sliced ELLPACK (SELL-4) storage for weighted CSR/CSC SpMV.
+struct Sell4W {
+    ids: Vec<[u32; 4]>,
+    offs: Vec<usize>,
+    packed_idx: Vec<[u32; 4]>,
+    packed_aw: Vec<[f32; 4]>,
+    tail_offs: Vec<u32>,
+    tail_lane_id: Vec<u8>,
+    tail_slice: Vec<(usize, usize, usize)>, // (idx_start, aux_start, len)
+    rem_ids: Vec<u32>,
+}
+
+fn build_sell4_u(items: &mut [(u32, usize, usize)], src: &[u32]) -> Sell4U {
+    items.sort_unstable_by_key(|a| std::cmp::Reverse(a.2 - a.1));
+    let n_grp = items.len() / 4;
+    let mut ids = Vec::with_capacity(n_grp);
+    let mut offs = Vec::with_capacity(n_grp + 1);
+    let mut packed = Vec::with_capacity(src.len() / 4 + 16);
+    let mut tail_offs = Vec::with_capacity(n_grp + 1);
+    let mut tail_lane_id = Vec::new();
+    let mut tail_slice = Vec::new();
+    offs.push(0);
+    tail_offs.push(0);
+    for g in 0..n_grp {
+        let a = items[g * 4];
+        let b = items[g * 4 + 1];
+        let c = items[g * 4 + 2];
+        let d = items[g * 4 + 3];
+        let mn = d.2 - d.1;
+        ids.push([a.0, b.0, c.0, d.0]);
+        let s0 = &src[a.1..a.1 + mn];
+        let s1 = &src[b.1..b.1 + mn];
+        let s2 = &src[c.1..c.1 + mn];
+        let s3 = &src[d.1..d.1 + mn];
+        for k in 0..mn {
+            packed.push([s0[k], s1[k], s2[k], s3[k]]);
+        }
+        offs.push(packed.len());
+        for (lane, &(_, st, en)) in [a, b, c, d].iter().enumerate() {
+            let rem_st = st + mn;
+            if rem_st < en {
+                tail_lane_id.push(lane as u8);
+                tail_slice.push((rem_st, en));
+            }
+        }
+        tail_offs.push(tail_lane_id.len() as u32);
+    }
+    let rem_ids = items[n_grp * 4..].iter().map(|x| x.0).collect();
+    Sell4U {
+        ids,
+        offs,
+        packed,
+        tail_offs,
+        tail_lane_id,
+        tail_slice,
+        rem_ids,
+    }
+}
+
+fn build_sell4_w(items: &mut [(u32, usize, usize, usize)], src_idx: &[u32], src_aw: &[f32]) -> Sell4W {
+    items.sort_unstable_by_key(|a| std::cmp::Reverse(a.3));
+    let n_grp = items.len() / 4;
+    let mut ids = Vec::with_capacity(n_grp);
+    let mut offs = Vec::with_capacity(n_grp + 1);
+    let mut packed_idx = Vec::with_capacity(src_aw.len() / 4 + 16);
+    let mut packed_aw = Vec::with_capacity(src_aw.len() / 4 + 16);
+    let mut tail_offs = Vec::with_capacity(n_grp + 1);
+    let mut tail_lane_id = Vec::new();
+    let mut tail_slice = Vec::new();
+    offs.push(0);
+    tail_offs.push(0);
+    for g in 0..n_grp {
+        let a = items[g * 4];
+        let b = items[g * 4 + 1];
+        let c = items[g * 4 + 2];
+        let d = items[g * 4 + 3];
+        let mn = d.3;
+        ids.push([a.0, b.0, c.0, d.0]);
+        let i0 = &src_idx[a.1..a.1 + mn];
+        let i1 = &src_idx[b.1..b.1 + mn];
+        let i2 = &src_idx[c.1..c.1 + mn];
+        let i3 = &src_idx[d.1..d.1 + mn];
+        let w0 = &src_aw[a.2..a.2 + mn];
+        let w1 = &src_aw[b.2..b.2 + mn];
+        let w2 = &src_aw[c.2..c.2 + mn];
+        let w3 = &src_aw[d.2..d.2 + mn];
+        for k in 0..mn {
+            packed_idx.push([i0[k], i1[k], i2[k], i3[k]]);
+            packed_aw.push([w0[k], w1[k], w2[k], w3[k]]);
+        }
+        offs.push(packed_idx.len());
+        for (lane, &(_, ist, ast, len)) in [a, b, c, d].iter().enumerate() {
+            if mn < len {
+                tail_lane_id.push(lane as u8);
+                tail_slice.push((ist + mn, ast + mn, len - mn));
+            }
+        }
+        tail_offs.push(tail_lane_id.len() as u32);
+    }
+    let rem_ids = items[n_grp * 4..].iter().map(|x| x.0).collect();
+    Sell4W {
+        ids,
+        offs,
+        packed_idx,
+        packed_aw,
+        tail_offs,
+        tail_lane_id,
+        tail_slice,
+        rem_ids,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-fn csc_gather_pos_atomic(
-    wt: f64,
-    uniq: f64,
-    ts: usize,
-    tu: usize,
-    te: usize,
-    t: usize,
+fn run_phase_a_sell4_u(
+    wid: usize,
+    grp_chunk: usize,
+    su: &Sell4U,
+    ec_cursor: &AtomicUsize,
+    ec_offsets: &[usize],
+    ec_members: &[u32],
+    ec_counts: &[f64],
+    wbuf: &[AtomicU64],
+    ec_scale: &[AtomicU64],
+) -> bool {
+    if wbuf.is_empty() {
+        return false;
+    }
+    let tx_mask = wbuf.len() - 1;
+    let nu = su.ids.len();
+    let mut local_neg = false;
+    loop {
+        let start = ec_cursor.fetch_add(grp_chunk, Ordering::Relaxed);
+        if start >= nu {
+            break;
+        }
+        let end = (start + grp_chunk).min(nu);
+        for g in start..end {
+            let ids = su.ids[g];
+            let mut a0 = 0.0f64;
+            let mut a1 = 0.0f64;
+            let mut a2 = 0.0f64;
+            let mut a3 = 0.0f64;
+            for &[t0, t1, t2, t3] in &su.packed[su.offs[g]..su.offs[g + 1]] {
+                a0 += f64::from_bits(wbuf[(t0 as usize) & tx_mask].load(Ordering::Relaxed));
+                a1 += f64::from_bits(wbuf[(t1 as usize) & tx_mask].load(Ordering::Relaxed));
+                a2 += f64::from_bits(wbuf[(t2 as usize) & tx_mask].load(Ordering::Relaxed));
+                a3 += f64::from_bits(wbuf[(t3 as usize) & tx_mask].load(Ordering::Relaxed));
+            }
+            let ts = su.tail_offs[g] as usize;
+            let te = su.tail_offs[g + 1] as usize;
+            let mut accs = [a0, a1, a2, a3];
+            if ts < te {
+                for ti in ts..te {
+                    let lane = su.tail_lane_id[ti] as usize;
+                    let (st, en) = su.tail_slice[ti];
+                    for &t in &ec_members[st..en] {
+                        accs[lane] +=
+                            f64::from_bits(wbuf[(t as usize) & tx_mask].load(Ordering::Relaxed));
+                    }
+                }
+            }
+            for lane in 0..4 {
+                let e = ids[lane] as usize;
+                let cnt = ec_counts[e];
+                let d = accs[lane];
+                let sc = if d > 0.0 {
+                    cnt / d
+                } else {
+                    local_neg = true;
+                    ec_scale_zero_denom_unweighted(cnt, ec_offsets[e + 1] - ec_offsets[e])
+                };
+                ec_scale[e].store(sc.to_bits(), Ordering::Relaxed);
+            }
+        }
+    }
+    if wid == 0 {
+        for &eid in &su.rem_ids {
+            let e = eid as usize;
+            let members = &ec_members[ec_offsets[e]..ec_offsets[e + 1]];
+            let mut denom = 0.0f64;
+            for &t in members {
+                denom += f64::from_bits(wbuf[(t as usize) & tx_mask].load(Ordering::Relaxed));
+            }
+            let cnt = ec_counts[e];
+            let sc = if denom > 0.0 {
+                cnt / denom
+            } else {
+                local_neg = true;
+                ec_scale_zero_denom_unweighted(cnt, members.len())
+            };
+            ec_scale[e].store(sc.to_bits(), Ordering::Relaxed);
+        }
+    }
+    local_neg
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_phase_a_sell4_w(
+    wid: usize,
+    grp_chunk: usize,
+    sw: &Sell4W,
+    ec_w_cursor: &AtomicUsize,
+    w_base: usize,
+    ec_offsets: &[usize],
+    ec_members: &[u32],
+    ec_aux_weights: &[f32],
+    ec_counts: &[f64],
+    wbuf: &[AtomicU64],
+    ec_scale: &[AtomicU64],
+) -> bool {
+    if wbuf.is_empty() {
+        return false;
+    }
+    let tx_mask = wbuf.len() - 1;
+    let w_members = &ec_members[w_base..];
+    let nw = sw.ids.len();
+    let mut local_neg = false;
+    loop {
+        let start = ec_w_cursor.fetch_add(grp_chunk, Ordering::Relaxed);
+        if start >= nw {
+            break;
+        }
+        let end = (start + grp_chunk).min(nw);
+        for g in start..end {
+            let ids = sw.ids[g];
+            let mut a0 = 0.0f64;
+            let mut a1 = 0.0f64;
+            let mut a2 = 0.0f64;
+            let mut a3 = 0.0f64;
+            let po = sw.offs[g];
+            let pe = sw.offs[g + 1];
+            for (&[t0, t1, t2, t3], &[w0, w1, w2, w3]) in
+                sw.packed_idx[po..pe].iter().zip(&sw.packed_aw[po..pe])
+            {
+                a0 += f64::from_bits(wbuf[(t0 as usize) & tx_mask].load(Ordering::Relaxed))
+                    * (w0 as f64);
+                a1 += f64::from_bits(wbuf[(t1 as usize) & tx_mask].load(Ordering::Relaxed))
+                    * (w1 as f64);
+                a2 += f64::from_bits(wbuf[(t2 as usize) & tx_mask].load(Ordering::Relaxed))
+                    * (w2 as f64);
+                a3 += f64::from_bits(wbuf[(t3 as usize) & tx_mask].load(Ordering::Relaxed))
+                    * (w3 as f64);
+            }
+            let ts = sw.tail_offs[g] as usize;
+            let te = sw.tail_offs[g + 1] as usize;
+            let mut accs = [a0, a1, a2, a3];
+            if ts < te {
+                for ti in ts..te {
+                    let lane = sw.tail_lane_id[ti] as usize;
+                    let (ist, ast, len) = sw.tail_slice[ti];
+                    for (&t, &aw) in w_members[ist..ist + len]
+                        .iter()
+                        .zip(&ec_aux_weights[ast..ast + len])
+                    {
+                        accs[lane] +=
+                            f64::from_bits(wbuf[(t as usize) & tx_mask].load(Ordering::Relaxed))
+                                * (aw as f64);
+                    }
+                }
+            }
+            for lane in 0..4 {
+                let e = ids[lane] as usize;
+                let cnt = ec_counts[e];
+                let d = accs[lane];
+                let sc = if d > 0.0 {
+                    cnt / d
+                } else {
+                    local_neg = true;
+                    let es = ec_offsets[e] - w_base;
+                    let ee = ec_offsets[e + 1] - w_base;
+                    ec_scale_zero_denom_weighted(cnt, &ec_aux_weights[es..ee])
+                };
+                ec_scale[e].store(sc.to_bits(), Ordering::Relaxed);
+            }
+        }
+    }
+    if wid == 0 {
+        for &eid in &sw.rem_ids {
+            let e = eid as usize;
+            let es = ec_offsets[e] - w_base;
+            let ee = ec_offsets[e + 1] - w_base;
+            let mut denom = 0.0f64;
+            for (&t, &aw) in w_members[es..ee].iter().zip(&ec_aux_weights[es..ee]) {
+                denom += f64::from_bits(wbuf[(t as usize) & tx_mask].load(Ordering::Relaxed))
+                    * (aw as f64);
+            }
+            let cnt = ec_counts[e];
+            let sc = if denom > 0.0 {
+                cnt / denom
+            } else {
+                local_neg = true;
+                ec_scale_zero_denom_weighted(cnt, &ec_aux_weights[es..ee])
+            };
+            ec_scale[e].store(sc.to_bits(), Ordering::Relaxed);
+        }
+    }
+    local_neg
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_csc_pos_sell4_u(
+    wid: usize,
+    grp_chunk: usize,
+    su: &Sell4U,
+    tx_no_u: &[u32],
+    tx_cursor: &AtomicUsize,
+    tx_no_u_cursor: &AtomicUsize,
+    wbuf: &[AtomicU64],
+    uniq_counts: &[f64],
     tx_ecs: &[u32],
+    tx_ec_offsets: &[usize],
+    tx_ec_unweighted_end: &[usize],
+    ec_scale: &[AtomicU64],
+    dst: &[AtomicU64],
+) {
+    if ec_scale.is_empty() {
+        return;
+    }
+    let ec_mask = ec_scale.len() - 1;
+    let nu = su.ids.len();
+    loop {
+        let start = tx_cursor.fetch_add(grp_chunk, Ordering::Relaxed);
+        if start >= nu {
+            break;
+        }
+        let end = (start + grp_chunk).min(nu);
+        for g in start..end {
+            let ids = su.ids[g];
+            let t0 = ids[0] as usize;
+            let t1 = ids[1] as usize;
+            let t2 = ids[2] as usize;
+            let t3 = ids[3] as usize;
+            let wt0 = f64::from_bits(wbuf[t0].load(Ordering::Relaxed));
+            let wt1 = f64::from_bits(wbuf[t1].load(Ordering::Relaxed));
+            let wt2 = f64::from_bits(wbuf[t2].load(Ordering::Relaxed));
+            let wt3 = f64::from_bits(wbuf[t3].load(Ordering::Relaxed));
+            let mut a0 = uniq_counts[t0];
+            let mut a1 = uniq_counts[t1];
+            let mut a2 = uniq_counts[t2];
+            let mut a3 = uniq_counts[t3];
+            for &[e0, e1, e2, e3] in &su.packed[su.offs[g]..su.offs[g + 1]] {
+                a0 += wt0
+                    * f64::from_bits(ec_scale[(e0 as usize) & ec_mask].load(Ordering::Relaxed));
+                a1 += wt1
+                    * f64::from_bits(ec_scale[(e1 as usize) & ec_mask].load(Ordering::Relaxed));
+                a2 += wt2
+                    * f64::from_bits(ec_scale[(e2 as usize) & ec_mask].load(Ordering::Relaxed));
+                a3 += wt3
+                    * f64::from_bits(ec_scale[(e3 as usize) & ec_mask].load(Ordering::Relaxed));
+            }
+            let ts = su.tail_offs[g] as usize;
+            let te = su.tail_offs[g + 1] as usize;
+            if ts < te {
+                let wts = [wt0, wt1, wt2, wt3];
+                let mut accs = [a0, a1, a2, a3];
+                for ti in ts..te {
+                    let lane = su.tail_lane_id[ti] as usize;
+                    let (st, en) = su.tail_slice[ti];
+                    for &e in &tx_ecs[st..en] {
+                        accs[lane] += wts[lane]
+                            * f64::from_bits(
+                                ec_scale[(e as usize) & ec_mask].load(Ordering::Relaxed),
+                            );
+                    }
+                }
+                a0 = accs[0];
+                a1 = accs[1];
+                a2 = accs[2];
+                a3 = accs[3];
+            }
+            dst[t0].store(a0.to_bits(), Ordering::Relaxed);
+            dst[t1].store(a1.to_bits(), Ordering::Relaxed);
+            dst[t2].store(a2.to_bits(), Ordering::Relaxed);
+            dst[t3].store(a3.to_bits(), Ordering::Relaxed);
+        }
+    }
+    let n_no_u = tx_no_u.len();
+    if n_no_u > 0 {
+        loop {
+            let start = tx_no_u_cursor.fetch_add(256, Ordering::Relaxed);
+            if start >= n_no_u {
+                break;
+            }
+            let end = (start + 256).min(n_no_u);
+            for &tid in &tx_no_u[start..end] {
+                let t = tid as usize;
+                dst[t].store(uniq_counts[t].to_bits(), Ordering::Relaxed);
+            }
+        }
+    }
+    if wid == 0 {
+        for &tid in &su.rem_ids {
+            let t = tid as usize;
+            let wt = f64::from_bits(wbuf[t].load(Ordering::Relaxed));
+            let mut acc = uniq_counts[t];
+            for &e in &tx_ecs[tx_ec_offsets[t]..tx_ec_unweighted_end[t]] {
+                acc += wt * f64::from_bits(ec_scale[(e as usize) & ec_mask].load(Ordering::Relaxed));
+            }
+            dst[t].store(acc.to_bits(), Ordering::Relaxed);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_csc_pos_sell4_w(
+    wid: usize,
+    grp_chunk: usize,
+    sw: &Sell4W,
+    tx_w_cursor: &AtomicUsize,
+    wbuf: &[AtomicU64],
+    tx_ecs: &[u32],
+    tx_ec_offsets: &[usize],
+    tx_ec_unweighted_end: &[usize],
     tx_ec_aux_weights: &[f32],
     tx_w_offsets: &[usize],
     ec_scale: &[AtomicU64],
-    ec_mask: usize,
-) -> f64 {
-    let mut acc = uniq;
-    for &e in &tx_ecs[ts..tu] {
-        acc += wt * f64::from_bits(ec_scale[(e as usize) & ec_mask].load(Ordering::Relaxed));
+    dst: &[AtomicU64],
+) {
+    if ec_scale.is_empty() {
+        return;
     }
-    if tu < te {
-        let ws = tx_w_offsets[t];
-        let we = tx_w_offsets[t + 1];
-        for (&e, &aw) in tx_ecs[tu..te]
-            .iter()
-            .zip(tx_ec_aux_weights[ws..we].iter())
-        {
-            let aw_f = aw as f64;
-            acc += (wt * aw_f)
-                * f64::from_bits(ec_scale[(e as usize) & ec_mask].load(Ordering::Relaxed));
+    let ec_mask = ec_scale.len() - 1;
+    let nw = sw.ids.len();
+    loop {
+        let start = tx_w_cursor.fetch_add(grp_chunk, Ordering::Relaxed);
+        if start >= nw {
+            break;
+        }
+        let end = (start + grp_chunk).min(nw);
+        for g in start..end {
+            let ids = sw.ids[g];
+            let t0 = ids[0] as usize;
+            let t1 = ids[1] as usize;
+            let t2 = ids[2] as usize;
+            let t3 = ids[3] as usize;
+            let wt0 = f64::from_bits(wbuf[t0].load(Ordering::Relaxed));
+            let wt1 = f64::from_bits(wbuf[t1].load(Ordering::Relaxed));
+            let wt2 = f64::from_bits(wbuf[t2].load(Ordering::Relaxed));
+            let wt3 = f64::from_bits(wbuf[t3].load(Ordering::Relaxed));
+            let mut a0 = f64::from_bits(dst[t0].load(Ordering::Relaxed));
+            let mut a1 = f64::from_bits(dst[t1].load(Ordering::Relaxed));
+            let mut a2 = f64::from_bits(dst[t2].load(Ordering::Relaxed));
+            let mut a3 = f64::from_bits(dst[t3].load(Ordering::Relaxed));
+            let po = sw.offs[g];
+            let pe = sw.offs[g + 1];
+            for (&[e0, e1, e2, e3], &[w0, w1, w2, w3]) in
+                sw.packed_idx[po..pe].iter().zip(&sw.packed_aw[po..pe])
+            {
+                a0 += (wt0 * (w0 as f64))
+                    * f64::from_bits(ec_scale[(e0 as usize) & ec_mask].load(Ordering::Relaxed));
+                a1 += (wt1 * (w1 as f64))
+                    * f64::from_bits(ec_scale[(e1 as usize) & ec_mask].load(Ordering::Relaxed));
+                a2 += (wt2 * (w2 as f64))
+                    * f64::from_bits(ec_scale[(e2 as usize) & ec_mask].load(Ordering::Relaxed));
+                a3 += (wt3 * (w3 as f64))
+                    * f64::from_bits(ec_scale[(e3 as usize) & ec_mask].load(Ordering::Relaxed));
+            }
+            let ts = sw.tail_offs[g] as usize;
+            let te = sw.tail_offs[g + 1] as usize;
+            if ts < te {
+                let wts = [wt0, wt1, wt2, wt3];
+                let mut accs = [a0, a1, a2, a3];
+                for ti in ts..te {
+                    let lane = sw.tail_lane_id[ti] as usize;
+                    let (ist, ast, len) = sw.tail_slice[ti];
+                    for (&e, &aw) in tx_ecs[ist..ist + len]
+                        .iter()
+                        .zip(&tx_ec_aux_weights[ast..ast + len])
+                    {
+                        accs[lane] += (wts[lane] * (aw as f64))
+                            * f64::from_bits(
+                                ec_scale[(e as usize) & ec_mask].load(Ordering::Relaxed),
+                            );
+                    }
+                }
+                a0 = accs[0];
+                a1 = accs[1];
+                a2 = accs[2];
+                a3 = accs[3];
+            }
+            dst[t0].store(a0.to_bits(), Ordering::Relaxed);
+            dst[t1].store(a1.to_bits(), Ordering::Relaxed);
+            dst[t2].store(a2.to_bits(), Ordering::Relaxed);
+            dst[t3].store(a3.to_bits(), Ordering::Relaxed);
         }
     }
-    acc
+    if wid == 0 {
+        for &tid in &sw.rem_ids {
+            let t = tid as usize;
+            let wt = f64::from_bits(wbuf[t].load(Ordering::Relaxed));
+            let mut acc = f64::from_bits(dst[t].load(Ordering::Relaxed));
+            let ws = tx_w_offsets[t];
+            let we = tx_w_offsets[t + 1];
+            for (&e, &aw) in tx_ecs[tx_ec_unweighted_end[t]..tx_ec_offsets[t + 1]]
+                .iter()
+                .zip(&tx_ec_aux_weights[ws..we])
+            {
+                acc += (wt * (aw as f64))
+                    * f64::from_bits(ec_scale[(e as usize) & ec_mask].load(Ordering::Relaxed));
+            }
+            dst[t].store(acc.to_bits(), Ordering::Relaxed);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_ecobj_sell4_u(
+    wid: usize,
+    grp_chunk: usize,
+    su: &Sell4U,
+    ec_cursor: &AtomicUsize,
+    ec_offsets: &[usize],
+    ec_members: &[u32],
+    ec_counts: &[f64],
+    w_cache_ab: &[[AtomicU64; 2]],
+    ec_term_a: &[AtomicU64],
+    ec_term_b: &[AtomicU64],
+) -> (bool, bool) {
+    if w_cache_ab.is_empty() {
+        return (false, false);
+    }
+    let wab_mask = w_cache_ab.len() - 1;
+    let nu = su.ids.len();
+    let mut loc_na = false;
+    let mut loc_nb = false;
+    loop {
+        let start = ec_cursor.fetch_add(grp_chunk, Ordering::Relaxed);
+        if start >= nu {
+            break;
+        }
+        let end = (start + grp_chunk).min(nu);
+        for g in start..end {
+            let ids = su.ids[g];
+            let mut sa0 = 0.0f64;
+            let mut sb0 = 0.0f64;
+            let mut sa1 = 0.0f64;
+            let mut sb1 = 0.0f64;
+            let mut sa2 = 0.0f64;
+            let mut sb2 = 0.0f64;
+            let mut sa3 = 0.0f64;
+            let mut sb3 = 0.0f64;
+            for &[t0, t1, t2, t3] in &su.packed[su.offs[g]..su.offs[g + 1]] {
+                let p0 = &w_cache_ab[(t0 as usize) & wab_mask];
+                let p1 = &w_cache_ab[(t1 as usize) & wab_mask];
+                let p2 = &w_cache_ab[(t2 as usize) & wab_mask];
+                let p3 = &w_cache_ab[(t3 as usize) & wab_mask];
+                sa0 += f64::from_bits(p0[0].load(Ordering::Relaxed));
+                sb0 += f64::from_bits(p0[1].load(Ordering::Relaxed));
+                sa1 += f64::from_bits(p1[0].load(Ordering::Relaxed));
+                sb1 += f64::from_bits(p1[1].load(Ordering::Relaxed));
+                sa2 += f64::from_bits(p2[0].load(Ordering::Relaxed));
+                sb2 += f64::from_bits(p2[1].load(Ordering::Relaxed));
+                sa3 += f64::from_bits(p3[0].load(Ordering::Relaxed));
+                sb3 += f64::from_bits(p3[1].load(Ordering::Relaxed));
+            }
+            let ts = su.tail_offs[g] as usize;
+            let te = su.tail_offs[g + 1] as usize;
+            let mut sas = [sa0, sa1, sa2, sa3];
+            let mut sbs = [sb0, sb1, sb2, sb3];
+            if ts < te {
+                for ti in ts..te {
+                    let lane = su.tail_lane_id[ti] as usize;
+                    let (st, en) = su.tail_slice[ti];
+                    for &t in &ec_members[st..en] {
+                        let pair = &w_cache_ab[(t as usize) & wab_mask];
+                        sas[lane] += f64::from_bits(pair[0].load(Ordering::Relaxed));
+                        sbs[lane] += f64::from_bits(pair[1].load(Ordering::Relaxed));
+                    }
+                }
+            }
+            for lane in 0..4 {
+                let e = ids[lane] as usize;
+                let cnt = ec_counts[e];
+                let sa = sas[lane];
+                let sb = sbs[lane];
+                let ta = if sa <= 0.0 {
+                    loc_na = true;
+                    f64::NEG_INFINITY
+                } else {
+                    cnt * sa.ln()
+                };
+                ec_term_a[e].store(ta.to_bits(), Ordering::Relaxed);
+                let tb = if sb == sa {
+                    if sa <= 0.0 {
+                        loc_nb = true;
+                    }
+                    ta
+                } else if sb <= 0.0 {
+                    loc_nb = true;
+                    f64::NEG_INFINITY
+                } else {
+                    cnt * sb.ln()
+                };
+                ec_term_b[e].store(tb.to_bits(), Ordering::Relaxed);
+            }
+        }
+    }
+    if wid == 0 {
+        for &eid in &su.rem_ids {
+            let e = eid as usize;
+            let mut sa = 0.0f64;
+            let mut sb = 0.0f64;
+            for &t in &ec_members[ec_offsets[e]..ec_offsets[e + 1]] {
+                let pair = &w_cache_ab[(t as usize) & wab_mask];
+                sa += f64::from_bits(pair[0].load(Ordering::Relaxed));
+                sb += f64::from_bits(pair[1].load(Ordering::Relaxed));
+            }
+            let cnt = ec_counts[e];
+            let ta = if sa <= 0.0 {
+                loc_na = true;
+                f64::NEG_INFINITY
+            } else {
+                cnt * sa.ln()
+            };
+            ec_term_a[e].store(ta.to_bits(), Ordering::Relaxed);
+            let tb = if sb == sa {
+                if sa <= 0.0 {
+                    loc_nb = true;
+                }
+                ta
+            } else if sb <= 0.0 {
+                loc_nb = true;
+                f64::NEG_INFINITY
+            } else {
+                cnt * sb.ln()
+            };
+            ec_term_b[e].store(tb.to_bits(), Ordering::Relaxed);
+        }
+    }
+    (loc_na, loc_nb)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_ecobj_sell4_w(
+    wid: usize,
+    grp_chunk: usize,
+    sw: &Sell4W,
+    ec_w_cursor: &AtomicUsize,
+    w_base: usize,
+    ec_offsets: &[usize],
+    ec_members: &[u32],
+    ec_aux_weights: &[f32],
+    ec_counts: &[f64],
+    w_cache_ab: &[[AtomicU64; 2]],
+    ec_term_a: &[AtomicU64],
+    ec_term_b: &[AtomicU64],
+) -> (bool, bool) {
+    if w_cache_ab.is_empty() {
+        return (false, false);
+    }
+    let wab_mask = w_cache_ab.len() - 1;
+    let w_members = &ec_members[w_base..];
+    let nw = sw.ids.len();
+    let mut loc_na = false;
+    let mut loc_nb = false;
+    loop {
+        let start = ec_w_cursor.fetch_add(grp_chunk, Ordering::Relaxed);
+        if start >= nw {
+            break;
+        }
+        let end = (start + grp_chunk).min(nw);
+        for g in start..end {
+            let ids = sw.ids[g];
+            let mut sa0 = 0.0f64;
+            let mut sb0 = 0.0f64;
+            let mut sa1 = 0.0f64;
+            let mut sb1 = 0.0f64;
+            let mut sa2 = 0.0f64;
+            let mut sb2 = 0.0f64;
+            let mut sa3 = 0.0f64;
+            let mut sb3 = 0.0f64;
+            let po = sw.offs[g];
+            let pe = sw.offs[g + 1];
+            for (&[t0, t1, t2, t3], &[w0, w1, w2, w3]) in
+                sw.packed_idx[po..pe].iter().zip(&sw.packed_aw[po..pe])
+            {
+                let p0 = &w_cache_ab[(t0 as usize) & wab_mask];
+                let p1 = &w_cache_ab[(t1 as usize) & wab_mask];
+                let p2 = &w_cache_ab[(t2 as usize) & wab_mask];
+                let p3 = &w_cache_ab[(t3 as usize) & wab_mask];
+                let f0 = w0 as f64;
+                let f1 = w1 as f64;
+                let f2 = w2 as f64;
+                let f3 = w3 as f64;
+                sa0 += f64::from_bits(p0[0].load(Ordering::Relaxed)) * f0;
+                sb0 += f64::from_bits(p0[1].load(Ordering::Relaxed)) * f0;
+                sa1 += f64::from_bits(p1[0].load(Ordering::Relaxed)) * f1;
+                sb1 += f64::from_bits(p1[1].load(Ordering::Relaxed)) * f1;
+                sa2 += f64::from_bits(p2[0].load(Ordering::Relaxed)) * f2;
+                sb2 += f64::from_bits(p2[1].load(Ordering::Relaxed)) * f2;
+                sa3 += f64::from_bits(p3[0].load(Ordering::Relaxed)) * f3;
+                sb3 += f64::from_bits(p3[1].load(Ordering::Relaxed)) * f3;
+            }
+            let ts = sw.tail_offs[g] as usize;
+            let te = sw.tail_offs[g + 1] as usize;
+            let mut sas = [sa0, sa1, sa2, sa3];
+            let mut sbs = [sb0, sb1, sb2, sb3];
+            if ts < te {
+                for ti in ts..te {
+                    let lane = sw.tail_lane_id[ti] as usize;
+                    let (ist, ast, len) = sw.tail_slice[ti];
+                    for (&t, &aw) in w_members[ist..ist + len]
+                        .iter()
+                        .zip(&ec_aux_weights[ast..ast + len])
+                    {
+                        let pair = &w_cache_ab[(t as usize) & wab_mask];
+                        let aw_f = aw as f64;
+                        sas[lane] += f64::from_bits(pair[0].load(Ordering::Relaxed)) * aw_f;
+                        sbs[lane] += f64::from_bits(pair[1].load(Ordering::Relaxed)) * aw_f;
+                    }
+                }
+            }
+            for lane in 0..4 {
+                let e = ids[lane] as usize;
+                let cnt = ec_counts[e];
+                let sa = sas[lane];
+                let sb = sbs[lane];
+                let ta = if sa <= 0.0 {
+                    loc_na = true;
+                    f64::NEG_INFINITY
+                } else {
+                    cnt * sa.ln()
+                };
+                ec_term_a[e].store(ta.to_bits(), Ordering::Relaxed);
+                let tb = if sb == sa {
+                    if sa <= 0.0 {
+                        loc_nb = true;
+                    }
+                    ta
+                } else if sb <= 0.0 {
+                    loc_nb = true;
+                    f64::NEG_INFINITY
+                } else {
+                    cnt * sb.ln()
+                };
+                ec_term_b[e].store(tb.to_bits(), Ordering::Relaxed);
+            }
+        }
+    }
+    if wid == 0 {
+        for &eid in &sw.rem_ids {
+            let e = eid as usize;
+            let es = ec_offsets[e] - w_base;
+            let ee = ec_offsets[e + 1] - w_base;
+            let mut sa = 0.0f64;
+            let mut sb = 0.0f64;
+            for (&t, &aw) in w_members[es..ee].iter().zip(&ec_aux_weights[es..ee]) {
+                let pair = &w_cache_ab[(t as usize) & wab_mask];
+                let aw_f = aw as f64;
+                sa += f64::from_bits(pair[0].load(Ordering::Relaxed)) * aw_f;
+                sb += f64::from_bits(pair[1].load(Ordering::Relaxed)) * aw_f;
+            }
+            let cnt = ec_counts[e];
+            let ta = if sa <= 0.0 {
+                loc_na = true;
+                f64::NEG_INFINITY
+            } else {
+                cnt * sa.ln()
+            };
+            ec_term_a[e].store(ta.to_bits(), Ordering::Relaxed);
+            let tb = if sb == sa {
+                if sa <= 0.0 {
+                    loc_nb = true;
+                }
+                ta
+            } else if sb <= 0.0 {
+                loc_nb = true;
+                f64::NEG_INFINITY
+            } else {
+                cnt * sb.ln()
+            };
+            ec_term_b[e].store(tb.to_bits(), Ordering::Relaxed);
+        }
+    }
+    (loc_na, loc_nb)
 }
 
 #[inline(always)]
@@ -1478,12 +2253,54 @@ fn solve_single_component_par(
         let iters = solve_single_component_serial(comp, tx_eff_len, cfg, warm_start, &mut scratch);
         return (scratch.x[..m].to_vec(), iters);
     }
-    let tx_chunk = (m / (n_workers * 8)).clamp(32, 256);
-    let ec_chunk = (n_ecs / (n_workers * 8)).clamp(32, 256);
+    let tx_chunk = (m / (n_workers * 8)).clamp(32, MAX_PAR_CHUNK);
     let m_pow2 = m.max(1).next_power_of_two();
     let ec_pow2 = n_ecs.max(1).next_power_of_two();
     let all_cnt_pos = comp.ec_counts.iter().all(|&c| c > 0.0);
     let all_pos_alpha = !cfg.use_em && cfg.vb_prior > 1e-12;
+
+    // Build degree-sorted 4-lane SELL-4 edge tables once per large component.
+    let n_u_init = comp.n_unweighted_ecs;
+    let w_base_init = comp.weighted_member_base;
+    let mut ec_u_items: Vec<(u32, usize, usize)> = (0..n_u_init)
+        .map(|e| (e as u32, comp.ec_offsets[e], comp.ec_offsets[e + 1]))
+        .collect();
+    let mut ec_w_items: Vec<(u32, usize, usize, usize)> = (n_u_init..n_ecs)
+        .map(|e| {
+            let s = comp.ec_offsets[e];
+            let en = comp.ec_offsets[e + 1];
+            (e as u32, s - w_base_init, s - w_base_init, en - s)
+        })
+        .collect();
+    let mut tx_u_items: Vec<(u32, usize, usize)> = Vec::with_capacity(m);
+    let mut tx_no_u: Vec<u32> = Vec::new();
+    let mut tx_w_items: Vec<(u32, usize, usize, usize)> = Vec::new();
+    for t in 0..m {
+        let ts = comp.tx_ec_offsets[t];
+        let tu = comp.tx_ec_unweighted_end[t];
+        let te = comp.tx_ec_offsets[t + 1];
+        if ts < tu {
+            tx_u_items.push((t as u32, ts, tu));
+        } else {
+            tx_no_u.push(t as u32);
+        }
+        if tu < te {
+            tx_w_items.push((t as u32, tu, comp.tx_w_offsets[t], te - tu));
+        }
+    }
+    let ec_u_sell4 = build_sell4_u(&mut ec_u_items, &comp.ec_members);
+    let ec_w_sell4 = build_sell4_w(
+        &mut ec_w_items,
+        &comp.ec_members[w_base_init..],
+        &comp.ec_aux_weights,
+    );
+    let tx_u_sell4 = build_sell4_u(&mut tx_u_items, &comp.tx_ecs);
+    let tx_w_sell4 = build_sell4_w(&mut tx_w_items, &comp.tx_ecs, &comp.tx_ec_aux_weights);
+    let ec_u_grp_chunk = (ec_u_sell4.ids.len() / (n_workers * 32)).clamp(8, 64);
+    let ec_w_grp_chunk = (ec_w_sell4.ids.len() / (n_workers * 32)).clamp(8, 64);
+    let tx_u_grp_chunk = (tx_u_sell4.ids.len() / (n_workers * 32)).clamp(8, 64);
+    let tx_w_grp_chunk = (tx_w_sell4.ids.len() / (n_workers * 32)).clamp(8, 64);
+    let has_tx_w = !tx_w_sell4.ids.is_empty() || !tx_w_sell4.rem_ids.is_empty();
 
     let zero = VbZeroCache::new(cfg);
     let mut eff_lens = vec![0.0f64; m];
@@ -1588,7 +2405,10 @@ fn solve_single_component_par(
 
     let barrier = SpinBarrier::new(n_workers);
     let tx_cursor = CachePadded(AtomicUsize::new(0));
+    let tx_no_u_cursor = CachePadded(AtomicUsize::new(0));
+    let tx_w_cursor = CachePadded(AtomicUsize::new(0));
     let ec_cursor = CachePadded(AtomicUsize::new(0));
+    let ec_w_cursor = CachePadded(AtomicUsize::new(0));
     let any_neg_scale = CachePadded(AtomicBool::new(!all_cnt_pos));
 
     // Shared control variables written before barriers.
@@ -1633,7 +2453,15 @@ fn solve_single_component_par(
     let psi_bufs_ref = &psi_bufs;
     let barrier_ref = &barrier;
     let tx_cursor_ref = &tx_cursor.0;
+    let tx_no_u_cursor_ref = &tx_no_u_cursor.0;
+    let tx_w_cursor_ref = &tx_w_cursor.0;
     let ec_cursor_ref = &ec_cursor.0;
+    let ec_w_cursor_ref = &ec_w_cursor.0;
+    let ec_u_sell4_ref = &ec_u_sell4;
+    let ec_w_sell4_ref = &ec_w_sell4;
+    let tx_u_sell4_ref = &tx_u_sell4;
+    let tx_w_sell4_ref = &tx_w_sell4;
+    let tx_no_u_ref = tx_no_u.as_slice();
     let any_neg_scale_ref = &any_neg_scale.0;
     let worker_md_ref = worker_md.as_slice();
     let r_sq_bits_ref = &r_sq_bits;
@@ -1656,7 +2484,6 @@ fn solve_single_component_par(
     let run_worker = move |wid: usize| {
         let _abort_guard = BarrierAbortGuard(barrier_ref);
         let ec_members = comp.ec_members.as_slice();
-        let n_u_ecs = comp.n_unweighted_ecs;
         let w_base = comp.weighted_member_base;
         let ec_aux_weights = comp.ec_aux_weights.as_slice();
         let ec_offsets = comp.ec_offsets.as_slice();
@@ -1676,9 +2503,7 @@ fn solve_single_component_par(
         let zero_lg = zero.lg;
 
         assert!(!wbuf_ref.is_empty() && !ec_scale_ref.is_empty() && !w_cache_ab_ref.is_empty());
-        let tx_mask = wbuf_ref.len() - 1;
         let ec_mask = ec_scale_ref.len() - 1;
-        let wab_mask = w_cache_ab_ref.len() - 1;
 
         let mut x_slot: usize = 0;
         let mut x2_slot: usize = 1;
@@ -1725,79 +2550,86 @@ fn solve_single_component_par(
                 }
             }
         }
+        if wid == 0 {
+            ec_w_cursor_ref.store(0, Ordering::Relaxed);
+        }
         if !barrier_ref.wait_reset(ec_cursor_ref) {
             return;
         }
 
         let run_phase_a = || {
-            let mut local_neg = false;
-            loop {
-                let start = ec_cursor_ref.fetch_add(ec_chunk, Ordering::Relaxed);
-                if start >= n_ecs {
-                    break;
-                }
-                let end = (start + ec_chunk).min(n_ecs);
-                let u_split = end.min(n_u_ecs);
-                if start < u_split {
-                    for ((offs, &cnt), sc_slot) in ec_offsets[start..=u_split]
-                        .windows(2)
-                        .zip(&ec_counts[start..u_split])
-                        .zip(&ec_scale_ref[start..u_split])
-                    {
-                        let members = &ec_members[offs[0]..offs[1]];
-                        let mut denom = 0.0f64;
-                        for &t in members {
-                            denom += f64::from_bits(
-                                wbuf_ref[(t as usize) & tx_mask].load(Ordering::Relaxed),
-                            );
-                        }
-                        let sc = if denom > 0.0 {
-                            cnt / denom
-                        } else {
-                            local_neg = true;
-                            -(cnt / (members.len() as f64))
-                        };
-                        sc_slot.store(sc.to_bits(), Ordering::Relaxed);
-                    }
-                }
-                let w_start = start.max(n_u_ecs);
-                if w_start < end {
-                    for ((offs, &cnt), sc_slot) in ec_offsets[w_start..=end]
-                        .windows(2)
-                        .zip(&ec_counts[w_start..end])
-                        .zip(&ec_scale_ref[w_start..end])
-                    {
-                        let es = offs[0];
-                        let ee = offs[1];
-                        let members = &ec_members[es..ee];
-                        let aux = &ec_aux_weights[es - w_base..ee - w_base];
-                        let mut denom = 0.0f64;
-                        for (&t, &aw) in members.iter().zip(aux.iter()) {
-                            denom += f64::from_bits(
-                                wbuf_ref[(t as usize) & tx_mask].load(Ordering::Relaxed),
-                            ) * (aw as f64);
-                        }
-                        let sc = if denom > 0.0 {
-                            cnt / denom
-                        } else {
-                            local_neg = true;
-                            let mut aw_sum = 0.0f64;
-                            for &aw in aux {
-                                aw_sum += aw as f64;
-                            }
-                            if aw_sum > 0.0 {
-                                -(cnt / aw_sum)
-                            } else {
-                                -(cnt / (members.len() as f64))
-                            }
-                        };
-                        sc_slot.store(sc.to_bits(), Ordering::Relaxed);
-                    }
-                }
-            }
+            let mut local_neg = run_phase_a_sell4_u(
+                wid,
+                ec_u_grp_chunk,
+                ec_u_sell4_ref,
+                ec_cursor_ref,
+                ec_offsets,
+                ec_members,
+                ec_counts,
+                wbuf_ref,
+                ec_scale_ref,
+            );
+            local_neg |= run_phase_a_sell4_w(
+                wid,
+                ec_w_grp_chunk,
+                ec_w_sell4_ref,
+                ec_w_cursor_ref,
+                w_base,
+                ec_offsets,
+                ec_members,
+                ec_aux_weights,
+                ec_counts,
+                wbuf_ref,
+                ec_scale_ref,
+            );
             if local_neg {
                 any_neg_scale_ref.store(true, Ordering::Relaxed);
             }
+            if wid == 0 {
+                tx_no_u_cursor_ref.store(0, Ordering::Relaxed);
+                tx_w_cursor_ref.store(0, Ordering::Relaxed);
+            }
+        };
+
+        let run_csc_pos_into = |dst: &[AtomicU64]| -> bool {
+            run_csc_pos_sell4_u(
+                wid,
+                tx_u_grp_chunk,
+                tx_u_sell4_ref,
+                tx_no_u_ref,
+                tx_cursor_ref,
+                tx_no_u_cursor_ref,
+                wbuf_ref,
+                uniq_counts,
+                tx_ecs,
+                tx_ec_offsets,
+                tx_ec_unweighted_end,
+                ec_scale_ref,
+                dst,
+            );
+            if !barrier_ref.wait_reset(tx_cursor_ref) {
+                return false;
+            }
+            if has_tx_w {
+                run_csc_pos_sell4_w(
+                    wid,
+                    tx_w_grp_chunk,
+                    tx_w_sell4_ref,
+                    tx_w_cursor_ref,
+                    wbuf_ref,
+                    tx_ecs,
+                    tx_ec_offsets,
+                    tx_ec_unweighted_end,
+                    tx_ec_aux_weights,
+                    tx_w_offsets,
+                    ec_scale_ref,
+                    dst,
+                );
+                if !barrier_ref.wait() {
+                    return false;
+                }
+            }
+            true
         };
 
         let mut iters = 0usize;
@@ -1811,14 +2643,53 @@ fn solve_single_component_par(
             }
             let neg1 = any_neg_scale_ref.load(Ordering::Relaxed);
 
-            // --- em_step 1 Phase B (CSC -> x1) FUSED with em_step 2 wbuf(x1) ---
-            loop {
-                let start = tx_cursor_ref.fetch_add(tx_chunk, Ordering::Relaxed);
-                if start >= m {
-                    break;
+            // --- em_step 1 Phase B (CSC -> x1) + em_step 2 wbuf(x1) ---
+            if !neg1 {
+                if !run_csc_pos_into(x1_ref) {
+                    return;
                 }
-                let end = (start + tx_chunk).min(m);
-                if !neg1 {
+                loop {
+                    let start = tx_cursor_ref.fetch_add(tx_chunk, Ordering::Relaxed);
+                    if start >= m {
+                        break;
+                    }
+                    let end = (start + tx_chunk).min(m);
+                    if !use_em {
+                        for (((w_slot, x1_slot), &inv_l), &zwm) in wbuf_ref[start..end]
+                            .iter()
+                            .zip(&x1_ref[start..end])
+                            .zip(&inv_eff_lens_ref[start..end])
+                            .zip(&zero_w_mul_ref[start..end])
+                        {
+                            let acc = f64::from_bits(x1_slot.load(Ordering::Relaxed));
+                            let alpha = vb_prior + acc.max(0.0);
+                            let w_next = if alpha == alpha0 {
+                                zwm
+                            } else if alpha > 1e-12 {
+                                digamma(alpha).exp() * inv_l
+                            } else {
+                                0.0
+                            };
+                            w_slot.store(w_next.to_bits(), Ordering::Relaxed);
+                        }
+                    } else {
+                        for ((w_slot, x1_slot), &inv_l) in wbuf_ref[start..end]
+                            .iter()
+                            .zip(&x1_ref[start..end])
+                            .zip(&inv_eff_lens_ref[start..end])
+                        {
+                            let acc = f64::from_bits(x1_slot.load(Ordering::Relaxed));
+                            w_slot.store((acc.max(0.0) * inv_l).to_bits(), Ordering::Relaxed);
+                        }
+                    }
+                }
+            } else {
+                loop {
+                    let start = tx_cursor_ref.fetch_add(tx_chunk, Ordering::Relaxed);
+                    if start >= m {
+                        break;
+                    }
+                    let end = (start + tx_chunk).min(m);
                     if !use_em {
                         for (off, ((((offs, &tu), &u), (w_slot, x1_slot)), (&inv_l, &zwm))) in
                             tx_ec_offsets[start..=end]
@@ -1826,11 +2697,15 @@ fn solve_single_component_par(
                                 .zip(&tx_ec_unweighted_end[start..end])
                                 .zip(&uniq_counts[start..end])
                                 .zip(wbuf_ref[start..end].iter().zip(&x1_ref[start..end]))
-                                .zip(inv_eff_lens_ref[start..end].iter().zip(&zero_w_mul_ref[start..end]))
+                                .zip(
+                                    inv_eff_lens_ref[start..end]
+                                        .iter()
+                                        .zip(&zero_w_mul_ref[start..end]),
+                                )
                                 .enumerate()
                         {
                             let wt = f64::from_bits(w_slot.load(Ordering::Relaxed));
-                            let acc = csc_gather_pos_atomic(
+                            let acc = csc_gather_signed_atomic(
                                 wt,
                                 u,
                                 offs[0],
@@ -1865,7 +2740,7 @@ fn solve_single_component_par(
                                 .enumerate()
                         {
                             let wt = f64::from_bits(w_slot.load(Ordering::Relaxed));
-                            let acc = csc_gather_pos_atomic(
+                            let acc = csc_gather_signed_atomic(
                                 wt,
                                 u,
                                 offs[0],
@@ -1882,72 +2757,11 @@ fn solve_single_component_par(
                             w_slot.store((acc.max(0.0) * inv_l).to_bits(), Ordering::Relaxed);
                         }
                     }
-                } else if !use_em {
-                    for (off, ((((offs, &tu), &u), (w_slot, x1_slot)), (&inv_l, &zwm))) in
-                        tx_ec_offsets[start..=end]
-                            .windows(2)
-                            .zip(&tx_ec_unweighted_end[start..end])
-                            .zip(&uniq_counts[start..end])
-                            .zip(wbuf_ref[start..end].iter().zip(&x1_ref[start..end]))
-                            .zip(inv_eff_lens_ref[start..end].iter().zip(&zero_w_mul_ref[start..end]))
-                            .enumerate()
-                    {
-                        let wt = f64::from_bits(w_slot.load(Ordering::Relaxed));
-                        let acc = csc_gather_signed_atomic(
-                            wt,
-                            u,
-                            offs[0],
-                            tu,
-                            offs[1],
-                            start + off,
-                            tx_ecs,
-                            tx_ec_aux_weights,
-                            tx_w_offsets,
-                            ec_scale_ref,
-                            ec_mask,
-                        );
-                        x1_slot.store(acc.to_bits(), Ordering::Relaxed);
-                        let alpha = vb_prior + acc.max(0.0);
-                        let w_next = if alpha == alpha0 {
-                            zwm
-                        } else if alpha > 1e-12 {
-                            digamma(alpha).exp() * inv_l
-                        } else {
-                            0.0
-                        };
-                        w_slot.store(w_next.to_bits(), Ordering::Relaxed);
-                    }
-                } else {
-                    for (off, ((((offs, &tu), &u), (w_slot, x1_slot)), &inv_l)) in
-                        tx_ec_offsets[start..=end]
-                            .windows(2)
-                            .zip(&tx_ec_unweighted_end[start..end])
-                            .zip(&uniq_counts[start..end])
-                            .zip(wbuf_ref[start..end].iter().zip(&x1_ref[start..end]))
-                            .zip(&inv_eff_lens_ref[start..end])
-                            .enumerate()
-                    {
-                        let wt = f64::from_bits(w_slot.load(Ordering::Relaxed));
-                        let acc = csc_gather_signed_atomic(
-                            wt,
-                            u,
-                            offs[0],
-                            tu,
-                            offs[1],
-                            start + off,
-                            tx_ecs,
-                            tx_ec_aux_weights,
-                            tx_w_offsets,
-                            ec_scale_ref,
-                            ec_mask,
-                        );
-                        x1_slot.store(acc.to_bits(), Ordering::Relaxed);
-                        w_slot.store((acc.max(0.0) * inv_l).to_bits(), Ordering::Relaxed);
-                    }
                 }
             }
             if wid == 0 {
                 any_neg_scale_ref.store(!all_cnt_pos, Ordering::Relaxed);
+                ec_w_cursor_ref.store(0, Ordering::Relaxed);
             }
             if !barrier_ref.wait_reset(ec_cursor_ref) {
                 return;
@@ -1960,47 +2774,35 @@ fn solve_single_component_par(
             }
             let neg2 = any_neg_scale_ref.load(Ordering::Relaxed);
 
-            // --- em_step 2 Phase B (CSC -> x2) FUSED with associative max_rel_diff(x1, x2) ---
+            // --- em_step 2 Phase B (CSC -> x2) + associative max_rel_diff(x1, x2) ---
             let x2_arr = state_bufs_ref[x2_slot].as_slice();
             let mut local_md = 0.0f64;
-            loop {
-                let start = tx_cursor_ref.fetch_add(tx_chunk, Ordering::Relaxed);
-                if start >= m {
-                    break;
+            if !neg2 {
+                if !run_csc_pos_into(x2_arr) {
+                    return;
                 }
-                let end = (start + tx_chunk).min(m);
-                if !neg2 {
-                    for (off, ((((offs, &tu), &u), (w_slot, x1_slot)), x2_slot_a)) in
-                        tx_ec_offsets[start..=end]
-                            .windows(2)
-                            .zip(&tx_ec_unweighted_end[start..end])
-                            .zip(&uniq_counts[start..end])
-                            .zip(wbuf_ref[start..end].iter().zip(&x1_ref[start..end]))
-                            .zip(&x2_arr[start..end])
-                            .enumerate()
-                    {
-                        let wt = f64::from_bits(w_slot.load(Ordering::Relaxed));
-                        let acc = csc_gather_pos_atomic(
-                            wt,
-                            u,
-                            offs[0],
-                            tu,
-                            offs[1],
-                            start + off,
-                            tx_ecs,
-                            tx_ec_aux_weights,
-                            tx_w_offsets,
-                            ec_scale_ref,
-                            ec_mask,
-                        );
-                        x2_slot_a.store(acc.to_bits(), Ordering::Relaxed);
+                loop {
+                    let start = tx_cursor_ref.fetch_add(tx_chunk, Ordering::Relaxed);
+                    if start >= m {
+                        break;
+                    }
+                    let end = (start + tx_chunk).min(m);
+                    for (x1_slot, x2_slot_a) in x1_ref[start..end].iter().zip(&x2_arr[start..end]) {
                         let x1t = f64::from_bits(x1_slot.load(Ordering::Relaxed));
+                        let acc = f64::from_bits(x2_slot_a.load(Ordering::Relaxed));
                         let d = (x1t - acc).abs() / x1t.max(acc).max(1.0);
                         if d > local_md {
                             local_md = d;
                         }
                     }
-                } else {
+                }
+            } else {
+                loop {
+                    let start = tx_cursor_ref.fetch_add(tx_chunk, Ordering::Relaxed);
+                    if start >= m {
+                        break;
+                    }
+                    let end = (start + tx_chunk).min(m);
                     for (off, ((((offs, &tu), &u), (w_slot, x1_slot)), x2_slot_a)) in
                         tx_ec_offsets[start..=end]
                             .windows(2)
@@ -2128,6 +2930,7 @@ fn solve_single_component_par(
                 }
                 if wid == 0 {
                     any_neg_scale_ref.store(!all_cnt_pos, Ordering::Relaxed);
+                    ec_w_cursor_ref.store(0, Ordering::Relaxed);
                 }
                 if !barrier_ref.wait_reset(ec_cursor_ref) {
                     return;
@@ -2200,6 +3003,7 @@ fn solve_single_component_par(
             }
             if wid == 0 {
                 any_neg_scale_ref.store(!all_cnt_pos, Ordering::Relaxed);
+                ec_w_cursor_ref.store(0, Ordering::Relaxed);
                 tx_err_a_ref.store(false, Ordering::Relaxed);
                 tx_err_b_ref.store(false, Ordering::Relaxed);
                 ec_neg_a_ref.store(false, Ordering::Relaxed);
@@ -2270,6 +3074,7 @@ fn solve_single_component_par(
                 }
                 if wid == 0 {
                     any_neg_scale_ref.store(!all_cnt_pos, Ordering::Relaxed);
+                    ec_w_cursor_ref.store(0, Ordering::Relaxed);
                 }
                 if !barrier_ref.wait_reset(ec_cursor_ref) {
                     return;
@@ -2284,10 +3089,13 @@ fn solve_single_component_par(
             }
             let neg3 = any_neg_scale_ref.load(Ordering::Relaxed);
 
-            // --- em_step 3 Phase B (CSC -> x_next) FUSED with dual objective tx pass ---
+            // --- em_step 3 Phase B (CSC -> x_next) + dual objective tx pass ---
             let xnext_arr = state_bufs_ref[xnext_slot].as_slice();
             let mut loc_err_a = false;
             let mut loc_err_b = false;
+            if !neg3 && !run_csc_pos_into(xnext_arr) {
+                return;
+            }
             loop {
                 let start = tx_cursor_ref.fetch_add(tx_chunk, Ordering::Relaxed);
                 if start >= m {
@@ -2298,41 +3106,26 @@ fn solve_single_component_par(
                     let psi_a_arr = psi_bufs_ref[psi_a_slot].as_slice();
                     let psi_b_arr = psi_bufs_ref[psi_b_slot].as_slice();
                     for t in start..end {
-                        let wt = load_f64(wbuf_ref, t);
                         let u = uniq_counts[t];
-                        let ts = tx_ec_offsets[t];
-                        let tu = tx_ec_unweighted_end[t];
-                        let te = tx_ec_offsets[t + 1];
                         let acc = if !neg3 {
-                            csc_gather_pos_atomic(
-                                wt,
-                                u,
-                                ts,
-                                tu,
-                                te,
-                                t,
-                                tx_ecs,
-                                tx_ec_aux_weights,
-                                tx_w_offsets,
-                                ec_scale_ref,
-                                ec_mask,
-                            )
+                            load_f64(xnext_arr, t)
                         } else {
-                            csc_gather_signed_atomic(
-                                wt,
+                            let a = csc_gather_signed_atomic(
+                                load_f64(wbuf_ref, t),
                                 u,
-                                ts,
-                                tu,
-                                te,
+                                tx_ec_offsets[t],
+                                tx_ec_unweighted_end[t],
+                                tx_ec_offsets[t + 1],
                                 t,
                                 tx_ecs,
                                 tx_ec_aux_weights,
                                 tx_w_offsets,
                                 ec_scale_ref,
                                 ec_mask,
-                            )
+                            );
+                            store_f64(xnext_arr, t, a);
+                            a
                         };
-                        store_f64(xnext_arr, t, acc);
 
                         let x2t = load_f64(x2_arr, t);
                         let xia = acc.max(0.0);
@@ -2469,41 +3262,26 @@ fn solve_single_component_par(
                     }
                 } else {
                     for t in start..end {
-                        let wt = load_f64(wbuf_ref, t);
                         let u = uniq_counts[t];
-                        let ts = tx_ec_offsets[t];
-                        let tu = tx_ec_unweighted_end[t];
-                        let te = tx_ec_offsets[t + 1];
                         let acc = if !neg3 {
-                            csc_gather_pos_atomic(
-                                wt,
-                                u,
-                                ts,
-                                tu,
-                                te,
-                                t,
-                                tx_ecs,
-                                tx_ec_aux_weights,
-                                tx_w_offsets,
-                                ec_scale_ref,
-                                ec_mask,
-                            )
+                            load_f64(xnext_arr, t)
                         } else {
-                            csc_gather_signed_atomic(
-                                wt,
+                            let a = csc_gather_signed_atomic(
+                                load_f64(wbuf_ref, t),
                                 u,
-                                ts,
-                                tu,
-                                te,
+                                tx_ec_offsets[t],
+                                tx_ec_unweighted_end[t],
+                                tx_ec_offsets[t + 1],
                                 t,
                                 tx_ecs,
                                 tx_ec_aux_weights,
                                 tx_w_offsets,
                                 ec_scale_ref,
                                 ec_mask,
-                            )
+                            );
+                            store_f64(xnext_arr, t, a);
+                            a
                         };
-                        store_f64(xnext_arr, t, acc);
 
                         let x2t = load_f64(x2_arr, t);
                         let el = eff_lens_ref[t];
@@ -2558,98 +3336,42 @@ fn solve_single_component_par(
             if loc_err_b {
                 tx_err_b_ref.store(true, Ordering::Relaxed);
             }
+            if wid == 0 {
+                ec_w_cursor_ref.store(0, Ordering::Relaxed);
+            }
             if !barrier_ref.wait_reset(ec_cursor_ref) {
                 return;
             }
 
             // --- Dual objective EC pass (reads interleaved w_cache_ab once for x_next and x2) ---
-            let mut loc_na = false;
-            let mut loc_nb = false;
-            loop {
-                let start = ec_cursor_ref.fetch_add(ec_chunk, Ordering::Relaxed);
-                if start >= n_ecs {
-                    break;
-                }
-                let end = (start + ec_chunk).min(n_ecs);
-                let u_split = end.min(n_u_ecs);
-                if start < u_split {
-                    for (((offs, &cnt), ta_slot), tb_slot) in ec_offsets[start..=u_split]
-                        .windows(2)
-                        .zip(&ec_counts[start..u_split])
-                        .zip(&ec_term_a_ref[start..u_split])
-                        .zip(&ec_term_b_ref[start..u_split])
-                    {
-                        let members = &ec_members[offs[0]..offs[1]];
-                        let mut sa = 0.0f64;
-                        let mut sb = 0.0f64;
-                        for &t in members {
-                            let pair = &w_cache_ab_ref[(t as usize) & wab_mask];
-                            sa += f64::from_bits(pair[0].load(Ordering::Relaxed));
-                            sb += f64::from_bits(pair[1].load(Ordering::Relaxed));
-                        }
-                        let ta = if sa <= 0.0 {
-                            loc_na = true;
-                            f64::NEG_INFINITY
-                        } else {
-                            cnt * sa.ln()
-                        };
-                        ta_slot.store(ta.to_bits(), Ordering::Relaxed);
-                        let tb = if sb == sa {
-                            if sa <= 0.0 {
-                                loc_nb = true;
-                            }
-                            ta
-                        } else if sb <= 0.0 {
-                            loc_nb = true;
-                            f64::NEG_INFINITY
-                        } else {
-                            cnt * sb.ln()
-                        };
-                        tb_slot.store(tb.to_bits(), Ordering::Relaxed);
-                    }
-                }
-                let w_start = start.max(n_u_ecs);
-                if w_start < end {
-                    for (((offs, &cnt), ta_slot), tb_slot) in ec_offsets[w_start..=end]
-                        .windows(2)
-                        .zip(&ec_counts[w_start..end])
-                        .zip(&ec_term_a_ref[w_start..end])
-                        .zip(&ec_term_b_ref[w_start..end])
-                    {
-                        let es = offs[0];
-                        let ee = offs[1];
-                        let members = &ec_members[es..ee];
-                        let aux = &ec_aux_weights[es - w_base..ee - w_base];
-                        let mut sa = 0.0f64;
-                        let mut sb = 0.0f64;
-                        for (&t, &aw) in members.iter().zip(aux.iter()) {
-                            let pair = &w_cache_ab_ref[(t as usize) & wab_mask];
-                            let aw_f = aw as f64;
-                            sa += f64::from_bits(pair[0].load(Ordering::Relaxed)) * aw_f;
-                            sb += f64::from_bits(pair[1].load(Ordering::Relaxed)) * aw_f;
-                        }
-                        let ta = if sa <= 0.0 {
-                            loc_na = true;
-                            f64::NEG_INFINITY
-                        } else {
-                            cnt * sa.ln()
-                        };
-                        ta_slot.store(ta.to_bits(), Ordering::Relaxed);
-                        let tb = if sb == sa {
-                            if sa <= 0.0 {
-                                loc_nb = true;
-                            }
-                            ta
-                        } else if sb <= 0.0 {
-                            loc_nb = true;
-                            f64::NEG_INFINITY
-                        } else {
-                            cnt * sb.ln()
-                        };
-                        tb_slot.store(tb.to_bits(), Ordering::Relaxed);
-                    }
-                }
-            }
+            let (mut loc_na, mut loc_nb) = run_ecobj_sell4_u(
+                wid,
+                ec_u_grp_chunk,
+                ec_u_sell4_ref,
+                ec_cursor_ref,
+                ec_offsets,
+                ec_members,
+                ec_counts,
+                w_cache_ab_ref,
+                ec_term_a_ref,
+                ec_term_b_ref,
+            );
+            let (na_w, nb_w) = run_ecobj_sell4_w(
+                wid,
+                ec_w_grp_chunk,
+                ec_w_sell4_ref,
+                ec_w_cursor_ref,
+                w_base,
+                ec_offsets,
+                ec_members,
+                ec_aux_weights,
+                ec_counts,
+                w_cache_ab_ref,
+                ec_term_a_ref,
+                ec_term_b_ref,
+            );
+            loc_na |= na_w;
+            loc_nb |= nb_w;
             if loc_na {
                 ec_neg_a_ref.store(true, Ordering::Relaxed);
             }
@@ -2891,6 +3613,7 @@ fn solve_single_component_par(
             }
             if wid == 0 {
                 any_neg_scale_ref.store(!all_cnt_pos, Ordering::Relaxed);
+                ec_w_cursor_ref.store(0, Ordering::Relaxed);
             }
             if !barrier_ref.wait_reset(ec_cursor_ref) {
                 return;
