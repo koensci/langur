@@ -3035,6 +3035,33 @@ const BANDED_NEG_INF_I32: i32 = -1_000_000_000;
 const BANDED_NEG_INF_I16: i16 = -24_000;
 const BANDED_X_DROP: i32 = 24;
 
+/// Returns `true` iff every Suzuki-Kasahara difference-encoded DP quantity (`u`, `v`, `e`, `f`,
+/// `z`, gap-extend deltas, and per-row relative scores `H(i, j) - H(i, j_0(i))` across the
+/// 25-cell band) is provably bounded within `[-127, +127]` with strict separation from the
+/// `-128` dead-cell sentinel (`-64` threshold), and `gap_extend >= gap_open`.
+fn banded_fits_i8_diff(qlen: usize, rlen: usize, cfg: &AlignConfig) -> bool {
+    if cfg.match_score < 0
+        || cfg.mismatch_penalty > 0
+        || cfg.ambig_score > 0
+        || cfg.gap_open > 0
+        || cfg.gap_extend > 0
+        || cfg.gap_extend < cfg.gap_open
+    {
+        return false;
+    }
+    let m = cfg.match_score;
+    let s_neg = (-cfg.mismatch_penalty).max(-cfg.ambig_score);
+    let o = -cfg.gap_open;
+    let e = -cfg.gap_extend;
+    qlen <= 240
+        && rlen <= 240
+        && s_neg <= 63
+        && o <= 63
+        && 2 * o <= 126
+        && o - e + s_neg.max(o) <= 126
+        && 24 * m + o + 23 * e <= 127
+}
+
 /// Returns `true` iff every DP score and affine prefix-max intermediate is provably bounded
 /// within `[-10_000, +10_000]` (leaving >6,000 headroom above `i16::MIN` below `BANDED_NEG_INF_I16`)
 /// and `gap_extend >= gap_open` so the horizontal `E` recurrence decouples from `H`.
@@ -3415,7 +3442,8 @@ fn banded_gapped_prefix_impl<const NEED_COUNTS: bool, const REV: bool>(
     if qlen == 0 || rlen == 0 {
         return None;
     }
-    if !banded_fits_i16(qlen, rlen, cfg) {
+    let fits_i8 = banded_fits_i8_diff(qlen, rlen, cfg);
+    if !fits_i8 && !banded_fits_i16(qlen, rlen, cfg) {
         return banded_gapped_prefix_i32::<NEED_COUNTS, REV>(
             q_slice,
             r_slice,
@@ -3434,7 +3462,29 @@ fn banded_gapped_prefix_impl<const NEED_COUNTS: bool, const REV: bool>(
 
     let has_n = (q_may_have_n && q_slice.contains(&b'N'))
         || (r_may_have_n && r_active.contains(&b'N'));
-    if !has_n {
+    if fits_i8 {
+        if !has_n {
+            banded_gapped_prefix_i8_diff::<NEED_COUNTS, false, REV>(
+                q_slice,
+                r_active,
+                r_full_len,
+                cfg,
+                min_beat,
+                min_branch_rem,
+                dp_trace,
+            )
+        } else {
+            banded_gapped_prefix_i8_diff::<NEED_COUNTS, true, REV>(
+                q_slice,
+                r_active,
+                r_full_len,
+                cfg,
+                min_beat,
+                min_branch_rem,
+                dp_trace,
+            )
+        }
+    } else if !has_n {
         banded_gapped_prefix_i16::<NEED_COUNTS, false, REV>(
             q_slice,
             r_active,
@@ -3455,6 +3505,425 @@ fn banded_gapped_prefix_impl<const NEED_COUNTS: bool, const REV: bool>(
             dp_trace,
         )
     }
+}
+
+#[inline]
+fn copy_reversed(dst: &mut [u8], src: &[u8]) {
+    let n = src.len();
+    debug_assert_eq!(dst.len(), n);
+    let mut i = 0usize;
+    while i + 16 <= n {
+        let chunk: [u8; 16] = src[n - i - 16..n - i].try_into().unwrap();
+        let rev = u128::from_ne_bytes(chunk).swap_bytes().to_ne_bytes();
+        dst[i..i + 16].copy_from_slice(&rev);
+        i += 16;
+    }
+    while i + 8 <= n {
+        let chunk: [u8; 8] = src[n - i - 8..n - i].try_into().unwrap();
+        let rev = u64::from_ne_bytes(chunk).swap_bytes().to_ne_bytes();
+        dst[i..i + 8].copy_from_slice(&rev);
+        i += 8;
+    }
+    while i < n {
+        dst[i] = src[n - 1 - i];
+        i += 1;
+    }
+}
+
+#[inline]
+fn rotate_left_1_i8x16(a: [i8; 16]) -> [i8; 16] {
+    let mut out = [0i8; 16];
+    out[..15].copy_from_slice(&a[1..16]);
+    out[15] = a[0];
+    out
+}
+
+#[inline]
+fn rotate_right_1_i8x16(a: [i8; 16]) -> [i8; 16] {
+    let mut out = [0i8; 16];
+    out[0] = a[15];
+    out[1..16].copy_from_slice(&a[..15]);
+    out
+}
+
+#[inline]
+fn rotate_left_1_u8x16(a: [u8; 16]) -> [u8; 16] {
+    let mut out = [0u8; 16];
+    out[..15].copy_from_slice(&a[1..16]);
+    out[15] = a[0];
+    out
+}
+
+/// Single-pass Suzuki-Kasahara 16-lane `i8` difference-encoded anti-diagonal (`t = i + j`)
+/// banded Gotoh DP. All 12 odd / 13 even active lanes fit in one 128-bit `[i8; 16]` vector per
+/// state (`u`, `v`, `e`, `f`, `rh`, `rm`, `ro_off`), eliminating `u8 -> i16` widening,
+/// `i16 -> u8` traceback narrowing, and register spills while preserving exact `row_max` /
+/// smallest-`j` tie-breaking, X-drop, `min_beat`/`min_branch_rem`, and traceback parity with
+/// `banded_gapped_prefix_i32`.
+#[allow(clippy::too_many_arguments)]
+fn banded_gapped_prefix_i8_diff<const NEED_COUNTS: bool, const HAS_N: bool, const REV: bool>(
+    q_slice: &[u8],
+    r_active: &[u8],
+    r_full_len: usize,
+    cfg: &AlignConfig,
+    min_beat: i32,
+    min_branch_rem: i32,
+    dp_trace: &mut Vec<u8>,
+) -> Option<SegResult> {
+    const SCRATCH_BYTES: usize = 576;
+    const NEG_I8: i8 = i8::MIN; // -128
+    const ZERO_I8: [i8; 16] = [0i8; 16];
+    const ZERO_U8: [u8; 16] = [0u8; 16];
+    const NEG_VEC: [i8; 16] = [NEG_I8; 16];
+    const OFF_ODD: [u8; 16] = [23, 21, 19, 17, 15, 13, 11, 9, 7, 5, 3, 1, 0, 0, 0, 0];
+    const OFF_EVEN: [u8; 16] = [24, 22, 20, 18, 16, 14, 12, 10, 8, 6, 4, 2, 0, 0, 0, 0];
+    const ODD_ALIVE_MASK: [i8; 16] = [-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, 0, 0, 0, 0];
+    const EVEN_ALIVE_MASK: [i8; 16] = [
+        -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, 0, 0, 0,
+    ];
+    // Lane 12 on even anti-diagonals is `off = 0` (`j = j_0(i)`), where `v` is undefined and
+    // `rh[12]` must remain `0` (anchored to `h_base_ring[i & 15]`).
+    const EVEN_V_MASK: [i8; 16] = [-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, 0, 0, 0, 0];
+
+    let qlen = q_slice.len();
+    let rlen = r_active.len();
+    let match_sc = cfg.match_score as i8;
+    let mm_pen = cfg.mismatch_penalty as i8;
+    let ambig_sc = cfg.ambig_score as i8;
+    let gap_open = cfg.gap_open as i8;
+    let gap_ext = cfg.gap_extend as i8;
+    let d_oe = gap_open - gap_ext; // <= 0; max(e_diff, d_oe) + gap_ext == max(e_diff + gap_ext, gap_open)
+
+    let max_i = qlen.min(rlen + BANDED_HALF_BAND);
+    let max_m_dp = max_i + 5;
+    let needed = if NEED_COUNTS {
+        SCRATCH_BYTES + (2 * max_m_dp + 3) * 16
+    } else {
+        SCRATCH_BYTES
+    };
+    if dp_trace.len() < needed {
+        dp_trace.resize(needed, 0);
+    }
+
+    let (qr_scratch, trace_buf) = dp_trace.split_at_mut(SCRATCH_BYTES);
+    let (q_buf, r_buf) = qr_scratch.split_at_mut(288);
+
+    // Prepare padded contiguous `(q_buf, r_buf)` windows with 4 distinct negative sentinels so
+    // cell liveness (`q != 0xFC && r != 0xFD`) is determined purely from `(q, r)` off the DP
+    // critical path (zero dependency on `z`):
+    // - `q_buf`: `0xFC` for `i < 0` and `i > qlen` (dead), `0xFF` for `i == 0` (top row),
+    //   bases for `1 <= i <= qlen`.
+    // - `r_buf`: `0xFD` for `j > rlen` (`0..28`) and `j < 0` (dead), `0xFE` for `j == 0`
+    //   (left column), bases for `1 <= j <= rlen`.
+    q_buf[..5].fill(0xFC);
+    q_buf[5] = 0xFF;
+    if !REV {
+        q_buf[6..6 + qlen].copy_from_slice(q_slice);
+    } else {
+        copy_reversed(&mut q_buf[6..6 + qlen], q_slice);
+    }
+    q_buf[6 + qlen..6 + qlen + 20].fill(0xFC);
+
+    r_buf[..28].fill(0xFD);
+    if !REV {
+        copy_reversed(&mut r_buf[28..28 + rlen], r_active);
+    } else {
+        r_buf[28..28 + rlen].copy_from_slice(r_active);
+    }
+    r_buf[28 + rlen] = 0xFE;
+    r_buf[28 + rlen + 1..28 + rlen + 20].fill(0xFD);
+
+    if NEED_COUNTS {
+        trace_buf[6] = 0;
+    }
+
+    // Ring buffer holding `H(i, j_0(i))` for each active row `i` in the 13-lane sliding window.
+    // Rows `i = 1..=12` start at `j_0(i) = 0` with `H(i, 0) = gap_open + (i - 1) * gap_ext`.
+    let mut h_base_ring = [0i32; 16];
+    let mut hb = cfg.gap_open;
+    for slot in &mut h_base_ring[1..=12] {
+        *slot = hb;
+        hb += cfg.gap_extend;
+    }
+    let mut h_diag = h_base_ring[12]; // H(12, 0), advanced along diagonal `j = i - 12` for `m >= 6`.
+
+    let mut u = ZERO_I8;
+    let mut v = ZERO_I8;
+    let mut e = NEG_VEC;
+    let mut f = NEG_VEC;
+    e[6] = gap_open;
+    f[6] = gap_open;
+
+    let mut rh = ZERO_I8;
+    let mut rm = NEG_VEC;
+    let mut ro_off = ZERO_U8;
+
+    let mut best_score = 0i32;
+    let mut best_i = 0usize;
+    let mut best_j = 0usize;
+
+    let mut dummy_slot = [0u8; 32];
+    let mut trace_pairs = if NEED_COUNTS {
+        trace_buf[16..16 + (max_m_dp + 1) * 32].chunks_exact_mut(32)
+    } else {
+        [].chunks_exact_mut(32)
+    };
+    let mut q_windows = q_buf[..max_m_dp + 16].windows(16);
+    let r_start = rlen + 21 - max_m_dp;
+    let mut r_windows = r_buf[r_start..rlen + 38].windows(17).rev();
+
+    for m in 0..=max_m_dp {
+        let q: &[u8; 16] = q_windows.next().unwrap().try_into().unwrap();
+        let r17: &[u8; 17] = r_windows.next().unwrap().try_into().unwrap();
+        let ro_b: &[u8; 16] = r17[1..17].try_into().unwrap();
+        let re_b: &[u8; 16] = r17[0..16].try_into().unwrap();
+        let tb_slot: &mut [u8; 32] = if NEED_COUNTS {
+            trace_pairs.next().unwrap().try_into().unwrap()
+        } else {
+            &mut dummy_slot
+        };
+
+        let mut q_neg = [0i8; 16];
+        let mut q_live = [0i8; 16];
+        for k in 0..16 {
+            let qb = q[k];
+            q_neg[k] = (qb as i8) >> 7;
+            q_live[k] = -((qb != 0xFC) as i8);
+        }
+
+        // Step A: Odd anti-diagonal `t = 2m + 1` (12 active lanes: `0..12`).
+        // Pure 1-byte lane rotates compile to single `ext.16b` / `palignr` instructions; inactive
+        // lanes `12..16` are unconditionally reset by `ODD_ALIVE_MASK`.
+        let u_left = rotate_left_1_i8x16(u);
+        let e_left = rotate_left_1_i8x16(e);
+        let rh_in = rotate_left_1_i8x16(rh);
+        let rm_in = rotate_left_1_i8x16(rm);
+        let ro_in = rotate_left_1_u8x16(ro_off);
+        let mut tbo = [0u8; 16];
+        for k in 0..16 {
+            let qb = q[k];
+            let rb = ro_b[k];
+            let r_neg = (rb as i8) >> 7;
+            let r_live = -((rb != 0xFD) as i8);
+            let alive = q_live[k] & r_live & ODD_ALIVE_MASK[k];
+            let alive_u = !q_neg[k] & r_live & ODD_ALIVE_MASK[k];
+            let alive_v = q_live[k] & !r_neg & ODD_ALIVE_MASK[k];
+            let oob = (q_neg[k] | r_neg) != 0;
+            let mut s = if qb == rb { match_sc } else { mm_pen };
+            if HAS_N && (qb == b'N' || rb == b'N') {
+                s = ambig_sc;
+            }
+            let d = if oob { NEG_I8 } else { s };
+            let f_val = f[k].wrapping_add(v[k]);
+            let e_val = e_left[k].wrapping_add(u_left[k]);
+            let df = d.max(f_val);
+            let z = df.max(e_val);
+            let e_diff = e_val.saturating_sub(z);
+            let f_diff = f_val.saturating_sub(z);
+            let new_e = e_diff.max(d_oe).wrapping_add(gap_ext);
+            let new_f = f_diff.max(d_oe).wrapping_add(gap_ext);
+            let new_u = z.wrapping_sub(v[k]);
+            let new_v = z.wrapping_sub(u_left[k]);
+            if NEED_COUNTS {
+                let mf = -((f_val > d) as i8);
+                let ew = -((e_val > df.wrapping_add(mf)) as i8);
+                let h_src = if ew != 0 { 1i8 } else { mf & 2 };
+                let b4 = (-((e_diff >= d_oe) as i8)) & 4;
+                let b8 = (-((f_diff >= d_oe) as i8)) & 8;
+                tbo[k] = (h_src | b4 | b8) as u8;
+            }
+            u[k] = new_u & alive_u;
+            let vk = new_v & alive_v;
+            v[k] = vk;
+            e[k] = (new_e & alive) | (NEG_I8 & !alive);
+            f[k] = (new_f & alive) | (NEG_I8 & !alive);
+            let rhk = rh_in[k].wrapping_add(vk) & ODD_ALIVE_MASK[k];
+            rh[k] = rhk;
+            let gt = (-((rhk > rm_in[k]) as i8)) & alive;
+            let rmk = (rhk & gt) | (rm_in[k] & !gt);
+            rm[k] = (rmk & ODD_ALIVE_MASK[k]) | (NEG_I8 & !ODD_ALIVE_MASK[k]);
+            let gt_u = gt as u8;
+            ro_off[k] = (OFF_ODD[k] & gt_u) | (ro_in[k] & !gt_u);
+        }
+        if NEED_COUNTS {
+            tb_slot[..16].copy_from_slice(&tbo);
+        }
+
+        // Step B: Even anti-diagonal `t = 2m + 2` (13 active lanes: `0..13`).
+        // Since Step A reset `v[15] = 0` and `f[15] = NEG_I8`, pure right-rotates shift exact
+        // boundary fills into lane 0 with single `ext.16b` / `palignr` instructions.
+        let v_up = rotate_right_1_i8x16(v);
+        let f_up = rotate_right_1_i8x16(f);
+        let mut tbe = [0u8; 16];
+        let mut z_even = [0i8; 16];
+        for k in 0..16 {
+            let qb = q[k];
+            let rb = re_b[k];
+            let r_neg = (rb as i8) >> 7;
+            let r_live = -((rb != 0xFD) as i8);
+            let alive = q_live[k] & r_live & EVEN_ALIVE_MASK[k];
+            let alive_u = !q_neg[k] & r_live & EVEN_ALIVE_MASK[k];
+            let alive_v = q_live[k] & !r_neg & EVEN_V_MASK[k];
+            let oob = (q_neg[k] | r_neg) != 0;
+            let mut s = if qb == rb { match_sc } else { mm_pen };
+            if HAS_N && (qb == b'N' || rb == b'N') {
+                s = ambig_sc;
+            }
+            let d = if oob { NEG_I8 } else { s };
+            let f_val = f_up[k].wrapping_add(v_up[k]);
+            let e_val = e[k].wrapping_add(u[k]);
+            let df = d.max(f_val);
+            let z = df.max(e_val);
+            z_even[k] = z;
+            let e_diff = e_val.saturating_sub(z);
+            let f_diff = f_val.saturating_sub(z);
+            let new_e = e_diff.max(d_oe).wrapping_add(gap_ext);
+            let new_f = f_diff.max(d_oe).wrapping_add(gap_ext);
+            let new_u = z.wrapping_sub(v_up[k]);
+            let new_v = z.wrapping_sub(u[k]);
+            if NEED_COUNTS {
+                let mf = -((f_val > d) as i8);
+                let ew = -((e_val > df.wrapping_add(mf)) as i8);
+                let h_src = if ew != 0 { 1i8 } else { mf & 2 };
+                let b4 = (-((e_diff >= d_oe) as i8)) & 4;
+                let b8 = (-((f_diff >= d_oe) as i8)) & 8;
+                tbe[k] = (h_src | b4 | b8) as u8;
+            }
+            u[k] = new_u & alive_u;
+            let vk = new_v & alive_v;
+            v[k] = vk;
+            e[k] = (new_e & alive) | (NEG_I8 & !alive);
+            f[k] = (new_f & alive) | (NEG_I8 & !alive);
+            let rhk = rh[k].wrapping_add(vk);
+            rh[k] = rhk;
+            let gt = (-((rhk > rm[k]) as i8)) & alive;
+            rm[k] = (rhk & gt) | (rm[k] & !gt);
+            let gt_u = gt as u8;
+            ro_off[k] = (OFF_EVEN[k] & gt_u) | (ro_off[k] & !gt_u);
+        }
+        if NEED_COUNTS {
+            tb_slot[16..32].copy_from_slice(&tbe);
+        }
+
+        // Advance left-band anchor `H(m + 7, m - 5)` and retire completed row `i = m - 5`.
+        if m >= 6 {
+            h_diag += z_even[12] as i32;
+            h_base_ring[(m + 7) & 15] = h_diag;
+
+            let i = m - 5;
+            let row_max = h_base_ring[i & 15] + (rm[0] as i32);
+            if row_max > best_score {
+                best_score = row_max;
+                best_i = i;
+                best_j = i + (ro_off[0] as usize) - BANDED_HALF_BAND;
+            }
+            let rem_max = ((qlen - i) as i32) * cfg.match_score;
+            if row_max < best_score - BANDED_X_DROP
+                || (best_score <= min_beat && row_max + rem_max <= min_beat)
+            {
+                break;
+            }
+            if min_branch_rem > 0 && row_max + rem_max < min_branch_rem {
+                let best_pot = if best_j == r_full_len {
+                    best_score + ((qlen - best_i) as i32) * cfg.match_score
+                } else {
+                    best_score
+                };
+                if best_pot < min_branch_rem {
+                    return None;
+                }
+            }
+        }
+    }
+
+    if best_score <= min_beat || best_i == 0 || best_j == 0 {
+        return None;
+    }
+    if min_branch_rem > 0 {
+        let best_pot = if best_j == r_full_len {
+            best_score + ((qlen - best_i) as i32) * cfg.match_score
+        } else {
+            best_score
+        };
+        if best_pot < min_branch_rem {
+            return None;
+        }
+    }
+    if !NEED_COUNTS {
+        return Some(SegResult {
+            score: best_score,
+            ref_used: best_j as u32,
+            read_used: best_i as u32,
+            matches: 0,
+            mismatches: 0,
+            indels: 0,
+        });
+    }
+
+    let mut matches: u32 = 0;
+    let mut mismatches: u32 = 0;
+    let mut indels: u32 = 0;
+    let mut ci = best_i;
+    let mut cj = best_j;
+    let mut state = 0u8; // 0 = H, 1 = E, 2 = F
+
+    while ci > 0 || cj > 0 {
+        if state == 0 {
+            let t = ci + cj;
+            let k = ((ci + BANDED_HALF_BAND) - cj) >> 1;
+            let h_src = trace_buf[t * 16 + k] & 3;
+            if h_src == 0 {
+                let qb = if REV {
+                    q_slice[qlen - ci]
+                } else {
+                    q_slice[ci - 1]
+                };
+                let rb = if REV {
+                    r_active[rlen - cj]
+                } else {
+                    r_active[cj - 1]
+                };
+                if HAS_N && (qb == b'N' || rb == b'N') {
+                    // Ambiguous 'N' bases are neither matches nor mismatches (matching ungapped scans)
+                } else if qb == rb {
+                    matches += 1;
+                } else {
+                    mismatches += 1;
+                }
+                ci -= 1;
+                cj -= 1;
+            } else if h_src == 1 {
+                state = 1;
+            } else {
+                state = 2;
+            }
+        } else if state == 1 {
+            indels += 1;
+            cj -= 1;
+            let t = ci + cj;
+            let k = ((ci + BANDED_HALF_BAND) - cj) >> 1;
+            if (trace_buf[t * 16 + k] & 4) == 0 {
+                state = 0;
+            }
+        } else {
+            indels += 1;
+            ci -= 1;
+            let t = ci + cj;
+            let k = ((ci + BANDED_HALF_BAND) - cj) >> 1;
+            if (trace_buf[t * 16 + k] & 8) == 0 {
+                state = 0;
+            }
+        }
+    }
+
+    Some(SegResult {
+        score: best_score,
+        ref_used: best_j as u32,
+        read_used: best_i as u32,
+        matches,
+        mismatches,
+        indels,
+    })
 }
 
 #[inline]
@@ -3528,17 +3997,13 @@ fn banded_gapped_prefix_i16<const NEED_COUNTS: bool, const HAS_N: bool, const RE
     if !REV {
         q_buf[6..6 + qlen].copy_from_slice(q_slice);
     } else {
-        for (k, &b) in q_slice.iter().rev().enumerate() {
-            q_buf[6 + k] = b;
-        }
+        copy_reversed(&mut q_buf[6..6 + qlen], q_slice);
     }
     q_buf[6 + qlen..6 + qlen + 20].fill(0xFF);
 
     r_buf[..16].fill(0xFE);
     if !REV {
-        for (k, &b) in r_active.iter().rev().enumerate() {
-            r_buf[16 + k] = b;
-        }
+        copy_reversed(&mut r_buf[16..16 + rlen], r_active);
     } else {
         // For backward extension, `r_active` in forward memory order is already the reverse of
         // logical backward reference `r_log`, which is the exact order anti-diagonal DP reads.
