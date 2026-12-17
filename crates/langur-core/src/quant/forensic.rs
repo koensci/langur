@@ -107,6 +107,12 @@ impl FingerprintPanel for AnnFingerprintPanel<'_> {
     }
 
     #[inline]
+    fn snp_ref_alt_bases(&self, snp_idx: usize) -> Option<(u8, u8)> {
+        let rec = &self.ann.fp_snps()[snp_idx];
+        Some((rec.ref_base(), rec.alt_base()))
+    }
+
+    #[inline]
     fn num_cell_lines(&self) -> usize {
         self.ann.cell_lines().len()
     }
@@ -158,6 +164,11 @@ impl FingerprintPanel for BareOwnedFpPanel<'_> {
         let rec = &self.0.fp_snps()[snp_idx];
         let chrom = self.0.chrom_canonical_name(rec.chrom_id);
         (if chrom.is_empty() { "." } else { chrom }, rec.pos)
+    }
+
+    #[inline]
+    fn snp_ref_alt_bases(&self, snp_idx: usize) -> Option<(u8, u8)> {
+        self.0.snp_ref_alt_bases(snp_idx)
     }
 
     #[inline]

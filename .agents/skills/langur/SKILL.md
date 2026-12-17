@@ -11,13 +11,13 @@ description: >-
   differential splicing / APA and NB-QLF differential gene expression, annotating
   ORF/frameshift/50-nt EJC NMD-PTC consequences, or generating interactive Marimo
   multi-modal reports with Langur (`langur run`, `langur discover`, `langur index`,
-  `langur inspect`, `langur quant`, `langur cohort-qc`, `langur delta`,
+  `langur inspect`, `langur quant`, `langur qc`, `langur cohort-qc`, `langur delta`,
   `langur annotate`, `langur report`).
 ---
 
-# Langur Splice-Graph RNA-seq Workflow (`v1.7.2`)
+# Langur Splice-Graph RNA-seq Workflow (`v1.7.3`)
 
-Langur (`v1.7.2`) is a multithreaded, 100% thread-deterministic pure-Rust engine built on `genomics-rs 0.1.2` (`#![forbid(unsafe_code)]`, zero direct `memmap2`, `statrs`-free, `needletail`-free, Rust `1.87` MSRV, optional `default = ["bam"]` feature gate on `noodles` in `langur-core`, and SAMv1 BGZF writers across all `.gz` outputs). Across **9 subcommands** (`run`, `index`, `inspect`, `quant`, `discover`, `cohort-qc`, `delta`, `annotate`, `report`), it delivers BAM-free Contiguous Splice Graph (CSG) splicing (including composite intronic polyadenylation `IPA`), PAS-anchored 3'-UTR APA (ON by default), circular RNA (`--circ`), zero-STAR novel junction / `6–36 bp` microexon / de novo PAS discovery, gene/isoform TPMs, zero-setup built-in forensic sample QC + 4-way cross-assay kinship, covariate-aware `BB-QLF` / `NB-QLF` differential testing, ORF/NMD-PTC annotation, and zero-install PEP 723 Marimo reporting directly from FASTQ/FASTA files or stdin pipes (~0.8–1.0 GiB private heap for `quant`, ~0.2–0.3 GiB for `discover`, zero BAMs).
+Langur (`v1.7.3`) is a multithreaded, 100% thread-deterministic pure-Rust engine built on `genomics-rs 0.1.3` (`#![forbid(unsafe_code)]`, zero direct `memmap2`, `statrs`-free, `needletail`-free, Rust `1.87` MSRV, optional `default = ["bam"]` feature gate on `noodles` in `langur-core`, and SAMv1 BGZF writers across all `.gz` outputs). Across **10 subcommands** (`run`, `index`, `inspect`, `quant`, `discover`, `qc`, `cohort-qc`, `delta`, `annotate`, `report`), it delivers BAM-free Contiguous Splice Graph (CSG) splicing (including composite intronic polyadenylation `IPA`), PAS-anchored 3'-UTR APA (ON by default), circular RNA (`--circ`), zero-STAR novel junction / `6–36 bp` microexon / de novo PAS discovery, gene/isoform TPMs, alignment-free zero-index forensic QC (`langur qc`, ~2.4 s / ~28 MB RSS on 5M PE), built-in `quant` forensic QC + 4-way cross-assay kinship, covariate-aware `BB-QLF` / `NB-QLF` differential testing, ORF/NMD-PTC annotation, and zero-install PEP 723 Marimo reporting directly from FASTQ/FASTA files or stdin pipes (~0.8–1.0 GiB private heap for `quant`, ~0.2–0.3 GiB for `discover`, zero BAMs).
 
 ## Quickstart: One-Command End-to-End Pipeline (`langur run`)
 
@@ -57,7 +57,7 @@ For Snakemake/Nextflow/HPC pipelines, forensic QC overrides (`-d/--db`, `--no-qc
 
 ## 1. Build and Verify a `.lidx` v2 Index (Optional Zero-STAR Discovery First)
 
-Ensure chromosome naming matches between genome FASTA and GTF (both `chr1` or both `1`). `.lidx` v2 is 100% binary compatible across `v1.5.0`–`v1.7.2`.
+Ensure chromosome naming matches between genome FASTA and GTF (both `chr1` or both `1`). `.lidx` v2 is 100% binary compatible across `v1.5.0`–`v1.7.3`.
 
 ```bash
 # Standard annotation index (includes selective genomic decoys by default)
@@ -125,6 +125,13 @@ Add `--circ` to quantify circular RNA back-splice junctions (`BS`).
 ### Single Sample, Stdin Streaming, and `--batch` Mode
 
 ```bash
+# Fast zero-index, alignment-free forensic QC on raw FASTQ/FASTA/stdin (~2.4 s / ~28 MB RSS on 5M PE)
+langur qc \
+  -1 sample1_R1.fastq.gz -2 sample1_R2.fastq.gz \
+  -o results/sample1_qc \
+  --max-reads 5000000 --assay auto --min-bq 20 -t 4
+# (Supports --interleaved, -1 - for stdin, --sample-name, optional -d <.gann/.lann>; emits .qc.tsv, .fp_sites.tsv.gz, .fingerprint.tsv, .microbial.tsv)
+
 # Single paired-end sample (auto-strand, bias correction, APA, and built-in forensic QC ON)
 langur -t 16 quant \
   -x index/my_index.lidx \

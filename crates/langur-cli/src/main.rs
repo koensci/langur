@@ -6,6 +6,7 @@ mod cmd_delta;
 mod cmd_discover;
 mod cmd_index;
 mod cmd_inspect;
+mod cmd_qc;
 mod cmd_quant;
 mod cmd_report;
 mod cmd_run;
@@ -54,6 +55,9 @@ enum Commands {
     /// Generate a self-contained PEP 723 Marimo reactive multi-modal report (.py) from <out>.manifest.json
     Report(cmd_report::ReportArgs),
 
+    /// Fast, alignment-free, zero-index forensic QC on raw FASTQ/FASTA streams (cell-line auth, contamination, Mycoplasma/viral/vector screen, sex QC, and cohort-qc .fp_sites.tsv.gz)
+    Qc(cmd_qc::QcArgs),
+
     /// Cross-assay cohort QC, pairwise donor-identity kinship, and sample-swap detection across .qc.tsv / .fp_sites.tsv.gz outputs
     CohortQc(cmd_cohort_qc::CohortQcArgs),
 }
@@ -79,6 +83,7 @@ fn main() -> ExitCode {
         Commands::Delta(args) => cmd_delta::run(args),
         Commands::Annotate(args) => cmd_annotate::run(args),
         Commands::Report(args) => cmd_report::run(args),
+        Commands::Qc(args) => cmd_qc::run(args, cli.threads),
         Commands::CohortQc(args) => cmd_cohort_qc::run(args),
     };
 

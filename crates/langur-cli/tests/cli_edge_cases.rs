@@ -3151,3 +3151,99 @@ fn test_cli_quant_db_forensic_qc_determinism_and_cohort_qc() {
         "expected S1_A vs S2_A flagged in study.cohort_swaps.tsv:\n{swap_tbl}"
     );
 }
+
+#[test]
+fn test_cli_qc_alignment_free_smoke_and_determinism() {
+    use genomics_core::io::bgzf::BGZF_EOF_BLOCK;
+    use genomics_qc::cohort::CANONICAL_QC_COLUMNS;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+
+    // Synthesize a small PE FASTQ pair
+    let r1 = dir.join("reads_R1.fastq");
+    let r2 = dir.join("reads_R2.fastq");
+    let mut fq1 = String::new();
+    let mut fq2 = String::new();
+    let seq1 = "ACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGT";
+    let seq2 = "TGCATGCATGCATGCATGCATGCATGCATGCATGCATGCATGCATGCATGCATGCATGCATGCATGCATGCATGCA";
+    let qual = "I".repeat(seq1.len());
+    for i in 0..40 {
+        fq1.push_str(&format!("@r{i}/1\n{seq1}\n+\n{qual}\n"));
+        fq2.push_str(&format!("@r{i}/2\n{seq2}\n+\n{qual}\n"));
+    }
+    fs::write(&r1, &fq1).unwrap();
+    fs::write(&r2, &fq2).unwrap();
+
+    // Run `langur qc` at -t 1 and -t 4 and verify all 4 outputs + strict bit-identity
+    let out_t1 = dir.join("t1/sample_qc");
+    let out_t4 = dir.join("t4/sample_qc");
+    for (t, out_p) in [("1", &out_t1), ("4", &out_t4)] {
+        let st = Command::new(langur_bin())
+            .args([
+                "qc",
+                "-1",
+                r1.to_str().unwrap(),
+                "-2",
+                r2.to_str().unwrap(),
+                "-o",
+                out_p.to_str().unwrap(),
+                "--sample-name",
+                "SMOKE_PE",
+                "--max-reads",
+                "1000",
+                "--assay",
+                "rna",
+                "--min-bq",
+                "20",
+                "-t",
+                t,
+            ])
+            .output()
+            .expect("run langur qc");
+        assert!(
+            st.status.success(),
+            "langur qc -t {t} failed: {}",
+            String::from_utf8_lossy(&st.stderr)
+        );
+    }
+
+    for ext in [".qc.tsv", ".fp_sites.tsv.gz", ".fingerprint.tsv", ".microbial.tsv"] {
+        let b1 = fs::read(dir.join(format!("t1/sample_qc{ext}"))).unwrap();
+        let b4 = fs::read(dir.join(format!("t4/sample_qc{ext}"))).unwrap();
+        assert!(!b1.is_empty(), "langur qc output {ext} must be non-empty");
+        assert_eq!(b1, b4, "langur qc output {ext} differed between -t 1 and -t 4");
+    }
+
+    // Verify SAMv1 BGZF EOF marker on .fp_sites.tsv.gz
+    let fp_gz = fs::read(dir.join("t1/sample_qc.fp_sites.tsv.gz")).unwrap();
+    assert!(
+        fp_gz.ends_with(&BGZF_EOF_BLOCK),
+        "langur qc .fp_sites.tsv.gz missing 28-byte SAMv1 BGZF EOF block"
+    );
+
+    // Verify 2-line horizontal .qc.tsv starting with canonical columns and sample name
+    let qc_txt = fs::read_to_string(dir.join("t1/sample_qc.qc.tsv")).unwrap();
+    let lines: Vec<&str> = qc_txt.lines().collect();
+    assert_eq!(lines.len(), 2, "expected 2-line horizontal .qc.tsv:\n{qc_txt}");
+    let hdrs: Vec<&str> = lines[0].split('\t').collect();
+    let vals: Vec<&str> = lines[1].split('\t').collect();
+    assert_eq!(&hdrs[..10], &CANONICAL_QC_COLUMNS);
+    assert_eq!(vals[0], "SMOKE_PE");
+
+    // Verify `-2` and `--interleaved` conflict cleanly
+    let st_conflict = Command::new(langur_bin())
+        .args([
+            "qc",
+            "-1",
+            r1.to_str().unwrap(),
+            "-2",
+            r2.to_str().unwrap(),
+            "--interleaved",
+            "-o",
+            dir.join("bad/out").to_str().unwrap(),
+        ])
+        .output()
+        .expect("run langur qc conflict");
+    assert!(!st_conflict.status.success(), "-2 and --interleaved must conflict");
+}

@@ -1,5 +1,15 @@
 # Changelog
 
+## v1.7.3
+
+Adopts **[`genomics-core 0.1.3`](https://crates.io/crates/genomics-core)**, **[`genomics-qc 0.1.3`](https://crates.io/crates/genomics-qc)**, and **[`genomics-anno 0.1.3`](https://crates.io/crates/genomics-anno)** and adds **`langur qc`** — a fast, alignment-free, zero-index forensic QC subcommand for raw FASTQ/FASTA/stdin streams (`~2.4 s / ~28 MB RSS` on 5M PE reads, `-t 1 == -t 4` bit-identical, `210/210` release tests, `0` Clippy/MSRV warnings).
+
+### Alignment-Free Forensic QC (`cmd_qc.rs`, `quant/forensic.rs`)
+* **New `langur qc` subcommand (`cmd_qc.rs`, `main.rs`):** Runs zero-index, alignment-free DepMap/CCLE cell-line authentication, VerifyBamID contamination, *Mycoplasma*/viral/17-cassette vector screening, and genetic sex QC directly on raw SE, PE (`-1/-2`), `--interleaved`, or stdin (`-`) FASTQ/FASTA streams (`--max-reads`, `--assay auto|rna|dna`, `--min-bq`, `--sample-name`, optional `-d/--db <.gann/.lann>`, global `-t/--threads`), emitting `.qc.tsv`, SAMv1 BGZF `.fp_sites.tsv.gz`, `.fingerprint.tsv`, and `.microbial.tsv` directly compatible with `langur cohort-qc`.
+* **`FingerprintPanel::snp_ref_alt_bases` (`quant/forensic.rs`):** Implements `snp_ref_alt_bases` on `AnnFingerprintPanel` and `BareOwnedFpPanel` for full `genomics-qc 0.1.3` compatibility.
+
+---
+
 ## v1.7.2
 
 Fixes a local splice-graph quantification bug where unclosed 5'-/3'-UTR bridge tails or strong 3'-coverage gradients across long shared constitutive trunks could hijack local EM/Gibbs path weights (e.g., `CTNNB1` Node 17 dropping from `~0.99` to `0.40–0.52` on 1–3 reads of a long-range skipping edge), while accelerating the `events` stage by **−21%** (`1.01 → 0.80 s` at `-t 8` on 10M PE GM12878) and keeping `.apa.gz`, `.gene.tpm.gz`, `.isoform.tpm.gz`, and `.jnc.gz` 100% SHA-256 bit-identical (`209/209` release tests, `0` Clippy/MSRV warnings, strict `-t` bitwise determinism).
