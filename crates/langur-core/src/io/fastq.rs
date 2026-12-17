@@ -1,11 +1,15 @@
-//! Streaming FASTQ reader backed by in-process `flate2` (`zlib-ng`) + `needletail`,
-//! delivering recycled flat-buffer read batches via SIMD `memchr` in-slice 4-line block
-//! scanning for deterministic `rayon` waves.
+//! Streaming FASTQ/FASTA reader backed by `genomics_core::io::fastq` (`zlib-ng` + persistent
+//! zero-spawn 2-thread R1+R2 decompression + automatic `>` FASTA sniffing) with `FastFastqReader`
+//! and `FastFastaReader` fallbacks for `--sam` raw QNAME/QUAL retention, delivering recycled
+//! flat-buffer read batches for deterministic `rayon` waves.
 
 use crate::error::{LangurError, Result};
 use flate2::bufread::MultiGzDecoder;
+pub use genomics_core::io::fastq::{
+    split_lane_paths, FastqReader, PairedFastqReader, PairedSeqChunk, SeqChunk,
+};
+use genomics_core::umi::UmiMode;
 use memchr::memchr;
-use needletail::{parse_fastx_reader, FastxReader};
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
@@ -76,6 +80,18 @@ impl FastqChunk {
             self.id_offsets.push(0);
             self.qual_offsets.push(0);
         }
+    }
+
+    /// Zero-copy swap of sequence bytes and offsets with a `genomics_core::io::fastq::SeqChunk`
+    /// so pre-allocated heap capacities are recycled across waves without copying or page faults.
+    #[inline]
+    pub fn swap_with_seq_chunk(&mut self, seq_chunk: &mut SeqChunk) {
+        std::mem::swap(&mut self.seqs, &mut seq_chunk.seqs);
+        std::mem::swap(&mut self.seq_offsets, &mut seq_chunk.offsets);
+        self.ids.clear();
+        self.id_offsets.clear();
+        self.quals.clear();
+        self.qual_offsets.clear();
     }
 
     #[inline]
@@ -583,9 +599,211 @@ impl FastFastqReader {
     }
 }
 
+/// Streaming FASTA reader for `--sam` (`keep_id_qual == true`) inputs starting with `>`,
+/// supporting single-line and wrapped multi-line records, CRLF, and interleaved pairs.
+struct FastFastaReader {
+    buf: BufReader<Box<dyn Read + Send>>,
+    line: Vec<u8>,
+}
+
+impl FastFastaReader {
+    fn new(buf: BufReader<Box<dyn Read + Send>>) -> Self {
+        Self {
+            buf,
+            line: Vec::with_capacity(256),
+        }
+    }
+
+    fn read_line_trimmed(&mut self) -> Result<bool> {
+        self.line.clear();
+        let n = self.buf.read_until(b'\n', &mut self.line)?;
+        if n == 0 {
+            return Ok(false);
+        }
+        while self
+            .line
+            .last()
+            .is_some_and(|&b| b == b'\n' || b == b'\r')
+        {
+            self.line.pop();
+        }
+        Ok(true)
+    }
+
+    fn read_one_record(&mut self, chunk: &mut FastqChunk, keep_id_qual: bool) -> Result<bool> {
+        loop {
+            if !self.read_line_trimmed()? {
+                return Ok(false);
+            }
+            if !self.line.is_empty() {
+                break;
+            }
+        }
+        if self.line[0] != b'>' {
+            return Err(LangurError::Fasta(
+                "FASTA parse error: expected '>' header line".into(),
+            ));
+        }
+        if keep_id_qual {
+            let id_raw = &self.line[1..];
+            let id_end = id_raw
+                .iter()
+                .position(|&b| b == b' ' || b == b'\t')
+                .unwrap_or(id_raw.len());
+            chunk.ids.extend_from_slice(&id_raw[..id_end]);
+            chunk.id_offsets.push(chunk.ids.len() as u32);
+        }
+
+        loop {
+            let avail = self.buf.fill_buf()?;
+            if avail.is_empty() || avail[0] == b'>' {
+                break;
+            }
+            if let Some(nl) = memchr(b'\n', avail) {
+                let slice = strip_cr(&avail[..nl]);
+                chunk.seqs.extend_from_slice(slice);
+                self.buf.consume(nl + 1);
+            } else {
+                if !self.read_line_trimmed()? {
+                    break;
+                }
+                chunk.seqs.extend_from_slice(&self.line);
+            }
+        }
+        chunk.seq_offsets.push(chunk.seqs.len() as u32);
+        if keep_id_qual {
+            chunk.qual_offsets.push(chunk.quals.len() as u32);
+        }
+        Ok(true)
+    }
+
+    fn fill_chunk(
+        &mut self,
+        chunk: &mut FastqChunk,
+        max_records: usize,
+        keep_id_qual: bool,
+    ) -> Result<()> {
+        chunk.clear_for_reuse(keep_id_qual);
+        while chunk.len() < max_records && self.read_one_record(chunk, keep_id_qual)? {}
+        Ok(())
+    }
+
+    fn fill_interleaved_chunks(
+        &mut self,
+        c1: &mut FastqChunk,
+        c2: &mut FastqChunk,
+        max_pairs: usize,
+        keep_id_qual: bool,
+    ) -> Result<()> {
+        c1.clear_for_reuse(keep_id_qual);
+        c2.clear_for_reuse(keep_id_qual);
+        while c2.len() < max_pairs {
+            if !self.read_one_record(c1, keep_id_qual)? {
+                break;
+            }
+            if !self.read_one_record(c2, keep_id_qual)? {
+                return Err(LangurError::Fasta(
+                    "interleaved paired FASTA/FASTQ has an odd number of reads (unpaired trailing R1)"
+                        .into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Spawn a background producer thread streaming `(FastqChunk, FastqChunk)` pairs from
+/// `genomics_core::io::fastq::PairedFastqReader` (persistent zero-spawn 2-thread R1+R2
+/// `zlib-ng` decompression when `r2_path` is `Some`, or `--interleaved` when `None`,
+/// supporting plain/gzip FASTQ & FASTA, stdin `-`, FIFOs, multi-lane paths, and `force_gz`),
+/// filling bounded waves via [`PairedFastqReader::fill_seq_wave_unchecked`] and recycling
+/// pre-allocated chunk capacities via zero-copy `SeqChunk` buffer swaps.
+pub(crate) fn spawn_core_paired_fastq_reader(
+    r1_path: std::path::PathBuf,
+    r2_path: Option<std::path::PathBuf>,
+    force_gz: bool,
+    chunk_size: usize,
+    tx_pair: std::sync::mpsc::SyncSender<Result<(FastqChunk, FastqChunk)>>,
+    rx_free1: std::sync::mpsc::Receiver<FastqChunk>,
+    rx_free2: std::sync::mpsc::Receiver<FastqChunk>,
+) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        let mut reader = match r2_path {
+            Some(ref r2) => match PairedFastqReader::open_separate_with_force_gz(
+                &r1_path,
+                r2,
+                UmiMode::None,
+                force_gz,
+            ) {
+                Ok(r) => r,
+                Err(e) => {
+                    let _ = tx_pair.send(Err(e.into()));
+                    return;
+                }
+            },
+            None => match PairedFastqReader::open_interleaved_with_force_gz(
+                &r1_path,
+                UmiMode::None,
+                force_gz,
+            ) {
+                Ok(r) => r,
+                Err(e) => {
+                    let _ = tx_pair.send(Err(e.into()));
+                    return;
+                }
+            },
+        };
+        const WAVE_BATCH: usize = 4;
+        let mut wave_buf: Vec<PairedSeqChunk> = (0..WAVE_BATCH)
+            .map(|_| PairedSeqChunk::default())
+            .collect();
+        let mut recycled: Vec<(FastqChunk, FastqChunk)> = Vec::with_capacity(WAVE_BATCH);
+        let mut chunk_id = 0u64;
+        loop {
+            recycled.clear();
+            for slot in &mut wave_buf {
+                let mut c1 = rx_free1
+                    .try_recv()
+                    .unwrap_or_else(|_| FastqChunk::with_capacity(chunk_size, false));
+                let mut c2 = rx_free2
+                    .try_recv()
+                    .unwrap_or_else(|_| FastqChunk::with_capacity(chunk_size, false));
+                c1.swap_with_seq_chunk(&mut slot.r1);
+                c2.swap_with_seq_chunk(&mut slot.r2);
+                recycled.push((c1, c2));
+            }
+            match reader.fill_seq_wave_unchecked(&mut wave_buf, &mut chunk_id, chunk_size) {
+                Ok(0) => break,
+                Ok(filled) => {
+                    for (slot, (mut c1, mut c2)) in
+                        wave_buf.iter_mut().zip(recycled.drain(..)).take(filled)
+                    {
+                        c1.swap_with_seq_chunk(&mut slot.r1);
+                        c2.swap_with_seq_chunk(&mut slot.r2);
+                        if tx_pair.send(Ok((c1, c2))).is_err() {
+                            return;
+                        }
+                    }
+                    if filled < WAVE_BATCH {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    let _ = tx_pair.send(Err(e.into()));
+                    break;
+                }
+            }
+        }
+    })
+}
+
 enum BatchReaderInner {
+    CoreFastq {
+        reader: FastqReader,
+        scratch: SeqChunk,
+    },
     FastFastq(FastFastqReader),
-    Needletail(Box<dyn FastxReader>),
+    FastFasta(FastFastaReader),
 }
 
 /// Single-end streaming batch FASTQ/FASTA reader.
@@ -596,18 +814,41 @@ pub struct FastqBatchReader {
 
 impl FastqBatchReader {
     pub fn open(path: &Path, force_gz: bool, keep_id_qual: bool) -> Result<Self> {
+        if !keep_id_qual {
+            let reader = FastqReader::open_with_force_gz(path, UmiMode::None, force_gz)?;
+            return Ok(Self {
+                inner: BatchReaderInner::CoreFastq {
+                    reader,
+                    scratch: SeqChunk::default(),
+                },
+                keep_id_qual,
+            });
+        }
         let mut stream = open_raw_stream(path, force_gz)?;
-        let first_byte = {
+        let first_byte = loop {
             let peek = stream.fill_buf()?;
-            peek.first().copied()
+            if peek.is_empty() {
+                break None;
+            }
+            if let Some(pos) = peek.iter().position(|&b| b != b'\r' && b != b'\n') {
+                let b = peek[pos];
+                if pos > 0 {
+                    stream.consume(pos);
+                }
+                break Some(b);
+            }
+            let n = peek.len();
+            stream.consume(n);
         };
-        let inner = if first_byte == Some(b'@') || first_byte.is_none() {
-            BatchReaderInner::FastFastq(FastFastqReader { buf: stream })
-        } else {
-            let reader = parse_fastx_reader(stream).map_err(|e| {
-                LangurError::Fasta(format!("FASTQ open error {}: {e}", path.display()))
-            })?;
-            BatchReaderInner::Needletail(reader)
+        let inner = match first_byte {
+            None | Some(b'@') => BatchReaderInner::FastFastq(FastFastqReader { buf: stream }),
+            Some(b'>') => BatchReaderInner::FastFasta(FastFastaReader::new(stream)),
+            Some(other) => {
+                return Err(LangurError::Fasta(format!(
+                    "FASTQ/FASTA open error {}: expected '@' or '>' header, got byte 0x{other:02x}",
+                    path.display()
+                )));
+            }
         };
         Ok(Self {
             inner,
@@ -618,28 +859,14 @@ impl FastqBatchReader {
     /// Fill an existing `FastqChunk` in-place (reusing heap buffers without allocations/page faults).
     pub fn fill_chunk(&mut self, chunk: &mut FastqChunk, max_records: usize) -> Result<()> {
         match &mut self.inner {
-            BatchReaderInner::FastFastq(r) => r.fill_chunk(chunk, max_records, self.keep_id_qual),
-            BatchReaderInner::Needletail(reader) => {
-                chunk.clear_for_reuse(self.keep_id_qual);
-                while chunk.len() < max_records {
-                    let Some(rec_res) = reader.next() else {
-                        break;
-                    };
-                    let rec = rec_res
-                        .map_err(|e| LangurError::Fasta(format!("FASTQ parse error: {e}")))?;
-                    chunk.seqs.extend_from_slice(&rec.seq());
-                    chunk.seq_offsets.push(chunk.seqs.len() as u32);
-                    if self.keep_id_qual {
-                        chunk.ids.extend_from_slice(rec.id());
-                        chunk.id_offsets.push(chunk.ids.len() as u32);
-                        if let Some(q) = rec.qual() {
-                            chunk.quals.extend_from_slice(q);
-                        }
-                        chunk.qual_offsets.push(chunk.quals.len() as u32);
-                    }
-                }
+            BatchReaderInner::CoreFastq { reader, scratch } => {
+                chunk.swap_with_seq_chunk(scratch);
+                let _ = reader.fill_seq_chunk(scratch, max_records)?;
+                chunk.swap_with_seq_chunk(scratch);
                 Ok(())
             }
+            BatchReaderInner::FastFastq(r) => r.fill_chunk(chunk, max_records, self.keep_id_qual),
+            BatchReaderInner::FastFasta(r) => r.fill_chunk(chunk, max_records, self.keep_id_qual),
         }
     }
 
@@ -652,49 +879,31 @@ impl FastqBatchReader {
         max_pairs: usize,
     ) -> Result<()> {
         match &mut self.inner {
+            BatchReaderInner::CoreFastq { reader, scratch } => {
+                c1.clear_for_reuse(self.keep_id_qual);
+                c2.clear_for_reuse(self.keep_id_qual);
+                let want = max_pairs.saturating_mul(2);
+                let _ = reader.fill_seq_chunk(scratch, want)?;
+                let n = scratch.len();
+                if n % 2 != 0 {
+                    return Err(LangurError::Fasta(
+                        "interleaved paired FASTA/FASTQ has an odd number of reads (unpaired trailing R1)"
+                            .into(),
+                    ));
+                }
+                for pair_idx in 0..(n / 2) {
+                    c1.seqs.extend_from_slice(scratch.seq(pair_idx * 2));
+                    c1.seq_offsets.push(c1.seqs.len() as u32);
+                    c2.seqs.extend_from_slice(scratch.seq(pair_idx * 2 + 1));
+                    c2.seq_offsets.push(c2.seqs.len() as u32);
+                }
+                Ok(())
+            }
             BatchReaderInner::FastFastq(r) => {
                 r.fill_interleaved_chunks(c1, c2, max_pairs, self.keep_id_qual)
             }
-            BatchReaderInner::Needletail(reader) => {
-                c1.clear_for_reuse(self.keep_id_qual);
-                c2.clear_for_reuse(self.keep_id_qual);
-                while c2.len() < max_pairs {
-                    let Some(rec1_res) = reader.next() else {
-                        break;
-                    };
-                    let rec1 = rec1_res
-                        .map_err(|e| LangurError::Fasta(format!("FASTQ/FASTA parse error: {e}")))?;
-                    c1.seqs.extend_from_slice(&rec1.seq());
-                    c1.seq_offsets.push(c1.seqs.len() as u32);
-                    if self.keep_id_qual {
-                        c1.ids.extend_from_slice(rec1.id());
-                        c1.id_offsets.push(c1.ids.len() as u32);
-                        if let Some(q) = rec1.qual() {
-                            c1.quals.extend_from_slice(q);
-                        }
-                        c1.qual_offsets.push(c1.quals.len() as u32);
-                    }
-
-                    let Some(rec2_res) = reader.next() else {
-                        return Err(LangurError::Fasta(
-                            "interleaved paired FASTA/FASTQ has an odd number of reads (unpaired trailing R1)"
-                                .into(),
-                        ));
-                    };
-                    let rec2 = rec2_res
-                        .map_err(|e| LangurError::Fasta(format!("FASTQ/FASTA parse error: {e}")))?;
-                    c2.seqs.extend_from_slice(&rec2.seq());
-                    c2.seq_offsets.push(c2.seqs.len() as u32);
-                    if self.keep_id_qual {
-                        c2.ids.extend_from_slice(rec2.id());
-                        c2.id_offsets.push(c2.ids.len() as u32);
-                        if let Some(q) = rec2.qual() {
-                            c2.quals.extend_from_slice(q);
-                        }
-                        c2.qual_offsets.push(c2.quals.len() as u32);
-                    }
-                }
-                Ok(())
+            BatchReaderInner::FastFasta(r) => {
+                r.fill_interleaved_chunks(c1, c2, max_pairs, self.keep_id_qual)
             }
         }
     }
@@ -702,7 +911,7 @@ impl FastqBatchReader {
     pub fn next_chunk(&mut self, max_records: usize) -> Result<FastqChunk> {
         match &mut self.inner {
             BatchReaderInner::FastFastq(r) => r.next_chunk(max_records, self.keep_id_qual),
-            BatchReaderInner::Needletail(_) => {
+            BatchReaderInner::CoreFastq { .. } | BatchReaderInner::FastFasta(_) => {
                 let mut chunk = FastqChunk::with_capacity(max_records, self.keep_id_qual);
                 self.fill_chunk(&mut chunk, max_records)?;
                 Ok(chunk)
@@ -969,5 +1178,37 @@ mod tests {
         std::fs::write(&odd_fa, b">r1\nACGT\n>r2\nTGCA\n>r3\nAAAA\n").expect("write odd fa");
         let mut odd_far = FastqBatchReader::open(&odd_fa, false, false).expect("open odd fa");
         assert!(odd_far.fill_paired_interleaved_chunks(&mut f1, &mut f2, 4).is_err());
+
+        // 4. Multi-line FASTA with keep_id_qual = true (`--sam` FastFastaReader path)
+        let wrapped_fa = dir.path().join("wrapped.fasta");
+        std::fs::write(
+            &wrapped_fa,
+            b">s1 desc here\r\nAAAA\r\nCCCC\r\n>s2\tmore\nTTTT\nGGGG",
+        )
+        .expect("write wrapped fa");
+        let mut w_se = FastqBatchReader::open(&wrapped_fa, false, true).expect("open wrapped fa");
+        let w_batch = w_se.next_batch(8).expect("read wrapped fa");
+        assert_eq!(w_batch.len(), 2);
+        assert_eq!(w_batch[0].id, b"s1");
+        assert_eq!(w_batch[0].seq, b"AAAACCCC");
+        assert!(w_batch[0].qual.is_empty());
+        assert_eq!(w_batch[1].id, b"s2");
+        assert_eq!(w_batch[1].seq, b"TTTTGGGG");
+
+        let mut w_pe = FastqBatchReader::open(&wrapped_fa, false, true).expect("open wrapped pe");
+        let mut wc1 = FastqChunk::with_capacity(4, true);
+        let mut wc2 = FastqChunk::with_capacity(4, true);
+        w_pe.fill_paired_interleaved_chunks(&mut wc1, &mut wc2, 4)
+            .expect("read wrapped interleaved");
+        assert_eq!(wc1.len(), 1);
+        assert_eq!(wc1.id(0), b"s1");
+        assert_eq!(wc1.seq(0), b"AAAACCCC");
+        assert_eq!(wc2.id(0), b"s2");
+        assert_eq!(wc2.seq(0), b"TTTTGGGG");
+
+        let mut odd_sam = FastqBatchReader::open(&odd_fa, false, true).expect("open odd sam fa");
+        assert!(odd_sam
+            .fill_paired_interleaved_chunks(&mut wc1, &mut wc2, 4)
+            .is_err());
     }
 }

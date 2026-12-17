@@ -1,11 +1,15 @@
 //! Binary `.lidx` container format: 64-byte-aligned sections, `bytemuck::Pod`
-//! zero-copy structs, CRC32 header verification, and `memmap2` reader/writer.
+//! zero-copy structs, CRC32 header verification, and `genomics_core::container` mmap reader/writer.
 
 use crate::error::{LangurError, Result};
 use crate::graph::{EdgeMotif, EdgeType};
 use crate::seq::{mismatch_count_lsb, mismatch_count_msb, unpack_2bit};
 use bytemuck::{Pod, Zeroable};
-use memmap2::Mmap;
+use genomics_core::container::{
+    align_up, cast_aligned_slice, check_str_ref, resolve_str, ContainerReader,
+};
+pub use genomics_core::container::{SectionEntry, StrRef, StringPoolBuilder, SECTION_ALIGN};
+use genomics_core::CoreError;
 use rayon::prelude::*;
 use std::fs::File;
 use std::io::{BufWriter, Seek, SeekFrom, Write};
@@ -14,7 +18,6 @@ use std::path::{Path, PathBuf};
 pub const LIDX_MAGIC: [u8; 8] = *b"LANGUR01";
 pub const LEGACY_LIDX_MAGIC: [u8; 8] = *b"WHIP3IDX";
 pub const LIDX_VERSION: u32 = 2;
-pub const SECTION_ALIGN: u64 = 64;
 
 pub const FLAG_HAS_DECOYS: u32 = 1 << 0;
 pub const FLAG_HAS_JNC_SEEDS: u32 = 1 << 1;
@@ -119,23 +122,6 @@ pub struct IndexHeader {
     pub num_hash_collisions: u64,
     pub header_crc32: u32,
     pub _reserved: [u32; 7],
-}
-
-#[repr(C)]
-#[derive(Copy, Clone, Debug, Pod, Zeroable)]
-pub struct SectionEntry {
-    pub tag: u32,
-    pub crc32: u32,
-    pub byte_offset: u64,
-    pub byte_len: u64,
-    pub elem_count: u64,
-}
-
-#[repr(C)]
-#[derive(Copy, Clone, Debug, Eq, PartialEq, Pod, Zeroable)]
-pub struct StrRef {
-    pub offset: u32,
-    pub len: u32,
 }
 
 #[repr(C)]
@@ -1141,16 +1127,10 @@ pub fn write_index_file(path: &Path, buffers: &IndexBuffers) -> Result<u64> {
     Ok(pos)
 }
 
-#[inline]
-const fn align_up(v: u64, align: u64) -> u64 {
-    (v + align - 1) & !(align - 1)
-}
-
-/// Zero-copy memory-mapped `.lidx` v2 index handle.
+/// Zero-copy memory-mapped `.lidx` v2 index handle backed by `genomics_core::container::ContainerReader`.
 pub struct MmapIndex {
-    mmap: Mmap,
-    header: IndexHeader,
-    sections: [SectionEntry; SectionTag::COUNT + 1], // indexed by SectionTag as usize (1..=21)
+    container: ContainerReader<IndexHeader>,
+    sections: [SectionEntry; SectionTag::COUNT + 1], // O(1) hot-path cache indexed by SectionTag (1..=21)
     decoys_enabled: bool,
 }
 
@@ -1193,104 +1173,66 @@ impl MmapIndex {
                 "file smaller than IndexHeader".into(),
             ));
         }
-        // SAFETY: `.lidx` index files are immutable read-only artifacts once built;
-        // magic bytes, header version, section bounds, and CRC32s are validated immediately in `from_mmap`.
-        #[allow(unsafe_code)]
-        let mmap = unsafe { Mmap::map(&file)? };
-        Self::from_mmap(mmap, verify_decoys)
+        drop(file);
+        let container = ContainerReader::<IndexHeader>::open_with_sections(
+            path,
+            |header| {
+                if header.magic != LIDX_MAGIC && header.magic != LEGACY_LIDX_MAGIC {
+                    return Err(CoreError::InvalidContainer(
+                        "invalid magic bytes (expected LANGUR01)".into(),
+                    ));
+                }
+                if header.format_version != LIDX_VERSION {
+                    return Err(CoreError::InvalidContainer(format!(
+                        "unsupported format version {} (expected {})",
+                        header.format_version, LIDX_VERSION
+                    )));
+                }
+                // Defer section CRC32 checks to selective parallel `verify_sections_parallel_where`
+                // so `open_no_decoys` never pages in cold decoy sections.
+                Ok((header.section_count as usize, false))
+            },
+            |header, table_slice| {
+                let mut hdr_zero_crc = *header;
+                hdr_zero_crc.header_crc32 = 0;
+                let mut hasher = crc32fast::Hasher::new();
+                hasher.update(bytemuck::bytes_of(&hdr_zero_crc));
+                hasher.update(bytemuck::cast_slice(table_slice));
+                let computed = hasher.finalize();
+                if computed != header.header_crc32 {
+                    return Err(CoreError::InvalidContainer(format!(
+                        "header CRC32 mismatch (expected {:#010x}, got {:#010x})",
+                        header.header_crc32, computed
+                    )));
+                }
+                Ok(())
+            },
+        )?;
+        Self::from_container(container, verify_decoys)
     }
 
-    fn from_mmap(mmap: Mmap, verify_decoys: bool) -> Result<Self> {
+    fn from_container(container: ContainerReader<IndexHeader>, verify_decoys: bool) -> Result<Self> {
+        let header = *container.header();
+        let raw = container.as_bytes();
         let hdr_len = std::mem::size_of::<IndexHeader>();
-        if mmap.len() < hdr_len {
-            return Err(LangurError::InvalidIndex("file smaller than IndexHeader".into()));
-        }
-        let header: IndexHeader = *bytemuck::try_from_bytes(&mmap[..hdr_len])
-            .map_err(|e| LangurError::InvalidIndex(format!("header alignment/size error: {e}")))?;
-
-        if header.magic != LIDX_MAGIC && header.magic != LEGACY_LIDX_MAGIC {
-            return Err(LangurError::InvalidIndex(
-                "invalid magic bytes (expected LANGUR01)".into(),
-            ));
-        }
-        if header.format_version != LIDX_VERSION {
-            return Err(LangurError::InvalidIndex(format!(
-                "unsupported format version {} (expected {})",
-                header.format_version, LIDX_VERSION
-            )));
-        }
-
-        let sec_count = header.section_count as usize;
-        let table_bytes = sec_count
-            .checked_mul(std::mem::size_of::<SectionEntry>())
-            .ok_or_else(|| LangurError::InvalidIndex("section table size overflow".into()))?;
-        let hdr_and_table = hdr_len
-            .checked_add(table_bytes)
-            .ok_or_else(|| LangurError::InvalidIndex("header+table size overflow".into()))?;
-        if mmap.len() < hdr_and_table {
-            return Err(LangurError::InvalidIndex("truncated section table".into()));
-        }
-        let table_slice: &[SectionEntry] =
-            bytemuck::try_cast_slice(&mmap[hdr_len..hdr_and_table])
-                .map_err(|e| LangurError::InvalidIndex(format!("section table cast error: {e}")))?;
-
-        // Verify header + section table CRC32
-        let mut hdr_zero_crc = header;
-        hdr_zero_crc.header_crc32 = 0;
-        let mut hasher = crc32fast::Hasher::new();
-        hasher.update(bytemuck::bytes_of(&hdr_zero_crc));
-        hasher.update(bytemuck::cast_slice(table_slice));
-        let computed = hasher.finalize();
-        if computed != header.header_crc32 {
-            return Err(LangurError::InvalidIndex(format!(
-                "header CRC32 mismatch (expected {:#010x}, got {:#010x})",
-                header.header_crc32, computed
-            )));
-        }
-
+        let table_bytes = (header.section_count as usize) * std::mem::size_of::<SectionEntry>();
+        let hdr_and_table = hdr_len + table_bytes;
         let min_section_off = align_up(hdr_and_table as u64, SECTION_ALIGN);
-        let file_len_u64 = mmap.len() as u64;
+        let file_len_u64 = raw.len() as u64;
         let mut max_section_end = min_section_off;
         let mut sections = [SectionEntry::zeroed(); SectionTag::COUNT + 1];
         let mut seen_tags = [false; SectionTag::COUNT + 1];
 
-        for entry in table_slice {
-            if entry.byte_offset % SECTION_ALIGN != 0 {
-                return Err(LangurError::InvalidIndex(format!(
-                    "section tag {} offset {} is not {}-byte aligned",
-                    entry.tag, entry.byte_offset, SECTION_ALIGN
-                )));
-            }
-            if entry.byte_offset < min_section_off {
-                return Err(LangurError::InvalidIndex(format!(
-                    "section tag {} offset {} overlaps header/section table (< {})",
-                    entry.tag, entry.byte_offset, min_section_off
-                )));
-            }
-            let end = entry
-                .byte_offset
-                .checked_add(entry.byte_len)
-                .ok_or_else(|| LangurError::InvalidIndex("section length overflow".into()))?;
-            if end > file_len_u64 {
-                return Err(LangurError::InvalidIndex(format!(
-                    "section tag {} extends past EOF ({} > {})",
-                    entry.tag, end, file_len_u64
-                )));
-            }
+        for &entry in container.entries() {
+            let end = entry.byte_offset + entry.byte_len;
             let Some(tag) = SectionTag::from_u32(entry.tag) else {
                 return Err(LangurError::InvalidIndex(format!(
                     "unknown section tag {}",
                     entry.tag
                 )));
             };
-            if seen_tags[tag as usize] {
-                return Err(LangurError::InvalidIndex(format!(
-                    "duplicate section tag {:?}",
-                    tag
-                )));
-            }
             seen_tags[tag as usize] = true;
-            sections[tag as usize] = *entry;
+            sections[tag as usize] = entry;
             if end > max_section_end {
                 max_section_end = end;
             }
@@ -1327,7 +1269,7 @@ impl MmapIndex {
                     "overlapping section byte ranges".into(),
                 ));
             }
-            if mmap[pad_pos as usize..sec_s as usize]
+            if raw[pad_pos as usize..sec_s as usize]
                 .iter()
                 .any(|&b| b != 0)
             {
@@ -1337,7 +1279,7 @@ impl MmapIndex {
             }
             pad_pos = sec_e;
         }
-        if mmap[pad_pos as usize..expected_eof as usize]
+        if raw[pad_pos as usize..expected_eof as usize]
             .iter()
             .any(|&b| b != 0)
         {
@@ -1352,26 +1294,9 @@ impl MmapIndex {
                 "missing required FLAG_HAS_SECTION_CRC32 on .lidx v2".into(),
             ));
         }
-        let crc_err: Option<(u32, u32, u32)> = sections[1..]
-            .par_iter()
-            .find_map_any(|entry| {
-                if !verify_decoys && SectionTag::is_decoy_section(entry.tag) {
-                    return None;
-                }
-                let s = entry.byte_offset as usize;
-                let len = entry.byte_len as usize;
-                let got = crc32fast::hash(&mmap[s..s + len]);
-                if got != entry.crc32 {
-                    Some((entry.tag, entry.crc32, got))
-                } else {
-                    None
-                }
-            });
-        if let Some((tag, exp, got)) = crc_err {
-            return Err(LangurError::InvalidIndex(format!(
-                "section {tag} CRC32 mismatch (expected {exp:#010x}, got {got:#010x})"
-            )));
-        }
+        container.verify_sections_parallel_where(|tag| {
+            verify_decoys || !SectionTag::is_decoy_section(tag)
+        })?;
 
         // Validate basic header parameters
         if header.minimizer_k < 3 || header.minimizer_k > 31 || header.minimizer_k.is_multiple_of(2)
@@ -1395,8 +1320,7 @@ impl MmapIndex {
         }
 
         let idx = Self {
-            mmap,
-            header,
+            container,
             sections,
             decoys_enabled: verify_decoys,
         };
@@ -1469,15 +1393,7 @@ impl MmapIndex {
 
         // Validate cross-table slice bounds so no accessor can panic on a crafted index
         let pool_len = idx.string_pool().len();
-        let check_str = |s: StrRef| -> Result<()> {
-            let end = (s.offset as usize)
-                .checked_add(s.len as usize)
-                .ok_or_else(|| LangurError::InvalidIndex("StrRef offset+len overflow".into()))?;
-            if end > pool_len {
-                return Err(LangurError::InvalidIndex("StrRef out of string pool bounds".into()));
-            }
-            Ok(())
-        };
+        let check_str = |s: StrRef| -> Result<()> { Ok(check_str_ref(s, pool_len)?) };
         for c in chroms {
             check_str(c.name)?;
             let end = (c.first_gene as usize)
@@ -1760,12 +1676,11 @@ impl MmapIndex {
         let e = self.sections[tag as usize];
         let s = e.byte_offset as usize;
         let len = e.byte_len as usize;
-        &self.mmap[s..s + len]
+        &self.container.as_bytes()[s..s + len]
     }
 
     fn try_slice<T: Pod>(&self, tag: SectionTag) -> Result<&[T]> {
-        bytemuck::try_cast_slice(self.raw_section(tag))
-            .map_err(|e| LangurError::InvalidIndex(format!("section {:?} cast failed: {e}", tag)))
+        Ok(cast_aligned_slice(self.raw_section(tag), &format!("{tag:?}"))?)
     }
 
     #[inline]
@@ -1775,17 +1690,17 @@ impl MmapIndex {
 
     #[inline]
     pub fn header(&self) -> &IndexHeader {
-        &self.header
+        self.container.header()
     }
 
     #[inline]
     pub fn file_size_bytes(&self) -> usize {
-        self.mmap.len()
+        self.container.file_size_bytes()
     }
 
     #[inline]
     pub fn key_lo_is_u16(&self) -> bool {
-        (self.header.flags & FLAG_KEY_LO_U16) != 0
+        (self.header().flags & FLAG_KEY_LO_U16) != 0
     }
 
     #[inline]
@@ -1799,7 +1714,7 @@ impl MmapIndex {
 
     #[inline]
     pub fn hash_bits(&self) -> u32 {
-        (self.header.min_bucket_bits as u32) + self.key_lo_bits()
+        (self.header().min_bucket_bits as u32) + self.key_lo_bits()
     }
 
     #[inline]
@@ -1809,10 +1724,7 @@ impl MmapIndex {
 
     #[inline]
     pub fn get_str(&self, s: StrRef) -> &str {
-        let pool = self.string_pool();
-        let start = s.offset as usize;
-        let end = start + (s.len as usize);
-        std::str::from_utf8(&pool[start..end]).unwrap_or("")
+        resolve_str(self.string_pool(), s)
     }
 
     /// Build a `gene_id -> gene_name` lookup table from `GeneRecord` in `< 1 ms` via mmap.
@@ -2005,7 +1917,7 @@ impl MmapIndex {
 
     #[inline]
     pub fn transcript_gc(&self, tx_idx: usize) -> &[f32] {
-        let bins = self.header.gc_bins as usize;
+        let bins = self.header().gc_bins as usize;
         let s = tx_idx * bins;
         &self.tx_expected_gc()[s..s + bins]
     }
@@ -2112,26 +2024,5 @@ impl MmapIndex {
             }
         }
         out.reverse();
-    }
-}
-
-/// Helper to build a deduplicated contiguous UTF-8 string pool.
-#[derive(Default)]
-pub struct StringPoolBuilder {
-    buf: Vec<u8>,
-}
-
-impl StringPoolBuilder {
-    pub fn push(&mut self, s: &str) -> StrRef {
-        let offset = self.buf.len() as u32;
-        self.buf.extend_from_slice(s.as_bytes());
-        StrRef {
-            offset,
-            len: s.len() as u32,
-        }
-    }
-
-    pub fn into_bytes(self) -> Vec<u8> {
-        self.buf
     }
 }

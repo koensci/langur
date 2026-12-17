@@ -1,183 +1,13 @@
 //! DNA sequence encoding, reverse complement, 2-bit packing, bijective
 //! zero-collision hashing (`k <= 27`), and O(n) monotonic-deque minimizer extraction.
 
+pub use genomics_core::seq::{
+    append_normalized, append_revcomp_normalized, base_to_2bit, canonical_chrom,
+    canonical_chrom_bare, is_ambiguous, is_bijective_hash, is_clean_upper_acgt, mix64, revcomp,
+    revcomp_clean_upper_acgt_into, ASCII_COMPLEMENT, ASCII_NORM, ASCII_RC_NORM, ASCII_TO_2BIT,
+    BYTE_TO_4ASCII, TWOBIT_TO_ASCII,
+};
 use std::collections::VecDeque;
-
-/// Lookup table mapping ASCII byte -> 2-bit DNA value (`A=0, C=1, G=2, T/U=3`, else `0xFF`).
-pub const ASCII_TO_2BIT: [u8; 256] = {
-    let mut lut = [0xFFu8; 256];
-    lut[b'A' as usize] = 0;
-    lut[b'a' as usize] = 0;
-    lut[b'C' as usize] = 1;
-    lut[b'c' as usize] = 1;
-    lut[b'G' as usize] = 2;
-    lut[b'g' as usize] = 2;
-    lut[b'T' as usize] = 3;
-    lut[b't' as usize] = 3;
-    lut[b'U' as usize] = 3;
-    lut[b'u' as usize] = 3;
-    lut
-};
-
-/// Lookup table mapping 2-bit value (0..=3) -> uppercase ASCII base.
-pub const TWOBIT_TO_ASCII: [u8; 4] = *b"ACGT";
-
-/// Lookup table mapping ASCII byte -> uppercase normalized ASCII (`A/C/G/T`, or `N` for ambiguous/other).
-pub const ASCII_NORM: [u8; 256] = {
-    let mut lut = [b'N'; 256];
-    lut[b'A' as usize] = b'A';
-    lut[b'a' as usize] = b'A';
-    lut[b'C' as usize] = b'C';
-    lut[b'c' as usize] = b'C';
-    lut[b'G' as usize] = b'G';
-    lut[b'g' as usize] = b'G';
-    lut[b'T' as usize] = b'T';
-    lut[b't' as usize] = b'T';
-    lut[b'U' as usize] = b'T';
-    lut[b'u' as usize] = b'T';
-    lut
-};
-
-/// Lookup table mapping ASCII byte -> uppercase complement (IUPAC-aware, `N` fallback).
-pub const ASCII_COMPLEMENT: [u8; 256] = {
-    let mut lut = [b'N'; 256];
-    lut[b'A' as usize] = b'T';
-    lut[b'a' as usize] = b'T';
-    lut[b'C' as usize] = b'G';
-    lut[b'c' as usize] = b'G';
-    lut[b'G' as usize] = b'C';
-    lut[b'g' as usize] = b'C';
-    lut[b'T' as usize] = b'A';
-    lut[b't' as usize] = b'A';
-    lut[b'U' as usize] = b'A';
-    lut[b'u' as usize] = b'A';
-    lut[b'R' as usize] = b'Y';
-    lut[b'r' as usize] = b'Y';
-    lut[b'Y' as usize] = b'R';
-    lut[b'y' as usize] = b'R';
-    lut[b'S' as usize] = b'S';
-    lut[b's' as usize] = b'S';
-    lut[b'W' as usize] = b'W';
-    lut[b'w' as usize] = b'W';
-    lut[b'K' as usize] = b'M';
-    lut[b'k' as usize] = b'M';
-    lut[b'M' as usize] = b'K';
-    lut[b'm' as usize] = b'K';
-    lut[b'B' as usize] = b'V';
-    lut[b'b' as usize] = b'V';
-    lut[b'V' as usize] = b'B';
-    lut[b'v' as usize] = b'B';
-    lut[b'D' as usize] = b'H';
-    lut[b'd' as usize] = b'H';
-    lut[b'H' as usize] = b'D';
-    lut[b'h' as usize] = b'D';
-    lut
-};
-
-/// Single-table lookup mapping ASCII byte -> uppercase normalized reverse complement (`A/C/G/T`, else `N`).
-pub const ASCII_RC_NORM: [u8; 256] = {
-    let mut lut = [b'N'; 256];
-    let mut i = 0usize;
-    while i < 256 {
-        lut[i] = ASCII_NORM[ASCII_COMPLEMENT[i] as usize];
-        i += 1;
-    }
-    lut
-};
-
-/// Returns `true` iff every byte in `seq` is strictly uppercase `A`, `C`, `G`, or `T`
-/// (allowing callers to borrow `seq` directly without copying into a normalization buffer).
-#[inline]
-pub fn is_clean_upper_acgt(seq: &[u8]) -> bool {
-    let (chunks, rem) = seq.as_chunks::<16>();
-    if chunks.is_empty() {
-        let mut ok = true;
-        for &b in rem {
-            ok &= (b == b'A') | (b == b'C') | (b == b'G') | (b == b'T');
-        }
-        return ok;
-    }
-    let mut acc = [1u8; 16];
-    for ch in chunks {
-        for i in 0..16 {
-            let b = ch[i];
-            acc[i] &= ((b == b'A') | (b == b'C') | (b == b'G') | (b == b'T')) as u8;
-        }
-    }
-    if !rem.is_empty() {
-        let tail: &[u8; 16] = seq[seq.len() - 16..].try_into().unwrap();
-        for i in 0..16 {
-            let b = tail[i];
-            acc[i] &= ((b == b'A') | (b == b'C') | (b == b'G') | (b == b'T')) as u8;
-        }
-    }
-    let mut min_ok = 1u8;
-    for b in acc {
-        min_ok = min_ok.min(b);
-    }
-    min_ok != 0
-}
-
-#[inline]
-pub fn base_to_2bit(b: u8) -> u8 {
-    ASCII_TO_2BIT[b as usize]
-}
-
-#[inline]
-pub fn is_ambiguous(b: u8) -> bool {
-    ASCII_TO_2BIT[b as usize] == 0xFF
-}
-
-/// Append uppercase-normalized sequence (`A/C/G/T/N`) to `dst`. Returns `true` if any ambiguous base was seen.
-pub fn append_normalized(seq: &[u8], dst: &mut Vec<u8>) -> bool {
-    let mut has_ambig = false;
-    dst.reserve(seq.len());
-    for &b in seq {
-        let nb = ASCII_NORM[b as usize];
-        if nb == b'N' {
-            has_ambig = true;
-        }
-        dst.push(nb);
-    }
-    has_ambig
-}
-
-#[inline]
-fn complement_clean_upper_acgt(b: u8) -> u8 {
-    b ^ if (b & 2) == 0 { 0x15 } else { 0x04 }
-}
-
-#[inline]
-fn revcomp_clean_chunk16(src: &[u8; 16], dst: &mut [u8; 16]) {
-    let mut tmp = *src;
-    tmp.reverse();
-    for i in 0..16 {
-        dst[i] = complement_clean_upper_acgt(tmp[i]);
-    }
-}
-
-fn revcomp_clean_upper_acgt_into(seq: &[u8], out: &mut [u8]) {
-    debug_assert_eq!(seq.len(), out.len());
-    debug_assert!(is_clean_upper_acgt(seq));
-    let len = seq.len();
-    let (src_chunks, src_tail) = seq.as_chunks::<16>();
-    if src_chunks.is_empty() {
-        for (&b, d) in src_tail.iter().rev().zip(out.iter_mut()) {
-            *d = complement_clean_upper_acgt(b);
-        }
-        return;
-    }
-    let rem = src_tail.len();
-    if rem != 0 {
-        let last16: &[u8; 16] = seq[len - 16..].try_into().unwrap();
-        let first16: &mut [u8; 16] = (&mut out[..16]).try_into().unwrap();
-        revcomp_clean_chunk16(last16, first16);
-    }
-    let (dst_chunks, _) = out[rem..].as_chunks_mut::<16>();
-    for (sc, dc) in src_chunks.iter().rev().zip(dst_chunks.iter_mut()) {
-        revcomp_clean_chunk16(sc, dc);
-    }
-}
 
 fn revcomp_normalized_into(seq: &[u8], out: &mut [u8]) -> bool {
     let mut has_ambig = 0u8;
@@ -206,118 +36,19 @@ pub(crate) fn write_revcomp_maybe_clean(seq: &[u8], is_clean: bool, dst: &mut Ve
     }
 }
 
-/// Append uppercase reverse-complemented (`A/C/G/T/N`) sequence to `dst`. Returns `true` if any ambiguous base was seen.
-pub fn append_revcomp_normalized(seq: &[u8], dst: &mut Vec<u8>) -> bool {
-    let start = dst.len();
-    dst.resize(start + seq.len(), 0);
-    let out = &mut dst[start..];
-    if seq.len() >= 16 && is_clean_upper_acgt(seq) {
-        revcomp_clean_upper_acgt_into(seq, out);
-        return false;
-    }
-    revcomp_normalized_into(seq, out)
-}
-
-/// Return uppercase reverse complement of `seq`.
-pub fn revcomp(seq: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(seq.len());
-    append_revcomp_normalized(seq, &mut out);
-    out
-}
-
 /// Pack uppercase/mixed ASCII DNA into 2-bit bytes (4 bases per byte, LSB-first within each byte).
 /// Ambiguous bases (`0xFF`) are safely mapped to `0` (`A`), never `3` (`T`).
-/// Always pads the final byte to a byte boundary.
-#[inline]
-fn ascii_to_2bit_safe(b: u8) -> u8 {
-    let v = ASCII_TO_2BIT[b as usize];
-    if v == 0xFF { 0 } else { v }
-}
-
+/// Always pads the final byte to a byte boundary and returns the number of packed bytes appended.
 pub fn pack_2bit_append(seq: &[u8], dst: &mut Vec<u8>) -> usize {
     let start_len = dst.len();
-    let n_bytes = seq.len().div_ceil(4);
-    dst.reserve(n_bytes);
-    let (chunks, rem) = seq.as_chunks::<4>();
-    for ch in chunks {
-        let b0 = ascii_to_2bit_safe(ch[0]);
-        let b1 = ascii_to_2bit_safe(ch[1]);
-        let b2 = ascii_to_2bit_safe(ch[2]);
-        let b3 = ascii_to_2bit_safe(ch[3]);
-        dst.push(b0 | (b1 << 2) | (b2 << 4) | (b3 << 6));
-    }
-    if !rem.is_empty() {
-        let mut byte = 0u8;
-        for (i, &b) in rem.iter().enumerate() {
-            byte |= ascii_to_2bit_safe(b) << (2 * i);
-        }
-        dst.push(byte);
-    }
+    let _ = genomics_core::seq::pack_2bit_bytes_append(seq, dst);
     dst.len() - start_len
 }
-
-/// Precomputed 1 KB lookup table mapping each 2-bit packed byte (4 LSB-first bases) to 4 ASCII bytes.
-const BYTE_TO_4ASCII: [[u8; 4]; 256] = {
-    let mut lut = [[0u8; 4]; 256];
-    let mut b = 0usize;
-    while b < 256 {
-        lut[b] = [
-            TWOBIT_TO_ASCII[b & 3],
-            TWOBIT_TO_ASCII[(b >> 2) & 3],
-            TWOBIT_TO_ASCII[(b >> 4) & 3],
-            TWOBIT_TO_ASCII[(b >> 6) & 3],
-        ];
-        b += 1;
-    }
-    lut
-};
 
 /// Unpack `out.len()` bases starting at `base_start` from a 2-bit packed buffer directly into `out`.
 #[inline]
 pub fn unpack_2bit_into(packed: &[u8], base_start: usize, out: &mut [u8]) {
-    let len = out.len();
-    if len == 0 {
-        return;
-    }
-    let head_phase = base_start & 3;
-    let mut byte_idx = base_start >> 2;
-    let mut out_pos = 0usize;
-    if head_phase != 0 {
-        let head_n = (4 - head_phase).min(len);
-        let quad = BYTE_TO_4ASCII[packed[byte_idx] as usize];
-        out[..head_n].copy_from_slice(&quad[head_phase..head_phase + head_n]);
-        byte_idx += 1;
-        out_pos = head_n;
-    }
-    let rem_bases = len - out_pos;
-    let full_bytes = rem_bases >> 2;
-    if full_bytes > 0 {
-        let src = &packed[byte_idx..byte_idx + full_bytes];
-        let dst = &mut out[out_pos..out_pos + (full_bytes << 2)];
-        let (src_chunks, src_tail) = src.as_chunks::<8>();
-        let (dst_chunks, dst_tail) = dst.as_chunks_mut::<32>();
-        for (sc, dc) in src_chunks.iter().zip(dst_chunks.iter_mut()) {
-            dc[0..4].copy_from_slice(&BYTE_TO_4ASCII[sc[0] as usize]);
-            dc[4..8].copy_from_slice(&BYTE_TO_4ASCII[sc[1] as usize]);
-            dc[8..12].copy_from_slice(&BYTE_TO_4ASCII[sc[2] as usize]);
-            dc[12..16].copy_from_slice(&BYTE_TO_4ASCII[sc[3] as usize]);
-            dc[16..20].copy_from_slice(&BYTE_TO_4ASCII[sc[4] as usize]);
-            dc[20..24].copy_from_slice(&BYTE_TO_4ASCII[sc[5] as usize]);
-            dc[24..28].copy_from_slice(&BYTE_TO_4ASCII[sc[6] as usize]);
-            dc[28..32].copy_from_slice(&BYTE_TO_4ASCII[sc[7] as usize]);
-        }
-        let (dst_quads, _) = dst_tail.as_chunks_mut::<4>();
-        for (&b, dq) in src_tail.iter().zip(dst_quads.iter_mut()) {
-            *dq = BYTE_TO_4ASCII[b as usize];
-        }
-        byte_idx += full_bytes;
-        out_pos += full_bytes << 2;
-    }
-    let tail_n = rem_bases & 3;
-    if tail_n != 0 {
-        let quad = BYTE_TO_4ASCII[packed[byte_idx] as usize];
-        out[out_pos..out_pos + tail_n].copy_from_slice(&quad[..tail_n]);
-    }
+    genomics_core::seq::unpack_2bit_into(packed, base_start as u64, out);
 }
 
 /// Unpack `len` bases from a byte-aligned 2-bit packed buffer into ASCII `A/C/G/T`.
@@ -330,43 +61,12 @@ pub fn unpack_2bit(packed: &[u8], base_start: usize, len: usize, dst: &mut Vec<u
     unpack_2bit_into(packed, base_start, &mut dst[..len]);
 }
 
-/// Returns `true` iff `2 * k <= hash_bits`, in which case `hash_kmer` is a strict mathematical
-/// bijection on `[0, 2^(2k))` with zero possible collisions.
-#[inline]
-pub const fn is_bijective_hash(k: usize, hash_bits: u32) -> bool {
-    (2 * k) <= (hash_bits as usize)
-}
-
 /// Invertible bijective mixer on `bits`-bit integers (`bits` in `16..=64`).
 /// Every step is a bijection mod `2^bits` (xorshift right and multiplication by an odd constant).
 #[inline]
-pub fn mix_bits(mut x: u64, bits: u32) -> u64 {
+pub fn mix_bits(x: u64, bits: u32) -> u64 {
     debug_assert!((16..=64).contains(&bits));
-    let mask = if bits == 64 {
-        u64::MAX
-    } else {
-        (1u64 << bits) - 1
-    };
-    let s1 = bits / 2;
-    let s2 = (bits / 2).saturating_sub(4).max(1);
-    x &= mask;
-    x ^= x >> s1;
-    x = x.wrapping_mul(0x3C79_AC49_2BA7_B653) & mask;
-    x ^= x >> s2;
-    x = x.wrapping_mul(0x1C69_B3F7_4AC4_AE35) & mask;
-    x ^= x >> s1;
-    x
-}
-
-/// Full 64-bit bijective SplitMix64 finalizer (used to mix all `2k` bits when `2k > hash_bits`).
-#[inline]
-pub fn mix64(mut x: u64) -> u64 {
-    x ^= x >> 30;
-    x = x.wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    x ^= x >> 27;
-    x = x.wrapping_mul(0x94D0_49BB_1331_11EB);
-    x ^= x >> 31;
-    x
+    genomics_core::seq::hash_kmer(x, bits)
 }
 
 /// Hash a canonical 2-bit k-mer into `hash_bits` bits (`bucket_bits + 32`, default `22 + 32 = 54`).
@@ -376,16 +76,7 @@ pub fn mix64(mut x: u64) -> u64 {
 /// - When `2 * k > hash_bits` (`k > 27`), mixes all 64 bits via `mix64` and truncates to `hash_bits`.
 #[inline]
 pub fn hash_kmer(canon_kmer: u64, k: usize, hash_bits: u32) -> u64 {
-    if is_bijective_hash(k, hash_bits) {
-        mix_bits(canon_kmer, hash_bits)
-    } else {
-        let mask = if hash_bits == 64 {
-            u64::MAX
-        } else {
-            (1u64 << hash_bits) - 1
-        };
-        mix64(canon_kmer) & mask
-    }
+    genomics_core::seq::hash_kmer_checked(canon_kmer, k, hash_bits)
 }
 
 /// A single canonical minimizer extracted from a sequence.
@@ -1111,8 +802,9 @@ fn warmup_clean_swar<const K: usize, const CHECK_UPPER: bool>(
     let mut fwd = 0u64;
     let mut rc = 0u64;
     let mut bad = 0u64;
-    let (chunks, rem) = seq[..k - 1].as_chunks::<8>();
-    for ch in chunks {
+    let mut chunks = seq[..k - 1].chunks_exact(8);
+    for ch in &mut chunks {
+        let ch: &[u8; 8] = ch.try_into().unwrap();
         let (p8, r8, b) = if CHECK_UPPER {
             decode_8_swar_checked(ch)
         } else {
@@ -1123,7 +815,7 @@ fn warmup_clean_swar<const K: usize, const CHECK_UPPER: bool>(
         fwd = (fwd << 16) | p8;
         rc = ((rc | (r8 << rc_shift2)) >> 16) & kmer_mask;
     }
-    for &b in rem {
+    for &b in chunks.remainder() {
         let c = if CHECK_UPPER {
             bad |= u64::from(!((b == b'A') | (b == b'C') | (b == b'G') | (b == b'T')));
             (((b >> 1) ^ (b >> 2)) & 3) as u64
@@ -1322,9 +1014,11 @@ fn extract_clean_chunk_w8<
     }
     let buf: &mut [u64; 520] = (&mut scratch[..520]).try_into().unwrap();
 
-    let (chunks, rem) = rest.as_chunks::<8>();
+    let mut chunks = rest.chunks_exact(8);
+    let rem = chunks.remainder();
+    let ch0: &[u8; 8] = chunks.next().unwrap().try_into().unwrap();
     let (nf, nr, k0, b0) = hash_8_wide_keys!(
-        fwd, rc, &chunks[0], 0, kmer_mask, rc_shift2, HASH_BITS, hash_mask, s1_h, s2_h, CHECK_UPPER
+        fwd, rc, ch0, 0, kmer_mask, rc_shift2, HASH_BITS, hash_mask, s1_h, s2_h, CHECK_UPPER
     );
     fwd = nf;
     rc = nr;
@@ -1342,7 +1036,8 @@ fn extract_clean_chunk_w8<
     let mut prev = s0;
 
     let mut idx = 8usize;
-    for ch in &chunks[1..] {
+    for ch in chunks {
+        let ch: &[u8; 8] = ch.try_into().unwrap();
         let (nf, nr, kv, bc) = hash_8_wide_keys!(
             fwd, rc, ch, idx, kmer_mask, rc_shift2, HASH_BITS, hash_mask, s1_h, s2_h, CHECK_UPPER
         );
@@ -1812,9 +1507,10 @@ fn for_each_minimizer_w8<const CHECK_AMBIG: bool, const HASH_BITS: u32, F>(
         let mut rc = 0u64;
         let mut warm_off = 0usize;
         let mut warm_bad = None;
-        let (w_chunks, w_rem) = seq[pos..pos + k - 1].as_chunks::<8>();
-        for ch in w_chunks {
-            let word = u64::from_le_bytes(*ch);
+        let mut w_chunks = seq[pos..pos + k - 1].chunks_exact(8);
+        let w_rem = w_chunks.remainder();
+        for ch in &mut w_chunks {
+            let word = u64::from_le_bytes(ch.try_into().unwrap());
             let t = ((word >> 1) ^ (word >> 2)) & 0x0303_0303_0303_0303;
             if CHECK_AMBIG && !is_8_acgt(word, t) {
                 if let Some(bad_j) = ch.iter().position(|&b| ASCII_TO_2BIT[b as usize] == 0xFF) {

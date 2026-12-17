@@ -7,10 +7,11 @@ use crate::quant::bias::BiasModel;
 use crate::quant::shard::{
     is_node_path_compatible, MultiCandView, MultiGroupKey, SampleCounts,
 };
+use genomics_core::stats::ln_gamma;
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
-use statrs::function::gamma::{digamma, ln_gamma};
+use statrs::function::gamma::digamma;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::Mutex;
 

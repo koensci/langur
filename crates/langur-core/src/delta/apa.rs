@@ -17,8 +17,8 @@ use crate::error::{LangurError, Result};
 use crate::events::psi::beta_posterior_var;
 use crate::quant::apa::{build_apa_eff_len_matrix, estimate_apa_inf_var};
 use flate2::read::MultiGzDecoder;
-use flate2::write::GzEncoder;
 use flate2::Compression;
+use genomics_core::io::bgzf::BgzfWriter;
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 use std::collections::BTreeMap;
@@ -760,7 +760,7 @@ pub fn write_apa_diff_gz(
         path: outfile.to_path_buf(),
         source,
     })?;
-    let mut gz = GzEncoder::new(BufWriter::with_capacity(256 * 1024, f), Compression::fast());
+    let mut gz = BgzfWriter::new(BufWriter::with_capacity(256 * 1024, f), Compression::fast());
     let max_df = results
         .iter()
         .filter(|r| r.tested)
@@ -904,8 +904,7 @@ pub fn write_apa_diff_gz(
         gz.write_all(buf.as_bytes())?;
     }
 
-    let mut bw = gz.finish()?;
-    bw.flush()?;
+    let _ = gz.finish()?;
     Ok(())
 }
 
@@ -990,7 +989,7 @@ mod tests {
     use crate::delta::design::build_two_group_design;
 
     fn write_gz(path: &Path, text: &str) {
-        let mut gz = GzEncoder::new(File::create(path).unwrap(), Compression::fast());
+        let mut gz = flate2::write::GzEncoder::new(File::create(path).unwrap(), Compression::fast());
         gz.write_all(text.as_bytes()).unwrap();
         gz.finish().unwrap();
     }

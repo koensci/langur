@@ -31,7 +31,7 @@ use crate::align::{
 };
 use crate::error::{LangurError, Result};
 use crate::index::MmapIndex;
-use crate::io::fastq::{FastqBatchReader, FastqChunk};
+use crate::io::fastq::{spawn_core_paired_fastq_reader, FastqBatchReader, FastqChunk};
 use crate::io::StreamingFastaReader;
 use crate::seq::{
     append_normalized, append_revcomp_normalized, base_to_2bit, extract_window_minimizer_clean,
@@ -2290,49 +2290,6 @@ fn spawn_discover_fastq_reader(
     })
 }
 
-fn recv_paired_chunks(
-    rx1: &mpsc::Receiver<Result<FastqChunk>>,
-    rx2: &mpsc::Receiver<Result<FastqChunk>>,
-    p1: &Path,
-    p2: &Path,
-) -> Option<Result<(FastqChunk, FastqChunk)>> {
-    let r1 = rx1.recv();
-    if let Ok(Err(e)) = r1 {
-        return Some(Err(e));
-    }
-    let r2 = rx2.recv();
-    match (r1, r2) {
-        (Ok(Ok(c1)), Ok(Ok(c2))) => {
-            if c1.len() != c2.len() {
-                Some(Err(LangurError::InvalidParam(format!(
-                    "paired FASTQ record count mismatch between {} ({}) and {} ({})",
-                    p1.display(),
-                    c1.len(),
-                    p2.display(),
-                    c2.len()
-                ))))
-            } else {
-                Some(Ok((c1, c2)))
-            }
-        }
-        (Err(_), Err(_)) => None,
-        (_, Ok(Err(e))) => Some(Err(e)),
-        (Ok(Ok(c1)), Err(_)) => Some(Err(LangurError::InvalidParam(format!(
-            "paired FASTQ record count mismatch between {} ({}) and {} (0)",
-            p1.display(),
-            c1.len(),
-            p2.display()
-        )))),
-        (Err(_), Ok(Ok(c2))) => Some(Err(LangurError::InvalidParam(format!(
-            "paired FASTQ record count mismatch between {} (0) and {} ({})",
-            p1.display(),
-            p2.display(),
-            c2.len()
-        )))),
-        (Ok(Err(e)), _) => Some(Err(e)),
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 fn scan_paired_fastq_files(
     idx: &MmapIndex,
@@ -2350,13 +2307,18 @@ fn scan_paired_fastq_files(
     let chan_cap = (n_workers / 2).clamp(3, 6).min(cfg.chunks_per_wave.max(3));
     let free_cap = chan_cap + 4;
 
-    let (tx1, rx1) = mpsc::sync_channel::<Result<FastqChunk>>(chan_cap);
-    let (tx2, rx2) = mpsc::sync_channel::<Result<FastqChunk>>(chan_cap);
     let (tx_free1, rx_free1) = mpsc::sync_channel::<FastqChunk>(free_cap);
     let (tx_free2, rx_free2) = mpsc::sync_channel::<FastqChunk>(free_cap);
-
-    let t1 = spawn_discover_fastq_reader(p1.to_path_buf(), cfg.force_gz, chunk_size, tx1, rx_free1);
-    let t2 = spawn_discover_fastq_reader(p2.to_path_buf(), cfg.force_gz, chunk_size, tx2, rx_free2);
+    let (tx_pair, pair_rx) = mpsc::sync_channel::<Result<(FastqChunk, FastqChunk)>>(chan_cap);
+    let t1 = spawn_core_paired_fastq_reader(
+        p1.to_path_buf(),
+        Some(p2.to_path_buf()),
+        cfg.force_gz,
+        chunk_size,
+        tx_pair,
+        rx_free1,
+        rx_free2,
+    );
 
     let mut initial_buf: VecDeque<(FastqChunk, FastqChunk)> = VecDeque::new();
     let mut initial_eof = false;
@@ -2364,19 +2326,16 @@ fn scan_paired_fastq_files(
         let mut probed = 0usize;
         let max_chunks = cfg.chunks_per_wave.max(1);
         while initial_buf.len() < max_chunks && probed < AUTO_STRAND_PROBE_LIMIT {
-            match recv_paired_chunks(&rx1, &rx2, p1, p2) {
+            match pair_rx.recv().ok() {
                 Some(Ok((c1, c2))) => {
                     probed += c1.len();
                     initial_buf.push_back((c1, c2));
                 }
                 Some(Err(e)) => {
-                    drop(rx1);
-                    drop(rx2);
+                    drop(pair_rx);
                     drop(tx_free1);
                     drop(tx_free2);
-                    let r1_join = t1.join();
-                    let r2_join = t2.join();
-                    if r1_join.is_err() || r2_join.is_err() {
+                    if t1.join().is_err() {
                         return Err(LangurError::InvalidParam(
                             "paired FASTQ reader thread panicked".into(),
                         ));
@@ -2390,13 +2349,10 @@ fn scan_paired_fastq_files(
             }
         }
         if initial_buf.is_empty() {
-            drop(rx1);
-            drop(rx2);
+            drop(pair_rx);
             drop(tx_free1);
             drop(tx_free2);
-            let r1_join = t1.join();
-            let r2_join = t2.join();
-            if r1_join.is_err() || r2_join.is_err() {
+            if t1.join().is_err() {
                 return Err(LangurError::InvalidParam(
                     "paired FASTQ reader thread panicked".into(),
                 ));
@@ -2420,14 +2376,12 @@ fn scan_paired_fastq_files(
 
     struct PairStream {
         initial: VecDeque<(FastqChunk, FastqChunk)>,
-        rx1: Option<mpsc::Receiver<Result<FastqChunk>>>,
-        rx2: Option<mpsc::Receiver<Result<FastqChunk>>>,
+        rx: Option<mpsc::Receiver<Result<(FastqChunk, FastqChunk)>>>,
         eof: bool,
     }
     let stream_mu = Mutex::new(PairStream {
         initial: initial_buf,
-        rx1: if initial_eof { None } else { Some(rx1) },
-        rx2: if initial_eof { None } else { Some(rx2) },
+        rx: if initial_eof { None } else { Some(pair_rx) },
         eof: initial_eof,
     });
     let stop_flag = AtomicBool::new(false);
@@ -2443,8 +2397,7 @@ fn scan_paired_fastq_files(
                 self.stop_flag.store(true, Ordering::Release);
                 let mut st = self.stream_mu.lock().unwrap_or_else(|e| e.into_inner());
                 st.eof = true;
-                st.rx1 = None;
-                st.rx2 = None;
+                st.rx = None;
                 st.initial.clear();
             }
         }
@@ -2482,8 +2435,8 @@ fn scan_paired_fastq_files(
                         Some(pair)
                     } else if st.eof {
                         None
-                    } else if let (Some(ref r1), Some(ref r2)) = (&st.rx1, &st.rx2) {
-                        match recv_paired_chunks(r1, r2, p1, p2) {
+                    } else if let Some(ref rx) = st.rx {
+                        match rx.recv().ok() {
                             Some(Ok(pair)) => Some(pair),
                             Some(Err(e)) => {
                                 let mut fe = first_err.lock().unwrap_or_else(|x| x.into_inner());
@@ -2492,14 +2445,12 @@ fn scan_paired_fastq_files(
                                 }
                                 stop_flag.store(true, Ordering::Release);
                                 st.eof = true;
-                                st.rx1 = None;
-                                st.rx2 = None;
+                                st.rx = None;
                                 None
                             }
                             None => {
                                 st.eof = true;
-                                st.rx1 = None;
-                                st.rx2 = None;
+                                st.rx = None;
                                 None
                             }
                         }
@@ -2551,9 +2502,7 @@ fn scan_paired_fastq_files(
     drop(stream_mu);
     drop(tx_free1);
     drop(tx_free2);
-    let r1_join = t1.join();
-    let r2_join = t2.join();
-    if r1_join.is_err() || r2_join.is_err() {
+    if t1.join().is_err() {
         return Err(LangurError::InvalidParam(
             "paired FASTQ reader thread panicked".into(),
         ));
@@ -3428,7 +3377,8 @@ fn scan_clean_run_1(run: &[u8], base_pos: u32, target: u32, out: &mut Vec<u32>) 
         kmer = (kmer << 2) | base_to_2bit_fast(b);
     }
     let tail = &run[SEED_K - 1..];
-    let (chunks, rem) = tail.as_chunks::<4>();
+    let chunks = tail.chunks_exact(4);
+    let rem = chunks.remainder();
     let mut pos = base_pos;
     for ch in chunks {
         let c0 = base_to_2bit_fast(ch[0]);
@@ -3483,7 +3433,8 @@ fn scan_clean_run_2(
         kmer = (kmer << 2) | base_to_2bit_fast(b);
     }
     let tail = &run[SEED_K - 1..];
-    let (chunks, rem) = tail.as_chunks::<4>();
+    let chunks = tail.chunks_exact(4);
+    let rem = chunks.remainder();
     let mut pos = base_pos;
     for ch in chunks {
         let c0 = base_to_2bit_fast(ch[0]);
@@ -3543,7 +3494,8 @@ fn scan_clean_run_bitset(
         kmer = (kmer << 2) | base_to_2bit_fast(b);
     }
     let tail = &run[SEED_K - 1..];
-    let (chunks, rem) = tail.as_chunks::<4>();
+    let chunks = tail.chunks_exact(4);
+    let rem = chunks.remainder();
     let mut pos = base_pos;
     for ch in chunks {
         let c0 = base_to_2bit_fast(ch[0]);

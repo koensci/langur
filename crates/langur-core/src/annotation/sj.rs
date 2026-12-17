@@ -763,7 +763,7 @@ pub fn supplement_refset_from_sj(
         //   and lies `>= 250 bp` away.
         // Synthesizes `(a, pas)` / `(pas, d)` with `txen`/`txst` so `builder.rs` emits `(LR, SR)` = `AL`.
         if let Some(ref pmap) = pas_map {
-            let chrom_key = strip_chr_prefix(&gene.chrom).to_owned();
+            let chrom_key = strip_chr_prefix(&gene.chrom);
             if let Some(sites) = pmap.get(&(chrom_key, gene.strand)) {
                 // Keep `merged_exons`, `gene.txst`, `gene.txen`, `gene.don`, and `gene.acc`
                 // strictly immutable and sorted throughout the bounding loop so `partition_point`

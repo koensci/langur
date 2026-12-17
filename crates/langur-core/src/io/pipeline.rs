@@ -13,7 +13,7 @@ use crate::align::{
 use crate::error::{Result, LangurError};
 use crate::events::{stream_all_events_with_double_jnc, EventConfig};
 use crate::index::MmapIndex;
-use crate::io::fastq::{FastqBatchReader, FastqChunk};
+use crate::io::fastq::{spawn_core_paired_fastq_reader, FastqBatchReader, FastqChunk};
 use crate::io::writers::{
     format_sam_line, write_gene_tpm_gz_with_compression, write_isoform_tpm_gz_with_compression,
     write_jnc_gz_with_compression, write_map_gz_with_compression, write_sam_header,
@@ -1573,37 +1573,64 @@ pub fn quantify_sample_with_apa(
         let source = if cfg.interleaved {
             let (tx_pair, rx_pair) =
                 mpsc::sync_channel::<Result<(FastqChunk, FastqChunk)>>(chan_cap);
-            let t = spawn_interleaved_fastq_reader(
-                cfg.r1.clone(),
-                cfg.force_gz,
-                cfg.emit_sam,
-                chunk_size,
-                tx_pair,
-                rx_free1,
-                rx_free2,
-            );
+            let t = if !cfg.emit_sam {
+                spawn_core_paired_fastq_reader(
+                    cfg.r1.clone(),
+                    None,
+                    cfg.force_gz,
+                    chunk_size,
+                    tx_pair,
+                    rx_free1,
+                    rx_free2,
+                )
+            } else {
+                spawn_interleaved_fastq_reader(
+                    cfg.r1.clone(),
+                    cfg.force_gz,
+                    cfg.emit_sam,
+                    chunk_size,
+                    tx_pair,
+                    rx_free1,
+                    rx_free2,
+                )
+            };
             PairedReaderSource::Interleaved { rx: rx_pair, t }
         } else {
             let r2_path = cfg.r2.as_ref().expect("r2 set when not interleaved");
-            let (tx1, rx1) = mpsc::sync_channel::<Result<FastqChunk>>(chan_cap);
-            let (tx2, rx2) = mpsc::sync_channel::<Result<FastqChunk>>(chan_cap);
-            let t1 = spawn_fastq_reader(
-                cfg.r1.clone(),
-                cfg.force_gz,
-                cfg.emit_sam,
-                chunk_size,
-                tx1,
-                rx_free1,
-            );
-            let t2 = spawn_fastq_reader(
-                r2_path.clone(),
-                cfg.force_gz,
-                cfg.emit_sam,
-                chunk_size,
-                tx2,
-                rx_free2,
-            );
-            PairedReaderSource::Separate { rx1, rx2, t1, t2 }
+            if !cfg.emit_sam {
+                let (tx_pair, rx_pair) =
+                    mpsc::sync_channel::<Result<(FastqChunk, FastqChunk)>>(chan_cap);
+                let t = spawn_core_paired_fastq_reader(
+                    cfg.r1.clone(),
+                    Some(r2_path.clone()),
+                    cfg.force_gz,
+                    chunk_size,
+                    tx_pair,
+                    rx_free1,
+                    rx_free2,
+                );
+                PairedReaderSource::Interleaved { rx: rx_pair, t }
+            } else {
+                let (tx1, rx1) = mpsc::sync_channel::<Result<FastqChunk>>(chan_cap);
+                let (tx2, rx2) = mpsc::sync_channel::<Result<FastqChunk>>(chan_cap);
+                let t1 = spawn_fastq_reader(
+                    cfg.r1.clone(),
+                    cfg.force_gz,
+                    cfg.emit_sam,
+                    chunk_size,
+                    tx1,
+                    rx_free1,
+                );
+                let t2 = spawn_fastq_reader(
+                    r2_path.clone(),
+                    cfg.force_gz,
+                    cfg.emit_sam,
+                    chunk_size,
+                    tx2,
+                    rx_free2,
+                );
+                PairedReaderSource::Separate { rx1, rx2, t1, t2 }
+            }
         };
 
         let init_sc = SampleCounts::with_index_capacity(idx);

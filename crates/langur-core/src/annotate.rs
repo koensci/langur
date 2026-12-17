@@ -20,8 +20,8 @@ use crate::error::{LangurError, Result};
 use crate::io::StreamingFastaReader;
 use crate::seq::revcomp;
 use flate2::read::MultiGzDecoder;
-use flate2::write::GzEncoder;
 use flate2::Compression;
+use genomics_core::io::bgzf::BgzfWriter;
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::fs::File;
@@ -2712,10 +2712,9 @@ pub fn annotate_diff_file(
         source,
     })?;
     if out_is_gz {
-        let mut enc = GzEncoder::new(BufWriter::with_capacity(256 * 1024, out_file), Compression::fast());
+        let mut enc = BgzfWriter::new(BufWriter::with_capacity(256 * 1024, out_file), Compression::fast());
         write_rows(&mut enc, &mut summary)?;
-        let mut bw = enc.finish()?;
-        bw.flush()?;
+        let _ = enc.finish()?;
     } else {
         let mut bw = BufWriter::with_capacity(256 * 1024, out_file);
         write_rows(&mut bw, &mut summary)?;

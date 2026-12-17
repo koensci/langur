@@ -2800,13 +2800,15 @@ fn align_node_segment_fwd_inner(
             const MASK_7F: u64 = 0x7F7F_7F7F_7F7F_7F7F;
 
             let mut pos = fm + 1;
-            let (q_chunks, q_rem) = q_slice[pos..max_n].as_chunks::<8>();
-            let (r_chunks, r_rem) = r_slice[pos..max_n].as_chunks::<8>();
+            let q_chunks = q_slice[pos..max_n].chunks_exact(8);
+            let q_rem = q_chunks.remainder();
+            let r_chunks = r_slice[pos..max_n].chunks_exact(8);
+            let r_rem = r_chunks.remainder();
             let eight_match = 8 * match_sc;
 
-            'chunks: for (qc, rc) in q_chunks.iter().zip(r_chunks.iter()) {
-                let qw = u64::from_le_bytes(*qc);
-                let rw = u64::from_le_bytes(*rc);
+            'chunks: for (qc, rc) in q_chunks.zip(r_chunks) {
+                let qw = u64::from_le_bytes(qc.try_into().unwrap());
+                let rw = u64::from_le_bytes(rc.try_into().unwrap());
                 let diff = qw ^ rw;
                 if diff == 0 {
                     score += eight_match;
@@ -5144,13 +5146,15 @@ fn extend_backward_inner(
 
                     let rem_n = max_n - 1 - fm;
                     let mut cur_d = fm + 1;
-                    let (q_rem, q_chunks) = q_seg[..rem_n].as_rchunks::<8>();
-                    let (r_rem, r_chunks) = r_seg[..rem_n].as_rchunks::<8>();
+                    let q_chunks = q_seg[..rem_n].rchunks_exact(8);
+                    let q_rem = q_chunks.remainder();
+                    let r_chunks = r_seg[..rem_n].rchunks_exact(8);
+                    let r_rem = r_chunks.remainder();
                     let eight_match = 8 * match_sc;
 
-                    'rchunks: for (qc, rc) in q_chunks.iter().rev().zip(r_chunks.iter().rev()) {
-                        let qw = u64::from_le_bytes(*qc);
-                        let rw = u64::from_le_bytes(*rc);
+                    'rchunks: for (qc, rc) in q_chunks.zip(r_chunks) {
+                        let qw = u64::from_le_bytes(qc.try_into().unwrap());
+                        let rw = u64::from_le_bytes(rc.try_into().unwrap());
                         let diff = qw ^ rw;
                         if diff == 0 {
                             sc += eight_match;
@@ -5733,15 +5737,18 @@ fn flank_matches_donor(
 #[inline]
 fn first_mismatch_fwd(a: &[u8], b: &[u8]) -> usize {
     debug_assert_eq!(a.len(), b.len());
-    let (ac, ar) = a.as_chunks::<8>();
-    let (bc, br) = b.as_chunks::<8>();
-    for (i, (x, y)) in ac.iter().zip(bc.iter()).enumerate() {
-        let diff = u64::from_le_bytes(*x) ^ u64::from_le_bytes(*y);
+    let ac = a.chunks_exact(8);
+    let ar = ac.remainder();
+    let bc = b.chunks_exact(8);
+    let br = bc.remainder();
+    let base = a.len() - ar.len();
+    for (i, (x, y)) in ac.zip(bc).enumerate() {
+        let diff = u64::from_le_bytes(x.try_into().unwrap())
+            ^ u64::from_le_bytes(y.try_into().unwrap());
         if diff != 0 {
             return i * 8 + (diff.trailing_zeros() >> 3) as usize;
         }
     }
-    let base = ac.len() * 8;
     for (j, (&x, &y)) in ar.iter().zip(br.iter()).enumerate() {
         if x != y {
             return base + j;
@@ -5755,15 +5762,18 @@ fn first_mismatch_fwd(a: &[u8], b: &[u8]) -> usize {
 #[inline]
 fn first_mismatch_rev(a: &[u8], b: &[u8]) -> usize {
     debug_assert_eq!(a.len(), b.len());
-    let (ar, ac) = a.as_rchunks::<8>();
-    let (br, bc) = b.as_rchunks::<8>();
-    for (i, (x, y)) in ac.iter().rev().zip(bc.iter().rev()).enumerate() {
-        let diff = u64::from_le_bytes(*x) ^ u64::from_le_bytes(*y);
+    let ac = a.rchunks_exact(8);
+    let ar = ac.remainder();
+    let bc = b.rchunks_exact(8);
+    let br = bc.remainder();
+    let base = a.len() - ar.len();
+    for (i, (x, y)) in ac.zip(bc).enumerate() {
+        let diff = u64::from_le_bytes(x.try_into().unwrap())
+            ^ u64::from_le_bytes(y.try_into().unwrap());
         if diff != 0 {
             return i * 8 + (diff.leading_zeros() >> 3) as usize;
         }
     }
-    let base = ac.len() * 8;
     for (j, (&x, &y)) in ar.iter().rev().zip(br.iter().rev()).enumerate() {
         if x != y {
             return base + j;
@@ -6401,10 +6411,13 @@ fn ungapped_score_meets(q: &[u8], r: &[u8], cfg: &AlignConfig, min_req: i32) -> 
     let mm_drop = cfg.match_score - cfg.mismatch_penalty;
     let amb_drop = cfg.match_score - cfg.ambig_score;
     let mut loss = 0i32;
-    let (qc, qr) = q.as_chunks::<8>();
-    let (rc, rr) = r.as_chunks::<8>();
-    for (x, y) in qc.iter().zip(rc.iter()) {
-        let mut diff = u64::from_le_bytes(*x) ^ u64::from_le_bytes(*y);
+    let qc = q.chunks_exact(8);
+    let qr = qc.remainder();
+    let rc = r.chunks_exact(8);
+    let rr = rc.remainder();
+    for (x, y) in qc.zip(rc) {
+        let mut diff = u64::from_le_bytes(x.try_into().unwrap())
+            ^ u64::from_le_bytes(y.try_into().unwrap());
         while diff != 0 {
             let lane = (diff.trailing_zeros() >> 3) as usize;
             loss += if y[lane] == b'N' { amb_drop } else { mm_drop };

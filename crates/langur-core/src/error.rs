@@ -40,3 +40,15 @@ pub enum LangurError {
     #[error("No genes in GTF matched chromosome names in FASTA")]
     NoMatchingGenes,
 }
+
+impl From<genomics_core::CoreError> for LangurError {
+    fn from(err: genomics_core::CoreError) -> Self {
+        match err {
+            genomics_core::CoreError::Io(e) => Self::Io(e),
+            genomics_core::CoreError::IoPath { path, source } => Self::IoPath { path, source },
+            genomics_core::CoreError::InvalidContainer(msg) => Self::InvalidIndex(msg),
+            genomics_core::CoreError::Parse(msg) => Self::Fasta(msg),
+            genomics_core::CoreError::InvalidParam(msg) => Self::InvalidParam(msg),
+        }
+    }
+}

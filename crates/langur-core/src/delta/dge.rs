@@ -21,12 +21,12 @@ use crate::delta::math::{
 };
 use crate::error::{LangurError, Result};
 use flate2::read::MultiGzDecoder;
-use flate2::write::GzEncoder;
 use flate2::Compression;
+use genomics_core::io::bgzf::BgzfWriter;
+use genomics_core::stats::{chi2_sf, ln_gamma};
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
-use statrs::distribution::{ChiSquared, ContinuousCDF, FisherSnedecor};
-use statrs::function::gamma::ln_gamma;
+use statrs::distribution::{ContinuousCDF, FisherSnedecor};
 use std::fmt::Write as FmtWrite;
 use std::fs::File;
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
@@ -1206,9 +1206,7 @@ pub fn fit_dge_cohort(
                 (tilde_safe, f_val, se_adj, pv)
             } else {
                 let pv = if p2.lrt.is_finite() {
-                    ChiSquared::new(df as f64)
-                        .map(|dist| dist.sf(p2.lrt.max(0.0)))
-                        .unwrap_or(f64::NAN)
+                    chi2_sf(p2.lrt.max(0.0), df as f64)
                 } else {
                     f64::NAN
                 };
@@ -1326,7 +1324,7 @@ pub fn write_dge_diff_gz_with_names(
         source,
     })?;
     let bw = BufWriter::with_capacity(512 * 1024, file);
-    let mut enc = GzEncoder::new(bw, Compression::fast());
+    let mut enc = BgzfWriter::new(bw, Compression::fast());
 
     let header: &[u8] = match (is_two_group, posteriors.is_some()) {
         (true, false) => b"Gene\tGene_Name\tBaseMean\tMean_TPM_A\tMean_TPM_B\tLog2FC\tSE\tNB_Disp\tQL_Disp\tF_Stat\tDF\tPvalue\tFDR\n",
@@ -1398,8 +1396,7 @@ pub fn write_dge_diff_gz_with_names(
         line.push('\n');
         enc.write_all(line.as_bytes())?;
     }
-    let mut bw = enc.finish()?;
-    bw.flush()?;
+    let _ = enc.finish()?;
     Ok(())
 }
 
@@ -1440,7 +1437,7 @@ mod tests {
 
     fn write_tpm_gz(path: &Path, rows: &[(&str, f64, f64)]) {
         let f = File::create(path).unwrap();
-        let mut enc = GzEncoder::new(BufWriter::new(f), Compression::fast());
+        let mut enc = flate2::write::GzEncoder::new(BufWriter::new(f), Compression::fast());
         enc.write_all(b"Gene\tTpM\tRead_Counts\n").unwrap();
         for &(g, tpm, cnt) in rows {
             writeln!(enc, "{g}\t{tpm:.4}\t{cnt:.2}").unwrap();

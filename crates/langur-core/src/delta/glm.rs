@@ -16,10 +16,11 @@ use crate::delta::math::{
     DispersionTrendPrior, Matrix, QlDispersionPrior, THETA_MAX, THETA_MIN,
 };
 use crate::error::{Result, LangurError};
-use flate2::write::GzEncoder;
 use flate2::Compression;
+use genomics_core::io::bgzf::BgzfWriter;
+use genomics_core::stats::chi2_sf;
 use rayon::prelude::*;
-use statrs::distribution::{ChiSquared, ContinuousCDF, FisherSnedecor};
+use statrs::distribution::{ContinuousCDF, FisherSnedecor};
 use std::fmt::Write as FmtWrite;
 use std::fs::File;
 use std::io::{BufWriter, Write};
@@ -408,9 +409,7 @@ fn test_single_event_with_matrices(
             .map(|dist| dist.sf(lrt / (df as f64)))
             .unwrap_or(f64::NAN)
     } else {
-        ChiSquared::new(df as f64)
-            .map(|dist| dist.sf(lrt))
-            .unwrap_or(f64::NAN)
+        chi2_sf(lrt, df as f64)
     };
 
     // Extract Wald log-odds ratio & SE for 1-df tests (unscaled back to original covariate units)
@@ -994,9 +993,7 @@ pub fn fit_glm_cohort(
                     .map(|dist| dist.sf(lrt_ql / (res.df as f64)))
                     .unwrap_or(f64::NAN)
             } else {
-                ChiSquared::new(res.df as f64)
-                    .map(|dist| dist.sf(lrt_ql))
-                    .unwrap_or(f64::NAN)
+                chi2_sf(lrt_ql, res.df as f64)
             };
             res
         })
@@ -1170,25 +1167,14 @@ pub fn output_diff_glm_with_posteriors(
         path: outfile.to_path_buf(),
         source,
     })?;
-    let mut out = BufWriter::with_capacity(2 * 1024 * 1024, file);
-
-    let mut hdr_enc = GzEncoder::new(Vec::new(), Compression::fast());
-    hdr_enc.write_all(header)?;
-    out.write_all(&hdr_enc.finish()?)?;
-
-    let compressed: Vec<std::io::Result<Vec<u8>>> = blocks
-        .into_par_iter()
-        .filter(|b| !b.is_empty())
-        .map(|raw| {
-            let mut enc = GzEncoder::new(Vec::with_capacity(raw.len() / 3), Compression::fast());
-            enc.write_all(&raw)?;
-            enc.finish()
-        })
-        .collect();
-    for res in compressed {
-        out.write_all(&res?)?;
+    let mut gz = BgzfWriter::new(BufWriter::with_capacity(2 * 1024 * 1024, file), Compression::fast());
+    gz.write_all(header)?;
+    for raw in blocks {
+        if !raw.is_empty() {
+            gz.write_all_parallel(&raw)?;
+        }
     }
-    out.flush()?;
+    let _ = gz.finish()?;
     Ok(())
 }
 

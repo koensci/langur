@@ -17,8 +17,8 @@ use crate::quant::bias::{BiasModel, HEXAMER_K, HEXAMER_SPACE};
 use crate::quant::fld::{FragLenDist, FLD_MAX_LEN};
 use crate::seq::ASCII_TO_2BIT;
 use flate2::read::MultiGzDecoder;
-use flate2::write::GzEncoder;
 use flate2::Compression;
+use genomics_core::io::bgzf::BgzfWriter;
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
@@ -380,11 +380,9 @@ pub fn is_internal_priming_tract(utr_seq: &[u8], pos_1based: usize) -> bool {
     a_in_18 >= 12
 }
 
-/// Normalize chromosome name for tolerant BED matching (accepts both `"chr1"` and `"1"`).
-pub(crate) fn strip_chr_prefix(name: &str) -> &str {
-    name.strip_prefix("chr")
-        .or_else(|| name.strip_prefix("CHR"))
-        .unwrap_or(name)
+/// Normalize chromosome name for tolerant BED matching (accepts both `"chr1"` and `"1"`, `"chrM"` and `"MT"`).
+pub(crate) fn strip_chr_prefix(name: &str) -> String {
+    crate::seq::canonical_chrom_bare(name)
 }
 
 #[derive(Clone, Debug)]
@@ -481,7 +479,7 @@ pub(crate) fn parse_pas_bed(path: &Path) -> Result<BedPasMap> {
                 start0.saturating_add(1)
             }
         };
-        let chrom_key = strip_chr_prefix(cols[0]).to_owned();
+        let chrom_key = strip_chr_prefix(cols[0]);
         let strand_opt = cols.get(5).copied();
         match strand_opt {
             Some("+") => {
@@ -802,7 +800,7 @@ pub fn build_apa_index(idx: &MmapIndex, cfg: &ApaConfig) -> Result<ApaIndex> {
 
         let bed_sites = bed_map.as_ref().and_then(|bmap| {
             let chrom = strip_chr_prefix(idx.get_str(idx.chroms()[gene.chrom_id as usize].name));
-            bmap.get(&(chrom.to_owned(), is_pos)).map(Vec::as_slice)
+            bmap.get(&(chrom, is_pos)).map(Vec::as_slice)
         });
 
         // D2 + M5: Gene-level adaptive relative BED score pruning for heterogeneous-score atlases
@@ -2113,7 +2111,7 @@ pub fn write_apa_gz_with_compression(
         path: path.to_path_buf(),
         source,
     })?;
-    let mut gz = GzEncoder::new(BufWriter::with_capacity(256 * 1024, f), compression);
+    let mut gz = BgzfWriter::new(BufWriter::with_capacity(256 * 1024, f), compression);
     gz.write_all(
         b"Gene\tGene_Name\tCoord\tStrand\tNum_PAS\tProximal_PAS\tDistal_PAS\tUTR_Span_bp\tPsi_Distal\tPAU_Proximal\tPAU_Distal\tTotal_Reads\tSeg_Reads\tInf_Var\tPAS_Coords\tPAS_PAUs\tAPA_Type\n",
     )?;
@@ -2164,8 +2162,7 @@ pub fn write_apa_gz_with_compression(
             r.apa_type.as_str(),
         )?;
     }
-    let mut bw = gz.finish()?;
-    bw.flush()?;
+    let _ = gz.finish()?;
     Ok(())
 }
 

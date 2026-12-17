@@ -1144,7 +1144,7 @@ const fn bloom_may_contain(b0: u64, b1: u64, raw: u64) -> bool {
 /// `PackedAnchor` only for retained candidate anchors.
 ///
 /// When `USE_BLOOM` is true, `(b0, b1)` encodes a two-register `gene_id` Bloom filter over the
-/// selected keys and `entry.rest.as_chunks::<4>()` skips 4 non-selected postings per branch
+/// selected keys and `entry.rest.chunks_exact(4)` skips 4 non-selected postings per branch
 /// without strand decoding, `FIB_HASH_U32` multiply, or `gene_table` loads.
 #[allow(clippy::too_many_arguments)]
 fn pass2_fill_table<const BOTH_STRANDS: bool, const USE_BLOOM: bool>(
@@ -1258,7 +1258,8 @@ fn pass2_fill_table<const BOTH_STRANDS: bool, const USE_BLOOM: bool>(
             fill_hit!('pass2, entry.first, m_rc_bit, req_hit_rc, fwd_pos, rc_pos);
         }
         if USE_BLOOM {
-            let (chunks, rem) = entry.rest.as_chunks::<4>();
+            let chunks = entry.rest.chunks_exact(4);
+            let rem = chunks.remainder();
             for chunk in chunks {
                 let r0 = chunk[0].0;
                 let r1 = chunk[1].0;

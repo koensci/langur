@@ -45,12 +45,14 @@ pub(crate) fn accumulate_gc_50_dual(
 
     let out_s = &seq[..seq.len() - GC_WINDOW_LEN];
     let in_s = &seq[GC_WINDOW_LEN..];
-    let (out_chunks, out_rem) = out_s.as_chunks::<2>();
-    let (in_chunks, in_rem) = in_s.as_chunks::<2>();
-    for (&[o0, o1], &[i0, i1]) in out_chunks.iter().zip(in_chunks) {
-        gc = gc + is_gc(i0) as usize - is_gc(o0) as usize;
+    let out_chunks = out_s.chunks_exact(2);
+    let out_rem = out_chunks.remainder();
+    let in_chunks = in_s.chunks_exact(2);
+    let in_rem = in_chunks.remainder();
+    for (oc, ic) in out_chunks.zip(in_chunks) {
+        gc = gc + is_gc(ic[0]) as usize - is_gc(oc[0]) as usize;
         c1[BIN_LUT_50[gc & 63] as usize] += 1;
-        gc = gc + is_gc(i1) as usize - is_gc(o1) as usize;
+        gc = gc + is_gc(ic[1]) as usize - is_gc(oc[1]) as usize;
         c0[BIN_LUT_50[gc & 63] as usize] += 1;
     }
     if let (Some(&o), Some(&i)) = (out_rem.first(), in_rem.first()) {

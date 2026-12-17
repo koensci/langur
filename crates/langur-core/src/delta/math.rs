@@ -4,8 +4,9 @@
 //! 1D grid + golden-section dispersion maximizer, Empirical Bayes prior estimation
 //! with Smyth finite-df log-chi2 bias correction, and Benjamini-Hochberg FDR.
 
-use statrs::distribution::{ChiSquared, ContinuousCDF, FisherSnedecor};
-use statrs::function::gamma::{digamma, ln_gamma};
+use genomics_core::stats::{benjamini_hochberg, chi2_sf, ln_gamma};
+use statrs::distribution::{ContinuousCDF, FisherSnedecor};
+use statrs::function::gamma::digamma;
 
 /// `theta = log(M)` bounds matching `Whippet2.jl/src/diff_glm.jl`:
 /// `M = exp(-4) ≈ 0.0183` (`phi ≈ 0.982`) to `M = exp(11.5) ≈ 98,715` (`phi ≈ 1e-5`).
@@ -180,6 +181,27 @@ pub fn trigamma_inverse(y: f64) -> f64 {
         }
     }
     x
+}
+
+/// Exact median of `ChiSquared(df)` via monotone bisection on `genomics_core::stats::chi2_sf`.
+fn chi2_median(df: f64) -> f64 {
+    if !df.is_finite() || df <= 0.0 {
+        return f64::NAN;
+    }
+    let mut lo = 0.0f64;
+    let mut hi = df.max(1.0);
+    while chi2_sf(hi, df) > 0.5 && hi < 1e9 {
+        hi *= 2.0;
+    }
+    for _ in 0..60 {
+        let mid = 0.5 * (lo + hi);
+        if chi2_sf(mid, df) > 0.5 {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    0.5 * (lo + hi)
 }
 
 /// Exact median of `FisherSnedecor(d1, d2)` via monotone bisection on the survival function.
@@ -948,8 +970,9 @@ pub fn fit_eb_dispersion_prior(
     let mut smyth_var = f64::INFINITY;
     if !interior_df.is_empty() {
         let med_df = median_in_place(&mut interior_df).max(1.0);
-        if let Ok(chisq) = ChiSquared::new(med_df) {
-            bias_corr = (chisq.inverse_cdf(0.5) / med_df).ln();
+        let med_chi2 = chi2_median(med_df);
+        if med_chi2.is_finite() && med_chi2 > 0.0 {
+            bias_corr = (med_chi2 / med_df).ln();
         }
         let tg = trigamma(0.5 * med_df);
         if tg.is_finite() && tg > 0.0 {
@@ -1240,33 +1263,11 @@ pub fn fit_ql_dispersion_prior(
     }
 }
 
-/// Benjamini-Hochberg FDR adjustment preserving `NaN` entries identically.
+/// Benjamini-Hochberg FDR adjustment preserving `NaN` entries identically
+/// (delegates directly to NaN/Inf-safe `genomics_core::stats::benjamini_hochberg`).
+#[inline]
 pub fn bh_fdr(pvals: &[f64]) -> Vec<f64> {
-    let n = pvals.len();
-    let mut fdr = vec![f64::NAN; n];
-    let mut valid_idx: Vec<usize> = pvals
-        .iter()
-        .enumerate()
-        .filter(|(_, &p)| p.is_finite())
-        .map(|(i, _)| i)
-        .collect();
-    let m = valid_idx.len();
-    if m == 0 {
-        return fdr;
-    }
-
-    valid_idx.sort_by(|&a, &b| pvals[a].total_cmp(&pvals[b]));
-    let mut running_min = 1.0f64;
-    for rank_0 in (0..m).rev() {
-        let idx = valid_idx[rank_0];
-        let rank = (rank_0 + 1) as f64;
-        let q = pvals[idx] * ((m as f64) / rank);
-        if q < running_min {
-            running_min = q;
-        }
-        fdr[idx] = running_min.clamp(0.0, 1.0);
-    }
-    fdr
+    benjamini_hochberg(pvals)
 }
 
 #[cfg(test)]

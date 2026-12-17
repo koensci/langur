@@ -23,8 +23,8 @@ use crate::index::minimizer::{
 };
 use crate::io::StreamingFastaReader;
 use crate::seq::is_bijective_hash;
-use flate2::write::GzEncoder;
 use flate2::Compression;
+use genomics_core::io::bgzf::BgzfWriter;
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 use std::fs::File;
@@ -1544,7 +1544,7 @@ fn write_exons_tsv_gz_from_tables(path: &Path, aux: &AuxTableView<'_>) -> Result
         .len()
         .saturating_mul(256)
         .min(AUX_BUF_FLUSH_BYTES + 4096);
-    let mut w = GzEncoder::new(BufWriter::with_capacity(out_buf_cap, file), Compression::fast());
+    let mut w = BgzfWriter::new(BufWriter::with_capacity(out_buf_cap, file), Compression::fast());
     let mut buf: Vec<u8> = Vec::with_capacity(stage_cap);
     buf.extend_from_slice(b"Gene\tPotential_Exon\tWhippet_Nodes\tIs_Annotated\n");
 
@@ -1669,8 +1669,7 @@ fn write_exons_tsv_gz_from_tables(path: &Path, aux: &AuxTableView<'_>) -> Result
     if !buf.is_empty() {
         w.write_all(&buf)?;
     }
-    let mut bw = w.finish()?;
-    bw.flush()?;
+    let _ = w.finish()?;
     Ok(())
 }
 
@@ -1690,7 +1689,7 @@ fn write_paths_tsv_gz_from_tables(path: &Path, aux: &AuxTableView<'_>) -> Result
         .len()
         .saturating_mul(256)
         .min(AUX_BUF_FLUSH_BYTES + 4096);
-    let mut w = GzEncoder::new(BufWriter::with_capacity(out_buf_cap, file), Compression::fast());
+    let mut w = BgzfWriter::new(BufWriter::with_capacity(out_buf_cap, file), Compression::fast());
     let mut buf: Vec<u8> = Vec::with_capacity(stage_cap);
     buf.extend_from_slice(b"Gene\tIsoform\tPath\tEdges\n");
 
@@ -1734,8 +1733,7 @@ fn write_paths_tsv_gz_from_tables(path: &Path, aux: &AuxTableView<'_>) -> Result
     if !buf.is_empty() {
         w.write_all(&buf)?;
     }
-    let mut bw = w.finish()?;
-    bw.flush()?;
+    let _ = w.finish()?;
     Ok(())
 }
 
@@ -1783,7 +1781,7 @@ mod tests {
         let corrupt_decoy_gz = dir.path().join("corrupt_decoy.fa.gz");
         let mut gz_bytes = Vec::new();
         {
-            let mut enc = GzEncoder::new(&mut gz_bytes, Compression::fast());
+            let mut enc = flate2::write::GzEncoder::new(&mut gz_bytes, Compression::fast());
             enc.write_all(b">d1\nACGTACGTACGTACGTACGTACGT\n").unwrap();
             enc.finish().unwrap();
         }

@@ -1,5 +1,17 @@
 # Changelog
 
+## v1.7.0
+
+Migrates Langur's shared binary container, SAMv1 BGZF writers, flat-buffer FASTQ/FASTA streaming, SIMD DNA sequence kernels, and pure-Rust statistical primitives onto **[`genomics-core 0.1.1`](https://crates.io/crates/genomics-core)**, achieving workspace-wide **`#![forbid(unsafe_code)]`** with **zero direct `memmap2`**, **dropping `needletail` completely**, and enforcing **Rust `1.87` MSRV** across all targets (`202/202` release tests, `0` Clippy warnings, strict `-t` bitwise determinism across compressed `.gz` outputs, and 100% `.lidx` v2 binary compatibility).
+
+### `genomics-core 0.1.1` Consolidation & Zero-`unsafe` Safety
+* **Workspace-wide `#![forbid(unsafe_code)]` & `ContainerReader` (`index/format.rs`, `lib.rs`):** Drops direct `memmap2` and backs `MmapIndex` with `genomics_core::container::ContainerReader<IndexHeader>`, delegating decoy-aware selective parallel CRC32 validation to `ContainerReader::verify_sections_parallel_where` while preserving O(1) `[SectionEntry; 22]` hot-path lookups, 0-byte `InvalidIndex` pre-checks, and inter-section/trailing 64-byte zero-padding verification via `ContainerReader::as_bytes()`.
+* **Wave-batched FASTQ/FASTA streaming & `needletail` removal (`io/fastq.rs`, `io/pipeline.rs`, `discover.rs`):** Routes all non-`--sam` single-end and paired-end inputs (separate R1/R2, `--interleaved`, stdin `-`, FIFOs, multi-lane `,`, plain/gzip, `--force-gz`, and `>` FASTA) unconditionally through `genomics_core::io::fastq` (`*_with_force_gz`, automatic `>` FASTA sniffing, and `PairedFastqReader::fill_seq_wave_unchecked`), replacing the sole `--sam` FASTA fallback with a lightweight streaming `FastFastaReader` and removing `needletail` from the dependency tree.
+* **SAMv1 BGZF writers, SIMD `seq`, and pure-Rust `stats` (`io/writers.rs`, `seq.rs`, `delta/{math,glm,dge}.rs`, `quant/vbem.rs`):** Upgrades all `.gz` outputs across `quant`, `delta`, `annotate`, and `index` to `genomics_core::io::bgzf::BgzfWriter` (with 28-byte SAMv1 EOF Drop guard); delegates `is_clean_upper_acgt`, `revcomp_clean_upper_acgt_into`, `append_revcomp_normalized`, `revcomp`, and 32-base unrolled `unpack_2bit_into` to `genomics_core::seq`; adopts unrolled Lanczos `ln_gamma`, NaN/Inf-safe `benjamini_hochberg`, and `chi2_sf` (replacing all `statrs::distribution::ChiSquared` sites).
+* **Rust `1.87` MSRV (`Cargo.toml`, `crates/*/Cargo.toml`):** Declares `rust-version = "1.87"` workspace-wide and replaces post-1.87 `slice::as_chunks` / `as_rchunks` calls with MSRV-clean `chunks_exact` / `rchunks_exact`.
+
+---
+
 ## v1.6.2
 
 Delivers a **drop-in, 100% bit-exact `-22.2%` wall-clock speedup at `-t 4` (`33.96 → 26.41 s` median; `-7.13 s`, `9/9`, `p = 0.0039` paired) and `-28.0%` at `-t 16` (`14.55 → 10.48 s`)** on `10M` PE `2×150 bp` GM12878 (`GENCODE v50`) across both standalone `langur quant` and joint `langur-core` callers (including `loris profile --emit-langur-quant`). Maintains **0 bitwise output differences** across all `.gz` outputs, **100% `.lidx` v2 binary index compatibility**, **100% backwards-compatible `langur-core` public API**, zero new dependencies, and `#![deny(unsafe_code)]` / `#![forbid(unsafe_code)]`.

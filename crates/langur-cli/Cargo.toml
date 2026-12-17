@@ -2,6 +2,7 @@
 name = "langur"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 documentation.workspace = true
@@ -18,7 +19,7 @@ path = "src/main.rs"
 [dependencies]
 clap.workspace = true
 rayon.workspace = true
-langur-core = { version = "1.6.2", path = "../langur-core" }
+langur-core = { version = "1.7.0", path = "../langur-core" }
 
 [dev-dependencies]
 flate2.workspace = true

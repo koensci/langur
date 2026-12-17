@@ -1,4 +1,4 @@
-//! Parallel RFC 1952 multi-member gzip writers (`.psi.gz`, `.gene.tpm.gz`,
+//! Parallel BGZF (RFC 1952 / `tabix`-indexable) output writers (`.psi.gz`, `.gene.tpm.gz`,
 //! `.isoform.tpm.gz`, `.jnc.gz`, `.map.gz`) and optional SAM alignment output.
 
 use crate::align::ReadAlignment;
@@ -6,8 +6,8 @@ use crate::error::{Result, LangurError};
 use crate::events::EventRecord;
 use crate::index::MmapIndex;
 use crate::quant::{FragLenDist, SampleMapStats, SampleQcMetrics, VbemResult};
-use flate2::write::GzEncoder;
 use flate2::Compression;
+use genomics_core::io::bgzf::BgzfWriter;
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 use std::fmt::Write as FmtWrite;
@@ -15,11 +15,10 @@ use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::Path;
 
-/// Streaming multi-member RFC 1952 gzip writer that compresses bounded batches of pre-formatted
-/// blocks in parallel and immediately releases raw & compressed buffers after writing.
+/// Streaming RFC 1952 BGZF writer (`tabix`-indexable) that formats bounded batches of records
+/// in parallel and compresses 64 KiB BGZF blocks deterministically across thread counts.
 pub struct StreamingParallelGzWriter {
-    out: BufWriter<File>,
-    compression: Compression,
+    bgzf: BgzfWriter<BufWriter<File>>,
 }
 
 impl StreamingParallelGzWriter {
@@ -36,12 +35,10 @@ impl StreamingParallelGzWriter {
             path: path.to_path_buf(),
             source,
         })?;
-        let mut out = BufWriter::with_capacity(512 * 1024, file);
-        let mut hdr_enc = GzEncoder::new(Vec::new(), compression);
-        hdr_enc.write_all(header)?;
-        let hdr_gz = hdr_enc.finish()?;
-        out.write_all(&hdr_gz)?;
-        Ok(Self { out, compression })
+        let out = BufWriter::with_capacity(512 * 1024, file);
+        let mut bgzf = BgzfWriter::new(out, compression);
+        bgzf.write_all(header)?;
+        Ok(Self { bgzf })
     }
 
     pub fn write_blocks_parallel<T: Sync, F>(&mut self, chunks: &[&[T]], fmt_chunk: F) -> Result<()>
@@ -52,24 +49,11 @@ impl StreamingParallelGzWriter {
             return Ok(());
         }
         const BATCH_BLOCKS: usize = 16;
-        let compression = self.compression;
         for batch in chunks.chunks(BATCH_BLOCKS) {
-            let compressed: Vec<std::io::Result<Vec<u8>>> = batch
-                .par_iter()
-                .map(|chunk| {
-                    let raw = fmt_chunk(chunk);
-                    if raw.is_empty() {
-                        return Ok(Vec::new());
-                    }
-                    let mut enc = GzEncoder::new(Vec::with_capacity(raw.len() / 3), compression);
-                    enc.write_all(&raw)?;
-                    enc.finish()
-                })
-                .collect();
-            for res in compressed {
-                let gz_bytes = res?;
-                if !gz_bytes.is_empty() {
-                    self.out.write_all(&gz_bytes)?;
+            let formatted: Vec<Vec<u8>> = batch.par_iter().map(|chunk| fmt_chunk(chunk)).collect();
+            for raw in formatted {
+                if !raw.is_empty() {
+                    self.bgzf.write_all_parallel(&raw)?;
                 }
             }
         }
@@ -84,20 +68,14 @@ impl StreamingParallelGzWriter {
             return Ok(());
         }
         let raw = fmt_chunk(chunk);
-        if raw.is_empty() {
-            return Ok(());
-        }
-        let mut enc = GzEncoder::new(Vec::with_capacity(raw.len() / 3), self.compression);
-        enc.write_all(&raw)?;
-        let gz_bytes = enc.finish()?;
-        if !gz_bytes.is_empty() {
-            self.out.write_all(&gz_bytes)?;
+        if !raw.is_empty() {
+            self.bgzf.write_all(&raw)?;
         }
         Ok(())
     }
 
-    pub fn finish(mut self) -> Result<()> {
-        self.out.flush()?;
+    pub fn finish(self) -> Result<()> {
+        let _ = self.bgzf.finish()?;
         Ok(())
     }
 }
@@ -586,10 +564,9 @@ pub fn write_map_gz_with_compression(
         path: path.to_path_buf(),
         source,
     })?;
-    let mut enc = GzEncoder::new(BufWriter::new(file), compression);
+    let mut enc = BgzfWriter::new(BufWriter::new(file), compression);
     enc.write_all(s.as_bytes())?;
-    let mut bw = enc.finish()?;
-    bw.flush()?;
+    let _ = enc.finish()?;
     Ok(())
 }
 

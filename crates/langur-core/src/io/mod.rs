@@ -8,7 +8,10 @@ pub mod pipeline;
 pub mod writers;
 
 pub use fasta::{FastaRecord, StreamingFastaReader};
-pub use fastq::{FastqBatchReader, FastqChunk, FastqRec, PairedFastqBatchReader};
+pub use fastq::{
+    FastqBatchReader, FastqChunk, FastqReader, FastqRec, PairedFastqBatchReader, PairedFastqReader,
+    PairedSeqChunk, SeqChunk,
+};
 pub use pipeline::{
     finish_quant_from_counts, probe_strand_and_adapters_paired,
     probe_strand_and_adapters_paired_with_counts, probe_strand_and_adapters_single,

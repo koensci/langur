@@ -11,8 +11,8 @@ use crate::delta::eb_posterior::EbPosteriorResult;
 use crate::delta::glm::GlmResult;
 use crate::delta::math::bh_fdr;
 use crate::error::{LangurError, Result};
-use flate2::write::GzEncoder;
 use flate2::Compression;
+use genomics_core::io::bgzf::BgzfWriter;
 use rustc_hash::FxHashMap;
 use std::fmt::Write as FmtWrite;
 use std::fs::File;
@@ -336,7 +336,7 @@ pub fn write_gene_summary_gz_full(
         source,
     })?;
     let bw = BufWriter::with_capacity(512 * 1024, file);
-    let mut enc = GzEncoder::new(bw, Compression::fast());
+    let mut enc = BgzfWriter::new(bw, Compression::fast());
 
     let dge_map: Option<FxHashMap<&str, &DgeResult>> = dge_results.map(|slice| {
         let mut m = FxHashMap::with_capacity_and_hasher(slice.len(), Default::default());
@@ -415,8 +415,7 @@ pub fn write_gene_summary_gz_full(
         line.push('\n');
         enc.write_all(line.as_bytes())?;
     }
-    let mut bw = enc.finish()?;
-    bw.flush()?;
+    let _ = enc.finish()?;
     Ok(())
 }
 
