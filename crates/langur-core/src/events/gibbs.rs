@@ -3161,6 +3161,7 @@ pub fn sample_complex_event_gibbs(
             gene_id,
             node_1based,
             None,
+            None,
         );
     }
     sample_complex_event_gibbs_large_fallback(
@@ -3207,12 +3208,13 @@ pub(crate) fn sample_complex_event_gibbs_runs(
         gene_id,
         node_1based,
         None,
+        None,
     )
 }
 
 /// Internal entry point operating directly on flat run-encoded [`AmbigRuns`] with zero conversion,
 /// optionally reusing a pre-built [`DenomPlan`] from `solve_local_path_em` (or building one once
-/// when `ambig.groups.len() >= 4`).
+/// when `ambig.groups.len() >= 4`) and an optional per-path Poisson upper rate cap (`rate_max`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn sample_complex_event_gibbs_runs_with_plan(
     inc: &[ReducedPath],
@@ -3227,6 +3229,7 @@ pub(crate) fn sample_complex_event_gibbs_runs_with_plan(
     gene_id: u32,
     node_1based: u32,
     plan: Option<&mut DenomPlan>,
+    rate_max: Option<&[f64]>,
 ) -> Option<GibbsPosteriorSummary> {
     let n_inc = inc.len();
     let n_exc = exc.len();
@@ -3316,20 +3319,34 @@ pub(crate) fn sample_complex_event_gibbs_runs_with_plan(
 
         // Step 2: Sample path expression rates with exact rate = eff_len[p]:
         //   theta_p = Gamma(alpha_p + z_p, scale = 1.0) / eff_len[p]
-        let theta_sum = rng.sample_theta_slice(
+        // Optional per-path Poisson upper rate cap (`rate_max`) keeps Gibbs draws consistent
+        // with the capped local EM point estimate under strong shared-trunk coverage gradients.
+        let mut theta_sum = rng.sample_theta_slice(
             &inc_prior,
             &counts[..n_inc],
             &eff_len[..n_inc],
             &mut theta[..n_inc],
             0.0,
         );
-        let theta_sum = rng.sample_theta_slice(
+        theta_sum = rng.sample_theta_slice(
             &exc_prior,
             &counts[n_inc..],
             &eff_len[n_inc..],
             &mut theta[n_inc..],
             theta_sum,
         );
+        if let Some(rm) = rate_max {
+            let mut capped_any = false;
+            for (th, &cap) in theta.iter_mut().zip(rm.iter()) {
+                if *th > cap {
+                    *th = cap;
+                    capped_any = true;
+                }
+            }
+            if capped_any {
+                theta_sum = theta.iter().copied().sum();
+            }
+        }
 
         let mut pi_needs_sanitize = false;
         if theta_sum > 0.0 && theta_sum.is_finite() {

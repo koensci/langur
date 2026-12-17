@@ -1206,13 +1206,39 @@ fn quantify_spliced_node(
     let span = (max_v - min_v) as usize + 1;
     let mut inc_nodes = vec![false; span];
     let mut exc_nodes = vec![false; span];
+    let mut init_left_anchors = vec![false; span];
+    let mut init_right_anchors = vec![false; span];
     for e in &inc_edges {
         inc_nodes[(e.src - min_v) as usize] = true;
         inc_nodes[(e.dst - min_v) as usize] = true;
+        if e.src < node {
+            init_left_anchors[(e.src - min_v) as usize] = true;
+        }
+        if e.dst < node {
+            init_left_anchors[(e.dst - min_v) as usize] = true;
+        }
+        if e.src > node {
+            init_right_anchors[(e.src - min_v) as usize] = true;
+        }
+        if e.dst > node {
+            init_right_anchors[(e.dst - min_v) as usize] = true;
+        }
     }
     for e in &exc_edges {
         exc_nodes[(e.src - min_v) as usize] = true;
         exc_nodes[(e.dst - min_v) as usize] = true;
+        if e.src < node {
+            init_left_anchors[(e.src - min_v) as usize] = true;
+        }
+        if e.dst < node {
+            init_left_anchors[(e.dst - min_v) as usize] = true;
+        }
+        if e.src > node {
+            init_right_anchors[(e.src - min_v) as usize] = true;
+        }
+        if e.dst > node {
+            init_right_anchors[(e.dst - min_v) as usize] = true;
+        }
     }
 
     let mut left_cands: Vec<PathEdge> = Vec::new();
@@ -1230,38 +1256,75 @@ fn quantify_spliced_node(
     left_cands.sort_unstable_by(|a, b| b.dst.cmp(&a.dst).then_with(|| a.src.cmp(&b.src)));
     right_cands.sort_unstable_by(|a, b| a.src.cmp(&b.src).then_with(|| a.dst.cmp(&b.dst)));
 
-    let mut bridge_edges: Vec<PathEdge> = Vec::new();
-    // Left outward sweep: propagate from `node - 1` down to `min_v + 1`
+    // Left outward sweep: propagate from `node - 1` down to `min_v + 1`, deferring graph
+    // insertion until exact bubble-closure pruning removes dead-end open tails (e.g., 5'-UTR
+    // TSS ladders that never reconnect to an initial left anchor).
+    let mut left_swept: Vec<(PathEdge, bool, bool)> = Vec::new();
     for e in left_cands {
         let dst_off = (e.dst - min_v) as usize;
         let touches_inc = inc_nodes[dst_off];
         let touches_exc = exc_nodes[dst_off];
         if touches_inc {
-            inc_edges.push(e);
             inc_nodes[(e.src - min_v) as usize] = true;
         }
         if touches_exc {
-            exc_edges.push(e);
             exc_nodes[(e.src - min_v) as usize] = true;
         }
         if touches_inc || touches_exc {
-            bridge_edges.push(e);
+            left_swept.push((e, touches_inc, touches_exc));
         }
     }
-    // Right outward sweep: propagate from `node + 1` up to `max_v - 1`
+    // Right outward sweep: propagate from `node + 1` up to `max_v - 1`, deferring graph
+    // insertion until exact right bubble-closure pruning removes dead-end downstream tails.
+    let mut right_swept: Vec<(PathEdge, bool, bool)> = Vec::new();
     for e in right_cands {
         let src_off = (e.src - min_v) as usize;
         let touches_inc = inc_nodes[src_off];
         let touches_exc = exc_nodes[src_off];
         if touches_inc {
-            inc_edges.push(e);
             inc_nodes[(e.dst - min_v) as usize] = true;
         }
         if touches_exc {
-            exc_edges.push(e);
             exc_nodes[(e.dst - min_v) as usize] = true;
         }
         if touches_inc || touches_exc {
+            right_swept.push((e, touches_inc, touches_exc));
+        }
+    }
+
+    let mut bridge_edges: Vec<PathEdge> = Vec::new();
+    // Exact left bubble-closure check: because the graph is a DAG (src < dst), a single pass in
+    // ascending `src` order keeps precisely the swept left bridges reachable from an initial
+    // left anchor (`init_left_anchors`), pruning any dead-end open upstream tail.
+    left_swept.sort_unstable_by_key(|(e, _, _)| (e.src, e.dst));
+    let mut reaches_left_anchor = init_left_anchors;
+    for (e, touches_inc, touches_exc) in left_swept {
+        if reaches_left_anchor[(e.src - min_v) as usize] {
+            reaches_left_anchor[(e.dst - min_v) as usize] = true;
+            if touches_inc {
+                inc_edges.push(e);
+            }
+            if touches_exc {
+                exc_edges.push(e);
+            }
+            bridge_edges.push(e);
+        }
+    }
+    // Exact right bubble-closure check (exact mirror): a single pass in descending `dst` order
+    // keeps precisely the swept right bridges that can reach an initial right anchor.
+    right_swept.sort_unstable_by(|(a, _, _), (b, _, _)| {
+        b.dst.cmp(&a.dst).then_with(|| b.src.cmp(&a.src))
+    });
+    let mut reaches_right_anchor = init_right_anchors;
+    for (e, touches_inc, touches_exc) in right_swept {
+        if reaches_right_anchor[(e.dst - min_v) as usize] {
+            reaches_right_anchor[(e.src - min_v) as usize] = true;
+            if touches_inc {
+                inc_edges.push(e);
+            }
+            if touches_exc {
+                exc_edges.push(e);
+            }
             bridge_edges.push(e);
         }
     }
@@ -1292,12 +1355,18 @@ fn quantify_spliced_node(
     let mut ambig_groups = AmbigRuns::new();
     let mut cur_runs: Vec<(u16, u16)> = Vec::new();
     let mut scratch_ids: Vec<u16> = Vec::new();
+    let mut uniq_eff_len = vec![0.0f64; n_tot];
+    let mut min_event_edge_rhi = vec![f64::INFINITY; n_tot];
+    let mut min_event_edge_cl = vec![(0.0f64, 0.0f64); n_tot];
     let mut ambig_read_sum = 0.0f64;
+    let mut ambig_eff_len_sum = 0.0f64;
 
     for e in &local_edges {
         // Scale both `count` and `eff_len` on edges touching `node` by `inc_var_scale` so
         // `count / eff_len` (and hence mean PSI) is invariant while path counts enter EM/Gibbs
         // on the independent-read scale (preserving unscaled `local_edges` for column 14 `Edges`).
+        let is_event_edge =
+            e.src == node || e.dst == node || (e.src < node && node < e.dst);
         let edge_scale = if e.src == node || e.dst == node {
             inc_var_scale
         } else {
@@ -1309,7 +1378,7 @@ fn quantify_spliced_node(
         let mut run_lo = 0u16;
         let mut run_hi = 0u16;
         let mut num_compat = 0usize;
-        for (pi, p) in inc_paths.iter_mut().enumerate() {
+        for (pi, p) in inc_paths.iter().enumerate() {
             if p.contains_edge(e.src, e.dst) {
                 let pid16 = pi as u16;
                 num_compat += 1;
@@ -1323,10 +1392,9 @@ fn quantify_spliced_node(
                     run_lo = pid16;
                     run_hi = pid16 + 1;
                 }
-                p.eff_len += eff_l;
             }
         }
-        for (pi, p) in exc_paths.iter_mut().enumerate() {
+        for (pi, p) in exc_paths.iter().enumerate() {
             if p.contains_edge(e.src, e.dst) {
                 let pid16 = (n_inc + pi) as u16;
                 num_compat += 1;
@@ -1340,23 +1408,66 @@ fn quantify_spliced_node(
                     run_lo = pid16;
                     run_hi = pid16 + 1;
                 }
-                p.eff_len += eff_l;
             }
         }
         if num_compat == 1 {
             let pid = run_lo as usize;
+            uniq_eff_len[pid] += eff_l;
             if pid < n_inc {
                 inc_paths[pid].count += eff_c;
+                inc_paths[pid].eff_len += eff_l;
             } else {
                 exc_paths[pid - n_inc].count += eff_c;
+                exc_paths[pid - n_inc].eff_len += eff_l;
             }
-        } else if num_compat > 1 && eff_c > 0.0 {
-            ambig_read_sum += eff_c;
-            if cur_runs.is_empty() {
-                ambig_groups.add_single_run_merged(run_lo, run_hi, eff_c);
+        } else if num_compat > 1 && num_compat < n_tot {
+            // Exclude universally shared edges (`num_compat == n_tot`) from `eff_len` and
+            // `ambig_groups` (while preserving them in `local_edges` for column 14 `Edges`):
+            // an edge present on every inclusion and exclusion path carries zero differential
+            // information between paths.
+            let event_edge_rhi = if is_event_edge && eff_l > 0.0 {
+                let ec = eff_c.max(0.0);
+                Some((ec, (ec + 4.0 * ec.sqrt() + 6.0) / eff_l))
             } else {
-                cur_runs.push((run_lo, run_hi));
-                ambig_groups.add_runs_merged(&cur_runs, num_compat, eff_c, &mut scratch_ids);
+                None
+            };
+            for &(lo, hi) in &cur_runs {
+                for pid in (lo as usize)..(hi as usize) {
+                    if pid < n_inc {
+                        inc_paths[pid].eff_len += eff_l;
+                    } else {
+                        exc_paths[pid - n_inc].eff_len += eff_l;
+                    }
+                    if let Some((ec, r_hi)) = event_edge_rhi {
+                        if r_hi < min_event_edge_rhi[pid] {
+                            min_event_edge_rhi[pid] = r_hi;
+                            min_event_edge_cl[pid] = (ec, eff_l);
+                        }
+                    }
+                }
+            }
+            for pid in (run_lo as usize)..(run_hi as usize) {
+                if pid < n_inc {
+                    inc_paths[pid].eff_len += eff_l;
+                } else {
+                    exc_paths[pid - n_inc].eff_len += eff_l;
+                }
+                if let Some((ec, r_hi)) = event_edge_rhi {
+                    if r_hi < min_event_edge_rhi[pid] {
+                        min_event_edge_rhi[pid] = r_hi;
+                        min_event_edge_cl[pid] = (ec, eff_l);
+                    }
+                }
+            }
+            if eff_c > 0.0 {
+                ambig_read_sum += eff_c;
+                ambig_eff_len_sum += eff_l;
+                if cur_runs.is_empty() {
+                    ambig_groups.add_single_run_merged(run_lo, run_hi, eff_c);
+                } else {
+                    cur_runs.push((run_lo, run_hi));
+                    ambig_groups.add_runs_merged(&cur_runs, num_compat, eff_c, &mut scratch_ids);
+                }
             }
         }
     }
@@ -1367,6 +1478,60 @@ fn quantify_spliced_node(
             p.eff_len = 1.0;
         }
     }
+
+    // Layer 2 (defense-in-depth): compute a conservative per-path Poisson upper rate cap when
+    // ambiguous shared edges are present:
+    //   - Paths with unique edges (`uniq_eff_len[p] > 0.0`) are bounded strictly by their own
+    //     unique edges (so downstream APA coverage drops on shared bridges never crush a
+    //     high-coverage path).
+    //   - Paths with zero unique edges (`uniq_eff_len[p] == 0.0`) are bounded ONLY by their
+    //     tightest event-defining edge (touching or skipping `node`), preventing a combinatorial
+    //     path traversing a 1-read splice junction from stealing a 1,500-read upstream constitutive
+    //     edge while leaving balanced combinatorial K3+ paths completely uncapped.
+    let rate_max: Option<Vec<f64>> = if !ambig_groups.is_empty() {
+        let all_have_uniq = uniq_eff_len.iter().all(|&l| l > 0.0);
+        let g_est = if all_have_uniq && ambig_eff_len_sum > 0.0 {
+            let sum_u_rate: f64 = inc_paths
+                .iter()
+                .chain(exc_paths.iter())
+                .zip(uniq_eff_len.iter())
+                .map(|(p, &lu)| p.count.max(0.0) / lu)
+                .sum();
+            if sum_u_rate >= 10.0 {
+                ((ambig_read_sum / ambig_eff_len_sum) / sum_u_rate).clamp(1.0, 20.0)
+            } else {
+                1.0
+            }
+        } else {
+            1.0
+        };
+        let bounds: Vec<f64> = inc_paths
+            .iter()
+            .chain(exc_paths.iter())
+            .enumerate()
+            .map(|(idx, p)| {
+                let lu = uniq_eff_len[idx];
+                if lu > 0.0 {
+                    let u_p = p.count.max(0.0);
+                    let l_s = (p.eff_len - lu).max(0.0);
+                    let scale = (lu + g_est * l_s) / p.eff_len;
+                    (scale * u_p + 4.0 * u_p.sqrt() + 6.0) / lu
+                } else {
+                    let (ce, le) = min_event_edge_cl[idx];
+                    if le > 0.0 {
+                        let l_s = (p.eff_len - le).max(0.0);
+                        let scale = (le + g_est * l_s) / p.eff_len;
+                        (scale * ce + 4.0 * ce.sqrt() + 6.0) / le
+                    } else {
+                        f64::INFINITY
+                    }
+                }
+            })
+            .collect();
+        Some(bounds)
+    } else {
+        None
+    };
 
     // Run local EM (neutral EM for binary K_1 events; optional VBEM for complex K_n >= 2 events),
     // building a shared DenomPlan once when G >= 4 so complex Gibbs reuses it without rebuilding.
@@ -1381,6 +1546,7 @@ fn quantify_spliced_node(
         vb_prior,
         750,
         denom_plan.as_mut(),
+        rate_max.as_deref(),
     );
 
     for i in 0..n_inc {
@@ -1412,8 +1578,13 @@ fn quantify_spliced_node(
             gene_id,
             (node as u32) + 1,
             denom_plan.as_mut(),
+            rate_max.as_deref(),
         ) {
-            (gs.ci_lo, gs.ci_hi, gs.inf_var)
+            if rate_max.is_some() {
+                (gs.ci_lo.min(psi), gs.ci_hi.max(psi), gs.inf_var)
+            } else {
+                (gs.ci_lo, gs.ci_hi, gs.inf_var)
+            }
         } else {
             let (lo, hi) = beta_posterior_ci_90(psi, n_eff_var);
             let iv = compute_inferential_var(
@@ -1767,10 +1938,11 @@ fn solve_local_path_em(
     vb_prior: Option<f64>,
     max_iters: usize,
 ) -> (Vec<f64>, Vec<f64>) {
-    solve_local_path_em_with_plan(inc, exc, ambig, vb_prior, max_iters, None)
+    solve_local_path_em_with_plan(inc, exc, ambig, vb_prior, max_iters, None, None)
 }
 
-/// Solve local splice-graph path proportions reusing an optional caller-owned [`DenomPlan`].
+/// Solve local splice-graph path proportions reusing an optional caller-owned [`DenomPlan`]
+/// and an optional per-path Poisson upper rate cap (`rate_max`).
 fn solve_local_path_em_with_plan(
     inc: &[ReducedPath],
     exc: &[ReducedPath],
@@ -1778,6 +1950,7 @@ fn solve_local_path_em_with_plan(
     vb_prior: Option<f64>,
     max_iters: usize,
     mut plan: Option<&mut DenomPlan>,
+    rate_max: Option<&[f64]>,
 ) -> (Vec<f64>, Vec<f64>) {
     let n_inc = inc.len();
     let n_tot = n_inc + exc.len();
@@ -1823,13 +1996,20 @@ fn solve_local_path_em_with_plan(
 
     if let Some(a0) = vb_prior {
         let mut s = 0.0;
-        for ((out_v, &c), &el) in psi.iter_mut().zip(&counts).zip(&eff_len) {
+        for (p, ((out_v, &c), &el)) in psi.iter_mut().zip(&counts).zip(&eff_len).enumerate() {
             let alpha = a0 + c.max(0.0);
-            let v = if alpha > 1e-12 {
+            let mut v = if alpha > 1e-12 {
                 digamma(alpha).exp() / el
             } else {
                 0.0
             };
+            if let Some(rm) = rate_max {
+                if let Some(&cap) = rm.get(p) {
+                    if v > cap {
+                        v = cap;
+                    }
+                }
+            }
             *out_v = v;
             s += v;
         }
@@ -1859,13 +2039,20 @@ fn solve_local_path_em_with_plan(
             }
 
             let mut s = 0.0;
-            for ((out_v, &c), &el) in psi.iter_mut().zip(&counts).zip(&eff_len) {
+            for (p, ((out_v, &c), &el)) in psi.iter_mut().zip(&counts).zip(&eff_len).enumerate() {
                 let alpha = a0 + c.max(0.0);
-                let v = if alpha > 1e-12 {
+                let mut v = if alpha > 1e-12 {
                     digamma(alpha).exp() / el
                 } else {
                     0.0
                 };
+                if let Some(rm) = rate_max {
+                    if let Some(&cap) = rm.get(p) {
+                        if v > cap {
+                            v = cap;
+                        }
+                    }
+                }
                 *out_v = v;
                 s += v;
             }
@@ -1887,8 +2074,15 @@ fn solve_local_path_em_with_plan(
         }
     } else {
         let mut s = 0.0;
-        for ((out_v, &c), &el) in psi.iter_mut().zip(&counts).zip(&eff_len) {
-            let v = c.max(0.0) / el;
+        for (p, ((out_v, &c), &el)) in psi.iter_mut().zip(&counts).zip(&eff_len).enumerate() {
+            let mut v = c.max(0.0) / el;
+            if let Some(rm) = rate_max {
+                if let Some(&cap) = rm.get(p) {
+                    if v > cap {
+                        v = cap;
+                    }
+                }
+            }
             *out_v = v;
             s += v;
         }
@@ -1918,8 +2112,15 @@ fn solve_local_path_em_with_plan(
             }
 
             let mut s = 0.0;
-            for ((out_v, &c), &el) in psi.iter_mut().zip(&counts).zip(&eff_len) {
-                let v = c.max(0.0) / el;
+            for (p, ((out_v, &c), &el)) in psi.iter_mut().zip(&counts).zip(&eff_len).enumerate() {
+                let mut v = c.max(0.0) / el;
+                if let Some(rm) = rate_max {
+                    if let Some(&cap) = rm.get(p) {
+                        if v > cap {
+                            v = cap;
+                        }
+                    }
+                }
                 *out_v = v;
                 s += v;
             }
@@ -2339,7 +2540,9 @@ mod tests {
         assert_eq!(ev.exc_paths[0].0, vec![15, 34]);
 
         // Case 2: add alt-TSS edge 1 -> 18 (0-based 0 -> 17, 40 reads) so min_v = 1 and
-        // (14, 15) lies inside [1, 34]. Both inc and exc must share (14, 15) symmetrically!
+        // (14, 15) lies inside [1, 34]. Because node 14 cannot reach any initial left anchor
+        // ({1, 15, 17}), exact bubble-closure pruning drops the dead-end edge (14, 15) cleanly
+        // so both inc and exc start symmetrically at 15 and PSI stays > 0.99.
         let mut edges_tss = edges.clone();
         edges_tss.push(PathEdge {
             src: 0,
@@ -2353,14 +2556,315 @@ mod tests {
         let psi2 = ev2.psi.expect("valid PSI with alt-TSS");
         assert!(
             psi2 > 0.99,
-            "expected PSI > 0.99 with alt-TSS + shared (14,15), got {psi2:.4} (inc={:?}, exc={:?})",
+            "expected PSI > 0.99 with alt-TSS + pruned dead-end (14,15), got {psi2:.4} (inc={:?}, exc={:?})",
             ev2.inc_paths,
             ev2.exc_paths
         );
         assert!(
-            ev2.inc_paths.iter().any(|(p, _)| p.first().copied() == Some(14) && p.last().copied() == Some(34)),
-            "expected inclusion path starting at 14 sharing (14,15), got {:?}",
+            ev2.inc_paths.iter().all(|(p, _)| !p.contains(&14))
+                && ev2.exc_paths.iter().all(|(p, _)| !p.contains(&14)),
+            "dead-end upstream node 14 should be pruned from inc/exc paths: inc={:?}, exc={:?}",
+            ev2.inc_paths,
+            ev2.exc_paths
+        );
+        assert!(
             ev2.inc_paths
+                .iter()
+                .any(|(p, _)| p.first().copied() == Some(15) && p.last().copied() == Some(34)),
+            "expected inclusion path starting at 15 and ending at 34, got {:?}",
+            ev2.inc_paths
+        );
+    }
+
+    #[test]
+    fn test_ctnnb1_node17_open_tss_ladder_and_shared_trunk() {
+        // Reproduce the exact CTNNB1 (ENSG00000168036.21) Node 17 (AD, 0-based index 16)
+        // empirical graphs from EF_NT_1 and EV_N_1 where an unclosed 5'-UTR TSS ladder
+        // (8..15 -> 16) plus a 1..3.4-read long-range upstream edge (7 -> 27) and a 1-read
+        // downstream edge (17 -> 38) previously caused EM/Gibbs to drop PSI from ~0.99 to
+        // 0.40–0.52.
+        let (gene, nodes) = make_dummy_gene_and_nodes(40);
+        let cfg = EventConfig::default();
+
+        // Build EF_NT_1 (1-based nodes mapped to 0-based indices by subtracting 1)
+        let build_ctnnb1_edges = |c_7_27: f64, include_8_10: bool| -> Vec<PathEdge> {
+            let mut edges = vec![
+                // Initial inclusion edges around 1-based node 17 (0-based 16)
+                PathEdge { src: 15, dst: 16, count: 1192.4, eff_len: 1.0 }, // 16-17
+                PathEdge { src: 16, dst: 26, count: 1103.1, eff_len: 1.0 }, // 17-27
+                PathEdge { src: 16, dst: 37, count: 1.0, eff_len: 1.0 },    // 17-38
+                // Initial exclusion edges skipping 1-based node 17
+                PathEdge { src: 15, dst: 26, count: 8.9, eff_len: 1.0 },    // 16-27
+                PathEdge { src: 6, dst: 26, count: c_7_27, eff_len: 1.0 },  // 7-27
+                // Unclosed 5'-UTR TSS ladder 10-11..15-16 (never reconnects to node 7)
+                PathEdge { src: 14, dst: 15, count: 1201.9, eff_len: 1.0 }, // 15-16
+                PathEdge { src: 13, dst: 14, count: 402.0, eff_len: 1.0 },  // 14-15
+                PathEdge { src: 12, dst: 13, count: 171.3, eff_len: 1.0 },  // 13-14
+                PathEdge { src: 11, dst: 12, count: 15.4, eff_len: 1.0 },   // 12-13
+                PathEdge { src: 10, dst: 11, count: 13.3, eff_len: 1.0 },   // 11-12
+                PathEdge { src: 9, dst: 10, count: 2.0, eff_len: 1.0 },     // 10-11
+            ];
+            if include_8_10 {
+                // Additional EV_N_1 open TSS ladder rungs (8-9, 9-10)
+                edges.push(PathEdge { src: 8, dst: 9, count: 0.9, eff_len: 1.0 }); // 9-10
+                edges.push(PathEdge { src: 7, dst: 8, count: 0.9, eff_len: 1.0 }); // 8-9
+            }
+            // High-coverage constitutive downstream trunk 27-28..37-38 (0-based 26..37)
+            for u in 26u16..37u16 {
+                edges.push(PathEdge {
+                    src: u,
+                    dst: u + 1,
+                    count: 1033.0,
+                    eff_len: 1.0,
+                });
+            }
+            edges.sort_unstable_by_key(|e| (e.src, e.dst));
+            edges
+        };
+
+        for (label, c_7_27, include_8_10) in [
+            ("EF_NT_1", 1.0, false),
+            ("EV_N_1", 3.4, true),
+        ] {
+            let edges = build_ctnnb1_edges(c_7_27, include_8_10);
+            let ev = quantify_spliced_node(
+                0,
+                &gene,
+                &nodes,
+                &edges,
+                1201.9,
+                16, // 1-based node 17
+                EdgeMotif::AD,
+                0.0,
+                &cfg,
+            );
+            let psi = ev.psi.expect("valid PSI");
+            let ci_lo = ev.ci_lo.expect("valid ci_lo");
+            let ci_hi = ev.ci_hi.expect("valid ci_hi");
+            assert!(
+                psi > 0.98,
+                "{label}: expected PSI > 0.98, got {psi:.4} [{ci_lo:.4}, {ci_hi:.4}] (inc={:?}, exc={:?})",
+                ev.inc_paths,
+                ev.exc_paths
+            );
+            assert!(
+                ci_lo <= psi && psi <= ci_hi,
+                "{label}: expected ci_lo ({ci_lo:.4}) <= psi ({psi:.4}) <= ci_hi ({ci_hi:.4})"
+            );
+            // Open TSS-ladder nodes (1-based 8..=15) must never appear in inc_paths or exc_paths
+            for (p, _) in ev.inc_paths.iter().chain(ev.exc_paths.iter()) {
+                assert!(
+                    p.iter().all(|&v| !(8..=15).contains(&v)),
+                    "{label}: open TSS-ladder node leaked into path {p:?}"
+                );
+            }
+            // Path starting at 1-based node 7 (7-27-...) must have weight < 0.01
+            let w_7: f64 = ev
+                .exc_paths
+                .iter()
+                .filter(|(p, _)| p.first().copied() == Some(7))
+                .map(|&(_, w)| w)
+                .sum();
+            assert!(
+                w_7 < 0.01,
+                "{label}: expected path 7-27-... weight < 0.01, got {w_7:.4} (exc={:?})",
+                ev.exc_paths
+            );
+        }
+    }
+
+    #[test]
+    fn test_3prime_coverage_gradient_shared_trunk_rate_cap() {
+        // Closed bubble with 3x 3'-coverage bias on a long constitutive downstream trunk:
+        //   16-17: 600, 17-27: 600, 16-27: 5, 7-27: 1.0, plus a 1-read downstream closing edge
+        //   (both 17-42 closing all 15 edges 27..42 and 17-38 closing 11 edges 27..38) with
+        //   downstream constitutive edges 27..42 at 1,800 reads/edge.
+        // Without Layer 2 rate capping, EM/Gibbs dump ~30% weight onto 16-27 and 7-27 (PSI ~0.70).
+        let (gene, nodes) = make_dummy_gene_and_nodes(45);
+        let cfg = EventConfig::default();
+
+        for (label, right_anchor_1based) in [("17-42_15edges", 42u16), ("17-38_11edges", 38u16)] {
+            let mut edges = vec![
+                PathEdge { src: 15, dst: 16, count: 600.0, eff_len: 1.0 }, // 16-17
+                PathEdge { src: 16, dst: 26, count: 600.0, eff_len: 1.0 }, // 17-27
+                PathEdge { src: 15, dst: 26, count: 5.0, eff_len: 1.0 },   // 16-27
+                PathEdge { src: 6, dst: 26, count: 1.0, eff_len: 1.0 },    // 7-27
+                PathEdge {
+                    src: 16,
+                    dst: right_anchor_1based - 1,
+                    count: 1.0,
+                    eff_len: 1.0,
+                },
+            ];
+            // 15 downstream constitutive edges 27..42 (0-based 26..41) at 1,800 reads/edge (3x bias)
+            for u in 26u16..41u16 {
+                edges.push(PathEdge {
+                    src: u,
+                    dst: u + 1,
+                    count: 1800.0,
+                    eff_len: 1.0,
+                });
+            }
+            edges.sort_unstable_by_key(|e| (e.src, e.dst));
+
+            let ev = quantify_spliced_node(
+                0,
+                &gene,
+                &nodes,
+                &edges,
+                1800.0,
+                16, // 1-based node 17
+                EdgeMotif::AD,
+                0.0,
+                &cfg,
+            );
+            let psi = ev.psi.expect("valid PSI");
+            let ci_lo = ev.ci_lo.expect("valid ci_lo");
+            let ci_hi = ev.ci_hi.expect("valid ci_hi");
+            assert!(
+                psi > 0.97,
+                "{label}: expected PSI > 0.97 under 3x 3'-gradient, got {psi:.4} [{ci_lo:.4}, {ci_hi:.4}] (inc={:?}, exc={:?})",
+                ev.inc_paths,
+                ev.exc_paths
+            );
+            assert!(
+                ci_lo <= psi && psi <= ci_hi,
+                "{label}: expected ci_lo ({ci_lo:.4}) <= psi ({psi:.4}) <= ci_hi ({ci_hi:.4})"
+            );
+        }
+    }
+
+    #[test]
+    fn test_k3_zero_unique_edges_path_remains_uncapped() {
+        // Combinatorial K_3 event around 0-based node 2 (1-based node 3) with 2 upstream donors
+        // (0, 1) and 2 downstream acceptors (3, 4):
+        //   - Inclusion edges: 0->2 (500), 1->2 (500), 2->3 (500), 2->4 (500)
+        //     => 4 inclusion paths [0,2,3], [0,2,4], [1,2,3], [1,2,4], EVERY edge shared by 2
+        //        paths, so all 4 inclusion paths have `uniq_eff_len == 0.0` (`u_p == 0`).
+        //   - Exclusion edges: 0->3 (500), 1->4 (500)
+        //     => 2 exclusion paths [0,3], [1,4], each with `uniq_eff_len == 1.0` (`u_p == 500`),
+        //        so `rate_max` is `Some(...)` with finite caps on exc paths and `f64::INFINITY`
+        //        on all 4 zero-unique-edge inc paths.
+        // True rates: sum(inc) = 4 * 250 = 1000, sum(exc) = 2 * 500 = 1000 => PSI = 0.50.
+        // If zero-unique-edge paths were mistakenly capped at `6.0`, PSI would collapse to ~0.023.
+        let (gene, nodes) = make_dummy_gene_and_nodes(6);
+        let cfg = EventConfig::default();
+
+        let mut edges = vec![
+            PathEdge { src: 0, dst: 2, count: 500.0, eff_len: 1.0 },
+            PathEdge { src: 1, dst: 2, count: 500.0, eff_len: 1.0 },
+            PathEdge { src: 2, dst: 3, count: 500.0, eff_len: 1.0 },
+            PathEdge { src: 2, dst: 4, count: 500.0, eff_len: 1.0 },
+            PathEdge { src: 0, dst: 3, count: 500.0, eff_len: 1.0 },
+            PathEdge { src: 1, dst: 4, count: 500.0, eff_len: 1.0 },
+        ];
+        edges.sort_unstable_by_key(|e| (e.src, e.dst));
+
+        let ev = quantify_spliced_node(0, &gene, &nodes, &edges, 500.0, 2, EdgeMotif::CE, 0.0, &cfg);
+        let psi = ev.psi.expect("valid PSI");
+        let ci_lo = ev.ci_lo.expect("valid ci_lo");
+        let ci_hi = ev.ci_hi.expect("valid ci_hi");
+        assert_eq!(ev.inc_paths.len(), 4);
+        assert_eq!(ev.exc_paths.len(), 2);
+        assert!(
+            (psi - 0.50).abs() < 0.02,
+            "zero-unique-edge K3+ inc paths must remain uncapped (~0.50), got {psi:.4} (inc={:?}, exc={:?})",
+            ev.inc_paths,
+            ev.exc_paths
+        );
+        assert!(
+            ci_lo <= psi && psi <= ci_hi,
+            "expected ci_lo ({ci_lo:.4}) <= psi ({psi:.4}) <= ci_hi ({ci_hi:.4})"
+        );
+    }
+
+    #[test]
+    fn test_zero_unique_edge_path_respects_shared_bottleneck_edge() {
+        // Empirical GM12878 edge graph from ENSG00000175061.21 Node 13 (CE, 0-based 12):
+        //   - Huge upstream constitutive edge 10-11 (1578.9 reads) shared by inc and exc.
+        //   - Local junctions around node 13 are balanced (~5 inc vs 6.3 exc):
+        //     10-13: 1.3, 11-13: 4.7, 13-14: 4.1, 14-15: 4.6, 14-19: 1.6, 15-19: 2.6, 11-19: 6.3.
+        //   - None of the 4 inc paths has a single-path unique edge, while exc (10-11-19) has
+        //     unique edge 11-19 (6.3). Without bottleneck-edge capping, capping only unique-edge
+        //     paths lets inc steal all 1,578.9 reads of 10-11 (flipping PSI from 0.015 to 0.946).
+        //     With bottleneck-edge capping, every inc path is bounded by its traversed low-count
+        //     junction (14-19 / 15-19 / 13-14), keeping PSI balanced (~0.56).
+        let (gene, nodes) = make_dummy_gene_and_nodes(22);
+        let cfg = EventConfig::default();
+
+        let mut edges = vec![
+            PathEdge { src: 9, dst: 10, count: 1578.9, eff_len: 1.0 },  // 10-11
+            PathEdge { src: 9, dst: 12, count: 1.3, eff_len: 1.0 },     // 10-13
+            PathEdge { src: 10, dst: 12, count: 4.7, eff_len: 1.0 },    // 11-13
+            PathEdge { src: 10, dst: 18, count: 6.3, eff_len: 1.0 },    // 11-19
+            PathEdge { src: 12, dst: 13, count: 4.1, eff_len: 1.0 },    // 13-14
+            PathEdge { src: 13, dst: 14, count: 4.6, eff_len: 1.0 },    // 14-15
+            PathEdge { src: 13, dst: 18, count: 1.6, eff_len: 1.0 },    // 14-19
+            PathEdge { src: 14, dst: 18, count: 2.6, eff_len: 1.0 },    // 15-19
+        ];
+        edges.sort_unstable_by_key(|e| (e.src, e.dst));
+
+        let ev = quantify_spliced_node(0, &gene, &nodes, &edges, 1578.9, 12, EdgeMotif::CE, 0.0, &cfg);
+        let psi = ev.psi.expect("valid PSI");
+        let ci_lo = ev.ci_lo.expect("valid ci_lo");
+        let ci_hi = ev.ci_hi.expect("valid ci_hi");
+        assert!(
+            psi > 0.30 && psi < 0.70,
+            "expected balanced PSI in (0.30, 0.70) despite 1578.9-read shared 10-11, got {psi:.4} [{ci_lo:.4}, {ci_hi:.4}] (inc={:?}, exc={:?})",
+            ev.inc_paths,
+            ev.exc_paths
+        );
+        assert!(
+            ci_lo <= psi && psi <= ci_hi,
+            "expected ci_lo ({ci_lo:.4}) <= psi ({psi:.4}) <= ci_hi ({ci_hi:.4})"
+        );
+    }
+
+    #[test]
+    fn test_downstream_shared_apa_drop_never_crushes_high_coverage_unique_edge() {
+        // Empirical GM12878 edge graph from ENSG00000140264.24 Node 14 (AA, 0-based 13):
+        //   - High-coverage unique exclusion edge 12-15: 2765.2 vs inclusion 12-14: 44.9 / 14-15: 80.9
+        //     (true PSI ~0.025).
+        //   - Shared downstream constitutive chain 15..27 (closed by 12-27: 0.8) undergoes a sharp
+        //     3'-APA coverage drop from 2,746 down to 10.8 at edge 25-26.
+        //   - Verify that the shared downstream drop at 25-26 NEVER crushes exc's unique-edge rate
+        //     bound (derived from 12-15: 2765.2), keeping PSI ~0.025 (< 0.05).
+        let (gene, nodes) = make_dummy_gene_and_nodes(30);
+        let cfg = EventConfig::default();
+
+        let mut edges = vec![
+            PathEdge { src: 11, dst: 12, count: 0.5, eff_len: 1.0 },    // 12-13
+            PathEdge { src: 11, dst: 13, count: 44.9, eff_len: 1.0 },   // 12-14
+            PathEdge { src: 11, dst: 14, count: 2765.2, eff_len: 1.0 }, // 12-15
+            PathEdge { src: 11, dst: 26, count: 0.8, eff_len: 1.0 },    // 12-27
+            PathEdge { src: 12, dst: 13, count: 9.9, eff_len: 1.0 },    // 13-14
+            PathEdge { src: 13, dst: 14, count: 80.9, eff_len: 1.0 },   // 14-15
+            PathEdge { src: 14, dst: 15, count: 2746.3, eff_len: 1.0 }, // 15-16
+            PathEdge { src: 15, dst: 16, count: 2600.6, eff_len: 1.0 }, // 16-17
+            PathEdge { src: 16, dst: 17, count: 2589.6, eff_len: 1.0 }, // 17-18
+            PathEdge { src: 17, dst: 18, count: 2553.2, eff_len: 1.0 }, // 18-19
+            PathEdge { src: 18, dst: 19, count: 2432.5, eff_len: 1.0 }, // 19-20
+            PathEdge { src: 19, dst: 20, count: 2425.4, eff_len: 1.0 }, // 20-21
+            PathEdge { src: 20, dst: 21, count: 745.4, eff_len: 1.0 },  // 21-22
+            PathEdge { src: 21, dst: 22, count: 128.5, eff_len: 1.0 },  // 22-23
+            PathEdge { src: 22, dst: 23, count: 25.8, eff_len: 1.0 },   // 23-24
+            PathEdge { src: 23, dst: 24, count: 13.3, eff_len: 1.0 },   // 24-25
+            PathEdge { src: 24, dst: 25, count: 10.8, eff_len: 1.0 },   // 25-26
+            PathEdge { src: 25, dst: 26, count: 18.6, eff_len: 1.0 },   // 26-27
+        ];
+        edges.sort_unstable_by_key(|e| (e.src, e.dst));
+
+        let ev = quantify_spliced_node(0, &gene, &nodes, &edges, 2765.2, 13, EdgeMotif::AA, 0.0, &cfg);
+        let psi = ev.psi.expect("valid PSI");
+        let ci_lo = ev.ci_lo.expect("valid ci_lo");
+        let ci_hi = ev.ci_hi.expect("valid ci_hi");
+        assert!(
+            psi < 0.05,
+            "shared downstream APA drop at 25-26 must not crush unique 12-15 (2765 reads): got PSI={psi:.4} [{ci_lo:.4}, {ci_hi:.4}]"
+        );
+        assert!(
+            ci_lo <= psi && psi <= ci_hi,
+            "expected ci_lo ({ci_lo:.4}) <= psi ({psi:.4}) <= ci_hi ({ci_hi:.4})"
         );
     }
 

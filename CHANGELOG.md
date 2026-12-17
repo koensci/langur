@@ -1,5 +1,17 @@
 # Changelog
 
+## v1.7.2
+
+Fixes a local splice-graph quantification bug where unclosed 5'-/3'-UTR bridge tails or strong 3'-coverage gradients across long shared constitutive trunks could hijack local EM/Gibbs path weights (e.g., `CTNNB1` Node 17 dropping from `~0.99` to `0.40–0.52` on 1–3 reads of a long-range skipping edge), while accelerating the `events` stage by **−21%** (`1.01 → 0.80 s` at `-t 8` on 10M PE GM12878) and keeping `.apa.gz`, `.gene.tpm.gz`, `.isoform.tpm.gz`, and `.jnc.gz` 100% SHA-256 bit-identical (`209/209` release tests, `0` Clippy/MSRV warnings, strict `-t` bitwise determinism).
+
+### Local Splice-Graph Topology & EM/Gibbs Robustness (`events/psi.rs`, `events/gibbs.rs`)
+* **Exact DAG bubble-closure pruning (`quantify_spliced_node`):** Buffers left/right outward bridge sweeps and retains only bridges reachable from initial anchor vertices (`src < node` ascending for left; `dst > node` descending for right), cleanly pruning dead-end open 5'-UTR TSS ladders and 3'-UTR APA tails while preserving all closed multi-exon skips (`LTBP2` `15..34`).
+* **Unique-edge + event-edge-bottleneck Poisson rate cap (`solve_local_path_em_with_plan`, `sample_complex_event_gibbs_runs_with_plan`):** Caps per-path EM/Gibbs rates using each path's gradient-aware Poisson upper bound anchored to its own unique edges (preventing downstream shared APA drops from crushing high-coverage unique edges) or, for zero-unique-edge combinatorial paths, its tightest event-defining edge (preventing 1-read junctions from stealing constitutive upstream/downstream trunks while leaving balanced `K3+` paths uncapped), preserving `ci_lo <= psi <= ci_hi` and 100% backwards-compatible `langur-core` public API.
+* **Universally-shared edge exclusion (`quantify_spliced_node`):** Excludes edges shared by every inclusion and exclusion path (`num_compat == n_tot`) from `eff_len` and `ambig_groups` (retaining them in column 14 `Edges`).
+* **Genome-wide verification (10M PE GM12878, GENCODE v50):** Across `200,825` quantified events (`Total_Reads >= 10`), median `|ΔPSI| = 0.0000`, `94.25%` exact-identical, p99 `|ΔPSI| = 0.0188`, and all top 10 shifts (`RACK1`, `PRDX1`, `FTH1`, `RPL31`, `HNRNPA1`, etc.) verified as genuine open-tail or shared-trunk artifact fixes.
+
+---
+
 ## v1.7.1
 
 Adopts **[`genomics-core 0.1.2`](https://crates.io/crates/genomics-core)**, **[`genomics-qc 0.1.2`](https://crates.io/crates/genomics-qc)**, and **[`genomics-anno 0.1.2`](https://crates.io/crates/genomics-anno)**: drops `statrs` completely in favor of pure-Rust stats, feature-gates `noodles` behind `langur-core`'s optional `default = ["bam"]` feature, enables zero-download built-in DepMap + lab *Mycoplasma*/viral/17-vector forensic QC by default in `langur quant` (with `--no-qc` opt-out and `-d/--db <.gann>` full override), and adds unified `langur cohort-qc` for 4-way cross-assay donor-identity kinship alongside `loris`, `spurfowl`, and `drongo` (`204/204` release tests, `0` Clippy/MSRV warnings, `0`-bit quant table drift).
