@@ -10,6 +10,8 @@
 
 `langur` unifies BAM-free *de novo* discovery (cryptic splice junctions, 6–36 bp microexons, and poly(A) cleavage sites), binary and complex local splicing ($\Psi$, including composite intronic polyadenylation `IPA`), PAS-anchored 3'-UTR APA, circular RNA back-splicing, gene/isoform TPMs, clinical/FFPE library QC, covariate-aware differential testing, ORF / 50-nt EJC & 3'-UTR dEJC NMD annotation with Splicing × DGE `Mechanism_Tag` coupling, and interactive reporting in a single deterministic executable with **100% bit-for-bit reproducibility across thread counts**.
 
+<br clear="right" />
+
 ![Langur BAM-free multi-modal architecture](docs/figures/fig1_overview.png)
 
 ### Why Langur?
