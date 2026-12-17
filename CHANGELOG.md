@@ -1,5 +1,20 @@
 # Changelog
 
+## v1.6.2
+
+Delivers a **drop-in, 100% bit-exact `-22.2%` wall-clock speedup at `-t 4` (`33.96 → 26.41 s` median; `-7.13 s`, `9/9`, `p = 0.0039` paired) and `-28.0%` at `-t 16` (`14.55 → 10.48 s`)** on `10M` PE `2×150 bp` GM12878 (`GENCODE v50`) across both standalone `langur quant` and joint `langur-core` callers (including `loris profile --emit-langur-quant`). Maintains **0 bitwise output differences** across all `.gz` outputs, **100% `.lidx` v2 binary index compatibility**, **100% backwards-compatible `langur-core` public API**, zero new dependencies, and `#![deny(unsafe_code)]` / `#![forbid(unsafe_code)]`.
+
+### Alignment, Seeding & Sequence Unpacking (`align_secs`: `23.46 → 20.06 s`, `−14.5%`)
+* **Anti-diagonal & `i8` difference-encoded banded Gotoh DP (`align/extend.rs`):** Replaces the row-wise 3×8 Kogge-Stone prefix-max DP with an anti-diagonal banded Gotoh kernel (`−1.12 s`) plus an exact `i8` difference-encoded banded Gotoh kernel (`−0.37 s`) and specialized clean-exon ungapped scan / shift screening (`−0.41 s`).
+* **Two-stage seeding & paired fast-path batching (`align/seed.rs`, `align/paired.rs`, `align/adapter.rs`):** Adds upfront branchless Pass-1 and selective Bloom Pass-2 candidate filling (`−0.51 s`), batches paired fast-path minimizer lookups in `try_fast_inline_pair` (`−0.48 s`), and caches per-candidate normal-loop pass status to accelerate deferred paired-end adapter rescue (`−0.49 s`).
+* **Fused clean-ACGT minimizer extraction & SIMD revcomp (`seq.rs`):** Fuses clean-ACGT verification into `w=8` minimizer extraction and vectorizes reverse-complement normalization (`−0.51 s`).
+
+### Post-Alignment Parallelism & VBEM (`vbem_secs`: `−42.0%`, `events_secs`: `−46.2%`)
+* **Degree-sorted SELL-4 parallel VBEM (`quant/vbem.rs`):** Reorganizes parallel VBEM SpMV layout/indexing/reductions (`−0.64 s`) and packs equivalence classes into degree-sorted SELL-4 processing 4 independent ECs per step (`−1.31 s`), cutting `vbem_secs` from `4.41 → 2.56 s` (`1.72×` faster).
+* **Intra-gene parallel event quantification (`events/psi.rs`):** Parallelizes independent per-node splicing quantification inside large genes (`−1.71 s`), cutting `events_secs` from `4.76 → 2.56 s` (`1.86×` faster).
+
+---
+
 ## v1.6.1
 
 Delivers **bit-exact peak physical footprint reductions across `quant` (−47.1% at 8T / −49.2% at 16T), `discover` (−31.7%), and `annotate` (−34.4%)**, **`-23.8%` faster `langur quant` post-alignment (`events` −32.8%, `vbem` −11.0%)**, **zero-overhead single-pass `langur-core` library hooks** enabling joint `Loris + Langur quant + novel-SJ/PAS` profiling from one alignment pass, **`SeedScratch` Pass-1 summary & `decoy_mins_fresh` flags**, and **configurable output gzip compression (`QuantConfig::gzip_level` / `langur quant --gzip-level`)**. Maintains **100% `.lidx` v2 binary index compatibility**, **0 bitwise output differences** on standalone subcommands, and `#![deny(unsafe_code)]` / `#![forbid(unsafe_code)]`.
