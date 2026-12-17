@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 mod cmd_annotate;
+mod cmd_cohort_qc;
 mod cmd_delta;
 mod cmd_discover;
 mod cmd_index;
@@ -52,6 +53,9 @@ enum Commands {
 
     /// Generate a self-contained PEP 723 Marimo reactive multi-modal report (.py) from <out>.manifest.json
     Report(cmd_report::ReportArgs),
+
+    /// Cross-assay cohort QC, pairwise donor-identity kinship, and sample-swap detection across .qc.tsv / .fp_sites.tsv.gz outputs
+    CohortQc(cmd_cohort_qc::CohortQcArgs),
 }
 
 fn main() -> ExitCode {
@@ -75,6 +79,7 @@ fn main() -> ExitCode {
         Commands::Delta(args) => cmd_delta::run(args),
         Commands::Annotate(args) => cmd_annotate::run(args),
         Commands::Report(args) => cmd_report::run(args),
+        Commands::CohortQc(args) => cmd_cohort_qc::run(args),
     };
 
     match res {

@@ -19,8 +19,8 @@
 
 use crate::delta::cohort::GlmEventData;
 use crate::delta::glm::GlmResult;
+use genomics_core::stats::{normal_cdf, normal_inverse_cdf};
 use rayon::prelude::*;
-use statrs::distribution::{ContinuousCDF, Normal};
 use std::f64::consts::{PI, SQRT_2};
 
 /// Number of stratified `Exp(1)` Normal scale-mixture quadrature nodes representing each
@@ -120,7 +120,7 @@ fn flatten_t2_mixture(sigmas: &[f64], pis: &[f64], mults: &[f64; T2_QUAD_NODES])
 /// For continuous covariates (`is_two_group == false`), `s_eff` retains exact covariate slope
 /// units (`dPsi/dx`) without artificial `[-1, 1]` clamping.
 #[inline]
-fn calibrated_z_and_se(res: &GlmResult, is_two_group: bool, std_norm: &Normal) -> (f64, f64) {
+fn calibrated_z_and_se(res: &GlmResult, is_two_group: bool) -> (f64, f64) {
     let dpsi = res.delta_psi;
     if !dpsi.is_finite() {
         return (f64::NAN, f64::NAN);
@@ -130,7 +130,7 @@ fn calibrated_z_and_se(res: &GlmResult, is_two_group: bool, std_norm: &Normal) -
     let pv = res.pvalue;
     let z_abs = if pv.is_finite() && pv > 0.0 && pv < 1.0 - 1e-12 {
         let p_half = (0.5 * pv).clamp(1e-300, 0.5 - 1e-15);
-        (-std_norm.inverse_cdf(p_half)).clamp(0.0, 37.0)
+        (-normal_inverse_cdf(p_half)).clamp(0.0, 37.0)
     } else if pv == 0.0 {
         37.0
     } else if pv.is_finite() {
@@ -584,7 +584,6 @@ fn eval_event_posterior(
     is_two_group: bool,
     delta_thresh: f64,
     prior: &EbEffectPrior,
-    std_norm: &Normal,
 ) -> EbPosteriorResult {
     if !z.is_finite() || !s_eff.is_finite() || s_eff <= 0.0 {
         return EbPosteriorResult::nan();
@@ -642,10 +641,10 @@ fn eval_event_posterior(
         let sd_post = var_post.sqrt().max(1e-12);
         post_z += wj * mu_post;
         post_z2 += wj * (mu_post * mu_post + var_post);
-        p_pos += wj * std_norm.cdf(mu_post / sd_post);
-        p_neg += wj * std_norm.cdf(-mu_post / sd_post);
-        let p_hi = std_norm.cdf((mu_post - thr_z) / sd_post);
-        let p_lo = std_norm.cdf((-mu_post - thr_z) / sd_post);
+        p_pos += wj * normal_cdf(mu_post / sd_post);
+        p_neg += wj * normal_cdf(-mu_post / sd_post);
+        let p_hi = normal_cdf((mu_post - thr_z) / sd_post);
+        let p_lo = normal_cdf((-mu_post - thr_z) / sd_post);
         prob_dpsi += wj * (p_hi + p_lo);
     }
 
@@ -716,13 +715,12 @@ pub fn compute_eb_posteriors(
     stratify_eb: bool,
     delta_thresh: f64,
 ) -> (Vec<EbPosteriorResult>, EbEffectPrior, Option<EbEffectPrior>) {
-    let std_norm = Normal::new(0.0, 1.0).expect("valid standard normal");
     let nev = events.len();
     let z_and_se: Vec<(f64, f64)> = results
         .par_iter()
         .map(|r| {
             if r.tested && r.df == 1 && r.delta_psi.is_finite() {
-                calibrated_z_and_se(r, is_two_group, &std_norm)
+                calibrated_z_and_se(r, is_two_group)
             } else {
                 (f64::NAN, f64::NAN)
             }
@@ -785,7 +783,7 @@ pub fn compute_eb_posteriors(
                 &sp_prior
             };
             let (z, s) = z_and_se[i];
-            eval_event_posterior(z, s, is_two_group, delta_thresh, prior, &std_norm)
+            eval_event_posterior(z, s, is_two_group, delta_thresh, prior)
         })
         .collect();
 
@@ -812,7 +810,6 @@ pub fn compute_eb_posteriors_unbounded(
     dfs: &[usize],
     thresh: f64,
 ) -> (Vec<EbPosteriorResult>, EbEffectPrior) {
-    let std_norm = Normal::new(0.0, 1.0).expect("valid standard normal");
     let n = effects.len();
     let z_and_se: Vec<(f64, f64)> = (0..n)
         .into_par_iter()
@@ -826,7 +823,7 @@ pub fn compute_eb_posteriors_unbounded(
             let pv = pvalues[i];
             let z_abs = if pv > 0.0 && pv < 1.0 - 1e-12 {
                 let p_half = (0.5 * pv).clamp(1e-300, 0.5 - 1e-15);
-                (-std_norm.inverse_cdf(p_half)).clamp(0.0, 37.0)
+                (-normal_inverse_cdf(p_half)).clamp(0.0, 37.0)
             } else if pv == 0.0 {
                 37.0
             } else {
@@ -861,7 +858,7 @@ pub fn compute_eb_posteriors_unbounded(
                 return EbPosteriorResult::nan();
             }
             let (z, s) = z_and_se[i];
-            eval_event_posterior(z, s, false, thresh, &prior, &std_norm)
+            eval_event_posterior(z, s, false, thresh, &prior)
         })
         .collect();
 
@@ -875,13 +872,12 @@ mod tests {
 
     #[test]
     fn test_pure_null_mixture_keeps_high_pi0_and_zero_lfsr_false_positives() {
-        let std_norm = Normal::new(0.0, 1.0).unwrap();
         let n = 2000usize;
         let mut zs = Vec::with_capacity(n);
         let mut ses = Vec::with_capacity(n);
         for i in 0..n {
             let u = ((i as f64) + 0.5) / (n as f64);
-            let z = std_norm.inverse_cdf(u);
+            let z = normal_inverse_cdf(u);
             let s = 0.03 + 0.06 * ((i % 7) as f64 / 6.0);
             zs.push(z);
             ses.push(s);
@@ -901,7 +897,7 @@ mod tests {
         let mut posts: Vec<EbPosteriorResult> = zs
             .iter()
             .zip(ses.iter())
-            .map(|(&z, &s)| eval_event_posterior(z, s, true, 0.10, &prior, &std_norm))
+            .map(|(&z, &s)| eval_event_posterior(z, s, true, 0.10, &prior))
             .collect();
         let all_idx: Vec<usize> = (0..n).collect();
         assign_svalues(&mut posts, &all_idx);
@@ -916,12 +912,11 @@ mod tests {
 
     #[test]
     fn test_cryptic_boundary_large_switch_and_redescending_high_z_tail() {
-        let std_norm = Normal::new(0.0, 1.0).unwrap();
         let mut zs = Vec::new();
         // 900 nulls + 100 true splicing signals (moderate + rare extreme)
         for i in 0..900 {
             let u = ((i as f64) + 0.5) / 900.0;
-            zs.push(std_norm.inverse_cdf(u));
+            zs.push(normal_inverse_cdf(u));
         }
         for i in 0..100 {
             let sign = if i % 2 == 0 { 1.0 } else { -1.0 };
@@ -976,12 +971,12 @@ mod tests {
             pvalue: 2.98e-11,
         };
 
-        let (z_pfkp, s_pfkp) = calibrated_z_and_se(&pfkp, true, &std_norm);
-        let (z_pol, s_pol) = calibrated_z_and_se(&poldip3, true, &std_norm);
-        let (z_stm, s_stm) = calibrated_z_and_se(&stmn2, true, &std_norm);
-        let post_pfkp = eval_event_posterior(z_pfkp, s_pfkp, true, 0.10, &prior, &std_norm);
-        let post_pol = eval_event_posterior(z_pol, s_pol, true, 0.10, &prior, &std_norm);
-        let post_stm = eval_event_posterior(z_stm, s_stm, true, 0.10, &prior, &std_norm);
+        let (z_pfkp, s_pfkp) = calibrated_z_and_se(&pfkp, true);
+        let (z_pol, s_pol) = calibrated_z_and_se(&poldip3, true);
+        let (z_stm, s_stm) = calibrated_z_and_se(&stmn2, true);
+        let post_pfkp = eval_event_posterior(z_pfkp, s_pfkp, true, 0.10, &prior);
+        let post_pol = eval_event_posterior(z_pol, s_pol, true, 0.10, &prior);
+        let post_stm = eval_event_posterior(z_stm, s_stm, true, 0.10, &prior);
 
         assert!(
             post_stm.lfsr < post_pol.lfsr && post_pol.lfsr < post_pfkp.lfsr && post_pol.lfsr < 0.02,
@@ -1014,7 +1009,6 @@ mod tests {
 
     #[test]
     fn test_continuous_covariate_units_and_shrinkage_mae_improvement() {
-        let std_norm = Normal::new(0.0, 1.0).unwrap();
         let mut seed: u64 = 0x9E37_79B9_7F4A_7C15;
         let mut next_u = || -> f64 {
             seed = seed
@@ -1054,7 +1048,7 @@ mod tests {
         let mut raw_mse = 0.0;
         let mut post_mse = 0.0;
         for i in 0..n {
-            let p = eval_event_posterior(zs[i], ses[i], true, 0.10, &prior, &std_norm);
+            let p = eval_event_posterior(zs[i], ses[i], true, 0.10, &prior);
             raw_mae += (obs_d[i] - true_d[i]).abs();
             post_mae += (p.post_delta_psi - true_d[i]).abs();
             raw_mse += (obs_d[i] - true_d[i]).powi(2);
@@ -1086,8 +1080,8 @@ mod tests {
             df: 1,
             pvalue: 1e-5,
         };
-        let (zc, sc) = calibrated_z_and_se(&cont, false, &std_norm);
-        let pc = eval_event_posterior(zc, sc, false, 1.0, &prior, &std_norm);
+        let (zc, sc) = calibrated_z_and_se(&cont, false);
+        let pc = eval_event_posterior(zc, sc, false, 1.0, &prior);
         assert!(
             pc.post_delta_psi > 2.2 && pc.post_delta_psi <= 3.5 && pc.post_sd > 0.1,
             "continuous slope must not clamp to 1.0: {pc:?}"
@@ -1096,11 +1090,10 @@ mod tests {
 
     #[test]
     fn test_small_effect_high_z_never_anti_shrinks() {
-        let std_norm = Normal::new(0.0, 1.0).unwrap();
         let mut zs = Vec::new();
         for i in 0..900 {
             let u = ((i as f64) + 0.5) / 900.0;
-            zs.push(std_norm.inverse_cdf(u));
+            zs.push(normal_inverse_cdf(u));
         }
         zs.extend(std::iter::repeat_n(6.0, 100));
         let prior = fit_et_t2_mixture(&zs, 10.0);
@@ -1118,8 +1111,8 @@ mod tests {
             df: 1,
             pvalue: 1e-15,
         };
-        let (z, s) = calibrated_z_and_se(&tiny, true, &std_norm);
-        let p = eval_event_posterior(z, s, true, 0.10, &prior, &std_norm);
+        let (z, s) = calibrated_z_and_se(&tiny, true);
+        let p = eval_event_posterior(z, s, true, 0.10, &prior);
         assert!(
             p.post_delta_psi.abs() <= tiny.delta_psi.abs() + 1e-12,
             "anti-shrinkage detected: Post_DeltaPsi={} > DeltaPsi={}",
@@ -1210,7 +1203,6 @@ mod tests {
 
     #[test]
     fn test_parallel_mixture_fit_is_bit_deterministic_above_4096() {
-        let std_norm = Normal::new(0.0, 1.0).unwrap();
         let n = 5000usize;
         let mut zs = Vec::with_capacity(n);
         for i in 0..n {
@@ -1218,7 +1210,7 @@ mod tests {
             let z = if i % 25 == 0 {
                 4.2
             } else {
-                std_norm.inverse_cdf(u)
+                normal_inverse_cdf(u)
             };
             zs.push(z);
         }

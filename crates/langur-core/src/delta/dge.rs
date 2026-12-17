@@ -23,10 +23,9 @@ use crate::error::{LangurError, Result};
 use flate2::read::MultiGzDecoder;
 use flate2::Compression;
 use genomics_core::io::bgzf::BgzfWriter;
-use genomics_core::stats::{chi2_sf, ln_gamma};
+use genomics_core::stats::{chi2_sf, f_dist_sf, ln_gamma};
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
-use statrs::distribution::{ContinuousCDF, FisherSnedecor};
 use std::fmt::Write as FmtWrite;
 use std::fs::File;
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
@@ -1176,12 +1175,10 @@ pub fn fit_dge_cohort(
                 let (tilde, df_denom) = if p2.d_eff > 0 && p2.ql_s2.is_finite() {
                     let de = p2.d_eff as f64;
                     let mut d0_cur = d0;
-                    if p2.ql_s2 > s0_sq {
-                        if let Ok(fdist) = FisherSnedecor::new(de, d0) {
-                            let p_var = fdist.sf(p2.ql_s2 / s0_sq.max(1e-12));
-                            if p_var < 0.01 {
-                                d0_cur = d0 * (p_var / 0.01);
-                            }
+                    if p2.ql_s2 > s0_sq && d0 > 0.0 && d0.is_finite() {
+                        let p_var = f_dist_sf(p2.ql_s2 / s0_sq.max(1e-12), de, d0);
+                        if p_var < 0.01 {
+                            d0_cur = d0 * (p_var / 0.01);
                         }
                     }
                     let post = ((d0_cur * s0_sq + de * p2.ql_s2) / (d0_cur + de)).max(s0_sq);
@@ -1197,9 +1194,7 @@ pub fn fit_dge_cohort(
                     f64::NAN
                 };
                 let pv = if f_val.is_finite() && df_denom > 0.0 {
-                    FisherSnedecor::new(df as f64, df_denom)
-                        .map(|dist| dist.sf(f_val.max(0.0)))
-                        .unwrap_or(f64::NAN)
+                    f_dist_sf(f_val.max(0.0), df as f64, df_denom)
                 } else {
                     f64::NAN
                 };

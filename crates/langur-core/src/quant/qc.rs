@@ -7,6 +7,7 @@ use crate::error::{LangurError, Result};
 use crate::events::EventRecord;
 use crate::index::{MmapIndex, NodeRecord};
 use crate::quant::fld::FragLenAccum;
+use crate::quant::forensic::ForensicQcSummary;
 use crate::quant::shard::{JunctionStats, SampleMapStats};
 use crate::quant::vbem::VbemResult;
 use rustc_hash::FxHashMap;
@@ -62,6 +63,8 @@ pub struct SampleQcMetrics {
     /// `"true"`, `"false"`, or `"NA"` (insufficient data). Flags exome-capture / 3'-depleted
     /// libraries while avoiding false warnings on mildly 5'-biased total RNA with strong 3'-UTR depth.
     pub apa_viable: &'static str,
+    /// Opt-in forensic QC summary populated only when `langur quant -d/--db <file.gann>` is used.
+    pub forensic: Option<ForensicQcSummary>,
 }
 
 impl Default for SampleQcMetrics {
@@ -84,6 +87,7 @@ impl Default for SampleQcMetrics {
             unique_start_ratio: None,
             binary_ce_frac: None,
             apa_viable: "NA",
+            forensic: None,
         }
     }
 }
@@ -191,6 +195,18 @@ pub const RESERVED_QC_HEADERS: &[&str] = &[
     "Binary_CE_Frac",
     "APA_Viable",
     "Out_Prefix",
+];
+
+/// Additional forensic QC columns appended to `cohort_qc.tsv` in `--batch` mode when `-d/--db` is passed.
+pub const FORENSIC_QC_HEADERS: &[&str] = &[
+    "Contam_Alpha",
+    "Contam_Status",
+    "FP_Status",
+    "FP_TopMatch",
+    "Mycoplasma_Status",
+    "Viral_Hits",
+    "Cross_Species_Hits",
+    "Vector_Hits",
 ];
 
 #[inline]
@@ -762,6 +778,7 @@ pub fn compute_sample_qc_precomputed(
         unique_start_ratio,
         binary_ce_frac,
         apa_viable,
+        forensic: None,
     }
 }
 
@@ -805,9 +822,16 @@ pub fn write_cohort_qc_tsv(
     })?;
     let mut bw = BufWriter::new(file);
 
+    let has_forensic = rows.iter().any(|r| r.qc.forensic.is_some());
     let mut hdr = String::from(
         "Sample\tTotal_Reads\tMapped_Pct\tDecoy_Filtered_Pct\tResolved_Strand\tStrand_Sense_Pct\tFLD_Mean\tFLD_SD\tDecay_3p_5p\tMedian_RI_Psi\tInferred_Sex\tAdapter_Pct\tPolyG_Pct\tAdapter_Rescued_Pct\tJunction_Start_Entropy\tUnique_Start_Ratio\tBinary_CE_Frac\tAPA_Viable\tOut_Prefix",
     );
+    if has_forensic {
+        for fh in FORENSIC_QC_HEADERS {
+            hdr.push('\t');
+            hdr.push_str(fh);
+        }
+    }
     for eh in extra_headers {
         hdr.push('\t');
         hdr.push_str(&sanitize_tsv_cell(eh));
@@ -852,6 +876,24 @@ pub fn write_cohort_qc_tsv(
             row.qc.apa_viable,
             prefix_clean,
         );
+        if has_forensic {
+            if let Some(ref f) = row.qc.forensic {
+                let _ = write!(
+                    line,
+                    "\t{:.4}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                    f.contam_alpha,
+                    f.contam_status,
+                    f.fp_status,
+                    sanitize_tsv_cell(&f.fp_top_match),
+                    f.mycoplasma_status,
+                    sanitize_tsv_cell(&f.viral_hits),
+                    sanitize_tsv_cell(&f.cross_species_hits),
+                    sanitize_tsv_cell(&f.vector_hits),
+                );
+            } else {
+                line.push_str("\tNA\tNA\tNA\t.\tNA\tNA\tNA\tNA");
+            }
+        }
         for val in &row.extra_cols {
             line.push('\t');
             line.push_str(&sanitize_tsv_cell(val));

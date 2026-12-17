@@ -10,11 +10,10 @@ use crate::events::gibbs::{
 use crate::events::reduce::{complexity, reduce_graph, shannon_entropy, PathEdge, ReducedPath};
 use crate::graph::EdgeMotif;
 use crate::index::{MmapIndex, NodeRecord};
+use genomics_core::stats::{beta_inverse_cdf, digamma};
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 use smallvec::{smallvec, SmallVec};
-use statrs::distribution::{Beta, ContinuousCDF};
-use statrs::function::gamma::digamma;
 
 #[derive(Clone, Debug)]
 pub struct EventConfig {
@@ -2226,8 +2225,8 @@ fn empty_event(
 pub fn beta_posterior_ci_90(p: f64, n: f64) -> (f64, f64) {
     let a = (p * n + 1.0).max(1e-6);
     let b = ((1.0 - p) * n + 1.0).max(1e-6);
-    if let Ok(dist) = Beta::new(a, b) {
-        (dist.inverse_cdf(0.05), dist.inverse_cdf(0.95))
+    if a.is_finite() && b.is_finite() {
+        (beta_inverse_cdf(0.05, a, b), beta_inverse_cdf(0.95, a, b))
     } else {
         (0.0, 1.0)
     }

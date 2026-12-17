@@ -28,10 +28,11 @@ use crate::quant::{
     build_apa_index, compute_junction_complexity, compute_sample_qc_precomputed,
     quantify_all_apa, record_paired_apa, record_single_apa, route_multimappers_to_stage2_owned,
     sanitize_tsv_cell, write_apa_gz_with_compression, write_cohort_qc_tsv, ApaConfig,
-    ApaHexamerStrand, ApaIndex, ApaQcSignal, CohortQcRow, QuantShard, SampleCounts, SampleQcMetrics,
-    VbemCcGraph, VbemConfig, WeightedEc, RESERVED_QC_HEADERS,
+    ApaHexamerStrand, ApaIndex, ApaQcSignal, CohortQcRow, ForensicDb, QuantShard, SampleCounts,
+    SampleQcMetrics, VbemCcGraph, VbemConfig, WeightedEc, FORENSIC_QC_HEADERS, RESERVED_QC_HEADERS,
 };
 use flate2::Compression;
+use genomics_anno::ann::MmapAnn;
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
@@ -67,6 +68,17 @@ pub struct QuantConfig {
     /// `.jnc.gz`, `.map.gz`, and `.apa.gz` (`0..=9`; default `1` = `flate2::Compression::fast()`).
     /// Values `> 9` are clamped to `9`; `0` writes valid uncompressed RFC 1952 gzip blocks.
     pub gzip_level: u32,
+    /// Optional companion annotation DB (`.gann` / `.lann` / `.sann`) enabling full forensic QC
+    /// (cell-line authentication, VerifyBamID contamination, unmapped microbial/vector screening,
+    /// RNA genetic sex QC, and `.fp_sites.tsv.gz`/`.qc.tsv` emission). Overrides `enable_builtin_qc`.
+    pub db_path: Option<PathBuf>,
+    /// Enable zero-download built-in GRCh38 DepMap (180 SNPs × 1,042 cell lines) + lab
+    /// *Mycoplasma*/viral/17-vector forensic QC when `db_path` is `None`.
+    ///
+    /// Defaults to `false` in [`QuantConfig::default`] so library callers (such as `loris`) never
+    /// double-run forensic QC; enabled by default in the standalone `langur quant` CLI unless
+    /// `--no-qc` is passed.
+    pub enable_builtin_qc: bool,
 }
 
 impl Default for QuantConfig {
@@ -87,6 +99,8 @@ impl Default for QuantConfig {
             chunk_size: 16384,
             chunks_per_wave: 32,
             gzip_level: 1,
+            db_path: None,
+            enable_builtin_qc: false,
         }
     }
 }
@@ -1481,7 +1495,7 @@ where
 
 /// Run complete end-to-end short-read quantification for one sample against an open `MmapIndex`.
 pub fn quantify_sample(idx: &MmapIndex, cfg: &QuantConfig) -> Result<QuantSummary> {
-    quantify_sample_with_apa(idx, cfg, None)
+    quantify_sample_with_apa_and_db(idx, cfg, None, None)
 }
 
 /// Same as [`quantify_sample`], accepting an optional prebuilt [`ApaIndex`] (shared across samples
@@ -1490,6 +1504,36 @@ pub fn quantify_sample_with_apa(
     idx: &MmapIndex,
     cfg: &QuantConfig,
     prebuilt_apa: Option<&ApaIndex>,
+) -> Result<QuantSummary> {
+    quantify_sample_with_apa_and_db(idx, cfg, prebuilt_apa, None)
+}
+
+/// Same as [`quantify_sample_with_apa`], accepting an optional prebuilt [`ForensicDb`] (shared
+/// across samples in `--batch` mode so `.gann` is memory-mapped and indexed once).
+pub fn quantify_sample_with_apa_and_db(
+    idx: &MmapIndex,
+    cfg: &QuantConfig,
+    prebuilt_apa: Option<&ApaIndex>,
+    prebuilt_forensic: Option<&ForensicDb<'_>>,
+) -> Result<QuantSummary> {
+    quantify_sample_inner(idx, cfg, prebuilt_apa, prebuilt_forensic, None)
+}
+
+fn derive_sample_name(out_prefix: &Path) -> String {
+    out_prefix
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("sample")
+        .to_owned()
+}
+
+fn quantify_sample_inner(
+    idx: &MmapIndex,
+    cfg: &QuantConfig,
+    prebuilt_apa: Option<&ApaIndex>,
+    prebuilt_forensic: Option<&ForensicDb<'_>>,
+    sample_label: Option<&str>,
 ) -> Result<QuantSummary> {
     // Ensure output parent directory exists upfront before spending time aligning reads
     if let Some(parent) = cfg.out_prefix.parent() {
@@ -1500,6 +1544,39 @@ pub fn quantify_sample_with_apa(
             })?;
         }
     }
+
+    let owned_ann = match (prebuilt_forensic, cfg.db_path.as_ref()) {
+        (None, Some(db_path)) => {
+            let ann = MmapAnn::open(db_path)?;
+            Some(ann)
+        }
+        _ => None,
+    };
+    let owned_forensic = if let Some(ref ann) = owned_ann {
+        let fdb = ForensicDb::build(idx, ann);
+        eprintln!(
+            "langur quant: loaded {} forensic DB ({} FP SNPs across {} genes, {} cell lines, {} microbial taxa)",
+            ann.format().as_str(),
+            fdb.num_fp_snps(),
+            fdb.genes_with_fp_sites(),
+            fdb.num_cell_lines(),
+            fdb.num_microbial_taxa(),
+        );
+        Some(fdb)
+    } else if prebuilt_forensic.is_none() && cfg.enable_builtin_qc {
+        let fdb = ForensicDb::from_builtin(idx);
+        eprintln!(
+            "langur quant: built-in forensic QC active ({} GRCh38 FP SNPs across {} genes, {} DepMap cell lines, {} microbial/viral taxa + 17 vectors; disable with --no-qc)",
+            fdb.num_fp_snps(),
+            fdb.genes_with_fp_sites(),
+            fdb.num_cell_lines(),
+            fdb.num_microbial_taxa(),
+        );
+        Some(fdb)
+    } else {
+        None
+    };
+    let forensic_ref: Option<&ForensicDb<'_>> = prebuilt_forensic.or(owned_forensic.as_ref());
 
     let owned_apa = if cfg.apa.enabled && prebuilt_apa.is_none() {
         let a = build_apa_index(idx, &cfg.apa)?;
@@ -1683,7 +1760,9 @@ pub fn quantify_sample_with_apa(
                 probe_wave0_adapters_pe(wave, qcfg.align.pair_is_rc, limit)
             },
             |wave, qcfg, limit| probe_strand_paired_with_limit(idx, wave, qcfg, limit),
-            |(c1, c2), qcfg, pw, scratch| process_paired_chunk(idx, c1, c2, qcfg, pw, apa_ref, scratch),
+            |(c1, c2), qcfg, pw, scratch| {
+                process_paired_chunk(idx, c1, c2, qcfg, pw, apa_ref, forensic_ref, scratch)
+            },
             |(c1, c2)| {
                 let _ = tx_free1.try_send(c1);
                 let _ = tx_free2.try_send(c2);
@@ -1753,7 +1832,9 @@ pub fn quantify_sample_with_apa(
             FastqChunk::len,
             |wave, _qcfg, se_kmer, limit| probe_wave0_adapters_se(wave, se_kmer, limit),
             |wave, qcfg, limit| probe_strand_single_with_limit(idx, wave, qcfg, limit),
-            |chunk, qcfg, pw, scratch| process_single_chunk(idx, chunk, qcfg, pw, apa_ref, scratch),
+            |chunk, qcfg, pw, scratch| {
+                process_single_chunk(idx, chunk, qcfg, pw, apa_ref, forensic_ref, scratch)
+            },
             |chunk| {
                 let _ = tx_free.try_send(chunk);
             },
@@ -1790,6 +1871,8 @@ pub fn quantify_sample_with_apa(
         sample_counts,
         locked_primer,
         apa_ref,
+        forensic_ref,
+        sample_label,
         &active_cfg,
         is_paired,
         align_secs,
@@ -1825,6 +1908,8 @@ pub fn finish_quant_from_counts(
         sample_counts,
         locked_primer,
         apa_idx,
+        None,
+        None,
         active_cfg,
         is_paired,
         align_secs,
@@ -1838,6 +1923,8 @@ fn finish_quant_from_counts_inner(
     mut sample_counts: SampleCounts,
     locked_primer: Option<Arc<Vec<f64>>>,
     apa_ref: Option<&ApaIndex>,
+    forensic_ref: Option<&ForensicDb<'_>>,
+    sample_label: Option<&str>,
     active_cfg: &QuantConfig,
     is_paired: bool,
     align_secs: f64,
@@ -2182,7 +2269,7 @@ fn finish_quant_from_counts_inner(
             sample_counts.apa_end_profile.total,
         )
     });
-    let qc = compute_sample_qc_precomputed(
+    let mut qc = compute_sample_qc_precomputed(
         idx,
         resolved_strand_mode,
         &sample_counts.stats,
@@ -2270,6 +2357,24 @@ fn finish_quant_from_counts_inner(
     if let Some(ref rows) = apa_rows {
         let apa_path = PathBuf::from(format!("{prefix}.apa.gz"));
         write_apa_gz_with_compression(idx, rows, &apa_path, gz_compression)?;
+    }
+    if let Some(fdb) = forensic_ref {
+        let acc = sample_counts
+            .forensic
+            .take()
+            .map(|b| *b)
+            .unwrap_or_else(|| fdb.new_accum());
+        let sname = sample_label
+            .map(str::to_owned)
+            .unwrap_or_else(|| derive_sample_name(&cfg.out_prefix));
+        let summary = fdb.finalize_and_write(
+            &cfg.out_prefix,
+            &sname,
+            &sample_counts.stats,
+            &qc,
+            &acc,
+        )?;
+        qc.forensic = Some(summary);
     }
     let write_secs = psi_write_secs + t_wr0.elapsed().as_secs_f64();
 
@@ -2420,16 +2525,21 @@ pub fn record_single_outcome_into_shard(
     record_single_outcome_inner(idx, outcome, seq, cfg, locked_primer, apa_idx, shard, sam_ctx);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn process_single_chunk(
     idx: &MmapIndex,
     chunk: &FastqChunk,
     cfg: &QuantConfig,
     locked_primer: Option<&[f64]>,
     apa_idx: Option<&ApaIndex>,
+    forensic_db: Option<&ForensicDb<'_>>,
     scratch: &mut AlignScratch,
 ) -> (QuantShard, Vec<String>) {
     let mut shard =
         QuantShard::with_chunk_hint(locked_primer.is_some() || !cfg.bias_correct, chunk.len());
+    if let Some(fdb) = forensic_db {
+        shard.forensic = Some(Box::new(fdb.new_accum()));
+    }
     let mut sam_lines = Vec::new();
 
     for i in 0..chunk.len() {
@@ -2450,6 +2560,11 @@ fn process_single_chunk(
             &mut shard,
             sam_ctx,
         );
+        if let Some(fdb) = forensic_db {
+            if let Some(ref mut acc) = shard.forensic {
+                fdb.observe_single(idx, &outcome, seq, acc);
+            }
+        }
     }
 
     (shard, sam_lines)
@@ -2628,6 +2743,7 @@ pub fn record_paired_outcome_into_shard(
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 fn process_paired_chunk(
     idx: &MmapIndex,
     c1: &FastqChunk,
@@ -2635,10 +2751,14 @@ fn process_paired_chunk(
     cfg: &QuantConfig,
     locked_primer: Option<&[f64]>,
     apa_idx: Option<&ApaIndex>,
+    forensic_db: Option<&ForensicDb<'_>>,
     scratch: &mut AlignScratch,
 ) -> (QuantShard, Vec<String>) {
     let mut shard =
         QuantShard::with_chunk_hint(locked_primer.is_some() || !cfg.bias_correct, c1.len());
+    if let Some(fdb) = forensic_db {
+        shard.forensic = Some(Box::new(fdb.new_accum()));
+    }
     let mut sam_lines = Vec::new();
 
     for i in 0..c1.len() {
@@ -2661,6 +2781,11 @@ fn process_paired_chunk(
             &mut shard,
             sam_ctx,
         );
+        if let Some(fdb) = forensic_db {
+            if let Some(ref mut acc) = shard.forensic {
+                fdb.observe_paired(idx, &outcome, s1, s2, acc);
+            }
+        }
     }
 
     (shard, sam_lines)
@@ -2847,6 +2972,10 @@ pub fn quantify_batch_manifest_with_qc(
                         if RESERVED_QC_HEADERS
                             .iter()
                             .any(|&r| r.eq_ignore_ascii_case(&clean_h))
+                            || ((base_cfg.db_path.is_some() || base_cfg.enable_builtin_qc)
+                                && FORENSIC_QC_HEADERS
+                                    .iter()
+                                    .any(|&r| r.eq_ignore_ascii_case(&clean_h)))
                         {
                             return Err(LangurError::InvalidParam(format!(
                                 "batch manifest extra metadata column '{clean_h}' collides with reserved cohort_qc.tsv column"
@@ -3049,10 +3178,46 @@ pub fn quantify_batch_manifest_with_qc(
         None
     };
 
+    let batch_ann = match base_cfg.db_path.as_ref() {
+        Some(db_path) => Some(MmapAnn::open(db_path)?),
+        None => None,
+    };
+    let batch_forensic = if let Some(ref ann) = batch_ann {
+        let fdb = ForensicDb::build(idx, ann);
+        eprintln!(
+            "langur quant --batch: loaded {} forensic DB once ({} FP SNPs across {} genes, {} cell lines, {} microbial taxa)",
+            ann.format().as_str(),
+            fdb.num_fp_snps(),
+            fdb.genes_with_fp_sites(),
+            fdb.num_cell_lines(),
+            fdb.num_microbial_taxa(),
+        );
+        Some(fdb)
+    } else if base_cfg.enable_builtin_qc {
+        let fdb = ForensicDb::from_builtin(idx);
+        eprintln!(
+            "langur quant --batch: built-in forensic QC active once ({} GRCh38 FP SNPs across {} genes, {} DepMap cell lines, {} microbial/viral taxa + 17 vectors; disable with --no-qc)",
+            fdb.num_fp_snps(),
+            fdb.genes_with_fp_sites(),
+            fdb.num_cell_lines(),
+            fdb.num_microbial_taxa(),
+        );
+        Some(fdb)
+    } else {
+        None
+    };
+
     let mut results = Vec::with_capacity(parsed_rows.len());
     let mut qc_rows = Vec::with_capacity(parsed_rows.len());
     for row in parsed_rows {
-        let summary = quantify_sample_with_apa(idx, &row.cfg, batch_apa.as_ref()).map_err(|e| {
+        let summary = quantify_sample_inner(
+            idx,
+            &row.cfg,
+            batch_apa.as_ref(),
+            batch_forensic.as_ref(),
+            Some(&row.sample_name),
+        )
+        .map_err(|e| {
             LangurError::InvalidParam(format!(
                 "batch manifest line {} (sample '{}'): {e}",
                 row.row_no, row.sample_name

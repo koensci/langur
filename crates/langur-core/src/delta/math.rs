@@ -4,9 +4,7 @@
 //! 1D grid + golden-section dispersion maximizer, Empirical Bayes prior estimation
 //! with Smyth finite-df log-chi2 bias correction, and Benjamini-Hochberg FDR.
 
-use genomics_core::stats::{benjamini_hochberg, chi2_sf, ln_gamma};
-use statrs::distribution::{ContinuousCDF, FisherSnedecor};
-use statrs::function::gamma::digamma;
+use genomics_core::stats::{benjamini_hochberg, chi2_sf, digamma, f_dist_sf, ln_gamma};
 
 /// `theta = log(M)` bounds matching `Whippet2.jl/src/diff_glm.jl`:
 /// `M = exp(-4) ≈ 0.0183` (`phi ≈ 0.982`) to `M = exp(11.5) ≈ 98,715` (`phi ≈ 1e-5`).
@@ -206,17 +204,17 @@ fn chi2_median(df: f64) -> f64 {
 
 /// Exact median of `FisherSnedecor(d1, d2)` via monotone bisection on the survival function.
 pub fn f_dist_median(d1: f64, d2: f64) -> f64 {
-    let Ok(dist) = FisherSnedecor::new(d1, d2) else {
+    if !d1.is_finite() || !d2.is_finite() || d1 <= 0.0 || d2 <= 0.0 {
         return 1.0;
-    };
+    }
     let mut lo = 0.0f64;
     let mut hi = 1.0f64;
-    while dist.sf(hi) > 0.5 && hi < 1e6 {
+    while f_dist_sf(hi, d1, d2) > 0.5 && hi < 1e6 {
         hi *= 2.0;
     }
     for _ in 0..60 {
         let mid = 0.5 * (lo + hi);
-        if dist.sf(mid) > 0.5 {
+        if f_dist_sf(mid, d1, d2) > 0.5 {
             lo = mid;
         } else {
             hi = mid;

@@ -1,5 +1,17 @@
 # Changelog
 
+## v1.7.1
+
+Adopts **[`genomics-core 0.1.2`](https://crates.io/crates/genomics-core)**, **[`genomics-qc 0.1.2`](https://crates.io/crates/genomics-qc)**, and **[`genomics-anno 0.1.2`](https://crates.io/crates/genomics-anno)**: drops `statrs` completely in favor of pure-Rust stats, feature-gates `noodles` behind `langur-core`'s optional `default = ["bam"]` feature, enables zero-download built-in DepMap + lab *Mycoplasma*/viral/17-vector forensic QC by default in `langur quant` (with `--no-qc` opt-out and `-d/--db <.gann>` full override), and adds unified `langur cohort-qc` for 4-way cross-assay donor-identity kinship alongside `loris`, `spurfowl`, and `drongo` (`204/204` release tests, `0` Clippy/MSRV warnings, `0`-bit quant table drift).
+
+### `genomics-rs 0.1.2` Pure-Rust Stats, Optional `bam` Feature, Built-In Forensic QC & `cohort-qc`
+* **Complete `statrs` removal (`quant/vbem.rs`, `events/psi.rs`, `delta/{math,glm,dge,eb_posterior}.rs`):** Migrates all remaining `digamma`, `FisherSnedecor`, `Beta`, and `Normal` calls to pure-Rust `genomics_core::stats::{digamma, normal_cdf, normal_inverse_cdf, f_dist_sf, beta_inverse_cdf}`, removing `statrs` entirely from `Cargo.lock`.
+* **Optional `bam` feature gate in `langur-core` (`crates/langur-core/Cargo.toml`, `annotation/bam.rs`):** Moves `noodles` behind `default = ["bam"]` so downstream library callers (`loris`) can depend on `langur-core` with `default-features = false` while the `langur` CLI keeps full `langur index --bam` support unchanged.
+* **Built-in forensic QC by default in `langur quant` (`quant/forensic.rs`, `io/pipeline.rs`, `cmd_quant.rs`):** Runs zero-download DepMap/CCLE cell-line authentication (`180` GRCh38 SNPs × `1,042` cell lines), VerifyBamID reference-free contamination, unmapped-read *Mycoplasma* (8 lab species) / viral (6 viruses) / 17-cassette PerturbAtlas vector screening, and RNA genetic sex QC out of the box, emitting SAMv1 BGZF `.fp_sites.tsv.gz` (bare-chrom normalized), `.fingerprint.tsv`, `.microbial.tsv`, and deterministic 2-line horizontal `.qc.tsv` (10 canonical leading columns). Pass `-d/--db <file.gann>` (also `.lann`/`.sann`) to override with the full companion panel, or `--no-qc` to disable (`QuantConfig::default().enable_builtin_qc` remains `false` so library callers never double-run QC).
+* **Unified `langur cohort-qc` (`cmd_cohort_qc.rs`, `main.rs`):** Adds `langur cohort-qc -i/--inputs <INPUTS>... -o/--out <OUT> [--kinship-min-dp 10] [--min-shared-sites 15]` delegating directly to `genomics_qc::cohort::run_cohort_qc` for 4-way cross-assay cohort QC, KING-robust pairwise kinship, and sample-swap detection.
+
+---
+
 ## v1.7.0
 
 Migrates Langur's shared binary container, SAMv1 BGZF writers, flat-buffer FASTQ/FASTA streaming, SIMD DNA sequence kernels, and pure-Rust statistical primitives onto **[`genomics-core 0.1.1`](https://crates.io/crates/genomics-core)**, achieving workspace-wide **`#![forbid(unsafe_code)]`** with **zero direct `memmap2`**, **dropping `needletail` completely**, and enforcing **Rust `1.87` MSRV** across all targets (`202/202` release tests, `0` Clippy warnings, strict `-t` bitwise determinism across compressed `.gz` outputs, and 100% `.lidx` v2 binary compatibility).

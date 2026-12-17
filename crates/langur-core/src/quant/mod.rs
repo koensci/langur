@@ -5,6 +5,7 @@
 pub mod apa;
 pub mod bias;
 pub mod fld;
+pub mod forensic;
 pub mod qc;
 pub mod shard;
 pub mod vbem;
@@ -18,11 +19,16 @@ pub use apa::{
 };
 pub use bias::{BiasAccum, BiasModel, FeatureBias, GcArena, GcSlot};
 pub use fld::{FragLenAccum, FragLenDist};
+pub use forensic::{
+    write_sample_qc_tsv, AnnFingerprintPanel, ForensicAccum, ForensicDb, ForensicQcSummary,
+    FpSiteLookup,
+};
 pub use qc::{
     classify_apa_viable, classify_inferred_sex, classify_inferred_sex_with_floors,
     compute_binary_ce_frac, compute_junction_complexity, compute_sample_qc,
     compute_sample_qc_precomputed, compute_sample_qc_with_jnc_complexity, sanitize_tsv_cell,
-    write_cohort_qc_tsv, ApaQcSignal, CohortQcRow, SampleQcMetrics, RESERVED_QC_HEADERS,
+    write_cohort_qc_tsv, ApaQcSignal, CohortQcRow, SampleQcMetrics, FORENSIC_QC_HEADERS,
+    RESERVED_QC_HEADERS,
 };
 pub use shard::{
     JunctionStats, MultiAlignCandidate, MultiCandView, MultiGroupKey, PosArena, PosSlice, PosSlot,

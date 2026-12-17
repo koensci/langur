@@ -7,6 +7,7 @@ use crate::index::MmapIndex;
 use crate::quant::apa::ApaEndProfileAccum;
 use crate::quant::bias::{BiasAccum, BiasModel, FeatureBias, GcArena};
 use crate::quant::fld::{quantize_frag_len_bin, FragLenAccum, FLD_EC_NONE_BIN};
+use crate::quant::forensic::ForensicAccum;
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 use std::cmp::Ordering;
@@ -758,6 +759,8 @@ pub struct QuantShard {
     pub pos_arena: PosArena,
     /// Wave-0-only hexamer side store (`None` on Waves 1..N; dropped immediately after Wave 0).
     pub wave0_hex: Option<Box<Wave0HexStore>>,
+    /// Opt-in `-d/--db` forensic QC accumulator (`None` when `--db` is omitted; zero allocation).
+    pub forensic: Option<Box<ForensicAccum>>,
 }
 
 impl QuantShard {
@@ -807,6 +810,7 @@ impl QuantShard {
             gc_arena: Vec::new(),
             pos_arena: Vec::new(),
             wave0_hex: None,
+            forensic: None,
         }
     }
 
@@ -826,6 +830,7 @@ impl QuantShard {
         self.gc_arena.clear();
         self.pos_arena.clear();
         self.wave0_hex = None;
+        self.forensic = None;
     }
 
     /// Collapse Wave 0 exact hexamer vectors into scalar `(primer_weighted, primer_den)`
@@ -1321,6 +1326,13 @@ impl QuantShard {
             *self.apa_counts.entry(k).or_insert(0.0) += v;
         }
         self.apa_end_profile.merge_from(&other.apa_end_profile);
+        if let Some(other_f) = other.forensic {
+            if let Some(ref mut dst_f) = self.forensic {
+                dst_f.merge_from(*other_f);
+            } else {
+                self.forensic = Some(other_f);
+            }
+        }
     }
 }
 
@@ -1342,6 +1354,7 @@ pub struct SampleCounts {
     pub gc_arena: GcArena,
     pub pos_arena: PosArena,
     pub wave0_hex: Option<Box<Wave0HexStore>>,
+    pub forensic: Option<Box<ForensicAccum>>,
 }
 
 impl SampleCounts {
@@ -1385,6 +1398,7 @@ impl SampleCounts {
             gc_arena: Vec::new(),
             pos_arena: Vec::new(),
             wave0_hex: None,
+            forensic: None,
         }
     }
 
@@ -1541,6 +1555,13 @@ impl SampleCounts {
             *self.apa_counts.entry(k).or_insert(0.0) += v;
         }
         self.apa_end_profile.merge_from(&shard.apa_end_profile);
+        if let Some(other_f) = shard.forensic {
+            if let Some(ref mut dst_f) = self.forensic {
+                dst_f.merge_from(*other_f);
+            } else {
+                self.forensic = Some(other_f);
+            }
+        }
     }
 }
 

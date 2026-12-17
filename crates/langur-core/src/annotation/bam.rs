@@ -5,11 +5,16 @@
 //! single-read noise cannot chain past `one_known_required`.
 
 use crate::annotation::RefSet;
-use crate::error::{Result, LangurError};
+use crate::error::{LangurError, Result};
+#[cfg(feature = "bam")]
 use noodles::bam;
+#[cfg(feature = "bam")]
 use noodles::core::{Position, Region};
+#[cfg(feature = "bam")]
 use noodles::sam::alignment::record::cigar::op::Kind as CigarKind;
+#[cfg(feature = "bam")]
 use noodles::sam::alignment::record::data::field::{Tag, Value};
+#[cfg(feature = "bam")]
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::path::Path;
 
@@ -36,6 +41,7 @@ impl Default for BamSupplementOptions {
 }
 
 /// Extract junction strand from the `XS` tag if present (`+` -> `Some(true)`, `-` -> `Some(false)`).
+#[cfg(feature = "bam")]
 fn extract_xs_strand(rec: &bam::Record) -> Option<bool> {
     let xs_tag = Tag::new(b'X', b'S');
     let data = rec.data();
@@ -55,6 +61,7 @@ fn extract_xs_strand(rec: &bam::Record) -> Option<bool> {
 /// Supplement a `RefSet` in place with novel donor/acceptor splice sites observed in
 /// an indexed coordinate-sorted BAM file (expects `<bam>.bai` beside the BAM).
 /// Returns the total number of newly added splice sites.
+#[cfg(feature = "bam")]
 pub fn supplement_refset_from_bam(
     refset: &mut RefSet,
     bam_path: &Path,
@@ -224,4 +231,17 @@ pub fn supplement_refset_from_bam(
     }
 
     Ok(total_novel_ss)
+}
+
+/// Stub when compiled without the optional `bam` feature (`--no-default-features`).
+#[cfg(not(feature = "bam"))]
+pub fn supplement_refset_from_bam(
+    _refset: &mut RefSet,
+    bam_path: &Path,
+    _opts: &BamSupplementOptions,
+) -> Result<usize> {
+    Err(LangurError::Bam(format!(
+        "BAM splice-site supplementation ({}) requires `langur-core` built with the `bam` feature",
+        bam_path.display()
+    )))
 }

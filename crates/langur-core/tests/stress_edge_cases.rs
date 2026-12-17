@@ -6,6 +6,7 @@ use flate2::read::MultiGzDecoder;
 use flate2::write::GzEncoder;
 use flate2::Compression;
 use langur_core::align::{AlignConfig, StrandMode};
+#[cfg(feature = "bam")]
 use langur_core::annotation::bam::BamSupplementOptions;
 use langur_core::delta::{
     build_design_from_table, build_two_group_design, fit_glm_cohort, process_psi_files_glm,
@@ -2084,6 +2085,7 @@ fn test_utf8_bom_and_messy_design_tables() {
 // 8. HOSTILE / EDGE-CASE `index --bam` INPUTS
 // ===========================================================================
 
+#[cfg(feature = "bam")]
 fn build_indexed_bam(
     bam_path: &Path,
     write_bai: bool,
@@ -2129,6 +2131,7 @@ fn build_indexed_bam(
     }
 }
 
+#[cfg(feature = "bam")]
 #[allow(clippy::too_many_arguments)]
 fn make_bam_rec(
     name: &str,
@@ -2182,6 +2185,7 @@ fn make_bam_rec(
     builder.build()
 }
 
+#[cfg(feature = "bam")]
 #[test]
 fn test_hostile_and_edge_case_index_bam() {
     use noodles::sam::alignment::record::cigar::op::Kind;

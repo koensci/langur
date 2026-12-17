@@ -18,8 +18,12 @@ path = "src/main.rs"
 
 [dependencies]
 clap.workspace = true
+genomics-qc.workspace = true
 rayon.workspace = true
-langur-core = { version = "1.7.0", path = "../langur-core" }
+langur-core = { version = "1.7.1", path = "../langur-core" }
 
 [dev-dependencies]
 flate2.workspace = true
+genomics-anno.workspace = true
+genomics-core.workspace = true
+tempfile.workspace = true

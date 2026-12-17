@@ -39,6 +39,9 @@ pub enum LangurError {
 
     #[error("No genes in GTF matched chromosome names in FASTA")]
     NoMatchingGenes,
+
+    #[error("Companion DB / forensic QC error: {0}")]
+    Db(String),
 }
 
 impl From<genomics_core::CoreError> for LangurError {
@@ -49,6 +52,27 @@ impl From<genomics_core::CoreError> for LangurError {
             genomics_core::CoreError::InvalidContainer(msg) => Self::InvalidIndex(msg),
             genomics_core::CoreError::Parse(msg) => Self::Fasta(msg),
             genomics_core::CoreError::InvalidParam(msg) => Self::InvalidParam(msg),
+        }
+    }
+}
+
+impl From<genomics_anno::AnnoError> for LangurError {
+    fn from(err: genomics_anno::AnnoError) -> Self {
+        match err {
+            genomics_anno::AnnoError::Io(e) => Self::Io(e),
+            genomics_anno::AnnoError::IoPath { path, source } => Self::IoPath { path, source },
+            other => Self::Db(other.to_string()),
+        }
+    }
+}
+
+impl From<genomics_qc::QcError> for LangurError {
+    fn from(err: genomics_qc::QcError) -> Self {
+        match err {
+            genomics_qc::QcError::Io(e) => Self::Io(e),
+            genomics_qc::QcError::IoPath { path, source } => Self::IoPath { path, source },
+            genomics_qc::QcError::InvalidParam(msg) => Self::InvalidParam(msg),
+            other => Self::Db(other.to_string()),
         }
     }
 }

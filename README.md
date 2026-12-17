@@ -39,7 +39,7 @@ cargo install langur
 
 ```bash
 RUSTFLAGS="-C target-cpu=native" cargo build --release
-cargo test --workspace   # 202 workspace tests (including 6 proptest suites)
+cargo test --workspace   # 204 workspace tests (including 6 proptest suites)
 ./target/release/langur --help
 ```
 
@@ -89,9 +89,13 @@ langur -t 16 index --fasta GRCh38.fa.gz --gtf GENCODE.gtf.gz -x human_grch38
 # Optional: discover novel junctions, 6-36 bp microexons & PAS without STAR, then rebuild with --sj
 # langur -t 16 discover --batch samples.csv -x human_grch38.lidx --fasta GRCh38.fa -o novel.sj.tsv --pas-out novel.pas.bed
 
-# 2. Quantify a cohort (--stranded auto, bias correction, and APA are ON by default)
+# 2. Quantify a cohort (--stranded auto, bias correction, APA, and built-in DepMap +
+#    lab Mycoplasma/viral/vector forensic QC are ON by default; pass `-d human_grch38.gann`
+#    for the full companion panel, or `--no-qc` to disable forensic QC)
 langur -t 16 quant --batch samples.csv -x human_grch38.lidx \
   --pas atlas.clusters.2.0.GRCh38.bed.gz -o results/quant
+# Optional: cross-assay cohort QC & sample-swap kinship (compatible with Loris / Spurfowl / Drongo)
+# langur cohort-qc -i results/quant -o results/study_qc
 
 # 3. Run covariate-adjusted differential splicing, APA & DGE directly from cohort_qc.tsv
 langur -t 16 delta \
@@ -115,7 +119,8 @@ langur report results/treated_vs_ctrl.manifest.json -o results/report.py
 | `*.psi.gz` | Whippet-compatible local splicing $\Psi$ (`CE`, `AA`, `AD`, `RI`, `AF`, `AL`, `IPA`, `TS`, `TE`, optional `BS`) + Gibbs `Inf_Var` |
 | `*.apa.gz` | PAS-anchored 3'-UTR APA (`Psi_Distal` / WUI, proximal/distal PAU, per-PAS coordinates, Dirichlet-bootstrap `Inf_Var`) |
 | `*.gene.tpm.gz` / `*.isoform.tpm.gz` | `CC-VBEM` gene & isoform TPMs, expected counts, and `tximport`-compatible effective lengths |
-| `cohort_qc.tsv` | Mapping/decoy rates, auto-detected strandness, FLD, `Decay_3p_5p`, `Median_RI_Psi`, `Inferred_Sex`, `Adapter_Pct`, `PolyG_Pct`, `Adapter_Rescued_Pct`, `Junction_Start_Entropy`, `Unique_Start_Ratio`, `Binary_CE_Frac`, `APA_Viable` |
+| `cohort_qc.tsv` | Mapping/decoy rates, auto-detected strandness, FLD, `Decay_3p_5p`, `Median_RI_Psi`, `Inferred_Sex`, `Adapter_Pct`, `PolyG_Pct`, `Adapter_Rescued_Pct`, `Junction_Start_Entropy`, `Unique_Start_Ratio`, `Binary_CE_Frac`, `APA_Viable` + forensic QC columns (omit with `--no-qc`) |
+| `*.fp_sites.tsv.gz`, `*.fingerprint.tsv`, `*.microbial.tsv`, `*.qc.tsv` | Default built-in forensic QC (180 GRCh38 DepMap/CCLE SNPs × 1,042 cell lines, VerifyBamID contamination, 8 lab *Mycoplasma* + 6 viruses + 17 PerturbAtlas vectors, RNA sex QC, and 4-way cross-assay `langur cohort-qc` kinship inputs; override with `-d <.gann>` or disable with `--no-qc`) |
 | `*.diff.gz` / `*.apa.diff.gz` / `*.dge.diff.gz` | Covariate-adjusted `BB-QLF` splicing & APA, `NB-QLF` DGE, optional Student-$t_2$ EB posteriors & Simes gene summaries |
 | `*.annotated.diff.gz` & `langur_report.py` | ORF/frameshift/50-nt EJC & 3'-UTR dEJC NMD predictions, `NMD_Escape`, optional `--dge` `Mechanism_Tag` + interactive Marimo app with inline-SVG Mini-Sashimi schematics |
 
@@ -168,10 +173,11 @@ Evaluated on LongBench (`3 LUAD` vs. `3 SCLC-A`, `773 M` PE reads, `GRCh38 GENCO
 - **LRGASP WTC11 PacBio HiFi (`91.6 M` raw reads, `GENCODE v38`):** Builds the `v38` index in **9.5 s** (`1.04 GB`) and runs in **32.2 s at 1.16 GB RAM** (auto-rescuing `+4.25 M` Nextera adapter-contaminated pairs; `27.1 s / 0.98 GB` with `--no-adapter-rescue`), `11.5×–16.3×` faster than `STAR + MAJIQ v3 / rMATS-turbo` (`10.0×–11.8×` faster at `12.3×` lower max RSS / `20.6×` lower `RssAnon` on Linux `x86_64`). Achieves `r = 0.957 / MAE = 0.065` across `3,672` 6-way shared PacBio HiFi events (and matches `STAR + MAJIQ v3` on MAJIQ's own 12,899 SJ LSVs: `MAE = 0.065` vs. `0.063`).
 - **Stranded *PTBP1* KD (`255.3 M` reads, `GENCODE v38`):** On K562 *PTBP1* KD, finishes in `94.3 s` at `1.02 GB RAM` (`eCLIP OR = 10.4, p = 2.7e-8`) while eliminating `201` antisense-bleed genes.
 - **Integrated DGE (`--dge`), Circular RNA (`--circ`) & Synthetic Microexons:** Built-in `NB-QLF` tracks `edgeR::glmQLFTest` across four human cohorts (`r = 0.948–0.9999`, `3.29 s` for 100 donors); `--circ` on HeLa RiboMinus (`234.9 M` reads) matches `CIRCexplorer2` (`499/500 = 99.8%`) and `CIRI2` (`r = 0.973` linear) in `114.6 s`; `3–27 bp` synthetic microexons achieve `MAE = 0.0192` (`r = 0.9952`).
+- **`v1.7.1` Built-In Forensic QC by Default, `cohort-qc`, & Pure-Rust Stats (`genomics-rs 0.1.2`):** Drops `statrs` completely (pure-Rust `genomics_core::stats`), feature-gates `noodles` behind `langur-core`'s optional `default = ["bam"]` feature, and enables zero-download built-in forensic QC out of the box in `langur quant` (`180` GRCh38 DepMap/CCLE SNPs × `1,042` cell lines, VerifyBamID contamination, 8 lab *Mycoplasma* + 6 viruses + 17 PerturbAtlas vector cassettes, RNA sex QC, SAMv1 BGZF `.fp_sites.tsv.gz`, and canonical 2-line `.qc.tsv`; override with `-d/--db <.gann>` for the full companion panel, or disable with `--no-qc`), plus `langur cohort-qc` (`-i/--inputs`, `-o/--out`, `--kinship-min-dp`, `--min-shared-sites`) for 4-way cross-assay kinship alongside `loris`, `spurfowl`, and `drongo`.
 - **`v1.7.0` `genomics-core 0.1.1` Architecture Upgrade:** Migrates shared container, BGZF, FASTQ/FASTA streaming, sequence, and stats primitives onto [`genomics-core 0.1.1`](https://crates.io/crates/genomics-core), achieving workspace-wide **`#![forbid(unsafe_code)]`** with **zero direct `memmap2`** and **dropping `needletail`** completely; backs `.lidx` with `ContainerReader` selective parallel CRC32 (`verify_sections_parallel_where`), routes all non-`--sam` SE/PE/interleaved/stdin/FIFO/FASTA streams through `PairedFastqReader::fill_seq_wave_unchecked` with automatic `>` FASTA sniffing, upgrades all `.gz` writers to SAMv1 `tabix`-indexable BGZF with Drop-guard EOF safety, and enforces Rust `1.87` MSRV with **0 bitwise changes** across all `quant` data tables (10M PE `-t 4`: `26.55 s` / `662 MB` peak footprint; 1M SE `-t 4`: `2.97 s`, `−0.82%` instructions; `delta -t 4`: `−8.9%` wall).
 - **`v1.6.2` Bit-Exact Speed Upgrade (10 M PE `2×150 bp` GM12878, `GENCODE v50`, M4 Max, 0-bit output diffs):** Cuts end-to-end `langur quant` wall time by **−22.2% at `-t 4`** (`33.96 → 26.41 s` median, `1.29×` faster; paired `−7.13 s`, `9/9`, `p = 0.0039`) and **−28.0% at `-t 16`** (`14.55 → 10.48 s`, `1.39×` faster) via anti-diagonal & `i8` difference-encoded banded Gotoh, branchless/Bloom two-stage seeding, fused clean-ACGT minimizers (`align −14.5%`), degree-sorted SELL-4 parallel VBEM (`vbem −42.0%`), and intra-gene parallel event quantification (`events −46.2%`), accelerating both standalone `langur quant` and joint `langur-core` callers (`loris profile --emit-langur-quant`).
 - **`v1.6.1` Performance & Memory Improvements (32.75 M PE `SRR8615581`, M4 Max 8T, 0-bit output diffs):** Cuts `langur quant` peak physical footprint by **−47.1%** (`1,546 → 817 MB`, **−49.2%** at 16T: `1,735 → 882 MB`) and `post_align` time by **−23.8%** (`13.81 → 10.53 s`), cuts `langur discover` peak footprint by **−31.7%** (`283 → 193 MB`, `−9.5%` wall), and cuts `langur annotate` peak footprint by **−34.4%** (`528 → 346 MB`, `−15.5%` wall).
-- **Safety & Determinism:** `202/202` CI tests on Linux `x86_64` and macOS `arm64`, `0` Clippy warnings, `6` `proptest` suites (`5,000` stress cases via `PROPTEST_CASES=1000`), Rust `1.87` MSRV, and workspace-wide `#![forbid(unsafe_code)]` across both `langur` and `langur-core` (zero direct `memmap2`, zero `needletail`).
+- **Safety & Determinism:** `204/204` workspace tests on Linux `x86_64` and macOS `arm64`, `0` Clippy warnings, `6` `proptest` suites (`5,000` stress cases via `PROPTEST_CASES=1000`), Rust `1.87` MSRV, and workspace-wide `#![forbid(unsafe_code)]` across both `langur` and `langur-core` (zero direct `memmap2`, zero `needletail`, zero `statrs`).
 
 ---
 
@@ -193,5 +199,5 @@ ln -s "$(pwd)/.agents/skills/langur" ~/.gemini/config/skills/langur
 - **Companion Tool — [Loris](https://github.com/koensci/loris):** Built directly on `langur-core`, **Loris** (`cargo install loris`) adds zero-BAM expressed SNV/indel/ITD calling, exon-boundary gene fusions, WASP-verified ASE & cis-ASTS, arm-level CNVs/amplicons, DepMap/CCLE cell-line authentication, and microbial/viral contamination screening — and supports single-pass `--emit-langur-quant` + `--emit-novel-sj` / `--emit-novel-pas` to run both pipelines from one alignment pass (including zero-disk stdin piping).
 - **Lineage:** Independent Rust re-architecture building on the Contiguous Splice Graph framework pioneered by **Tim Sterne-Weiler** and colleagues in **Whippet** (*Molecular Cell*, 2018), alongside independent implementations of published methods from Salmon, edgeR, DESeq2, and MAJIQ. See **[Whippet2-turbo](https://github.com/koensci/Whippet2.jl)** ([DOI: 10.5281/zenodo.24519354](https://doi.org/10.5281/zenodo.24519354)) for the companion Julia 1.9 baseline.
 - **AI-Assisted Development:** Google's Gemini models were used via Google Antigravity in implementing, optimizing, and testing the `langur` codebase and benchmarks.
-- **Citation:** *Langur* (`v1.7.0`), Zenodo: https://doi.org/10.5281/zenodo.24615835.
+- **Citation:** *Langur* (`v1.7.1`), Zenodo: https://doi.org/10.5281/zenodo.24615835.
 - **License:** MIT (see [LICENSE](LICENSE)).

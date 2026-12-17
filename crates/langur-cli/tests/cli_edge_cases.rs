@@ -2692,3 +2692,462 @@ fn test_cli_quant_interleaved_file_and_stdin_bit_identity() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_cli_quant_db_forensic_qc_determinism_and_cohort_qc() {
+    use flate2::read::MultiGzDecoder;
+    use genomics_anno::ann::{
+        write_gann, CellLineRecord, FpSnpRecord, GannBuffers, GannChromRecord,
+        MicrobialTaxonRecord,
+    };
+    use genomics_core::container::StringPoolBuilder;
+    use genomics_core::io::bgzf::BGZF_EOF_BLOCK;
+    use genomics_core::seq::{base_to_2bit, for_each_sampled_canonical_kmer, mix64};
+    use genomics_core::types::{pack_microbial_entry, MicrobialCategory};
+    use genomics_qc::cohort::CANONICAL_QC_COLUMNS;
+    use std::io::Read;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+
+    let pseudo_dna = |mut seed: u64, len: usize| -> Vec<u8> {
+        let bases = *b"ACGT";
+        (0..len)
+            .map(|_| {
+                seed = mix64(seed);
+                bases[(seed & 3) as usize]
+            })
+            .collect()
+    };
+
+    // Build a 6,000 bp chromosome with a single long expressed gene (exon 101..5800) on + strand.
+    let seq = pseudo_dna(0xA1B2_C3D4_E5F6_0123, 6000);
+    let fa = dir.join("ref.fa");
+    let gtf = dir.join("ref.gtf");
+    let idx = dir.join("ref.lidx");
+    fs::write(&fa, format!(">chr1\n{}\n", std::str::from_utf8(&seq).unwrap())).unwrap();
+    fs::write(
+        &gtf,
+        "chr1\tt\texon\t101\t5800\t.\t+\t.\tgene_id \"G1\"; gene_name \"XIST\"; transcript_id \"T1\";\n",
+    )
+    .unwrap();
+
+    let st_idx = Command::new(langur_bin())
+        .args(["index", "--fasta"])
+        .arg(&fa)
+        .args(["--gtf"])
+        .arg(&gtf)
+        .args(["-x"])
+        .arg(&idx)
+        .args(["-k", "13", "-w", "5", "--no-decoys"])
+        .output()
+        .expect("run langur index");
+    assert!(
+        st_idx.status.success(),
+        "index failed: {}",
+        String::from_utf8_lossy(&st_idx.stderr)
+    );
+
+    // Define 25 well-spaced FP SNPs inside exon 101..5800 (1-based pos = 300, 480, ..., 4620).
+    let n_snps = 25usize;
+    let mut snp_pos: Vec<u32> = Vec::with_capacity(n_snps);
+    let mut snp_ref: Vec<u8> = Vec::with_capacity(n_snps);
+    let mut snp_alt: Vec<u8> = Vec::with_capacity(n_snps);
+    let mut fp_snps: Vec<FpSnpRecord> = Vec::with_capacity(n_snps);
+    for i in 0..n_snps {
+        let pos = 300 + (i as u32) * 180;
+        let rb = seq[(pos - 1) as usize];
+        let ab = match rb {
+            b'A' => b'G',
+            b'C' => b'T',
+            b'G' => b'A',
+            _ => b'C',
+        };
+        snp_pos.push(pos);
+        snp_ref.push(rb);
+        snp_alt.push(ab);
+        fp_snps.push(FpSnpRecord::new(
+            0,
+            pos,
+            0.40,
+            base_to_2bit(rb),
+            base_to_2bit(ab),
+            0,
+        ));
+    }
+
+    // Two distinct reference cell lines:
+    //   LINE_A: alternating HomRef (0), Het (1), HomAlt (2)
+    //   LINE_B: opposite homozygotes (2, 1, 0)
+    let gt_a: Vec<u8> = (0..n_snps).map(|i| (i % 3) as u8).collect();
+    let gt_b: Vec<u8> = (0..n_snps)
+        .map(|i| match i % 3 {
+            0 => 2,
+            1 => 1,
+            _ => 0,
+        })
+        .collect();
+    let stride = n_snps.div_ceil(4);
+    let pack_gts = |gts: &[u8]| -> Vec<u8> {
+        let mut out = vec![0u8; stride];
+        for (i, &g) in gts.iter().enumerate() {
+            out[i >> 2] |= (g & 0x03) << ((i & 3) * 2);
+        }
+        out
+    };
+    let mut all_gts = pack_gts(&gt_a);
+    all_gts.extend_from_slice(&pack_gts(&gt_b));
+
+    // Synthetic Mycoplasma genome + 25-mer panel
+    let myco_genome = pseudo_dna(0xFACE_FEED_1122_3344, 6000);
+    let mut mic_kmers: Vec<u64> = Vec::new();
+    for_each_sampled_canonical_kmer(&myco_genome, 25, 0, |km| {
+        mic_kmers.push(pack_microbial_entry(km, 0));
+    });
+    mic_kmers.sort_unstable();
+    mic_kmers.dedup();
+
+    let mut pool = StringPoolBuilder::new();
+    let c1 = pool.push("chr1");
+    let c1_bare = pool.push("1");
+    let id_a = pool.push("ACH-000101");
+    let name_a = pool.push("LINE_A");
+    let pat_a = pool.push("PT-A");
+    let lin_a = pool.push("Lung");
+    let id_b = pool.push("ACH-000202");
+    let name_b = pool.push("LINE_B");
+    let pat_b = pool.push("PT-B");
+    let lin_b = pool.push("Skin");
+    let empty = pool.push("");
+    let tax_name = pool.push("Mycoplasma_test");
+    let tax_acc = pool.push("NC_MYCO_TEST");
+
+    let gann_path = dir.join("test.gann");
+    write_gann(
+        &gann_path,
+        &GannBuffers {
+            flags: 0,
+            string_pool: pool.into_bytes(),
+            chroms: vec![GannChromRecord {
+                name: c1,
+                canonical_name: c1_bare,
+                gnomad_offset: 0,
+                gnomad_count: 0,
+                redi_offset: 0,
+                redi_count: 0,
+                hotspot_offset: 0,
+                hotspot_count: 0,
+                pon_offset: 0,
+                pon_count: 0,
+                fp_offset: 0,
+                fp_count: n_snps as u32,
+                mask_offset: 0,
+                mask_count: 0,
+                flank_offset: 0,
+                flank_count: 0,
+            }],
+            fp_snps,
+            cell_lines: vec![
+                CellLineRecord::new_gann(id_a, name_a, pat_a, lin_a, empty, 0, 0),
+                CellLineRecord::new_gann(id_b, name_b, pat_b, lin_b, empty, stride as u32, 0),
+            ],
+            cell_line_genotypes: all_gts,
+            gt_stride_bytes: stride as u32,
+            microbial_k: 25,
+            microbial_stride_shift: 0,
+            microbial_taxa: vec![MicrobialTaxonRecord {
+                name: tax_name,
+                accession: tax_acc,
+                category: MicrobialCategory::Mycoplasma as u32,
+                indexed_kmers: mic_kmers.len() as u32,
+            }],
+            microbial_kmers: mic_kmers,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    // Helper to synthesize a FASTQ with 20x depth over all 25 SNP sites matching `gts` + optional Mycoplasma reads.
+    let make_fq = |gts: &[u8], include_myco: bool| -> String {
+        let q100 = "I".repeat(100);
+        let mut out = String::new();
+        let mut rid = 0usize;
+        for (i, &g) in gts.iter().enumerate() {
+            let pos = snp_pos[i] as usize; // 1-based
+            let start0 = pos - 50; // 0-based; SNP sits at offset 49
+            for rep in 0..20usize {
+                let mut r = seq[start0..start0 + 100].to_vec();
+                let base = match g {
+                    0 => snp_ref[i],
+                    1 => {
+                        if rep % 2 == 0 {
+                            snp_ref[i]
+                        } else {
+                            snp_alt[i]
+                        }
+                    }
+                    _ => snp_alt[i],
+                };
+                r[49] = base;
+                out.push_str(&format!(
+                    "@r{rid}\n{}\n+\n{q100}\n",
+                    std::str::from_utf8(&r).unwrap()
+                ));
+                rid += 1;
+            }
+        }
+        if include_myco {
+            for k in 0..40usize {
+                let off = k * 100;
+                let mr = &myco_genome[off..off + 100];
+                out.push_str(&format!(
+                    "@myco{k}\n{}\n+\n{q100}\n",
+                    std::str::from_utf8(mr).unwrap()
+                ));
+            }
+        }
+        out
+    };
+
+    let fq_a = dir.join("line_a.fq");
+    let fq_b = dir.join("line_b.fq");
+    fs::write(&fq_a, make_fq(&gt_a, true)).unwrap();
+    fs::write(&fq_b, make_fq(&gt_b, false)).unwrap();
+
+    // 1. Run `langur quant` with `--no-qc`, with DEFAULT built-in QC (`-t 1` and `-t 4`),
+    //    and with `-d test.gann` (`-t 1` and `-t 4`), all using identical sample basename `sample`.
+    let out_noqc = dir.join("noqc/sample");
+    let out_builtin_t1 = dir.join("builtin_t1/sample");
+    let out_builtin_t4 = dir.join("builtin_t4/sample");
+    let out_db_t1 = dir.join("t1/sample");
+    let out_db_t4 = dir.join("t4/sample");
+
+    // 1a. `--no-qc` skips forensic QC and emits zero forensic files
+    let st_noqc = Command::new(langur_bin())
+        .args(["-t", "1", "quant", "--no-apa", "--no-qc", "-x"])
+        .arg(&idx)
+        .args(["-o"])
+        .arg(&out_noqc)
+        .arg(&fq_a)
+        .output()
+        .expect("run quant --no-qc");
+    assert!(
+        st_noqc.status.success(),
+        "quant --no-qc failed: {}",
+        String::from_utf8_lossy(&st_noqc.stderr)
+    );
+    for ext in [".fp_sites.tsv.gz", ".fingerprint.tsv", ".microbial.tsv", ".qc.tsv"] {
+        assert!(
+            !dir.join(format!("noqc/sample{ext}")).exists(),
+            "--no-qc must not emit {ext}"
+        );
+    }
+
+    // 1b. Default `langur quant` (no `-d`, no `--no-qc`) automatically runs built-in QC
+    for (t, out_p) in [("1", &out_builtin_t1), ("4", &out_builtin_t4)] {
+        let st = Command::new(langur_bin())
+            .args(["-t", t, "quant", "--no-apa", "-x"])
+            .arg(&idx)
+            .args(["-o"])
+            .arg(out_p)
+            .arg(&fq_a)
+            .output()
+            .expect("run default quant with built-in QC");
+        assert!(
+            st.status.success(),
+            "default quant -t {t} failed: {}",
+            String::from_utf8_lossy(&st.stderr)
+        );
+    }
+    for ext in [".fp_sites.tsv.gz", ".fingerprint.tsv", ".microbial.tsv", ".qc.tsv"] {
+        let b1 = fs::read(dir.join(format!("builtin_t1/sample{ext}"))).unwrap();
+        let b4 = fs::read(dir.join(format!("builtin_t4/sample{ext}"))).unwrap();
+        assert_eq!(b1, b4, "built-in QC output {ext} differed between -t 1 and -t 4");
+    }
+    let builtin_fp_gz = fs::read(dir.join("builtin_t1/sample.fp_sites.tsv.gz")).unwrap();
+    assert!(
+        builtin_fp_gz.ends_with(&BGZF_EOF_BLOCK),
+        "built-in .fp_sites.tsv.gz missing 28-byte SAMv1 BGZF EOF block"
+    );
+    let builtin_qc = fs::read_to_string(dir.join("builtin_t1/sample.qc.tsv")).unwrap();
+    let bqc_lines: Vec<&str> = builtin_qc.lines().collect();
+    assert_eq!(bqc_lines.len(), 2, "built-in .qc.tsv must be 2-line horizontal:\n{builtin_qc}");
+    let bqc_hdrs: Vec<&str> = bqc_lines[0].split('\t').collect();
+    assert_eq!(&bqc_hdrs[..10], &CANONICAL_QC_COLUMNS);
+    let builtin_fp_txt = fs::read_to_string(dir.join("builtin_t1/sample.fingerprint.tsv")).unwrap();
+    assert!(
+        builtin_fp_txt.contains("#Sites_Covered\t0/180"),
+        "expected built-in 180-SNP panel metadata in .fingerprint.tsv:\n{builtin_fp_txt}"
+    );
+
+    // 1c. Reject conflicting `--no-qc` + `-d`
+    let st_conflict = Command::new(langur_bin())
+        .args(["quant", "--no-qc", "-d"])
+        .arg(&gann_path)
+        .args(["-x"])
+        .arg(&idx)
+        .arg(&fq_a)
+        .output()
+        .expect("run quant --no-qc -d");
+    assert!(!st_conflict.status.success(), "--no-qc and -d must conflict");
+
+    // 1d. External `-d test.gann` full override at `-t 1` and `-t 4`
+    for (t, out_p) in [("1", &out_db_t1), ("4", &out_db_t4)] {
+        let st = Command::new(langur_bin())
+            .args(["-t", t, "quant", "--no-apa", "-x"])
+            .arg(&idx)
+            .args(["-d"])
+            .arg(&gann_path)
+            .args(["-o"])
+            .arg(out_p)
+            .arg(&fq_a)
+            .output()
+            .expect("run quant with -d");
+        assert!(
+            st.status.success(),
+            "quant -d -t {t} failed: {}",
+            String::from_utf8_lossy(&st.stderr)
+        );
+    }
+
+    // Core quantification outputs must be 100% byte-for-byte identical across `--no-qc`, built-in QC, and `-d`!
+    for ext in [".psi.gz", ".gene.tpm.gz", ".isoform.tpm.gz", ".jnc.gz", ".map.gz"] {
+        let b_noqc = fs::read(dir.join(format!("noqc/sample{ext}"))).unwrap();
+        let b_bi1 = fs::read(dir.join(format!("builtin_t1/sample{ext}"))).unwrap();
+        let b_bi4 = fs::read(dir.join(format!("builtin_t4/sample{ext}"))).unwrap();
+        let b_t1 = fs::read(dir.join(format!("t1/sample{ext}"))).unwrap();
+        let b_t4 = fs::read(dir.join(format!("t4/sample{ext}"))).unwrap();
+        assert_eq!(b_noqc, b_bi1, "quant output {ext} drifted under built-in QC");
+        assert_eq!(b_bi1, b_bi4, "quant output {ext} drifted between built-in -t 1 and -t 4");
+        assert_eq!(b_noqc, b_t1, "quant output {ext} drifted when -d was enabled");
+        assert_eq!(b_t1, b_t4, "quant output {ext} drifted between -d -t 1 and -t 4");
+    }
+
+    // All forensic outputs must be 100% byte-for-byte identical between -t 1 and -t 4!
+    for ext in [".fp_sites.tsv.gz", ".fingerprint.tsv", ".microbial.tsv", ".qc.tsv"] {
+        let b_t1 = fs::read(dir.join(format!("t1/sample{ext}"))).unwrap();
+        let b_t4 = fs::read(dir.join(format!("t4/sample{ext}"))).unwrap();
+        assert_eq!(
+            b_t1, b_t4,
+            "forensic output {ext} differed between -t 1 and -t 4"
+        );
+    }
+
+    // Verify SAMv1 BGZF EOF block + bare chrom normalization on .fp_sites.tsv.gz
+    let fp_gz_bytes = fs::read(dir.join("t1/sample.fp_sites.tsv.gz")).unwrap();
+    assert!(
+        fp_gz_bytes.ends_with(&BGZF_EOF_BLOCK),
+        ".fp_sites.tsv.gz missing 28-byte SAMv1 BGZF EOF block"
+    );
+    let mut fp_txt = String::new();
+    MultiGzDecoder::new(&fp_gz_bytes[..])
+        .read_to_string(&mut fp_txt)
+        .unwrap();
+    let fp_lines: Vec<&str> = fp_txt.lines().collect();
+    assert_eq!(fp_lines[0], "Chrom\tPos\tGT\tVAF\tDP");
+    assert_eq!(fp_lines.len(), n_snps + 1, "expected all {n_snps} FP sites:\n{fp_txt}");
+    assert!(
+        fp_lines[1].starts_with("1\t300\t0\t"),
+        "expected bare chrom '1' and GT=0 at pos 300, got: {}",
+        fp_lines[1]
+    );
+
+    // Verify 2-line canonical .qc.tsv header & values
+    let qc_t1 = fs::read_to_string(dir.join("t1/sample.qc.tsv")).unwrap();
+    let qc_lines: Vec<&str> = qc_t1.lines().collect();
+    assert_eq!(qc_lines.len(), 2, "expected 2-line horizontal .qc.tsv:\n{qc_t1}");
+    let qc_hdrs: Vec<&str> = qc_lines[0].split('\t').collect();
+    let qc_vals: Vec<&str> = qc_lines[1].split('\t').collect();
+    assert_eq!(qc_hdrs.len(), qc_vals.len());
+    assert_eq!(&qc_hdrs[..10], &CANONICAL_QC_COLUMNS);
+    assert_eq!(qc_vals[0], "sample");
+    assert_eq!(qc_vals[3], "NA"); // Duplicate_Pct
+    assert_eq!(qc_vals[4], "XX_Female"); // XIST gene expressed
+    assert_eq!(qc_vals[7], "Confirmed_Match");
+    assert_eq!(qc_vals[8], "LINE_A");
+
+    // Verify .microbial.tsv detected Mycoplasma_test
+    let mic_txt = fs::read_to_string(dir.join("t1/sample.microbial.tsv")).unwrap();
+    assert!(
+        mic_txt.contains("Mycoplasma_test"),
+        "expected Mycoplasma_test in .microbial.tsv:\n{mic_txt}"
+    );
+
+    // 2. Run `langur quant --batch -d test.gann` on 3 samples (S1_A, S2_A replicate, S3_B)
+    let samples_dir = dir.join("cohort_samples");
+    let batch_csv = dir.join("batch_forensic.csv");
+    fs::write(
+        &batch_csv,
+        format!(
+            "sample,r1,out_prefix\n\
+             S1_A,{},{}\n\
+             S2_A,{},{}\n\
+             S3_B,{},{}\n",
+            fq_a.display(),
+            samples_dir.join("S1_A").display(),
+            fq_a.display(),
+            samples_dir.join("S2_A").display(),
+            fq_b.display(),
+            samples_dir.join("S3_B").display(),
+        ),
+    )
+    .unwrap();
+
+    let st_batch = Command::new(langur_bin())
+        .args(["-t", "2", "quant", "--no-apa", "-x"])
+        .arg(&idx)
+        .args(["-d"])
+        .arg(&gann_path)
+        .args(["--batch"])
+        .arg(&batch_csv)
+        .output()
+        .expect("run quant --batch -d");
+    assert!(
+        st_batch.status.success(),
+        "quant --batch -d failed: {}",
+        String::from_utf8_lossy(&st_batch.stderr)
+    );
+    let batch_qc = fs::read_to_string(dir.join("cohort_qc.tsv")).unwrap();
+    assert!(
+        batch_qc.contains("\tContam_Alpha\tContam_Status\tFP_Status\tFP_TopMatch\tMycoplasma_Status\t"),
+        "batch cohort_qc.tsv missing forensic columns:\n{batch_qc}"
+    );
+    assert!(batch_qc.contains("Confirmed_Match\tLINE_A"));
+    assert!(batch_qc.contains("Confirmed_Match\tLINE_B"));
+
+    // 3. Feed the sample directory directly into `langur cohort-qc`!
+    let cqc_out = dir.join("cross_assay/study");
+    let st_cqc = Command::new(langur_bin())
+        .args(["cohort-qc", "--kinship-min-dp", "5", "--min-shared-sites", "15", "-o"])
+        .arg(&cqc_out)
+        .args(["-i"])
+        .arg(&samples_dir)
+        .output()
+        .expect("run langur cohort-qc");
+    assert!(
+        st_cqc.status.success(),
+        "langur cohort-qc failed: {}",
+        String::from_utf8_lossy(&st_cqc.stderr)
+    );
+
+    let cqc_tbl = fs::read_to_string(dir.join("cross_assay/study.cohort_qc.tsv")).unwrap();
+    let kin_tbl = fs::read_to_string(dir.join("cross_assay/study.cohort_kinship.tsv")).unwrap();
+    let swap_tbl = fs::read_to_string(dir.join("cross_assay/study.cohort_swaps.tsv")).unwrap();
+
+    assert!(
+        cqc_tbl.lines().count() == 4 && cqc_tbl.contains("\tRNA-seq\t25"),
+        "unexpected study.cohort_qc.tsv:\n{cqc_tbl}"
+    );
+    assert!(
+        kin_tbl.contains("S1_A\tS2_A\t25\t0\t25\t1.0000\t") && kin_tbl.contains("\tSame_Donor_or_CellLine"),
+        "expected S1_A vs S2_A Same_Donor_or_CellLine in study.cohort_kinship.tsv:\n{kin_tbl}"
+    );
+    assert!(
+        kin_tbl.contains("S1_A\tS3_B\t25\t") && kin_tbl.contains("\tDistinct"),
+        "expected S1_A vs S3_B Distinct in study.cohort_kinship.tsv:\n{kin_tbl}"
+    );
+    assert!(
+        swap_tbl.contains("S1_A\tS2_A\t"),
+        "expected S1_A vs S2_A flagged in study.cohort_swaps.tsv:\n{swap_tbl}"
+    );
+}

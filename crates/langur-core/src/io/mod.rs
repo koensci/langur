@@ -17,7 +17,8 @@ pub use pipeline::{
     probe_strand_and_adapters_paired_with_counts, probe_strand_and_adapters_single,
     probe_strand_and_adapters_single_with_counts, quantify_batch_manifest,
     quantify_batch_manifest_with_qc, quantify_sample, quantify_sample_with_apa,
-    record_paired_outcome_into_shard, record_single_outcome_into_shard, QuantConfig, QuantSummary,
+    quantify_sample_with_apa_and_db, record_paired_outcome_into_shard,
+    record_single_outcome_into_shard, QuantConfig, QuantSummary,
 };
 pub use writers::{
     write_gene_tpm_gz, write_gene_tpm_gz_with_compression, write_isoform_tpm_gz,

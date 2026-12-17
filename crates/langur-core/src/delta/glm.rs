@@ -18,9 +18,8 @@ use crate::delta::math::{
 use crate::error::{Result, LangurError};
 use flate2::Compression;
 use genomics_core::io::bgzf::BgzfWriter;
-use genomics_core::stats::chi2_sf;
+use genomics_core::stats::{chi2_sf, f_dist_sf};
 use rayon::prelude::*;
-use statrs::distribution::{ContinuousCDF, FisherSnedecor};
 use std::fmt::Write as FmtWrite;
 use std::fs::File;
 use std::io::{BufWriter, Write};
@@ -405,9 +404,7 @@ fn test_single_event_with_matrices(
     let pvalue = if !lrt.is_finite() {
         f64::NAN
     } else if df_denom.is_finite() && df_denom > 0.0 {
-        FisherSnedecor::new(df as f64, df_denom)
-            .map(|dist| dist.sf(lrt / (df as f64)))
-            .unwrap_or(f64::NAN)
+        f_dist_sf(lrt / (df as f64), df as f64, df_denom)
     } else {
         chi2_sf(lrt, df as f64)
     };
@@ -961,12 +958,10 @@ pub fn fit_glm_cohort(
             let (s2_post, d0_eff) = if is_poly[i] && d_res > 0 && s2.is_finite() {
                 let d_res_f = d_res as f64;
                 let mut d0_cur = d0;
-                if s2 > s0_sq {
-                    if let Ok(fdist) = FisherSnedecor::new(d_res_f, d0) {
-                        let p_var = fdist.sf(s2 / s0_sq.max(1e-12));
-                        if p_var < 0.01 {
-                            d0_cur = d0 * (p_var / 0.01);
-                        }
+                if s2 > s0_sq && d0 > 0.0 && d0.is_finite() {
+                    let p_var = f_dist_sf(s2 / s0_sq.max(1e-12), d_res_f, d0);
+                    if p_var < 0.01 {
+                        d0_cur = d0 * (p_var / 0.01);
                     }
                 }
                 // Empirical Bayes QL dispersion moderation with lower floor at `s0_sq`
@@ -989,9 +984,7 @@ pub fn fit_glm_cohort(
                 res.dispersion = (res.dispersion * s2_safe).clamp(1e-7, 0.999_999);
             }
             res.pvalue = if df_denom.is_finite() && df_denom > 0.0 {
-                FisherSnedecor::new(res.df as f64, df_denom)
-                    .map(|dist| dist.sf(lrt_ql / (res.df as f64)))
-                    .unwrap_or(f64::NAN)
+                f_dist_sf(lrt_ql / (res.df as f64), res.df as f64, df_denom)
             } else {
                 chi2_sf(lrt_ql, res.df as f64)
             };

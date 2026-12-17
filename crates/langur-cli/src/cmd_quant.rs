@@ -20,6 +20,16 @@ pub struct QuantArgs {
     #[arg(short = 'x', long = "index", help_heading = "Inputs & Outputs")]
     pub index: PathBuf,
 
+    /// Optional companion annotation DB (.gann / .lann / .sann) overriding the built-in QC panel
+    /// with full DepMap fingerprinting, VerifyBamID contamination, and expanded microbial/viral screening
+    #[arg(short = 'd', long = "db", conflicts_with = "no_qc", help_heading = "Inputs & Outputs")]
+    pub db: Option<PathBuf>,
+
+    /// Disable built-in forensic QC (DepMap cell-line authentication, VerifyBamID contamination,
+    /// unmapped Mycoplasma/viral/vector screening, and .fp_sites.tsv.gz / .qc.tsv outputs)
+    #[arg(long = "no-qc", default_value_t = false, conflicts_with = "db", help_heading = "Modalities")]
+    pub no_qc: bool,
+
     /// Output prefix (default: ./output), or output directory when --batch omits out_prefix
     #[arg(short = 'o', long = "out", help_heading = "Inputs & Outputs")]
     pub out: Option<PathBuf>,
@@ -223,6 +233,14 @@ pub fn run(mut args: QuantArgs) -> Result<()> {
             )));
         }
     }
+    if let Some(ref db_path) = args.db {
+        if !db_path.is_file() {
+            return Err(LangurError::InvalidParam(format!(
+                "--db companion DB file not found: '{}'",
+                db_path.display()
+            )));
+        }
+    }
 
     let t_load = Instant::now();
     let idx_path = {
@@ -291,6 +309,8 @@ pub fn run(mut args: QuantArgs) -> Result<()> {
         events: event_cfg,
         apa: apa_cfg,
         gzip_level: args.gzip_level,
+        db_path: args.db.clone(),
+        enable_builtin_qc: !args.no_qc && args.db.is_none(),
         ..Default::default()
     };
 

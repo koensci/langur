@@ -12,17 +12,22 @@ readme = "../../README.md"
 exclude = [".DS_Store"]
 description = "Core splice-graph, zero-copy mmap index, quantification, and differential splicing engine for Langur"
 
+[features]
+default = ["bam"]
+bam = ["dep:noodles"]
+
 [dependencies]
 bytemuck.workspace = true
 crc32fast.workspace = true
 flate2.workspace = true
+genomics-anno.workspace = true
 genomics-core.workspace = true
+genomics-qc.workspace = true
 memchr.workspace = true
-noodles.workspace = true
+noodles = { workspace = true, optional = true }
 rayon.workspace = true
 rustc-hash.workspace = true
 smallvec.workspace = true
-statrs.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
