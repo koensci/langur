@@ -2,24 +2,26 @@
 name: langur
 description: >-
   Use this skill when building splice-graph indexes (.lidx v2), discovering novel
-  cryptic splice junctions and de novo poly(A) cleavage sites without STAR,
-  quantifying bulk short-read RNA-seq alternative splicing (PSI), 3'-UTR
-  alternative polyadenylation (APA), circular RNA, cohort library QC, or
-  gene/isoform TPMs, running covariate-aware Beta-Binomial GLM differential
-  splicing / APA and NB-QLF differential gene expression, annotating
-  ORF/frameshift/50-nt EJC NMD-PTC consequences, or generating interactive
-  Marimo multi-modal reports with Langur (`langur run`, `langur discover`,
-  `langur index`, `langur inspect`, `langur quant`, `langur delta`,
+  cryptic splice junctions, 6-36 bp microexons, and de novo poly(A) cleavage sites
+  without STAR, quantifying bulk short-read RNA-seq alternative splicing (PSI),
+  3'-UTR alternative polyadenylation (APA), circular RNA, gene/isoform TPMs, and
+  built-in forensic sample QC (DepMap cell-line authentication, VerifyBamID
+  contamination, Mycoplasma/viral/vector screening, RNA sex QC), running 4-way
+  cross-assay cohort QC & sample-swap kinship, covariate-aware Beta-Binomial GLM
+  differential splicing / APA and NB-QLF differential gene expression, annotating
+  ORF/frameshift/50-nt EJC NMD-PTC consequences, or generating interactive Marimo
+  multi-modal reports with Langur (`langur run`, `langur discover`, `langur index`,
+  `langur inspect`, `langur quant`, `langur cohort-qc`, `langur delta`,
   `langur annotate`, `langur report`).
 ---
 
-# Langur Splice-Graph RNA-seq Workflow
+# Langur Splice-Graph RNA-seq Workflow (`v1.7.1`)
 
-Langur (`v1.6.1`) is a multithreaded, deterministic Rust engine (`run`, `index`, `inspect`, `quant`, `discover`, `delta`, `annotate`, `report`) for alignment-free Contiguous Splice Graph (CSG) splicing (including composite intronic polyadenylation `IPA`), PAS-anchored 3'-UTR alternative polyadenylation (APA, ON by default), circular RNA (`--circ`), zero-STAR novel junction / `6–36 bp` microexon / de novo PAS discovery (`langur discover`), gene/isoform expression, automatic sample/cohort & clinical/FFPE library QC (`cohort_qc.tsv`), covariate-aware differential splicing & APA (`BB-QLF`) + differential gene expression (`NB-QLF` `--dge` / `--all`), ORF/frameshift/50-nt EJC & 3'-UTR dEJC NMD annotation with `NMD_Escape` and `--dge` `Mechanism_Tag` (`langur annotate`), and zero-install PEP 723 interactive Marimo reporting (`langur report`) directly from bulk short-read FASTQ/FASTA files or stdin pipes (~0.8–1.0 GiB private heap for `quant`, ~0.2–0.3 GiB for `discover`, zero BAMs).
+Langur (`v1.7.1`) is a multithreaded, 100% thread-deterministic pure-Rust engine built on `genomics-rs 0.1.2` (`#![forbid(unsafe_code)]`, zero direct `memmap2`, `statrs`-free, `needletail`-free, Rust `1.87` MSRV, optional `default = ["bam"]` feature gate on `noodles` in `langur-core`, and SAMv1 BGZF writers across all `.gz` outputs). Across **9 subcommands** (`run`, `index`, `inspect`, `quant`, `discover`, `cohort-qc`, `delta`, `annotate`, `report`), it delivers BAM-free Contiguous Splice Graph (CSG) splicing (including composite intronic polyadenylation `IPA`), PAS-anchored 3'-UTR APA (ON by default), circular RNA (`--circ`), zero-STAR novel junction / `6–36 bp` microexon / de novo PAS discovery, gene/isoform TPMs, zero-setup built-in forensic sample QC + 4-way cross-assay kinship, covariate-aware `BB-QLF` / `NB-QLF` differential testing, ORF/NMD-PTC annotation, and zero-install PEP 723 Marimo reporting directly from FASTQ/FASTA files or stdin pipes (~0.8–1.0 GiB private heap for `quant`, ~0.2–0.3 GiB for `discover`, zero BAMs).
 
 ## Quickstart: One-Command End-to-End Pipeline (`langur run`)
 
-For most bulk RNA-seq studies, prepare a simple sample sheet (`samples.csv`, CSV or TSV; `out_prefix` column is optional):
+Prepare a sample sheet (`samples.csv`, CSV or TSV; `out_prefix` column is optional):
 
 ```csv
 sample,r1,r2,batch,condition
@@ -27,10 +29,10 @@ S1,/path/to/S1_1.fastq.gz,/path/to/S1_2.fastq.gz,B1,ctrl
 S2,/path/to/S2_1.fastq.gz,/path/to/S2_2.fastq.gz,B1,treated
 ```
 
-Then run the full pipeline (`index` → optional `discover` + augmented `--sj` index → `quant` → `delta --all` → `annotate` → `report`) in one command:
+Run the full pipeline (`index` → optional `discover` + augmented `--sj` index → `quant` → `delta --all` → `annotate` → `report`):
 
 ```bash
-langur run \
+langur -t 16 run \
   --fasta genome.fa \
   --gtf annotations.gtf.gz \
   --samples samples.csv \
@@ -38,73 +40,76 @@ langur run \
   --test condition:treated_vs_ctrl \
   --discover \
   --pas atlas.clusters.2.0.GRCh38.bed.gz \
-  -o results/study \
-  -t 16
+  -o results/study
 ```
 
-- Pass `-x index/my_index.lidx` to reuse an existing index (skip base `index` build).
-- Omit `--discover` for annotated-only runs; when `--discover` is enabled and `--pas` is omitted, `langur run` automatically extracts de novo poly(A) cleavage sites alongside cryptic junctions and uses them directly for APA (add opt-in `--pas-merge-gtf` on shallow cohorts to fall back to GTF terminal ends on genes with 0 passing discovered PAS hits).
-- Opens directly with `uvx marimo run --sandbox results/study/langur_report.py` (or `uvx marimo edit --sandbox`).
+- Pass `-x index/my_index.lidx` to reuse an existing index (skips base `index` build).
+- Omit `--discover` for annotated-only runs. When `--discover` is set and `--pas` is omitted, `langur run` automatically extracts de novo poly(A) cleavage sites alongside cryptic junctions for APA (add `--pas-merge-gtf` on shallow cohorts for GTF fallback on 0-BED genes).
+- Open the report directly with `uvx marimo run --sandbox results/study/langur_report.py` (or `uvx marimo edit --sandbox`).
 
-For Snakemake/Nextflow/HPC pipelines or custom stage parameters, all modular subcommands remain available below.
+For Snakemake/Nextflow/HPC pipelines, forensic QC overrides (`-d/--db`, `--no-qc`), or cross-assay `cohort-qc`, use the modular subcommands below.
 
 ## Scope & Tool Selection
 
-- **Use Langur for:** Bulk paired-end or single-end Illumina RNA-seq splicing (`CE`, `AA`, `AD`, `RI`, `AF`, `AL`, `IPA`, `TS`, `TE`, optional `BS`), dedicated PAS-anchored 3'-UTR APA (ON by default; optional `--pas` + `--pas-merge-gtf`), zero-STAR cryptic-exon, `6–36 bp` microexon & de novo PAS discovery (`langur discover` with `--pas-out` / `--min-samples`), gene/isoform TPMs, sample/cohort & clinical FFPE library QC (`cohort_qc.tsv`), multivariable differential splicing & APA (`BB-QLF`) + integrated `tximport`-style length-offset DGE (`--dge` / `--dge-only` / `--all`), ORF/NMD-PTC & `NMD_Escape` consequence annotation with `--dge` `Mechanism_Tag` (`langur annotate`), and reactive interactive reporting (`langur report`).
-- **Zero-STAR & hybrid novel/cryptic splicing + de novo PAS:** Run `langur discover` directly on single or `--batch` FASTQs (~0.26–0.7 GiB heap, `97–98%` 1-bp precision vs. STAR, with `--min-frac` / `--min-sample-reads` / `--min-samples` recurrence filters and optional `--pas-out` for PolyASite-2.0 BED6+3 de novo PAS sites) to emit STAR-compatible `.sj.tsv` tables, or pass external `STAR SJ.out.tab` / `regtools` BED12 / `.jnc.gz` / BED6 / TSV tables to `langur index --sj` (`--sj-min-reads`, `--sj-min-frac`) or a coordinate-sorted `.bai` BAM to `--bam` to compile novel splice sites once into `.lidx` v2, then quantify the full cohort alignment-free.
+- **Use Langur for:** Bulk paired-end or single-end Illumina RNA-seq splicing (`CE`, `AA`, `AD`, `RI`, `AF`, `AL`, `IPA`, `TS`, `TE`, optional `BS`), PAS-anchored 3'-UTR APA (ON by default; optional `--pas` + `--pas-merge-gtf`), zero-STAR cryptic-exon / `6–36 bp` microexon / de novo PAS discovery (`langur discover`), gene/isoform TPMs, zero-setup forensic QC & clinical/FFPE library QC, 4-way cross-assay cohort kinship (`langur cohort-qc`), multivariable differential splicing/APA (`BB-QLF`) + length-offset DGE (`NB-QLF` `--dge` / `--dge-only` / `--all`), ORF/NMD-PTC & `NMD_Escape` annotation with `--dge` `Mechanism_Tag` (`langur annotate`), and interactive Marimo reports (`langur report`).
+- **Zero-STAR & hybrid novel/cryptic splicing + de novo PAS:** Run `langur discover` on single or `--batch` FASTQs (`--min-reads`, `--min-sample-reads`, `--min-samples`, `--min-frac`, optional `--pas-out`) to emit STAR-compatible `.sj.tsv` + PolyASite-2.0 BED6+3 PAS sites, or pass external `STAR SJ.out.tab` / `regtools` BED12 / `.jnc.gz` / BED6 / TSV tables to `langur index --sj` (or a coordinate-sorted `.bai` BAM to `--bam`) to compile novel splice sites once into `.lidx` v2.
 - **Do not use for:** Single-cell RNA-seq or full-length long-read (PacBio HiFi / ONT) quantification (use Isosceles, Oarfish, or IsoQuant).
 
 ## 1. Build and Verify a `.lidx` v2 Index (Optional Zero-STAR Discovery First)
 
-Ensure chromosome naming matches between genome FASTA and GTF (e.g., both `chr1` or both `1`). Note: `v1.5.0+` uses `.lidx` v2 (100% binary compatible across `v1.5.0`–`v1.6.1`; rebuild older v1 `.lidx` files with `langur index`).
+Ensure chromosome naming matches between genome FASTA and GTF (both `chr1` or both `1`). `.lidx` v2 is 100% binary compatible across `v1.5.0`–`v1.7.1`.
 
 ```bash
-# Standard annotation index (includes lazy selective genomic decoys by default)
-langur index \
+# Standard annotation index (includes selective genomic decoys by default)
+langur -t 16 index \
   --fasta genome.fa.gz \
   --gtf annotations.gtf.gz \
-  -x index/my_index \
-  -t 16
+  -x index/my_index
 
-# Optional: zero-STAR cryptic-exon + de novo PAS discovery on a cohort, then rebuild index with --sj
-# (Provide plain FASTA + .fai for 25x faster parallel Pass 2)
-langur discover \
+# Optional: zero-STAR cryptic-exon + de novo PAS discovery, then rebuild index with --sj
+# (Provide plain FASTA + .fai for fast parallel Pass 2)
+langur -t 16 discover \
   -x index/my_index.lidx \
   --fasta genome.fa \
   --batch cohort.csv \
   --stranded auto \
   --min-reads 5 --min-sample-reads 3 --min-samples 2 --min-frac 0.01 \
   -o results/discovered.sj.tsv \
-  --pas-out results/discovered.pas.bed \
-  -t 16
+  --pas-out results/discovered.pas.bed
 
-langur index \
+langur -t 16 index \
   --fasta genome.fa.gz \
   --gtf annotations.gtf.gz \
   --sj results/discovered.sj.tsv \
   --sj-min-reads 5 \
   --pas atlas.clusters.2.0.GRCh38.bed.gz \
-  -x index/my_index_sj \
-  -t 16
+  -x index/my_index_sj
 
-# Optional: augment from a sorted+indexed BAM instead of --sj
-langur index \
+# Optional: augment from a coordinate-sorted + indexed (.bai) BAM instead of --sj
+langur -t 16 index \
   --fasta genome.fa.gz \
   --gtf annotations.gtf.gz \
   --bam discovery.sorted.bam \
   --bam-min-reads 3 \
-  -x index/my_index_bam \
-  -t 16
+  -x index/my_index_bam
 
-# Verify the index (NOTE: --index / -x flag is required; not positional!)
-langur inspect --index index/my_index.lidx
+# Verify the index (NOTE: -x / --index flag is required; not positional!)
+langur inspect -x index/my_index.lidx
 ```
 
 Confirm `langur inspect` reports `CRC32` OK, `decoys=true`, `jnc_seeds=true`, expected gene/transcript counts, and `0 hash collisions`.
 
-## 2. Quantify Samples & Generate Cohort QC (`langur quant`)
+## 2. Quantify Samples & Built-In Forensic QC (`langur quant`)
 
-`langur quant` ships with production-ready defaults: **strandedness auto-detection (`--stranded auto`)**, **5'-hexamer + 20-bin GC bias correction** (opt out with `--no-biascorrect`), and **PAS-anchored 3'-UTR APA quantification** (opt out with `--no-apa`; pass `--pas <atlas.bed.gz>` for curated PolyASite 2.0 / PolyA_DB atlases, or `--pas <discovered.pas.bed> --pas-merge-gtf` when using sparse de novo `discover --pas-out` BEDs).
+`langur quant` enables four production defaults out of the box:
+1. **Strandedness auto-detection (`--stranded auto`)** — resolves `IU`, `FR`, or `RF` deterministically per sample (bit-identical to explicit flags).
+2. **5'-hexamer + 20-bin GC bias correction** — opt out with `--no-biascorrect`.
+3. **PAS-anchored 3'-UTR APA** — opt out with `--no-apa`; pass `--pas <atlas.bed.gz>` (and `--pas-merge-gtf` for sparse discovered BEDs).
+4. **Zero-setup built-in forensic QC (`v1.7.1`)** — runs automatically with no external downloads using `genomics-qc`'s embedded `OnceLock` panel:
+   - **DepMap/CCLE cell-line authentication + reference-free VerifyBamID contamination** (`180` GRCh38 FP SNPs × `1,042` cell lines; `<0.1%` of aligned reads enter the lookup).
+   - **Unmapped-read microbial/vector screening** (`8` lab *Mycoplasma*/*Acholeplasma* species + `6` oncogenic/lab viruses + `17` PerturbAtlas CRISPR/selection vector cassettes).
+   - **RNA genetic sex QC** (`XIST` + `chrY` TPMs + non-PAR `chrX` het-SNP rate).
+   - **Full override / opt-out:** Pass `-d/--db <file.gann>` (also `.lann`/`.sann`) to override with the full companion annotation DB, or pass `--no-qc` to disable forensic QC completely (zero overhead, zero extra forensic files; conflicts with `-d/--db`). Note: `QuantConfig::default().enable_builtin_qc` is `false` so library callers (`loris --emit-langur-quant`) never double-run QC.
 
 ### Strandness Selection
 
@@ -115,33 +120,37 @@ Confirm `langur inspect` reports `CRC32` OK, `decoys=true`, `jnc_seeds=true`, ex
 | Forward-stranded FR (kallisto `--fr-stranded`; Salmon `-l ISF`) | `--stranded fr` (or `--stranded`) |
 | Unstranded | `--stranded unstranded` |
 
-Auto-detection resolves `IU`, `FR`, or `RF` deterministically per sample (bit-identical to explicit flags). Add `--circ` to quantify circular RNA back-splice junctions (`BS`).
+Add `--circ` to quantify circular RNA back-splice junctions (`BS`).
 
-### Single Sample vs. Multi-Sample Batch Mode (`cohort_qc.tsv`)
-
-For cohorts, prefer `--batch` so the `.lidx` index is memory-mapped once across all samples and a cohort-wide `cohort_qc.tsv` (mapping rate, decoy rate, resolved strandness, empirical FLD mean/SD, `Decay_3p_5p`, `Median_RI_Psi`, `Inferred_Sex`, `Adapter_Pct`, `PolyG_Pct`, `Adapter_Rescued_Pct`, `Junction_Start_Entropy`, `Unique_Start_Ratio`, `Binary_CE_Frac`, `APA_Viable`, `Out_Prefix`, plus any extra metadata columns) is emitted automatically:
+### Single Sample, Stdin Streaming, and `--batch` Mode
 
 ```bash
-# Single paired-end sample (auto-strand, bias correction, and APA ON by default)
-langur quant \
+# Single paired-end sample (auto-strand, bias correction, APA, and built-in forensic QC ON)
+langur -t 16 quant \
   -x index/my_index.lidx \
-  -t 16 \
   -o results/sample1 \
   sample1_R1.fastq.gz sample1_R2.fastq.gz
 
-# Single-end sample
-langur quant \
+# Single-end sample with full companion DB override
+langur -t 16 quant \
   -x index/my_index.lidx \
-  -t 16 \
+  -d db/human_grch38.gann \
   -o results/sample1 \
   sample1.fastq.gz
 
+# Disable forensic QC (e.g., non-human/toy runs wanting minimal files)
+langur -t 16 quant \
+  -x index/my_index.lidx \
+  --no-qc \
+  -o results/sample1 \
+  sample1_R1.fastq.gz sample1_R2.fastq.gz
+
 # Zero-disk interleaved PE streaming from stdin (e.g., piped from sracha)
 sracha fastq SRR123456.sra --split interleaved --fasta -Z --no-progress -t 4 | \
-  langur quant -x index/my_index.lidx -t 8 --interleaved -o results/SRR123456 -
+  langur -t 8 quant -x index/my_index.lidx --interleaved -o results/SRR123456 -
 ```
 
-**Batch manifest format** (CSV or TSV; `out_prefix` column is optional when a header starting with `sample`/`sample_id` is present — extra metadata columns such as `batch`, `donor`, `condition` carry straight into `cohort_qc.tsv`):
+**Batch manifest format** (CSV or TSV; `out_prefix` is optional when a header starting with `sample`/`sample_id` is present; extra metadata columns carry into `cohort_qc.tsv`):
 
 ```csv
 sample,r1,r2,batch,donor,condition
@@ -150,87 +159,95 @@ S2,/path/to/S2_1.fastq.gz,/path/to/S2_2.fastq.gz,B1,D2,treated
 ```
 
 ```bash
-langur quant \
+langur -t 16 quant \
   -x index/my_index.lidx \
   --batch manifest.csv \
   -o results/quant \
-  --pas atlas.clusters.2.0.GRCh38.bed.gz \
-  -t 16
+  --pas atlas.clusters.2.0.GRCh38.bed.gz
 ```
 
-When `out_prefix` is omitted from the manifest, `-o <dir>` sets the output directory (`<dir>/<sample>.*` plus `<dir>/cohort_qc.tsv`; defaults to `<manifest_dir>/quant/<sample>` if `-o` is omitted). Each sample writes `<prefix>.psi.gz`, `.jnc.gz`, `.gene.tpm.gz`, `.isoform.tpm.gz`, `.map.gz`, and `.apa.gz` (unless `--no-apa`).
+In `--batch` mode, `.lidx` (and `-d/--db` if passed) is memory-mapped once across all samples. Each sample emits SAMv1 BGZF `<prefix>.psi.gz`, `.jnc.gz`, `.gene.tpm.gz`, `.isoform.tpm.gz`, `.map.gz`, `.apa.gz` (unless `--no-apa`), plus forensic QC outputs (unless `--no-qc`):
+- `<prefix>.fp_sites.tsv.gz` — SAMv1 BGZF bare-chrom normalized (`1..22, X, Y, MT`) `Chrom\tPos\tGT\tVAF\tDP`.
+- `<prefix>.fingerprint.tsv` — DepMap/CCLE cell-line authentication, 2-line mixture deconvolution, VerifyBamID `Contam_Alpha`, and sex QC.
+- `<prefix>.microbial.tsv` — *Mycoplasma*, viral, cross-species, and 17-cassette PerturbAtlas vector calls.
+- `<prefix>.qc.tsv` — deterministic 2-line horizontal QC summary starting with the 10 canonical cross-assay columns (`Sample`, `Total_Fragments`, `Mapped_Pct`, `Duplicate_Pct`, `Inferred_Sex`, `Contam_Alpha`, `Contam_Status`, `FP_Status`, `FP_TopMatch`, `Mycoplasma_Status`) followed by Langur alignment/quant metrics.
 
-> **High-throughput SRA/EC2 tip (FASTA & stdin streaming):** `langur quant` ignores FASTQ quality scores (unless `--sam` is requested) and natively auto-detects FASTA (`>` vs `@`) and uncompressed streams. In `v1.6.1+`, pass `--interleaved -` (PE) or `-` (SE) to pipe uncompressed FASTA/FASTQ directly from `sracha fastq --split interleaved --fasta -Z` with zero temp files on disk and overlapped decode/quant CPU (and optionally tune output compression with `--gzip-level 0..9`, default `1` fast `zlib-ng`). For joint single-pass genomic profiling (`SNV/indel/fusion/ASE/CNV/cell-line/microbial` + `langur quant` + `novel-SJ/PAS` in one alignment pass), pipe `sracha` into `loris profile --interleaved -1 - --emit-langur-quant ... --emit-novel-sj ...`.
+> **High-throughput SRA/EC2 tip:** `langur quant` ignores FASTQ quality scores (unless `--sam` is requested) and natively auto-detects `>` FASTA and uncompressed streams via `genomics_core::io::fastq`. Pipe `sracha fastq --split interleaved --fasta -Z` into `langur quant --interleaved -` (or `--gzip-level 0..9`, default `1`). For joint single-pass variant/fusion/ASE/CNV + Langur splicing/APA/novel-SJ/PAS profiling, use `loris profile --interleaved -1 - --emit-langur-quant ...`.
 
-## 3. Multi-Modal Differential Splicing, APA & DGE (`langur delta`)
+## 3. Cross-Assay Cohort QC & Sample-Swap Kinship (`langur cohort-qc`)
 
-`langur delta` fits a depth-trended Beta-Binomial QLF GLM (`BB-QLF`) with Lun–Smyth exact zero-boundary $d_{\text{eff}}$, Phipson–Smyth robust moderation, condition-blind independent filtering, isolated `IPA`/`UTR` BH strata, and column-15 `Inf_Var` weighting for complex ($K_n \ge 2$) events. By default it tests canonical spliced + composite-IPA events (`CE`, `AA`, `AD`, `RI`, `AF`, `AL`, `IPA`, plus `--include-circ` for `BS`); pass `--include-utr` to include exploratory tandem UTR (`TS`/`TE`) nodes in a separate stratified EB/BH stratum.
-
-### Two-Group Comparison (`DeltaPsi = Psi_A - Psi_B`)
+`langur cohort-qc` aggregates any mix of directories, sample output prefixes, `.qc.tsv` / `.fp_sites.tsv.gz` files, or manifests across **all four suite tools** (`langur` RNA-seq, `loris` RNA-seq, `spurfowl` WES/DNA, and `drongo` ATAC/CUT&RUN/ChIP/Hi-C) using harmonized CLI flags:
 
 ```bash
-langur delta \
+langur cohort-qc \
+  -i results/quant other_assay_dir/ \
+  -o results/study_qc \
+  --kinship-min-dp 10 \
+  --min-shared-sites 15
+```
+
+Writes three deterministic TSV reports:
+- `<out>.cohort_qc.tsv` — unified table with the 10 canonical QC columns + `Assay` + `FP_Sites_Loaded`.
+- `<out>.cohort_kinship.tsv` — all-vs-all pairwise `Shared_Sites`, `Discordant_Hom`, `Concordant_Sites`, `IBS_Rate`, KING-robust `Kinship_Phi`, and `Relationship` (`Same_Donor_or_CellLine`, `Related_or_Contaminated`, `Distinct`, `Insufficient_Overlap`).
+- `<out>.cohort_swaps.tsv` — flagged identity matches / potential sample swaps with `Flag_Reason`.
+
+## 4. Multi-Modal Differential Splicing, APA & DGE (`langur delta`)
+
+`langur delta` fits a depth-trended Beta-Binomial QLF GLM (`BB-QLF`) with Lun–Smyth exact zero-boundary $d_{\text{eff}}$, Phipson–Smyth outlier moderation, condition-blind independent filtering, isolated `IPA`/`UTR` BH strata, and column-15 `Inf_Var` weighting for complex ($K_n \ge 2$) events. By default it tests canonical spliced + composite-IPA events (`CE`, `AA`, `AD`, `RI`, `AF`, `AL`, `IPA`, plus `--include-circ` for `BS`); pass `--include-utr` for exploratory tandem UTR (`TS`/`TE`) nodes.
+
+```bash
+# Two-group comparison (DeltaPsi = Psi_A - Psi_B)
+langur -t 16 delta \
   -a treated_1.psi.gz,treated_2.psi.gz,treated_3.psi.gz \
   -b ctrl_1.psi.gz,ctrl_2.psi.gz,ctrl_3.psi.gz \
   -x index/my_index.lidx \
-  --all \
-  -r 5 -s 2 \
-  -t 16 \
+  --all -r 5 -s 2 \
   -o results/treated_vs_ctrl
-```
 
-### Covariate-Aware Multivariable GLM (`--design` directly from `cohort_qc.tsv`)
-
-```bash
-langur delta \
+# Covariate-aware multivariable GLM directly from cohort_qc.tsv
+langur -t 16 delta \
   --design results/quant/cohort_qc.tsv \
   --formula "~ batch + donor + condition" \
   --test condition:treated_vs_ctrl \
   -x index/my_index.lidx \
-  --all \
-  -r 5 -s 2 \
-  -t 16 \
+  --all -r 5 -s 2 \
   -o results/treated_vs_ctrl_adj
 ```
 
-- When `--design` is `cohort_qc.tsv`, `langur delta` automatically detects `Out_Prefix` (override with `--file-col` only for custom column names) and auto-links `cohort_qc.tsv` into `<out>.manifest.json` for `langur report` (no `--qc` flag needed).
-- `--test` accepts a factor name (`condition`), explicit contrast (`condition:treated_vs_ctrl`, positive `DeltaPsi` = higher in `treated`), interaction (`batch:condition` — canonical factor-order-independent matching against `~ condition * batch`), or continuous predictor (`age`). Defaults to the last term in `--formula`.
-- `--all` is shorthand for `--dge --eb-posterior --gene-summary` (and automatically enables `--apa` whenever sibling `.apa.gz` files are present). Pass `-x <index.lidx>` (`< 1 ms` mmap) to resolve human-readable HGNC `Gene_Name` symbols in `.gene.diff.gz`, `.dge.diff.gz`, and `.apa.diff.gz`.
-- Writes `<out>.diff.gz`, `<out>.manifest.json` (`schema_version = 1`), plus `<out>.dge.diff.gz`, `<out>.gene.diff.gz`, and `<out>.apa.diff.gz` when enabled.
+- When `--design` is `cohort_qc.tsv`, `langur delta` auto-detects `Out_Prefix` (override with `--file-col`) and auto-links `cohort_qc.tsv` into `<out>.manifest.json`.
+- `--test` accepts a factor (`condition`), explicit contrast (`condition:treated_vs_ctrl`), interaction (`batch:condition`), or continuous predictor (`age`); defaults to the last formula term.
+- `--all` enables `--dge --eb-posterior --gene-summary` (and `--apa` automatically when sibling `.apa.gz` files exist). Pass `-x <index.lidx>` to resolve HGNC `Gene_Name` symbols.
+- Writes `<out>.diff.gz`, `<out>.manifest.json`, plus `<out>.dge.diff.gz`, `<out>.gene.diff.gz`, and `<out>.apa.diff.gz` when enabled.
 
-## 4. ORF/NMD Consequence Annotation (`langur annotate`) & Interactive Report (`langur report`)
+## 5. ORF/NMD Annotation (`langur annotate`) & Interactive Report (`langur report`)
 
 ```bash
 # Predict coding region, Frame_Effect, Delta_AA, 50-nt EJC & 3'-UTR dEJC NMD, NMD_Escape,
-# and optional --dge event-level Mechanism_Tag classifications.
-# Accepts <out>.manifest.json (atomically updates it) or <out>.diff.gz
-langur annotate \
+# and optional --dge Mechanism_Tag. Passing <out>.manifest.json atomically updates it.
+langur -t 16 annotate \
   -g annotations.gtf.gz \
   -f genome.fa.gz \
   -i results/treated_vs_ctrl_adj.manifest.json \
   --dge results/treated_vs_ctrl_adj.dge.diff.gz \
-  -o results/treated_vs_ctrl_adj.annotated.diff.gz \
-  -t 16
+  -o results/treated_vs_ctrl_adj.annotated.diff.gz
 
-# Generate a self-contained PEP 723 Marimo reactive multi-modal report (zero Python setup)
-langur report results/treated_vs_ctrl_adj.manifest.json \
-  -o results/report.py
+# Generate a self-contained PEP 723 Marimo reactive report (zero Python setup)
+langur report results/treated_vs_ctrl_adj.manifest.json -o results/report.py
 
-# Launch read-only interactive app or editable notebook
+# Launch read-only app or editable notebook
 uvx marimo run --sandbox results/report.py
-# uvx marimo edit --sandbox results/report.py
 ```
 
-The generated notebook (`marimo>=0.14.0`, `polars`, `altair` via Narwhals — zero `pyarrow`/`pandas` dependency) provides four reactive tabs: **Overview & Cohort QC** (with reference cutoff guides, FFPE complexity/APA-viability badges, and two-way table/plot linking), **Discovery Explorer** (splicing & DGE volcanos with two-way table linking and zero-dependency inline-SVG Mini-Sashimi schematics across all 10 event types `CE`/`RI`/`AA`/`AD`/`AF`/`AL`/`IPA`/`TS`/`TE`/`BS`), **Cross-Layer Coupling** (decoupled 13-class `Mechanism_Tag` taxonomy including `Poison_Exon_NMD_Down`, `NMD_Rescue_Up`, `IPA_Truncated_Down`, `IPA_Rescue_Up`, `NMD_Discordant`, `Poison_Exon_NMD_Likely`, `NMD_Rescue_Likely`, `Protein_Isoform_Switch`, `Termini_or_Cterm_Switch`, `Complex_Coupled`, `Splicing_Only`, `DGE_Only`, `Background` + Gene Drill-Down), and **Export & Provenance** (lazy CSV and gene-symbol downloads).
+The generated notebook (`marimo`, `polars`, `altair` via Narwhals) provides four reactive tabs: **Overview & Cohort QC**, **Discovery Explorer** (volcanos + inline-SVG Mini-Sashimi schematics across all 10 event types), **Cross-Layer Coupling** (13-class `Mechanism_Tag` taxonomy + Gene Drill-Down), and **Export & Provenance**.
 
-## 5. Verification & Common Pitfalls
+## 6. Verification & Common Pitfalls
 
-1. **Validate outputs & QC before deleting FASTQs:** Check non-empty `.psi.gz` with `gzip -t <file>.psi.gz` and review `cohort_qc.tsv` (mapping rate, `Resolved_Strand`, `Decay_3p_5p`, `Median_RI_Psi`, `Junction_Start_Entropy`, `Unique_Start_Ratio`, `Binary_CE_Frac`, `APA_Viable`, and `Inferred_Sex` for sample swaps).
-2. **Canonical splicing vs. tandem UTRs / APA:** `.psi.gz` retains full Whippet schema parity (`CE`, `AA`, `AD`, `RI`, `AF`, `AL`, `IPA`, `TS`, `TE`, optional `BS`). `langur delta` tests canonical spliced + composite `IPA` events by default (skipping `TS`/`TE` due to 4.4–8.4× higher exon-body overdispersion). For 3'-UTR alternative polyadenylation, use dedicated `--apa` / `--pas` (`quant`) + `--apa` / `--all` (`delta`) rather than `--include-utr`.
-3. **Never mix `.psi.gz` files across different indexes or tools** (e.g., Langur vs. legacy Whippet.jl) in a single `langur delta` run—node numbering must match and `Inf_Var` is Langur-specific.
-4. **Preserve `-i <out>.manifest.json` when running `langur annotate`:** Passing the manifest (rather than bare `.diff.gz`) atomically links `.annotated.diff.gz` so `langur report` automatically unlocks NMD/PTC badges, Mini-Sashimi PTC pills, and cross-layer `Poison_Exon_NMD_Down` / `NMD_Rescue_Up` classification.
-5. **macOS Bash scripting gotcha:** When wrapping `langur quant` in `#!/usr/bin/env bash` with `set -u`, expand optional flag arrays as `${STRAND_FLAGS[@]+"${STRAND_FLAGS[@]}"}` for macOS Bash 3.2 compatibility.
+1. **Validate outputs & forensic QC before deleting FASTQs:** Check `.psi.gz` / `.fp_sites.tsv.gz` with `gzip -t`, inspect `cohort_qc.tsv` and `*.qc.tsv` (`Mapped_Pct`, `Resolved_Strand`, `Decay_3p_5p`, `Inferred_Sex`, `Contam_Alpha`, `FP_Status`, `FP_TopMatch`, `Mycoplasma_Status`), and run `langur cohort-qc` to verify donor identity / catch swaps.
+2. **Canonical splicing vs. tandem UTRs / APA:** Use dedicated APA (`--apa` / `--pas` + `delta --all`/`--apa`) for 3'-UTR shortening/lengthening rather than `--include-utr`.
+3. **Never mix `.psi.gz` files across different indexes or tools** in a single `langur delta` run — node numbering must match and `Inf_Var` is Langur-specific.
+4. **Pass `-i <out>.manifest.json` to `langur annotate`:** Atomically links `.annotated.diff.gz` so `langur report` unlocks NMD/PTC badges and `Mechanism_Tag` coupling.
+5. **macOS Bash 3.2 scripting gotcha:** Under `set -u`, expand optional flag arrays as `${STRAND_FLAGS[@]+"${STRAND_FLAGS[@]}"}`.
 
 ## Detailed Reference
 
-For full column schemas (`.psi.gz`, `.apa.gz`, `cohort_qc.tsv`, `.diff.gz`, `.apa.diff.gz`, `.gene.diff.gz`, `.dge.diff.gz`, `.annotated.diff.gz`, `.manifest.json`, `.jnc.gz`, `.tpm.gz`), consequence/mechanism taxonomies, and CLI flags across all 8 subcommands, read [references/outputs-and-flags.md](./references/outputs-and-flags.md).
+For full column schemas, consequence/mechanism taxonomies, and CLI flags across all 9 subcommands, read [references/outputs-and-flags.md](./references/outputs-and-flags.md).
