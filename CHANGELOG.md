@@ -1,5 +1,11 @@
 # Changelog
 
+## v1.7.5
+
+Syncs **`genomics-core 0.1.5`**, **`genomics-qc 0.1.5`**, and **`genomics-anno 0.1.5`** and updates the bundled agent skill (`.agents/skills/langur/SKILL.md`).
+
+---
+
 ## v1.7.4
 
 Syncs **`genomics-core 0.1.4`**, **`genomics-qc 0.1.4`**, and **`genomics-anno 0.1.4`**, bringing deep-WES mixture gating, cross-species breadth floor, `Assay_Inferred` parsing, low-depth cross-assay kinship, tightened RNA `male_y` sex floor, non-`Trace` `Mouse_Pct` reporting, and parallel `cohort-qc` to `langur quant`, `langur qc`, and `langur cohort-qc`.
