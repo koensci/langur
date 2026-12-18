@@ -1,5 +1,11 @@
 # Changelog
 
+## v1.7.4
+
+Syncs **`genomics-core 0.1.4`**, **`genomics-qc 0.1.4`**, and **`genomics-anno 0.1.4`**, bringing deep-WES mixture gating, cross-species breadth floor, `Assay_Inferred` parsing, low-depth cross-assay kinship, tightened RNA `male_y` sex floor, non-`Trace` `Mouse_Pct` reporting, and parallel `cohort-qc` to `langur quant`, `langur qc`, and `langur cohort-qc`.
+
+---
+
 ## v1.7.3
 
 Adopts **[`genomics-core 0.1.3`](https://crates.io/crates/genomics-core)**, **[`genomics-qc 0.1.3`](https://crates.io/crates/genomics-qc)**, and **[`genomics-anno 0.1.3`](https://crates.io/crates/genomics-anno)** and adds **`langur qc`** — a fast, alignment-free, zero-index forensic QC subcommand for raw FASTQ/FASTA/stdin streams (`~2.4 s / ~28 MB RSS` on 5M PE reads, `-t 1 == -t 4` bit-identical, `210/210` release tests, `0` Clippy/MSRV warnings).
