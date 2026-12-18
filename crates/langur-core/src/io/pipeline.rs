@@ -69,7 +69,7 @@ pub struct QuantConfig {
     /// Values `> 9` are clamped to `9`; `0` writes valid uncompressed RFC 1952 gzip blocks.
     pub gzip_level: u32,
     /// Optional companion annotation DB (`.gann` / `.lann` / `.sann`) enabling full forensic QC
-    /// (cell-line authentication, VerifyBamID contamination, unmapped microbial/vector screening,
+    /// (cell-line authentication, reference-free contamination estimation, unmapped microbial/vector screening,
     /// RNA genetic sex QC, and `.fp_sites.tsv.gz`/`.qc.tsv` emission). Overrides `enable_builtin_qc`.
     pub db_path: Option<PathBuf>,
     /// Enable zero-download built-in GRCh38 DepMap (180 SNPs × 1,057 cell lines) + lab

@@ -1,8 +1,9 @@
 //! Opt-in forensic QC engine (`langur quant -d/--db <file.gann>`) powered by `genomics-anno`
 //! and `genomics-qc`:
-//! 1. **Targeted ~180-site DepMap/CCLE cell-line authentication + VerifyBamID reference-free
-//!    contamination** directly from uniquely mapped alignments overlapping companion-DB FP SNPs
-//!    (<0.1% of reads enter the lookup; zero overhead when `--db` is omitted).
+//! 1. **Targeted ~180-site DepMap/CCLE cell-line authentication + native pure-Rust reference-free
+//!    contamination MLE** (analogous to the sequence-only likelihood model of VerifyBamID, with no
+//!    BAM or external dependency) directly from uniquely mapped alignments overlapping companion-DB
+//!    FP SNPs (<0.1% of reads enter the lookup; zero overhead when `--db` is omitted).
 //! 2. **Unmapped-read microbial / *Mycoplasma* / viral / cross-species / 17-cassette PerturbAtlas
 //!    vector screening** (sequence-only, runs strictly on unmapped reads/pairs).
 //! 3. **RNA genetic sex QC** (`XIST` + `chrY` TPMs + non-PAR `chrX` het-SNP rate).
@@ -670,7 +671,7 @@ impl<'a> ForensicDb<'a> {
         }
     }
 
-    /// Finalize authentication, VerifyBamID contamination, RNA sex QC, and microbial screening,
+    /// Finalize authentication, reference-free contamination estimation, RNA sex QC, and microbial screening,
     /// and write `<out_prefix>.fp_sites.tsv.gz`, `<out_prefix>.fingerprint.tsv`,
     /// `<out_prefix>.microbial.tsv`, and `<out_prefix>.qc.tsv`.
     pub fn finalize_and_write(

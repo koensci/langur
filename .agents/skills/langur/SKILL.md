@@ -5,8 +5,8 @@ description: >-
   cryptic splice junctions, 6-36 bp microexons, and de novo poly(A) cleavage sites
   without STAR, quantifying bulk short-read RNA-seq alternative splicing (PSI),
   3'-UTR alternative polyadenylation (APA), circular RNA, gene/isoform TPMs, and
-  built-in forensic sample QC (DepMap cell-line authentication, VerifyBamID
-  contamination, Mycoplasma/viral/vector screening, RNA sex QC), running 4-way
+  built-in forensic sample QC (DepMap cell-line authentication, reference-free
+  contamination estimation, Mycoplasma/viral/vector screening, RNA sex QC), running 4-way
   cross-assay cohort QC & sample-swap kinship, covariate-aware Beta-Binomial GLM
   differential splicing / APA and NB-QLF differential gene expression, annotating
   ORF/frameshift/50-nt EJC NMD-PTC consequences, or generating interactive Marimo
@@ -106,7 +106,7 @@ Confirm `langur inspect` reports `CRC32` OK, `decoys=true`, `jnc_seeds=true`, ex
 2. **5'-hexamer + 20-bin GC bias correction** — opt out with `--no-biascorrect`.
 3. **PAS-anchored 3'-UTR APA** — opt out with `--no-apa`; pass `--pas <atlas.bed.gz>` (and `--pas-merge-gtf` for sparse discovered BEDs).
 4. **Zero-setup built-in forensic QC (`v1.7.1`)** — runs automatically with no external downloads using `genomics-qc`'s embedded `OnceLock` panel:
-   - **DepMap/CCLE cell-line authentication + reference-free VerifyBamID contamination** (`180` GRCh38 FP SNPs × `1,057` cell lines incl. HeLa/HEK293T/GM12878; `<0.1%` of aligned reads enter the lookup).
+   - **DepMap/CCLE cell-line authentication + reference-free contamination estimation** (`180` GRCh38 FP SNPs × `1,057` cell lines incl. HeLa/HEK293T/GM12878; `<0.1%` of aligned reads enter the lookup).
    - **Unmapped-read microbial/vector screening** (`8` lab *Mycoplasma*/*Acholeplasma* species + `6` oncogenic/lab viruses + `17` PerturbAtlas CRISPR/selection vector cassettes).
    - **RNA genetic sex QC** (`XIST` + `chrY` TPMs + non-PAR `chrX` het-SNP rate).
    - **Full override / opt-out:** Pass `-d/--db <file.gann>` (also `.lann`/`.sann`) to override with the full companion annotation DB, or pass `--no-qc` to disable forensic QC completely (zero overhead, zero extra forensic files; conflicts with `-d/--db`). Note: `QuantConfig::default().enable_builtin_qc` is `false` so library callers (`loris --emit-langur-quant`) never double-run QC.
@@ -175,7 +175,7 @@ langur -t 16 quant \
 
 In `--batch` mode, `.lidx` (and `-d/--db` if passed) is memory-mapped once across all samples. Each sample emits SAMv1 BGZF `<prefix>.psi.gz`, `.jnc.gz`, `.gene.tpm.gz`, `.isoform.tpm.gz`, `.map.gz`, `.apa.gz` (unless `--no-apa`), plus forensic QC outputs (unless `--no-qc`):
 - `<prefix>.fp_sites.tsv.gz` — SAMv1 BGZF bare-chrom normalized (`1..22, X, Y, MT`) `Chrom\tPos\tGT\tVAF\tDP`.
-- `<prefix>.fingerprint.tsv` — DepMap/CCLE cell-line authentication, 2-line mixture deconvolution, VerifyBamID `Contam_Alpha`, and sex QC.
+- `<prefix>.fingerprint.tsv` — DepMap/CCLE cell-line authentication, 2-line mixture deconvolution, reference-free contamination `Contam_Alpha`, and sex QC.
 - `<prefix>.microbial.tsv` — *Mycoplasma*, viral, cross-species, and 17-cassette PerturbAtlas vector calls.
 - `<prefix>.qc.tsv` — deterministic 2-line horizontal QC summary starting with the 10 canonical cross-assay columns (`Sample`, `Total_Fragments`, `Mapped_Pct`, `Duplicate_Pct`, `Inferred_Sex`, `Contam_Alpha`, `Contam_Status`, `FP_Status`, `FP_TopMatch`, `Mycoplasma_Status`) followed by Langur alignment/quant metrics.
 

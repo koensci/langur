@@ -21,11 +21,11 @@ pub struct QuantArgs {
     pub index: PathBuf,
 
     /// Optional companion annotation DB (.gann / .lann / .sann) overriding the built-in QC panel
-    /// with full DepMap fingerprinting, VerifyBamID contamination, and expanded microbial/viral screening
+    /// with full DepMap fingerprinting, reference-free contamination estimation, and expanded microbial/viral screening
     #[arg(short = 'd', long = "db", conflicts_with = "no_qc", help_heading = "Inputs & Outputs")]
     pub db: Option<PathBuf>,
 
-    /// Disable built-in forensic QC (DepMap cell-line authentication, VerifyBamID contamination,
+    /// Disable built-in forensic QC (DepMap cell-line authentication, reference-free contamination estimation,
     /// unmapped Mycoplasma/viral/vector screening, and .fp_sites.tsv.gz / .qc.tsv outputs)
     #[arg(long = "no-qc", default_value_t = false, conflicts_with = "db", help_heading = "Modalities")]
     pub no_qc: bool,

@@ -461,7 +461,7 @@ fn cap_for_buckets(desired: usize) -> usize {
 }
 
 /// Compact 32-byte observed count + bias summary for a single node, edge, or multi-mapping group
-/// (shrunk from 112 B via 8-byte [`GcSlot`] + Wave-0 side store).
+/// (shrunk from 112 B via 8-byte `GcSlot` + Wave-0 side store).
 #[derive(Clone, Debug, Default)]
 pub struct FeatureCount {
     pub raw: f64,
