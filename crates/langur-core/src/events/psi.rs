@@ -33,6 +33,9 @@ pub struct EventConfig {
     pub min_overhang: u32,
     /// Mean read length observed in the sample.
     pub mean_read_len: f64,
+    /// Optional mean paired-end fragment length (`None` for single-end) used for exact SE/PE
+    /// intron-body effective length normalization on `RI` events.
+    pub mean_frag_len: Option<f64>,
     /// Optional sparse VBEM prior for complex (`K_n >= 2`) multi-path events (default `None` = neutral EM).
     pub complex_vb_prior: Option<f64>,
     /// Number of targeted two-block data-augmented Gibbs posterior draws for complex (`K_n >= 2`) events with
@@ -53,6 +56,7 @@ impl Default for EventConfig {
             min_anno_overhang: 4,
             min_overhang: 8,
             mean_read_len: 100.0,
+            mean_frag_len: None,
             complex_vb_prior: None,
             gibbs_samples: 100,
             gibbs_seed: 42,
@@ -406,6 +410,248 @@ where
         if first_err.is_none() && !pending_batch.is_empty() {
             if let Err(e) = flush_events(pending_batch, &mut summary, &mut on_batch) {
                 first_err = Some(e);
+            }
+        }
+    });
+
+    if let Some(e) = first_err {
+        return Err(e);
+    }
+    Ok(summary)
+}
+
+/// Parallel streaming variant of [`stream_all_events_with_double_jnc`] that quantifies and
+/// formats each 16-gene unit into UTF-8 TSV bytes directly on the Rayon worker threads while the
+/// calling thread overlaps ordered BGZF writes (zero wave barriers, zero Rayon pool contention,
+/// zero `EventRecord` queuing, and 100% SHA-256 bit-identical `.psi.gz` across thread counts).
+#[allow(clippy::too_many_arguments)]
+pub fn stream_all_events_formatted<E, Fmt, OnBytes>(
+    idx: &MmapIndex,
+    final_nodes: &FxHashMap<(u32, u16), f64>,
+    final_edges: &FxHashMap<(u32, u16, u16), (f64, u32, u32)>,
+    final_double_jnc: &FxHashMap<(u32, u16), f64>,
+    cfg: &EventConfig,
+    fmt_batch: Fmt,
+    mut on_bytes: OnBytes,
+) -> std::result::Result<PsiEventQcSummary, E>
+where
+    Fmt: Fn(&[EventRecord]) -> Vec<u8> + Sync,
+    OnBytes: FnMut(&[u8]) -> std::result::Result<(), E>,
+{
+    use std::collections::BTreeMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::mpsc;
+
+    let n_genes = idx.genes().len();
+    let n_workers = rayon::current_num_threads().max(1);
+    let build_nodes = || {
+        GeneCsr::from_iter(
+            n_genes,
+            final_nodes
+                .iter()
+                .filter(|(_, &cnt)| cnt > 0.0)
+                .map(|(&(gid, nid), &cnt)| (gid, (nid, cnt))),
+        )
+    };
+    let build_edges = || {
+        GeneCsr::from_iter(
+            n_genes,
+            final_edges
+                .iter()
+                .filter(|(_, &(cnt, _, _))| cnt > 0.0)
+                .map(|(&(gid, u, v), &(cnt, dpos, mstack))| (gid, (u, v, cnt, dpos, mstack))),
+        )
+    };
+    let build_dj = || {
+        GeneCsr::from_iter(
+            n_genes,
+            final_double_jnc
+                .iter()
+                .filter(|(_, &cnt)| cnt > 0.0)
+                .map(|(&(gid, nid), &cnt)| (gid, (nid, cnt))),
+        )
+    };
+    let (gene_nodes, gene_edges, gene_dj) = if n_workers > 1 {
+        let (gn, (ge, dj)) = rayon::join(build_nodes, || rayon::join(build_edges, build_dj));
+        (gn, ge, dj)
+    } else {
+        (build_nodes(), build_edges(), build_dj())
+    };
+
+    let mut summary = PsiEventQcSummary::default();
+    if n_genes == 0 {
+        return Ok(summary);
+    }
+
+    let summarize_unit = |batch_events: &[EventRecord]| -> PsiEventQcSummary {
+        let mut s = PsiEventQcSummary {
+            num_events: batch_events.len(),
+            ..Default::default()
+        };
+        for ev in batch_events {
+            if ev.event_type == "RI" && ev.total_reads >= 10.0 {
+                if let Some(p) = ev.psi.filter(|v| v.is_finite()) {
+                    s.ri_psis.push(p);
+                }
+            } else if ev.event_type == "CE"
+                && ev.total_reads.is_finite()
+                && ev.total_reads >= 20.0
+            {
+                if let Some(p) = ev.psi.filter(|v| v.is_finite()) {
+                    s.qual_ce += 1;
+                    if p == 0.0 || p == 1.0 {
+                        s.binary_ce += 1;
+                    }
+                }
+            }
+        }
+        s
+    };
+
+    const UNIT_GENES: usize = 16;
+    let target_workers = if rayon::current_thread_index().is_some() {
+        n_workers.saturating_sub(1)
+    } else {
+        n_workers
+    };
+    if target_workers <= 1 || n_genes <= UNIT_GENES {
+        let mut g_start = 0usize;
+        while g_start < n_genes {
+            let g_end = (g_start + UNIT_GENES).min(n_genes);
+            let mut batch_events = Vec::new();
+            for gidx in g_start..g_end {
+                let gid = gidx as u32;
+                batch_events.extend(quantify_gene_events(
+                    idx,
+                    gid,
+                    gene_nodes.get(gidx),
+                    gene_edges.get(gidx),
+                    gene_dj.get(gidx),
+                    cfg,
+                ));
+            }
+            let unit_s = summarize_unit(&batch_events);
+            summary.num_events += unit_s.num_events;
+            summary.qual_ce += unit_s.qual_ce;
+            summary.binary_ce += unit_s.binary_ce;
+            summary.ri_psis.extend(unit_s.ri_psis);
+            let bytes = fmt_batch(&batch_events);
+            if !bytes.is_empty() {
+                on_bytes(&bytes)?;
+            }
+            g_start = g_end;
+        }
+        return Ok(summary);
+    }
+
+    let num_units = n_genes.div_ceil(UNIT_GENES);
+    let next_unit = AtomicUsize::new(0);
+    let started_workers = AtomicUsize::new(0);
+    let heavy_active = AtomicUsize::new(0);
+    let ready_len = AtomicUsize::new(0);
+    let yield_ready_threshold = 4 * target_workers;
+    let (tx, rx) = mpsc::channel::<(usize, Vec<u8>, PsiEventQcSummary)>();
+    let mut first_err: Option<E> = None;
+
+    let gn_ref = &gene_nodes;
+    let ge_ref = &gene_edges;
+    let dj_ref = &gene_dj;
+    let next_ref = &next_unit;
+    let started_ref = &started_workers;
+    let heavy_ref = &heavy_active;
+    let ready_ref = &ready_len;
+    let fmt_ref = &fmt_batch;
+
+    rayon::in_place_scope(|s| {
+        for _ in 0..target_workers {
+            let tx_w = tx.clone();
+            s.spawn(move |_| {
+                started_ref.fetch_add(1, Ordering::AcqRel);
+                loop {
+                    if started_ref.load(Ordering::Acquire) >= target_workers
+                        && ready_ref.load(Ordering::Relaxed) >= yield_ready_threshold
+                    {
+                        while heavy_ref.load(Ordering::Acquire) > 0 {
+                            if rayon::yield_now() != Some(rayon::Yield::Executed) {
+                                break;
+                            }
+                        }
+                    }
+                    let u = next_ref.fetch_add(1, Ordering::Relaxed);
+                    if u >= num_units {
+                        break;
+                    }
+                    let g_start = u * UNIT_GENES;
+                    let g_end = (g_start + UNIT_GENES).min(n_genes);
+                    let mut evs = Vec::new();
+                    for gidx in g_start..g_end {
+                        let gid = gidx as u32;
+                        let allow_intra_par =
+                            started_ref.load(Ordering::Acquire) >= target_workers;
+                        evs.extend(quantify_gene_events_inner(
+                            idx,
+                            gid,
+                            gn_ref.get(gidx),
+                            ge_ref.get(gidx),
+                            dj_ref.get(gidx),
+                            cfg,
+                            allow_intra_par,
+                            Some(heavy_ref),
+                        ));
+                    }
+                    let unit_s = summarize_unit(&evs);
+                    let bytes = if evs.is_empty() {
+                        Vec::new()
+                    } else {
+                        fmt_ref(&evs)
+                    };
+                    drop(evs);
+                    if tx_w.send((u, bytes, unit_s)).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+        drop(tx);
+
+        let mut ready: BTreeMap<usize, (Vec<u8>, PsiEventQcSummary)> = BTreeMap::new();
+        let mut next_flush = 0usize;
+        let emit_unit = |bytes: Vec<u8>,
+                         unit_s: PsiEventQcSummary,
+                         summary: &mut PsiEventQcSummary,
+                         on_bytes: &mut OnBytes|
+         -> std::result::Result<(), E> {
+            summary.num_events += unit_s.num_events;
+            summary.qual_ce += unit_s.qual_ce;
+            summary.binary_ce += unit_s.binary_ce;
+            summary.ri_psis.extend(unit_s.ri_psis);
+            if !bytes.is_empty() {
+                on_bytes(&bytes)?;
+            }
+            Ok(())
+        };
+        while let Ok((u, bytes, unit_s)) = rx.recv() {
+            if first_err.is_some() {
+                continue;
+            }
+            if u == next_flush {
+                if let Err(e) = emit_unit(bytes, unit_s, &mut summary, &mut on_bytes) {
+                    first_err = Some(e);
+                    continue;
+                }
+                next_flush += 1;
+                while let Some((mb, ms)) = ready.remove(&next_flush) {
+                    if first_err.is_none() {
+                        if let Err(e) = emit_unit(mb, ms, &mut summary, &mut on_bytes) {
+                            first_err = Some(e);
+                        }
+                    }
+                    next_flush += 1;
+                }
+                ready_ref.store(ready.len(), Ordering::Relaxed);
+            } else {
+                ready.insert(u, (bytes, unit_s));
+                ready_ref.store(ready.len(), Ordering::Relaxed);
             }
         }
     });
@@ -772,14 +1018,9 @@ fn quantify_gene_events_inner(
                 || anno_jncs
                     .binary_search_by_key(&(u, v), |j| (j.src_node, j.dst_node))
                     .is_ok();
-            let touches_ri_or_ipa = matches!(
-                nodes[u as usize].motif(),
-                EdgeMotif::RI | EdgeMotif::IPA
-            ) || matches!(
-                nodes[v as usize].motif(),
-                EdgeMotif::RI | EdgeMotif::IPA
-            );
-            let adj_cnt = apply_pcr_stack_cap(raw_cnt, dpos, is_anno, touches_ri_or_ipa, cfg);
+            let touches_ipa = matches!(nodes[u as usize].motif(), EdgeMotif::IPA)
+                || matches!(nodes[v as usize].motif(), EdgeMotif::IPA);
+            let adj_cnt = apply_pcr_stack_cap(raw_cnt, dpos, is_anno, touches_ipa, cfg);
             let eff_len = edge_effective_length_with_jncs(
                 nodes,
                 Some(anno_jncs),
@@ -881,7 +1122,7 @@ fn quantify_gene_events_inner(
                         GeneTaskOutput::Many(evts)
                     }
                     GeneNodeTask::Spliced { node, motif } => {
-                        GeneTaskOutput::One(quantify_spliced_node(
+                        GeneTaskOutput::One(quantify_spliced_node_with_body(
                             gene_id,
                             gene,
                             nodes,
@@ -889,6 +1130,7 @@ fn quantify_gene_events_inner(
                             max_edge_val,
                             node,
                             motif,
+                            local_node_cnt[node as usize],
                             local_double_jnc[node as usize],
                             cfg,
                         ))
@@ -937,7 +1179,7 @@ fn quantify_gene_events_inner(
                         v.extend(evts);
                     }
                     GeneNodeTask::Spliced { node, motif } => {
-                        v.push(quantify_spliced_node(
+                        v.push(quantify_spliced_node_with_body(
                             gene_id,
                             gene,
                             nodes,
@@ -945,6 +1187,7 @@ fn quantify_gene_events_inner(
                             max_edge_val,
                             node,
                             motif,
+                            local_node_cnt[node as usize],
                             local_double_jnc[node as usize],
                             cfg,
                         ));
@@ -984,7 +1227,7 @@ fn quantify_gene_events_inner(
                 }
                 _ => {
                     // Spliced / boundary event: CE, AA, AD, RI, AF, AL, IPA
-                    let evt = quantify_spliced_node(
+                    let evt = quantify_spliced_node_with_body(
                         gene_id,
                         gene,
                         nodes,
@@ -992,6 +1235,7 @@ fn quantify_gene_events_inner(
                         max_edge_val,
                         i as u16,
                         motif,
+                        local_node_cnt[i],
                         local_double_jnc[i],
                         cfg,
                     );
@@ -1069,6 +1313,96 @@ fn quantify_gene_events_inner(
     out
 }
 
+/// Compute guarded, length-normalized intron-body `(body_cnt, body_eff_len, missing_bnd_eff_len)`
+/// for a clean retained-intron (`EdgeMotif::RI`) node.
+///
+/// Pools strictly internal intron-body reads (`local_node_cnt[ri_node]`) on the exact same
+/// `ref_span`-normalized scale as junction edges (`rMATS-turbo JCEC`-style, accounting for SE vs
+/// PE fragment geometry), while guarding against:
+/// 1. Unannotated internal snoRNAs / ncRNAs / cryptic exons (zero boundary reads -> zero body
+///    weight; extreme body-vs-boundary density spike `> max(5 * bnd_rate, 4-sigma Poisson upper
+///    bound)` -> smoothly attenuated / zeroed so boundary-only rate governs).
+/// 2. 5'-IPA / co-transcriptional pre-mRNA bleed (when only one contiguous boundary has reads,
+///    `missing_bnd_eff_len` accounts for the unobserved opposite boundary alongside the body).
+#[allow(clippy::too_many_arguments)]
+fn compute_ri_body_contribution(
+    nodes: &[NodeRecord],
+    is_pos_strand: bool,
+    node: u16,
+    raw_body_cnt: f64,
+    inc_in_val: f64,
+    inc_out_val: f64,
+    inc_edges: &[PathEdge],
+    cfg: &EventConfig,
+) -> (f64, f64, f64) {
+    let r = node as usize;
+    if r == 0 || r + 1 >= nodes.len() {
+        return (0.0, 0.0, 0.0);
+    }
+    let left_contig = nodes_contiguous_psi(&nodes[r - 1], &nodes[r], is_pos_strand);
+    let right_contig = nodes_contiguous_psi(&nodes[r], &nodes[r + 1], is_pos_strand);
+    if !left_contig || !right_contig {
+        return (0.0, 0.0, 0.0);
+    }
+
+    let bnd_cnt = inc_in_val + inc_out_val;
+    if bnd_cnt <= 0.0 {
+        return (0.0, 0.0, 0.0);
+    }
+
+    let rlen = cfg.mean_read_len.max(1.0);
+    let ov = cfg.min_anno_overhang as f64;
+    let ri_len = nodes[r].len as f64;
+    let ref_se = (rlen - 2.0 * ov + 1.0).max(1.0);
+    let (s_eff, b_eff_raw, single_bnd_eff) = match cfg.mean_frag_len {
+        Some(f) if f.is_finite() && f > rlen => {
+            let s_pe = (f - 2.0 * ov + 1.0).min(2.0 * ref_se).max(1.0);
+            let b_pe = if ri_len >= rlen {
+                (ri_len - rlen + 1.0) + (f - 2.0 * rlen + 1.0).max(0.0)
+            } else {
+                0.0
+            };
+            let e_pe = (f - 1.0).min(2.0 * (rlen - 1.0).max(1.0)).max(1.0);
+            (s_pe, b_pe, e_pe / s_pe)
+        }
+        _ => {
+            let b_se = (ri_len - rlen + 1.0).max(0.0);
+            let e_se = (rlen - 1.0).max(1.0);
+            (ref_se, b_se, e_se / ref_se)
+        }
+    };
+
+    let has_left_contig_edge = inc_edges.iter().any(|e| e.src == node - 1 && e.dst == node);
+    let has_right_contig_edge = inc_edges.iter().any(|e| e.src == node && e.dst == node + 1);
+    let missing_bnd_eff = if has_left_contig_edge ^ has_right_contig_edge {
+        single_bnd_eff
+    } else {
+        0.0
+    };
+
+    if b_eff_raw <= 0.0 {
+        return (0.0, 0.0, missing_bnd_eff);
+    }
+
+    let body_eff_len = b_eff_raw / s_eff;
+    let body_cnt = raw_body_cnt.max(0.0);
+    let two_bnd_eff = (2.0 * single_bnd_eff).max(1.0);
+    let bnd_rate = bnd_cnt / two_bnd_eff;
+    let body_rate = body_cnt / body_eff_len;
+
+    let bnd_rate_hi = (bnd_cnt + 4.0 * bnd_cnt.sqrt() + 6.0) / two_bnd_eff;
+    let spike_cap = (5.0 * bnd_rate).max(bnd_rate_hi);
+    if body_rate <= spike_cap {
+        (body_cnt, body_eff_len, missing_bnd_eff)
+    } else if body_rate >= 5.0 * spike_cap {
+        (0.0, 0.0, missing_bnd_eff)
+    } else {
+        let w = (spike_cap / body_rate).powi(2);
+        (body_cnt * w, body_eff_len * w, missing_bnd_eff)
+    }
+}
+
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn quantify_spliced_node(
     gene_id: u32,
@@ -1078,6 +1412,33 @@ fn quantify_spliced_node(
     max_edge_val: f64,
     node: u16,
     motif: EdgeMotif,
+    double_jnc_cnt: f64,
+    cfg: &EventConfig,
+) -> EventRecord {
+    quantify_spliced_node_with_body(
+        gene_id,
+        gene,
+        nodes,
+        all_edges,
+        max_edge_val,
+        node,
+        motif,
+        0.0,
+        double_jnc_cnt,
+        cfg,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn quantify_spliced_node_with_body(
+    gene_id: u32,
+    gene: &crate::index::GeneRecord,
+    nodes: &[NodeRecord],
+    all_edges: &[PathEdge],
+    max_edge_val: f64,
+    node: u16,
+    motif: EdgeMotif,
+    node_body_cnt: f64,
     double_jnc_cnt: f64,
     cfg: &EventConfig,
 ) -> EventRecord {
@@ -1113,20 +1474,36 @@ fn quantify_spliced_node(
         }
     }
 
+    let (ri_body_cnt, ri_body_eff_len, ri_missing_bnd_eff) = if motif == EdgeMotif::RI {
+        compute_ri_body_contribution(
+            nodes,
+            gene.is_pos_strand(),
+            node,
+            node_body_cnt,
+            inc_in_val,
+            inc_out_val,
+            &inc_edges,
+            cfg,
+        )
+    } else {
+        (0.0, 0.0, 0.0)
+    };
+    let ri_extra_eff_len = ri_body_eff_len + ri_missing_bnd_eff;
+
     // Deduplicate physical reads/fragments that simultaneously traversed BOTH an incoming edge
     // `(u, node)` and an outgoing edge `(node, w)` (e.g. double-junction microexon reads):
-    // - `total_reads` reports physical distinct reads (`S1 + S2 + D + Y`) instead of `S1 + S2 + 2D + Y`.
+    // - `total_reads` reports physical distinct reads (`S1 + S2 + D + Y` + RI body reads) instead of `S1 + S2 + 2D + Y`.
     // - `n_inc_eff = X^2 / (X + 2D)` gives the exact Poisson-sum variance-equivalent inclusion count
     //   (`Var(S1 + S2 + 2D) = S1 + S2 + 4D = X + 2D`), matching `D` at 100% overlap and `X` at 0% overlap.
     let d_eff = double_jnc_cnt.max(0.0).min(inc_in_val.min(inc_out_val));
     let physical_connecting = (connecting_val - d_eff).max(0.0);
-    let total_reads = physical_connecting + spanning_val;
+    let total_reads = physical_connecting + ri_body_cnt + spanning_val;
     let n_inc_eff = if connecting_val > 0.0 && d_eff > 0.0 {
         (connecting_val * connecting_val) / (connecting_val + 2.0 * d_eff)
     } else {
         connecting_val
     };
-    let n_eff_var = n_inc_eff + spanning_val;
+    let n_eff_var = n_inc_eff + ri_body_cnt + spanning_val;
     let inc_var_scale = if connecting_val > 0.0 && d_eff > 0.0 {
         (n_inc_eff / connecting_val).clamp(0.5, 1.0)
     } else {
@@ -1137,7 +1514,7 @@ fn quantify_spliced_node(
     // Pure inclusion (no skipping edges)
     if exc_edges.is_empty() {
         let valid = !inc_edges.is_empty()
-            && (connecting_val >= 2.0 || (connecting_val >= 1.0 && is_alt_ss));
+            && (connecting_val + ri_body_cnt >= 2.0 || (connecting_val >= 1.0 && is_alt_ss));
         if !valid {
             return empty_event(gene_id, gene, nodes, node as usize, motif.as_str());
         }
@@ -1472,6 +1849,25 @@ fn quantify_spliced_node(
         }
     }
 
+    // Incorporate length-normalized RI intron-body counts and any unobserved opposite contiguous
+    // boundary onto all inclusion paths (strictly compatible with `0..n_inc` and zero exc paths).
+    if ri_extra_eff_len > 0.0 {
+        if n_inc == 1 {
+            inc_paths[0].count += ri_body_cnt;
+            inc_paths[0].eff_len += ri_extra_eff_len;
+            uniq_eff_len[0] += ri_extra_eff_len;
+        } else {
+            for p in &mut inc_paths {
+                p.eff_len += ri_extra_eff_len;
+            }
+            if ri_body_cnt > 0.0 {
+                ambig_read_sum += ri_body_cnt;
+                ambig_eff_len_sum += ri_extra_eff_len;
+                ambig_groups.add_single_run_merged(0, n_inc as u16, ri_body_cnt);
+            }
+        }
+    }
+
     // Ensure every path has positive effective length
     for p in inc_paths.iter_mut().chain(exc_paths.iter_mut()) {
         if p.eff_len <= 0.0 {
@@ -1561,6 +1957,19 @@ fn quantify_spliced_node(
         return empty_event(gene_id, gene, nodes, node as usize, motif.as_str());
     }
 
+    // For RI events pooling long intron-body coverage (unequal inc vs exc effective lengths),
+    // use exact delta-method Fisher effective depth `1 / (p(1-p) * (1/C_inc + 1/C_exc))` so
+    // the 90% CI reflects true sampling uncertainty without becoming overconfident when
+    // skipping junction counts are the statistical bottleneck.
+    let ci_eff_n = if ri_extra_eff_len > 0.0 && psi > 1e-6 && psi < 1.0 - 1e-6 {
+        let c_inc = (n_inc_eff + ri_body_cnt).max(1.0);
+        let c_exc = spanning_val.max(1.0);
+        let n_delta = 1.0 / (psi * (1.0 - psi) * (1.0 / c_inc + 1.0 / c_exc));
+        n_delta.clamp(1.0, total_reads.max(n_eff_var) * 4.0)
+    } else {
+        n_eff_var
+    };
+
     let (ci_lo, ci_hi, inf_var) = if k_n >= 2
         && !ambig_groups.is_empty()
         && cfg.gibbs_samples >= 2
@@ -1586,10 +1995,10 @@ fn quantify_spliced_node(
                 (gs.ci_lo, gs.ci_hi, gs.inf_var)
             }
         } else {
-            let (lo, hi) = beta_posterior_ci_90(psi, n_eff_var);
+            let (lo, hi) = beta_posterior_ci_90(psi, ci_eff_n);
             let iv = compute_inferential_var(
                 psi,
-                n_eff_var,
+                ci_eff_n,
                 &converged_counts[..n_inc],
                 &converged_counts[n_inc..],
                 ambig_read_sum,
@@ -1599,10 +2008,10 @@ fn quantify_spliced_node(
         }
     } else {
         // Binary K_1 events (or unambiguous events, or --gibbs-samples 0): exact closed-form O(1)
-        let (lo, hi) = beta_posterior_ci_90(psi, n_eff_var);
+        let (lo, hi) = beta_posterior_ci_90(psi, ci_eff_n);
         let iv = compute_inferential_var(
             psi,
-            n_eff_var,
+            ci_eff_n,
             &converged_counts[..n_inc],
             &converged_counts[n_inc..],
             ambig_read_sum,
@@ -3327,6 +3736,150 @@ mod tests {
         assert!(
             !multi_nodes.iter().any(|n| n.motif() == EdgeMotif::IPA),
             "(LL, RS) multi-PAS intronic tail must NOT be classified as EdgeMotif::IPA: {multi_nodes:?}"
+        );
+    }
+
+    #[test]
+    fn test_ri_intron_body_pooling_snorna_guard_and_5p_ipa_bleed() {
+        use crate::graph::EdgeType;
+        use crate::index::{GeneRecord, StrRef};
+
+        let mk_node = |coord: u32, len: u32, l: EdgeType, r: EdgeType| NodeRecord {
+            gene_seq_offset: 0,
+            genomic_coord: coord,
+            len,
+            acceptor_flank_2bit: 0,
+            donor_flank_2bit: 0,
+            edges_packed: l.as_u8() | (r.as_u8() << 4),
+            splice_meta: 0,
+            acceptor_flank_len: 0,
+            donor_flank_len: 0,
+        };
+        let gene = GeneRecord {
+            gene_id: StrRef { offset: 0, len: 0 },
+            gene_name: StrRef { offset: 0, len: 0 },
+            seq_offset: 0,
+            chrom_id: 0,
+            genomic_start: 1001,
+            genomic_end: 2400,
+            seq_len: 1400,
+            node_offset: 0,
+            num_nodes: 3,
+            tx_offset: 0,
+            num_tx: 2,
+            anno_jnc_offset: 0,
+            num_anno_jnc: 1,
+            mean_tx_len: 900.0,
+            flags: GeneRecord::FLAG_POS_STRAND,
+        };
+        // Exon 1 (200 bp) -> RI node 1 (1,000 bp, (LL, RR)) -> Exon 2 (200 bp)
+        let nodes = vec![
+            mk_node(1001, 200, EdgeType::SL, EdgeType::LL),
+            mk_node(1201, 1000, EdgeType::LL, EdgeType::RR),
+            mk_node(2201, 200, EdgeType::RR, EdgeType::RS),
+        ];
+        let cfg = EventConfig {
+            mean_read_len: 100.0,
+            min_anno_overhang: 4,
+            min_overhang: 8,
+            ..Default::default()
+        };
+        let bnd_eff = edge_effective_length(&nodes, true, 0, 1, true, &cfg); // 99/93
+        let skip_eff = edge_effective_length(&nodes, true, 0, 2, true, &cfg); // 1.0
+
+        // 1. True retained intron (1,000 bp, 50% retention, SE):
+        //    rate = 20 per ref_span (93 bp) => left=20*(99/93)=21.29, right=21.29,
+        //    body=20*(901/93)=193.76, skip=20.0.
+        let edges_true_ri = vec![
+            PathEdge { src: 0, dst: 1, count: 20.0 * bnd_eff, eff_len: bnd_eff },
+            PathEdge { src: 1, dst: 2, count: 20.0 * bnd_eff, eff_len: bnd_eff },
+            PathEdge { src: 0, dst: 2, count: 20.0, eff_len: skip_eff },
+        ];
+        let body_expected = 20.0 * (901.0 / 93.0);
+        let ev_body = quantify_spliced_node_with_body(
+            0, &gene, &nodes, &edges_true_ri, 200.0, 1, EdgeMotif::RI, body_expected, 0.0, &cfg,
+        );
+        let psi_body = ev_body.psi.expect("true RI must quantify");
+        assert!(
+            (psi_body - 0.50).abs() < 0.01,
+            "true 50% RI must recover PSI ≈ 0.50, got {psi_body:.4}"
+        );
+        let width_body = ev_body.ci_hi.unwrap() - ev_body.ci_lo.unwrap();
+        // Compare CI width against boundary-only (62.6 reads, equal counts, no body)
+        let (b_lo, b_hi) = beta_posterior_ci_90(0.50, 40.0 * bnd_eff + 20.0);
+        let width_bnd_only = b_hi - b_lo;
+        assert!(
+            width_body < width_bnd_only,
+            "RI body pooling must tighten 90% CI ({width_body:.4} vs boundary-only {width_bnd_only:.4})"
+        );
+        assert!(ev_body.ci_lo.unwrap() <= psi_body && psi_body <= ev_body.ci_hi.unwrap());
+
+        // 1b. True retained intron in PE mode (2x150, F=250): verify exact PE effective length
+        let cfg_pe = EventConfig {
+            mean_read_len: 150.0,
+            mean_frag_len: Some(250.0),
+            min_anno_overhang: 4,
+            min_overhang: 8,
+            ..Default::default()
+        };
+        let bnd_eff_pe = edge_effective_length(&nodes, true, 0, 1, true, &cfg_pe);
+        let s_pe = 250.0 - 8.0 + 1.0; // 243
+        let b_pe = 1000.0 - 150.0 + 1.0; // 851
+        let edges_pe = vec![
+            PathEdge { src: 0, dst: 1, count: 20.0 * bnd_eff_pe, eff_len: bnd_eff_pe },
+            PathEdge { src: 1, dst: 2, count: 20.0 * bnd_eff_pe, eff_len: bnd_eff_pe },
+            PathEdge { src: 0, dst: 2, count: 20.0, eff_len: 1.0 },
+        ];
+        let ev_pe = quantify_spliced_node_with_body(
+            0, &gene, &nodes, &edges_pe, 200.0, 1, EdgeMotif::RI, 20.0 * (b_pe / s_pe), 0.0, &cfg_pe,
+        );
+        let psi_pe = ev_pe.psi.expect("PE RI must quantify");
+        assert!(
+            (psi_pe - 0.50).abs() < 0.015,
+            "PE 50% RI must recover PSI ≈ 0.50 without PE bias, got {psi_pe:.4}"
+        );
+
+        // 2a. Internal snoRNA / unannotated exon spike with 0 boundary reads -> PSI must stay 0.0!
+        let edges_snorna_zero = vec![
+            PathEdge { src: 0, dst: 2, count: 100.0, eff_len: skip_eff },
+        ];
+        let ev_snorna0 = quantify_spliced_node_with_body(
+            0, &gene, &nodes, &edges_snorna_zero, 100.0, 1, EdgeMotif::RI, 5000.0, 0.0, &cfg,
+        );
+        assert_eq!(
+            ev_snorna0.psi, Some(0.0),
+            "0-boundary snoRNA body spike must stay PSI=0.0, got {:?}",
+            ev_snorna0.psi
+        );
+
+        // 2b. Internal snoRNA spike with 2 background boundary reads & 1,000 body reads -> guarded!
+        let edges_snorna_bg = vec![
+            PathEdge { src: 0, dst: 1, count: 1.0, eff_len: bnd_eff },
+            PathEdge { src: 1, dst: 2, count: 1.0, eff_len: bnd_eff },
+            PathEdge { src: 0, dst: 2, count: 100.0, eff_len: skip_eff },
+        ];
+        let ev_snorna_bg = quantify_spliced_node_with_body(
+            0, &gene, &nodes, &edges_snorna_bg, 100.0, 1, EdgeMotif::RI, 1000.0, 0.0, &cfg,
+        );
+        assert!(
+            ev_snorna_bg.psi.unwrap() < 0.05,
+            "extreme snoRNA body spike with 2 background boundary reads must be guarded (<0.05), got {:?}",
+            ev_snorna_bg.psi
+        );
+
+        // 3. 5'-IPA / pre-mRNA asymmetric bleed (left=80, right=0, sparse body=10, skip=100)
+        //    Previously boundary-only inflated this to PSI=0.43; body + missing 3' boundary keeps it low (<0.12).
+        let edges_5p_bleed = vec![
+            PathEdge { src: 0, dst: 1, count: 80.0, eff_len: bnd_eff },
+            PathEdge { src: 0, dst: 2, count: 100.0, eff_len: skip_eff },
+        ];
+        let ev_bleed = quantify_spliced_node_with_body(
+            0, &gene, &nodes, &edges_5p_bleed, 100.0, 1, EdgeMotif::RI, 10.0, 0.0, &cfg,
+        );
+        assert!(
+            ev_bleed.psi.unwrap() < 0.12,
+            "5'-IPA asymmetric bleed with sparse body must stay calibrated (<0.12), got {:?}",
+            ev_bleed.psi
         );
     }
 }

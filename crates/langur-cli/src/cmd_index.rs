@@ -35,6 +35,15 @@ pub struct IndexArgs {
     #[arg(long = "decoys", conflicts_with = "no_decoys", help_heading = "Index Parameters")]
     pub decoys: Option<PathBuf>,
 
+    /// Reuse selective genomic decoys from an existing `.lidx` index (zero-copy delta-augment for
+    /// `--sj` / `--bam`: skips Pass-2 full-genome decoy rescan and cuts peak RAM by ~2–3×)
+    #[arg(
+        long = "augment-from",
+        conflicts_with_all = ["no_decoys", "decoys"],
+        help_heading = "Index Parameters"
+    )]
+    pub augment_from: Option<PathBuf>,
+
     /// Restrict transcripts to GENCODE tag "basic" while using other transcripts for splice sites
     #[arg(long = "basic-or-ss-only", help_heading = "Annotation & Supplementation")]
     pub basic_or_ss_only: bool,
@@ -142,6 +151,7 @@ pub fn run(args: IndexArgs) -> Result<()> {
             pas_bed: args.pas.clone(),
             pas_min_score: args.pas_min_score,
         },
+        augment_from: args.augment_from.clone(),
         ..Default::default()
     };
 

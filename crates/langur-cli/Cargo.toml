@@ -22,7 +22,7 @@ genomics-anno.workspace = true
 genomics-core.workspace = true
 genomics-qc.workspace = true
 rayon.workspace = true
-langur-core = { version = "1.7.6", path = "../langur-core" }
+langur-core = { version = "1.8.0", path = "../langur-core" }
 
 [dev-dependencies]
 flate2.workspace = true

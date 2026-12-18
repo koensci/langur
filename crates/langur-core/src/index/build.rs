@@ -11,18 +11,19 @@ use crate::index::decoy::{
     extract_external_decoy_seq_with_compactor, DecoyExtractConfig,
 };
 use crate::index::format::{
-    AnnoJunctionRecord, ChromRecord, DecoyRecord, GeneRecord, IndexHeader, MmapIndex, NodeRecord,
-    PackedSeedHit, SectionTag, StrRef, StreamingIndexWriter, TranscriptRecord, FLAG_HAS_BAM_NOVEL,
-    FLAG_HAS_DECOYS, FLAG_HAS_JNC_SEEDS, FLAG_HASH_MAY_COLLIDE, FLAG_KEY_LO_U16, LIDX_MAGIC,
-    LIDX_VERSION,
+    AnnoJunctionRecord, ChromRecord, DecoyLookup, DecoyRecord, GeneRecord, IndexHeader, MmapIndex,
+    NodeRecord, PackedSeedHit, SectionTag, StrRef, StreamingIndexWriter, TranscriptRecord,
+    FLAG_HAS_BAM_NOVEL, FLAG_HAS_DECOYS, FLAG_HAS_JNC_SEEDS, FLAG_HASH_MAY_COLLIDE,
+    FLAG_KEY_LO_U16, LIDX_MAGIC, LIDX_VERSION,
 };
 use crate::index::minimizer::{
     choose_bucket_bits, extract_csg_postings_from_flat, plan_minimizer_table,
-    stream_minimizer_table_batches, DecoyPostingCompactor, PostingVec, SelectiveCsgFilter,
-    DECOY_COMPACT_BASE_WATERMARK,
+    plan_minimizer_table_with_base_decoys, stream_minimizer_table_batches,
+    stream_minimizer_table_batches_with_base_decoys, DecoyPostingCompactor, PostingVec,
+    SelectiveCsgFilter, DECOY_COMPACT_BASE_WATERMARK,
 };
 use crate::io::StreamingFastaReader;
-use crate::seq::is_bijective_hash;
+use crate::seq::{for_each_minimizer, is_bijective_hash};
 use flate2::Compression;
 use genomics_core::io::bgzf::BgzfWriter;
 use rayon::prelude::*;
@@ -120,6 +121,10 @@ pub struct IndexBuildConfig {
     pub sj_paths: Vec<PathBuf>,
     /// Splice-junction table supplementation options.
     pub sj_opts: SjSupplementOptions,
+    /// Optional base `.lidx` path whose selective genomic decoys are reused in zero-copy delta-augment
+    /// mode (skipping the Pass-2 full-genome decoy rescan and purging only decoys colliding with
+    /// newly added splice-graph nodes).
+    pub augment_from: Option<PathBuf>,
 }
 
 impl Default for IndexBuildConfig {
@@ -141,6 +146,7 @@ impl Default for IndexBuildConfig {
             bam_opts: BamSupplementOptions::default(),
             sj_paths: Vec::new(),
             sj_opts: SjSupplementOptions::default(),
+            augment_from: None,
         }
     }
 }
@@ -181,6 +187,11 @@ impl IndexBuildConfig {
                 "--sj-min-frac must be finite and in [0.0, 1.0), got {}",
                 self.sj_opts.min_frac
             )));
+        }
+        if self.augment_from.is_some() && self.decoy_mode != DecoyMode::SelectiveGenome {
+            return Err(LangurError::InvalidParam(
+                "--augment-from cannot be combined with --no-decoys or --decoys".into(),
+            ));
         }
         Ok(())
     }
@@ -536,6 +547,111 @@ struct GraphPhaseOutput {
     bijective: bool,
 }
 
+/// Identify any base `.lidx` decoy IDs that collide with newly introduced CSG nodes in `flat`
+/// (e.g., cryptic exons or microexons added via `--sj`/`--bam`) so stale intronic decoys never
+/// suppress newly augmented exonic sequence.
+#[allow(clippy::too_many_arguments)]
+fn find_dead_base_decoys(
+    base_idx: &MmapIndex,
+    genes: &[GeneRecord],
+    nodes: &[NodeRecord],
+    csg_seq: &[u8],
+    gene_string_pool: &[u8],
+    chrom_str_end: u32,
+    k: usize,
+    w: usize,
+    hash_bits: u32,
+) -> Vec<bool> {
+    let num_decoys = base_idx.decoys().len();
+    let mut dead = vec![false; num_decoys];
+    if num_decoys == 0 || base_idx.decoy_min_bucket_offsets().is_empty() {
+        return dead;
+    }
+
+    let base_genes = base_idx.genes();
+    let mut base_gene_map: FxHashMap<&str, u32> =
+        FxHashMap::with_capacity_and_hasher(base_genes.len(), Default::default());
+    for (gid, g) in base_genes.iter().enumerate() {
+        base_gene_map.insert(base_idx.get_str(g.gene_id), gid as u32);
+    }
+
+    let decoy_tbl = base_idx.decoy_minimizer_table();
+    let pad = k.saturating_sub(1);
+    let dead_ids: Vec<u32> = genes
+        .par_iter()
+        .flat_map_iter(|ng| {
+            let s = ng.gene_id.offset.wrapping_sub(chrom_str_end) as usize;
+            let e = s + (ng.gene_id.len as usize);
+            let gid_str = std::str::from_utf8(&gene_string_pool[s..e]).unwrap_or("");
+            let base_gid_opt = base_gene_map.get(gid_str).copied();
+            if let Some(bgid) = base_gid_opt {
+                let bg = &base_genes[bgid as usize];
+                if ng.num_nodes == bg.num_nodes && ng.seq_len == bg.seq_len {
+                    return Vec::new();
+                }
+            }
+
+            let base_nodes_set: rustc_hash::FxHashSet<(u32, u32)> = base_gid_opt
+                .map(|bgid| {
+                    base_idx
+                        .gene_nodes(bgid)
+                        .iter()
+                        .map(|bn| (bn.genomic_coord, bn.len))
+                        .collect()
+                })
+                .unwrap_or_default();
+
+            let n_off = ng.node_offset as usize;
+            let g_nodes = &nodes[n_off..n_off + (ng.num_nodes as usize)];
+            let g_seq_off = ng.seq_offset as usize;
+            let g_seq = &csg_seq[g_seq_off..g_seq_off + (ng.seq_len as usize)];
+            let mut local_dead: Vec<u32> = Vec::new();
+            let mut hit_counts: FxHashMap<u32, u32> = FxHashMap::default();
+
+            for nd in g_nodes {
+                if base_nodes_set.contains(&(nd.genomic_coord, nd.len)) {
+                    continue;
+                }
+                let ns = (nd.gene_seq_offset as usize).saturating_sub(pad);
+                let ne = ((nd.gene_seq_offset + nd.len) as usize)
+                    .saturating_add(pad)
+                    .min(g_seq.len());
+                if ne < ns + k {
+                    continue;
+                }
+                hit_counts.clear();
+                let req_hits = if (nd.len as usize) < k + w { 1u32 } else { 2u32 };
+                for_each_minimizer(&g_seq[ns..ne], k, w, hash_bits, |m| {
+                    match decoy_tbl.lookup_decoy(m.hash) {
+                        DecoyLookup::Empty => {}
+                        DecoyLookup::Inline(hit) => {
+                            let (did, _, _) = hit.unpack_decoy();
+                            *hit_counts.entry(did).or_insert(0) += 1;
+                        }
+                        DecoyLookup::Postings { hits, .. } => {
+                            for &hit in hits {
+                                let (did, _, _) = hit.unpack_decoy();
+                                *hit_counts.entry(did).or_insert(0) += 1;
+                            }
+                        }
+                    }
+                });
+                for (&did, &cnt) in &hit_counts {
+                    if cnt >= req_hits && (did as usize) < num_decoys {
+                        local_dead.push(did);
+                    }
+                }
+            }
+            local_dead
+        })
+        .collect();
+
+    for did in dead_ids {
+        dead[did as usize] = true;
+    }
+    dead
+}
+
 /// Write `.lidx` sections 1..=11 (`StringPool`..`CsgSeq`) and optional auxiliary `.exons.tsv.gz`
 /// / `.paths.tsv.gz` directly from `FlatGraphTables`, extract and sort/cap CSG minimizer postings,
 /// and release all large graph/sequence buffers before Pass 2 decoy extraction.
@@ -545,7 +661,8 @@ fn write_graph_sections_and_extract_csg(
     mut aux_guard: Option<&mut AuxCleanupGuard<'_>>,
     mut flat: FlatGraphTables,
     cfg: &IndexBuildConfig,
-) -> Result<GraphPhaseOutput> {
+    base_idx: Option<&MmapIndex>,
+) -> Result<(GraphPhaseOutput, Vec<bool>)> {
     if flat.genes.is_empty() {
         return Err(LangurError::NoMatchingGenes);
     }
@@ -665,6 +782,34 @@ fn write_graph_sections_and_extract_csg(
         exons_res?;
         paths_res?;
     }
+    // Estimate unique minimizers to choose optimal `(bucket_bits, key_lo_u16)` BEFORE extracting hashes.
+    // When delta-augmenting from `base_idx`, lock `(bucket_bits, key_lo_u16)` to the base index so
+    // `hash_bits` is 100% identical and base decoy minimizer tables can be streamed zero-copy.
+    let (bucket_bits, key_lo_u16) = if let Some(base) = base_idx {
+        (base.header().min_bucket_bits, base.key_lo_is_u16())
+    } else {
+        let est_unique = (tot_csg_seq * 2) / (cfg.minimizer_w + 1);
+        choose_bucket_bits(cfg.minimizer_k, est_unique, cfg.bucket_bits)
+    };
+    let key_lo_bits: u32 = if key_lo_u16 { 16 } else { 32 };
+    let hash_bits = (bucket_bits as u32) + key_lo_bits;
+    let bijective = is_bijective_hash(cfg.minimizer_k, hash_bits);
+
+    let dead_decoys = if let Some(base) = base_idx {
+        find_dead_base_decoys(
+            base,
+            &flat.genes,
+            &flat.nodes,
+            &flat.csg_seq,
+            &flat.gene_string_pool,
+            chrom_str_end,
+            cfg.minimizer_k,
+            cfg.minimizer_w,
+            hash_bits,
+        )
+    } else {
+        Vec::new()
+    };
     drop(chrom_str_pool);
     drop(flat.gene_string_pool);
     drop(chroms);
@@ -690,13 +835,6 @@ fn write_graph_sections_and_extract_csg(
     // Section 10: CsgSeq
     writer.write_section_slice(SectionTag::CsgSeq, &flat.csg_seq, tot_csg_seq as u64)?;
 
-    // Estimate unique minimizers to choose optimal `(bucket_bits, key_lo_u16)` BEFORE extracting hashes.
-    let est_unique = (tot_csg_seq * 2) / (cfg.minimizer_w + 1);
-    let (bucket_bits, key_lo_u16) = choose_bucket_bits(cfg.minimizer_k, est_unique, cfg.bucket_bits);
-    let key_lo_bits: u32 = if key_lo_u16 { 16 } else { 32 };
-    let hash_bits = (bucket_bits as u32) + key_lo_bits;
-    let bijective = is_bijective_hash(cfg.minimizer_k, hash_bits);
-
     // Extract CSG (+ annotated junction bridge) minimizer postings directly from flat tables,
     // then drop `csg_seq`/`nodes`/`anno_junctions`/`genes` immediately before sorting and Pass 2.
     let mut csg_postings = extract_csg_postings_from_flat(
@@ -715,7 +853,7 @@ fn write_graph_sections_and_extract_csg(
     drop(flat.genes);
     drop(flat.chrom_gene_ranges);
 
-    let min_raw_cap = if cfg.decoy_mode == DecoyMode::None {
+    let min_raw_cap = if cfg.decoy_mode == DecoyMode::None || base_idx.is_some() {
         cfg.max_csg_occ.saturating_add(1)
     } else {
         cfg.max_csg_occ
@@ -724,24 +862,27 @@ fn write_graph_sections_and_extract_csg(
     };
     csg_postings.sort_and_cap_parallel(cfg.max_csg_occ, min_raw_cap);
 
-    Ok(GraphPhaseOutput {
-        writer,
-        csg_postings,
-        anno_junctions_by_dst: flat.anno_junctions_by_dst,
-        node_tx_mask: flat.node_tx_mask,
-        chrom_list: flat.chrom_list,
-        chrom_masked_intervals: flat.chrom_masked_intervals,
-        num_chroms,
-        num_genes,
-        tot_nodes,
-        tot_jncs,
-        tot_tx,
-        tot_csg_seq,
-        bucket_bits,
-        key_lo_u16,
-        hash_bits,
-        bijective,
-    })
+    Ok((
+        GraphPhaseOutput {
+            writer,
+            csg_postings,
+            anno_junctions_by_dst: flat.anno_junctions_by_dst,
+            node_tx_mask: flat.node_tx_mask,
+            chrom_list: flat.chrom_list,
+            chrom_masked_intervals: flat.chrom_masked_intervals,
+            num_chroms,
+            num_genes,
+            tot_nodes,
+            tot_jncs,
+            tot_tx,
+            tot_csg_seq,
+            bucket_bits,
+            key_lo_u16,
+            hash_bits,
+            bijective,
+        },
+        dead_decoys,
+    ))
 }
 
 fn build_index_from_files_impl(
@@ -755,6 +896,25 @@ fn build_index_from_files_impl(
     let mut preopened_decoy_reader = match &cfg.decoy_mode {
         DecoyMode::ExternalFasta(decoy_fa) => Some(open_fasta_reader(decoy_fa)?),
         _ => None,
+    };
+
+    let base_idx = if let Some(ref base_path) = cfg.augment_from {
+        let base = MmapIndex::open(base_path)?;
+        if base.header().minimizer_k as usize != cfg.minimizer_k
+            || base.header().minimizer_w as usize != cfg.minimizer_w
+        {
+            return Err(LangurError::InvalidParam(format!(
+                "--augment-from base index '{}' has (k={}, w={}) which does not match requested (k={}, w={})",
+                base_path.display(),
+                base.header().minimizer_k,
+                base.header().minimizer_w,
+                cfg.minimizer_k,
+                cfg.minimizer_w
+            )));
+        }
+        Some(base)
+    } else {
+        None
     };
 
     let mut refset = load_gtf_file(gtf_path, &cfg.gtf)?;
@@ -777,7 +937,7 @@ fn build_index_from_files_impl(
 
     // Pass 1 over genome FASTA: build CSGs per chromosome in parallel, flatten directly into
     // compact section buffers, and drop both `BuiltSpliceGraph`s and chrom sequence immediately.
-    let compute_masked = cfg.decoy_mode == DecoyMode::SelectiveGenome;
+    let compute_masked = cfg.decoy_mode == DecoyMode::SelectiveGenome && base_idx.is_none();
     let mut flat = FlatGraphTables::new();
     {
         let mut fa_reader = open_fasta_reader(fasta_path)?;
@@ -818,13 +978,59 @@ fn build_index_from_files_impl(
     drop(refset);
 
     let mut aux_guard = AuxCleanupGuard::new(aux_paths);
-    let phase = write_graph_sections_and_extract_csg(
+    let (phase, dead_decoys) = write_graph_sections_and_extract_csg(
         out_idx_path,
         aux_paths,
         Some(&mut aux_guard),
         flat,
         cfg,
+        base_idx.as_ref(),
     )?;
+
+    if let Some(ref base) = base_idx {
+        let GraphPhaseOutput {
+            writer,
+            csg_postings,
+            anno_junctions_by_dst,
+            node_tx_mask,
+            chrom_list,
+            chrom_masked_intervals,
+            num_chroms,
+            num_genes,
+            tot_nodes,
+            tot_jncs,
+            tot_tx,
+            tot_csg_seq,
+            bucket_bits,
+            key_lo_u16,
+            ..
+        } = phase;
+        drop(chrom_masked_intervals);
+        drop(chrom_list);
+
+        let stats = finalize_streaming_index_with_base_decoys(
+            writer,
+            num_chroms,
+            num_genes,
+            tot_nodes,
+            tot_jncs,
+            tot_tx,
+            tot_csg_seq,
+            anno_junctions_by_dst,
+            node_tx_mask,
+            csg_postings,
+            base,
+            &dead_decoys,
+            bucket_bits,
+            key_lo_u16,
+            bam_novel_ss,
+            sj_novel_ss,
+            sj_junctions_loaded,
+            cfg,
+        )?;
+        aux_guard.disarm();
+        return Ok(stats);
+    }
 
     // Build selective decoys (Pass 2 over FASTA or external FASTA)
     let mut decoys: Vec<DecoyRecord> = Vec::new();
@@ -1032,7 +1238,8 @@ pub fn build_index_from_memory(
         )?;
     }
 
-    let phase = write_graph_sections_and_extract_csg(out_idx_path, None, None, flat, cfg)?;
+    let (phase, _) =
+        write_graph_sections_and_extract_csg(out_idx_path, None, None, flat, cfg, None)?;
 
     let mut decoys: Vec<DecoyRecord> = Vec::new();
     let mut decoy_seq_2bit: Vec<u8> = Vec::new();
@@ -1336,6 +1543,221 @@ fn finalize_streaming_index(
 
     let mut header_flags = 0u32;
     if num_decoys > 0 {
+        header_flags |= FLAG_HAS_DECOYS;
+    }
+    if cfg.include_jnc_seeds {
+        header_flags |= FLAG_HAS_JNC_SEEDS;
+    }
+    if bam_novel_ss > 0 || sj_novel_ss > 0 {
+        header_flags |= FLAG_HAS_BAM_NOVEL;
+    }
+    if min_plan.hash_may_collide {
+        header_flags |= FLAG_HASH_MAY_COLLIDE;
+    }
+    if min_plan.key_lo_u16 {
+        header_flags |= FLAG_KEY_LO_U16;
+    }
+
+    let num_min_keys = min_plan.total_keys as u64;
+    let num_min_postings = (min_plan.total_postings + min_plan.total_decoy_postings) as u64;
+    let num_hash_collisions = min_plan.num_hash_collisions;
+
+    let header = IndexHeader {
+        magic: LIDX_MAGIC,
+        format_version: LIDX_VERSION,
+        flags: header_flags,
+        minimizer_k: cfg.minimizer_k as u16,
+        minimizer_w: cfg.minimizer_w as u16,
+        min_bucket_bits: min_plan.bucket_bits,
+        gc_bins: GC_BINS as u16,
+        gc_window_len: GC_WINDOW_LEN as u16,
+        max_csg_occ: cfg.max_csg_occ as u16,
+        max_decoy_occ: cfg.max_decoy_occ as u16,
+        section_count: SectionTag::COUNT as u16,
+        num_chroms: num_chroms as u32,
+        num_genes: num_genes as u32,
+        num_nodes: tot_nodes as u32,
+        num_transcripts: tot_tx as u32,
+        num_anno_junctions: tot_jncs as u32,
+        num_decoys: num_decoys as u32,
+        csg_seq_len: tot_csg_seq as u64,
+        decoy_seq_bases,
+        num_min_keys,
+        num_min_postings,
+        num_hash_collisions,
+        header_crc32: 0,
+        _reserved: [0u32; 7],
+    };
+
+    let file_size_bytes = writer.finish(header)?;
+
+    Ok(IndexBuildStats {
+        num_chroms,
+        num_genes,
+        num_nodes: tot_nodes,
+        num_transcripts: tot_tx,
+        num_anno_junctions: tot_jncs,
+        num_decoys,
+        csg_seq_len: tot_csg_seq as u64,
+        decoy_seq_bases,
+        num_min_keys,
+        num_min_postings,
+        num_hash_collisions,
+        bam_novel_ss,
+        sj_novel_ss,
+        sj_junctions_loaded,
+        file_size_bytes,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finalize_streaming_index_with_base_decoys(
+    mut writer: StreamingIndexWriter,
+    num_chroms: usize,
+    num_genes: usize,
+    tot_nodes: usize,
+    tot_jncs: usize,
+    tot_tx: usize,
+    tot_csg_seq: usize,
+    anno_junctions_by_dst: Vec<AnnoJunctionRecord>,
+    node_tx_mask: Vec<u64>,
+    csg_postings: PostingVec,
+    base_idx: &MmapIndex,
+    dead_decoys: &[bool],
+    bucket_bits: u16,
+    key_lo_u16: bool,
+    bam_novel_ss: usize,
+    sj_novel_ss: usize,
+    sj_junctions_loaded: usize,
+    cfg: &IndexBuildConfig,
+) -> Result<IndexBuildStats> {
+    let base_decoys = base_idx.decoys();
+    let base_decoy_seq = base_idx.decoy_seq_2bit();
+    let base_decoy_table = base_idx.decoy_minimizer_table();
+    let num_decoys = base_decoys.len();
+    let decoy_seq_bases: u64 = base_idx.header().decoy_seq_bases;
+
+    let (min_plan, bucket_offsets, decoy_bucket_offsets) = plan_minimizer_table_with_base_decoys(
+        &csg_postings,
+        base_decoy_table,
+        dead_decoys,
+        cfg.minimizer_k,
+        bucket_bits,
+        key_lo_u16,
+        cfg.max_csg_occ,
+        cfg.max_decoy_occ,
+    );
+
+    // Section 11: MinBucketOffsets
+    writer.write_section_slice(
+        SectionTag::MinBucketOffsets,
+        bytemuck::cast_slice(&bucket_offsets),
+        bucket_offsets.len() as u64,
+    )?;
+    drop(bucket_offsets);
+
+    // Sections 12 & 13: reserve exact byte spans for batched streaming of MinBuckets & MinPostings.
+    let min_buckets_elems = (min_plan.total_keys * min_plan.words_per_entry) as u64;
+    let h_min_buckets = writer.reserve_section(
+        SectionTag::MinBuckets,
+        min_buckets_elems * 2,
+        min_buckets_elems,
+    )?;
+    let min_postings_elems = min_plan.total_postings as u64;
+    let h_min_postings = writer.reserve_section(
+        SectionTag::MinPostings,
+        min_postings_elems * (std::mem::size_of::<PackedSeedHit>() as u64),
+        min_postings_elems,
+    )?;
+
+    // Sections 14 & 15: copy base Decoys & DecoySeq2Bit directly from mmap (0 heap copy!).
+    writer.write_section_slice(
+        SectionTag::Decoys,
+        bytemuck::cast_slice(base_decoys),
+        base_decoys.len() as u64,
+    )?;
+    writer.write_section_slice(
+        SectionTag::DecoySeq2Bit,
+        base_decoy_seq,
+        base_decoy_seq.len() as u64,
+    )?;
+
+    // Sections 16 & 17: AnnoJunctionsByDst & NodeTxMask.
+    writer.write_section_slice(
+        SectionTag::AnnoJunctionsByDst,
+        bytemuck::cast_slice(&anno_junctions_by_dst),
+        anno_junctions_by_dst.len() as u64,
+    )?;
+    drop(anno_junctions_by_dst);
+    writer.write_section_slice(
+        SectionTag::NodeTxMask,
+        bytemuck::cast_slice(&node_tx_mask),
+        node_tx_mask.len() as u64,
+    )?;
+    drop(node_tx_mask);
+
+    // Section 18: DecoyMinBucketOffsets
+    writer.write_section_slice(
+        SectionTag::DecoyMinBucketOffsets,
+        bytemuck::cast_slice(&decoy_bucket_offsets),
+        decoy_bucket_offsets.len() as u64,
+    )?;
+    drop(decoy_bucket_offsets);
+
+    // Sections 19 & 20: reserve exact byte spans for DecoyMinBuckets & DecoyMinPostings.
+    let decoy_min_buckets_elems = (min_plan.total_decoy_keys * min_plan.words_per_entry) as u64;
+    let h_decoy_min_buckets = writer.reserve_section(
+        SectionTag::DecoyMinBuckets,
+        decoy_min_buckets_elems * 2,
+        decoy_min_buckets_elems,
+    )?;
+    let decoy_min_postings_elems = min_plan.total_decoy_postings as u64;
+    let h_decoy_min_postings = writer.reserve_section(
+        SectionTag::DecoyMinPostings,
+        decoy_min_postings_elems * (std::mem::size_of::<PackedSeedHit>() as u64),
+        decoy_min_postings_elems,
+    )?;
+
+    let has_decoy_keys = min_plan.total_decoy_keys > 0;
+    stream_minimizer_table_batches_with_base_decoys(
+        csg_postings,
+        base_decoy_table,
+        dead_decoys,
+        &min_plan,
+        cfg.max_csg_occ,
+        cfg.max_decoy_occ,
+        |batch| {
+            for p in batch {
+                writer.write_reserved_chunk(h_min_buckets, bytemuck::cast_slice(&p.min_buckets))?;
+            }
+            for p in batch {
+                writer.write_reserved_chunk(h_min_postings, bytemuck::cast_slice(&p.postings))?;
+            }
+            if has_decoy_keys {
+                for p in batch {
+                    writer.write_reserved_chunk(
+                        h_decoy_min_buckets,
+                        bytemuck::cast_slice(&p.decoy_min_buckets),
+                    )?;
+                }
+                for p in batch {
+                    writer.write_reserved_chunk(
+                        h_decoy_min_postings,
+                        bytemuck::cast_slice(&p.decoy_postings),
+                    )?;
+                }
+            }
+            Ok(())
+        },
+    )?;
+
+    writer.finish_reserved_section(h_min_buckets)?;
+    writer.finish_reserved_section(h_min_postings)?;
+    writer.finish_reserved_section(h_decoy_min_buckets)?;
+    writer.finish_reserved_section(h_decoy_min_postings)?;
+
+    let mut header_flags = 0u32;
+    if num_decoys > 0 && has_decoy_keys {
         header_flags |= FLAG_HAS_DECOYS;
     }
     if cfg.include_jnc_seeds {
@@ -1836,6 +2258,108 @@ mod tests {
         assert!(
             !partial_idx.exists(),
             "dropping unfinished StreamingIndexWriter must remove partial .lidx"
+        );
+    }
+
+    #[test]
+    fn test_augment_from_reuses_base_decoys_purges_colliding_and_passes_crc() {
+        let dir = tempfile::tempdir().unwrap();
+        let fa_path = dir.path().join("aug.fa");
+        let gtf_path = dir.path().join("aug.gtf");
+        let sj_path = dir.path().join("novel.sj.tsv");
+        let base_idx_path = dir.path().join("base.lidx");
+        let aug_idx_path = dir.path().join("aug.lidx");
+
+        // Build a synthetic chromosome with:
+        // - Gene G1 exons at 101..300 and 2301..2500
+        // - An intronic cryptic exon at 1201..1320 that duplicates E1[0..120] (so base index
+        //   extracts a selective decoy covering 1201..1320!)
+        // - An intergenic pseudogene copy at 5001..5200 duplicating E2[0..200] (so base index
+        //   extracts a legitimate intergenic decoy that MUST survive augmentation!)
+        let mut rng: u64 = 0xD1B5_4A32_D192_ED03;
+        let bases = *b"ACGT";
+        let mut seq = vec![0u8; 7000];
+        for b in &mut seq {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            *b = bases[((rng >> 33) & 3) as usize];
+        }
+        // Intronic cryptic exon duplicating E1[0..120] (100..220)
+        let e1_dup = seq[100..220].to_vec();
+        seq[1200..1320].copy_from_slice(&e1_dup);
+        seq[300..302].copy_from_slice(b"GT");
+        seq[1198..1200].copy_from_slice(b"AG");
+        seq[1320..1322].copy_from_slice(b"GT");
+        seq[2298..2300].copy_from_slice(b"AG");
+        // Intergenic pseudogene duplicating E2[0..200] (2300..2500)
+        let e2_dup = seq[2300..2500].to_vec();
+        seq[5000..5200].copy_from_slice(&e2_dup);
+
+        std::fs::write(&fa_path, format!(">chr1\n{}\n", std::str::from_utf8(&seq).unwrap()))
+            .unwrap();
+        std::fs::write(
+            &gtf_path,
+            "chr1\tT\texon\t101\t300\t.\t+\t.\tgene_id \"G1\"; transcript_id \"T1\";\n\
+             chr1\tT\texon\t2301\t2500\t.\t+\t.\tgene_id \"G1\"; transcript_id \"T1\";\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &sj_path,
+            "chr1\t301\t1200\t+\tGT-AG\t20\n\
+             chr1\t1321\t2300\t+\tGT-AG\t20\n",
+        )
+        .unwrap();
+
+        let base_cfg = IndexBuildConfig {
+            minimizer_k: 13,
+            minimizer_w: 5,
+            decoy_mode: DecoyMode::SelectiveGenome,
+            decoy_min_cluster_hits: 2,
+            ..Default::default()
+        };
+        let base_stats = build_index_from_files(&fa_path, &gtf_path, &base_idx_path, &base_cfg)
+            .unwrap();
+        assert!(
+            base_stats.num_decoys >= 2,
+            "expected >= 2 base decoys (intronic + intergenic), got {}",
+            base_stats.num_decoys
+        );
+
+        let aug_cfg = IndexBuildConfig {
+            minimizer_k: 13,
+            minimizer_w: 5,
+            decoy_mode: DecoyMode::SelectiveGenome,
+            sj_paths: vec![sj_path],
+            augment_from: Some(base_idx_path.clone()),
+            ..Default::default()
+        };
+        let aug_stats = build_index_from_files(&fa_path, &gtf_path, &aug_idx_path, &aug_cfg)
+            .unwrap();
+        assert!(aug_stats.sj_novel_ss > 0, "augmented index must incorporate novel SJ sites");
+
+        // Must pass full section CRC32 validation
+        let aug_idx = MmapIndex::open(&aug_idx_path).unwrap();
+        assert_eq!(aug_idx.gene_nodes(0).len(), 3, "G1 must now have 3 nodes (E1, cryptic, E2)");
+
+        // Verify intergenic E2 pseudogene decoy STILL has active decoy hits, while colliding
+        // intronic cryptic-exon decoy hits on E1[0..120] were purged!
+        let hb = aug_idx.hash_bits();
+        let mut e2_decoy_hits = 0usize;
+        for_each_minimizer(&seq[2300..2500], 13, 5, hb, |m| {
+            if !aug_idx.decoy_minimizer_table().lookup_decoy(m.hash).is_empty() {
+                e2_decoy_hits += 1;
+            }
+        });
+        assert!(e2_decoy_hits > 0, "non-colliding intergenic decoy must be preserved");
+
+        let mut e1_dup_decoy_hits = 0usize;
+        for_each_minimizer(&seq[100..220], 13, 5, hb, |m| {
+            if !aug_idx.decoy_minimizer_table().lookup_decoy(m.hash).is_empty() {
+                e1_dup_decoy_hits += 1;
+            }
+        });
+        assert_eq!(
+            e1_dup_decoy_hits, 0,
+            "stale intronic decoy colliding with newly added cryptic exon must be purged"
         );
     }
 }

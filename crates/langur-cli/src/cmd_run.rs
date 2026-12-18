@@ -250,6 +250,7 @@ pub fn run(args: RunArgs) -> Result<()> {
             window: 8,
             no_decoys: args.no_decoys,
             decoys: None,
+            augment_from: None,
             basic_or_ss_only: false,
             suppress_low_tsl: false,
             sj: Vec::new(),
@@ -310,9 +311,11 @@ pub fn run(args: RunArgs) -> Result<()> {
 
         let fasta = args.fasta.as_ref().expect("validated above");
         let gtf = args.gtf.as_ref().expect("validated above");
-        let (jncs, pas_sites, dsum) = {
+        let ((jncs, pas_sites, dsum), base_k, base_w) = {
             let idx = MmapIndex::open_no_decoys(&base_idx_path)?;
-            discover_novel_features(&idx, fasta, &discover_samples, &dcfg)?
+            let bk = idx.header().minimizer_k as usize;
+            let bw = idx.header().minimizer_w as usize;
+            (discover_novel_features(&idx, fasta, &discover_samples, &dcfg)?, bk, bw)
         };
 
         let sj_out = discover_dir.join("discovered.sj.tsv");
@@ -354,10 +357,15 @@ pub fn run(args: RunArgs) -> Result<()> {
                 fasta: fasta.clone(),
                 gtf: gtf.clone(),
                 index: aug_prefix,
-                kmer: 17,
-                window: 8,
+                kmer: base_k,
+                window: base_w,
                 no_decoys: args.no_decoys,
                 decoys: None,
+                augment_from: if args.no_decoys {
+                    None
+                } else {
+                    Some(base_idx_path.clone())
+                },
                 basic_or_ss_only: false,
                 suppress_low_tsl: false,
                 sj: vec![sj_out],

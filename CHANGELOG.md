@@ -1,5 +1,17 @@
 # Changelog
 
+## v1.8.0
+
+Major accuracy, memory, and throughput release synced with **[`genomics-core 0.1.7`](https://crates.io/crates/genomics-core)**, **[`genomics-qc 0.1.7`](https://crates.io/crates/genomics-qc)**, and **[`genomics-anno 0.1.7`](https://crates.io/crates/genomics-anno)** (`213/213` release tests, `0` Clippy/MSRV warnings, strict `-t 1 == -t 8 == -t 16` SHA-256 bit-identity):
+
+* **Retained Intron (`RI`) Intron-Body Pooling & Symmetric PCR-Stack Capping (`events/psi.rs`, `io/pipeline.rs`):** Pools length-normalized intron-body reads (`local_node_cnt`) with exact SE/PE fragment-start effective length (`EventConfig::mean_frag_len`) and unobserved-boundary accounting on clean `RI` nodes, guarded by mandatory boundary support and a smooth quadratic snoRNA/internal-exon spike & 5'-IPA bleed cap; removes asymmetric PCR-stack capping on annotated `RI` boundaries. On 10M PE GM12878, narrows median RI 90% CI width by **−26.1%** (`0.1024 → 0.0757`) while keeping 99.993% of non-RI events and all 7 non-PSI data/forensic files 100% SHA-256 bit-identical.
+* **`16–30 bp` *De Novo* Microexon Recall (`discover.rs`):** P1 partner completion now combines existing 1-step intronic junction support with spanning clips, allows `<= 1` mismatch across `>= 28 bp` clips (keeping `0-mm` on `< 10 bp` suffixes) and canonical `GC-AG` in addition to `GT-AG`, and defers `mm1 > 0` 1-step hits so strictly lower-mismatch canonical 2-step microexon rescue wins.
+* **Zero-Copy Delta-Augment Indexing (`index/build.rs`, `index/minimizer.rs`, `cmd_index.rs`, `cmd_run.rs`):** Adds `langur index --augment-from <base.lidx>` (auto-wired in `langur run --discover`) to reuse mmap'd selective decoy sequences and minimizers directly while purging only decoys colliding with newly added CSG nodes, skipping the Pass-2 full-genome decoy rescan (`5.5×` fewer instructions, `-43%` peak footprint on synthetic 40 Mb benchmark) and lowering `DECOY_COMPACT_BASE_WATERMARK` from `1_048_576` to `262_144`.
+* **Parallel Stage-8 Output Writers & Worker-Side PSI Formatting (`events/psi.rs`, `io/writers.rs`, `io/pipeline.rs`, `quant/shard.rs`):** Moves `.psi.gz` TSV formatting onto Rayon event workers (`stream_all_events_formatted`), runs independent Stage-8 BGZF/forensic writers concurrently via `rayon::scope`, and parallelizes `.jnc.gz` sorting and Wave-0 hexamer collapse — cutting `write` wall time **3.3×** (`0.96 → 0.29 s` at `-t 16` on 10M PE GM12878, `10.50 s` total with built-in QC).
+* **Forensic QC Sync (`genomics-rs 0.1.7`):** Inherits all `genomics-core`/`genomics-qc`/`genomics-anno 0.1.7` forensic QC accuracy fixes across `langur quant`, `langur qc`, and `langur cohort-qc`.
+
+---
+
 ## v1.7.6
 
 Syncs **`genomics-core 0.1.6`**, **`genomics-qc 0.1.6`**, and **`genomics-anno 0.1.6`**, upgrading the built-in DepMap/CCLE authentication panel to **1,057 cell lines** (adding 15 common workhorse lines including HeLa, HEK293T, and GM12878 with `ACH-*` → canonical `CellLineName` resolution), `--interleaved` FASTQ singleton re-sync, and SV40 `Immortalization_Vector` separation in `langur quant`, `langur qc`, and `langur cohort-qc`.

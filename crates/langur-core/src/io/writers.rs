@@ -49,13 +49,19 @@ impl StreamingParallelGzWriter {
             return Ok(());
         }
         const BATCH_BLOCKS: usize = 16;
+        let mut combined: Vec<u8> = Vec::new();
         for batch in chunks.chunks(BATCH_BLOCKS) {
             let formatted: Vec<Vec<u8>> = batch.par_iter().map(|chunk| fmt_chunk(chunk)).collect();
-            for raw in formatted {
-                if !raw.is_empty() {
-                    self.bgzf.write_all_parallel(&raw)?;
-                }
+            let total_len: usize = formatted.iter().map(Vec::len).sum();
+            if total_len == 0 {
+                continue;
             }
+            combined.clear();
+            combined.reserve(total_len);
+            for raw in &formatted {
+                combined.extend_from_slice(raw);
+            }
+            self.bgzf.write_all_parallel(&combined)?;
         }
         Ok(())
     }
@@ -70,6 +76,18 @@ impl StreamingParallelGzWriter {
         let raw = fmt_chunk(chunk);
         if !raw.is_empty() {
             self.bgzf.write_all(&raw)?;
+        }
+        Ok(())
+    }
+
+    pub fn write_raw_bytes(&mut self, bytes: &[u8]) -> Result<()> {
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        if rayon::current_num_threads() > 1 && bytes.len() >= 131_072 {
+            self.bgzf.write_all_parallel(bytes)?;
+        } else {
+            self.bgzf.write_all(bytes)?;
         }
         Ok(())
     }
@@ -139,29 +157,71 @@ impl StreamingPsiGzWriter {
                 PSI_GZ_HEADER,
                 compression,
             )?,
-            pending: Vec::with_capacity(PSI_GZ_CHUNK_SIZE * 2),
+            pending: Vec::new(),
         })
+    }
+
+    /// Format a slice of `EventRecord`s into TSV bytes (worker-thread friendly).
+    pub fn format_events_bytes(idx: &MmapIndex, events: &[EventRecord]) -> Vec<u8> {
+        format_psi_chunk(idx, events)
+    }
+
+    /// Append already-formatted TSV bytes in deterministic gene order directly to BGZF on the
+    /// calling thread (completely overlapped with Rayon event workers without pool contention).
+    pub fn write_formatted_bytes(&mut self, bytes: &[u8]) -> Result<()> {
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        self.gz.bgzf.write_all(bytes)?;
+        Ok(())
     }
 
     pub fn push_batch(&mut self, idx: &MmapIndex, mut events: Vec<EventRecord>) -> Result<()> {
         self.pending.append(&mut events);
+        let target_chunks = if rayon::current_num_threads() > 1 {
+            8usize
+        } else {
+            1usize
+        };
         let full_chunks = self.pending.len() / PSI_GZ_CHUNK_SIZE;
-        if full_chunks > 0 {
+        if full_chunks >= target_chunks {
             let flush_n = full_chunks * PSI_GZ_CHUNK_SIZE;
-            for chunk in self.pending[..flush_n].chunks(PSI_GZ_CHUNK_SIZE) {
+            if full_chunks >= 2 && rayon::current_num_threads() > 1 {
+                let chunks: Vec<&[EventRecord]> =
+                    self.pending[..flush_n].chunks(PSI_GZ_CHUNK_SIZE).collect();
                 self.gz
-                    .write_block_serial(chunk, |c| format_psi_chunk(idx, c))?;
+                    .write_blocks_parallel(&chunks, |c| format_psi_chunk(idx, c))?;
+            } else {
+                for chunk in self.pending[..flush_n].chunks(PSI_GZ_CHUNK_SIZE) {
+                    self.gz
+                        .write_block_serial(chunk, |c| format_psi_chunk(idx, c))?;
+                }
             }
-            self.pending.drain(..flush_n);
+            if flush_n == self.pending.len() {
+                self.pending.clear();
+            } else {
+                self.pending.drain(..flush_n);
+            }
         }
         Ok(())
     }
 
     pub fn finish(mut self, idx: &MmapIndex) -> Result<()> {
         if !self.pending.is_empty() {
-            let slice: &[EventRecord] = &self.pending;
-            self.gz
-                .write_block_serial(slice, |c| format_psi_chunk(idx, c))?;
+            if rayon::current_num_threads() > 1 && self.pending.len() > PSI_GZ_CHUNK_SIZE {
+                let chunks: Vec<&[EventRecord]> =
+                    self.pending.chunks(PSI_GZ_CHUNK_SIZE).collect();
+                self.gz
+                    .write_blocks_parallel(&chunks, |c| format_psi_chunk(idx, c))?;
+            } else if rayon::current_num_threads() > 1 {
+                let slice: &[EventRecord] = &self.pending;
+                self.gz
+                    .write_blocks_parallel(&[slice], |c| format_psi_chunk(idx, c))?;
+            } else {
+                let slice: &[EventRecord] = &self.pending;
+                self.gz
+                    .write_block_serial(slice, |c| format_psi_chunk(idx, c))?;
+            }
             self.pending.clear();
         }
         self.gz.finish()
@@ -326,7 +386,11 @@ pub fn write_jnc_gz_with_compression(
         .filter(|(_, &(cnt, _, _))| cnt > 0.0)
         .map(|(&(gid, u, v), &(cnt, dpos, mstack))| (gid, u, v, cnt, dpos, mstack))
         .collect();
-    rows.sort_unstable_by_key(|&(gid, u, v, _, _, _)| (gid, u, v));
+    if rayon::current_num_threads() > 1 {
+        rows.par_sort_unstable_by_key(|&(gid, u, v, _, _, _)| (gid, u, v));
+    } else {
+        rows.sort_unstable_by_key(|&(gid, u, v, _, _, _)| (gid, u, v));
+    }
 
     let chunk_size = 4096usize;
     let mut gz = StreamingParallelGzWriter::create_with_compression(path, header, compression)?;

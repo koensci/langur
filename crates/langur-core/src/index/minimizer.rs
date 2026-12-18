@@ -6,7 +6,8 @@ use crate::error::Result;
 use crate::graph::BuiltSpliceGraph;
 use crate::index::format::{
     find_key_in_bucket_u16, pack_csg_inline_slot, pack_csg_multi_slot, pack_decoy_multi_slot,
-    write_u32_to_u16, write_u64_to_u16, AnnoJunctionRecord, GeneRecord, NodeRecord, PackedSeedHit,
+    write_u32_to_u16, write_u64_to_u16, AnnoJunctionRecord, DecoyLookup, GeneRecord,
+    MinimizerTable, NodeRecord, PackedSeedHit,
 };
 use crate::seq::{
     extract_minimizers, for_each_minimizer, is_bijective_hash, Minimizer, ReadMinimizer,
@@ -20,8 +21,8 @@ const NUM_RADIX_PARTS: usize = 1 << RADIX_BITS;
 const EXTRACT_BATCH_GENES: usize = 2048;
 const EXTRACT_WORK_GRAIN: usize = 16;
 /// Base per-partition posting watermark before triggering early bijective decoy compaction.
-/// At 16 B/posting, 1,048,576 postings/partition = 16 MiB per hot radix partition.
-pub(crate) const DECOY_COMPACT_BASE_WATERMARK: usize = 1_048_576;
+/// At 16 B/posting, 262,144 postings/partition = 4 MiB per radix partition (~256 MiB across 64 parts).
+pub(crate) const DECOY_COMPACT_BASE_WATERMARK: usize = 262_144;
 const DECOY_COLLIDING_MAX_DOUBLE_CAP: usize = 524_288;
 
 /// Compact 16-byte raw posting used for all bijective `k <= 27` builds (`33%` smaller than 24-byte).
@@ -2045,6 +2046,513 @@ where
         let next_d_part = plan.parts.get(chunk_end).map_or(usize::MAX, |p| p.d_part);
         csg_postings.drop_partitions_before(next_c_part);
         decoy_postings.drop_partitions_before(next_d_part);
+        chunk_start = chunk_end;
+    }
+    Ok(())
+}
+
+/// Filter surviving decoy hits for a hash from a mmap'd base `.lidx` decoy minimizer table,
+/// skipping any `decoy_id` marked in `dead_decoys` (e.g., colliding with newly added `--sj` exons).
+#[inline]
+fn filter_base_decoys_into(
+    base_decoys: MinimizerTable<'_>,
+    dead_decoys: &[bool],
+    hash: u64,
+    max_decoy_occ: usize,
+    out: &mut Vec<PackedSeedHit>,
+) -> bool {
+    out.clear();
+    if max_decoy_occ == 0 || base_decoys.bucket_offsets.is_empty() {
+        return false;
+    }
+    match base_decoys.lookup_decoy(hash) {
+        DecoyLookup::Empty => false,
+        DecoyLookup::Inline(hit) => {
+            let (did, _, _) = hit.unpack_decoy();
+            if !dead_decoys.get(did as usize).copied().unwrap_or(false) {
+                out.push(hit);
+            }
+            false
+        }
+        DecoyLookup::Postings { hits, truncated } => {
+            let mut any_dropped = false;
+            for &hit in hits {
+                let (did, _, _) = hit.unpack_decoy();
+                if dead_decoys.get(did as usize).copied().unwrap_or(false) {
+                    any_dropped = true;
+                    continue;
+                }
+                if out.len() < max_decoy_occ {
+                    out.push(hit);
+                } else {
+                    return true;
+                }
+            }
+            truncated && !any_dropped
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn count_minimizer_part_with_base_decoys(
+    csg_postings: &PostingVec,
+    base_decoys: MinimizerTable<'_>,
+    dead_decoys: &[bool],
+    part_idx: usize,
+    buckets_per_part: usize,
+    bucket_bits: u16,
+    num_buckets: usize,
+    key_lo_bits: u32,
+    bijective: bool,
+    max_csg_occ: usize,
+    max_decoy_occ: usize,
+    c_counts: &mut [u32],
+    mut d_counts: Option<&mut [u32]>,
+) -> MinimizerPartPlan {
+    let b_start = part_idx * buckets_per_part;
+    let b_end = b_start + c_counts.len();
+    if b_start >= b_end {
+        return MinimizerPartPlan {
+            c_part: 0,
+            c_lo: 0,
+            c_hi: 0,
+            d_part: 0,
+            d_lo: 0,
+            d_hi: 0,
+            num_keys: 0,
+            num_postings: 0,
+            num_decoy_keys: 0,
+            num_decoy_postings: 0,
+            collisions: 0,
+            c_posting_base: 0,
+            d_posting_base: 0,
+        };
+    }
+    let (c_part, c_lo, c_hi) = csg_postings.bucket_range_in_part(
+        b_start,
+        b_end,
+        bucket_bits,
+        num_buckets,
+        key_lo_bits,
+    );
+    let csg_slice = csg_postings.part_slice(c_part);
+
+    let mut ci = c_lo;
+    let mut num_keys = 0usize;
+    let mut num_postings = 0usize;
+    let mut num_decoy_keys = 0usize;
+    let mut num_decoy_postings = 0usize;
+    let mut collisions = 0u64;
+    let mut d_buf: Vec<PackedSeedHit> = Vec::with_capacity(max_decoy_occ.min(64));
+
+    while ci < c_hi {
+        let bucket = (csg_slice.hash_at(ci) >> key_lo_bits) as usize;
+        let mut n = 0u32;
+        let mut dn = 0u32;
+
+        while ci < c_hi && ((csg_slice.hash_at(ci) >> key_lo_bits) as usize) == bucket {
+            let cur_hash = csg_slice.hash_at(ci);
+            let c_start = ci;
+            while ci < c_hi && csg_slice.hash_at(ci) == cur_hash {
+                ci += 1;
+            }
+
+            if !bijective {
+                let first_ck = csg_slice.canon_at(c_start);
+                for i in (c_start + 1)..ci {
+                    if csg_slice.canon_at(i) != first_ck {
+                        collisions += 1;
+                        break;
+                    }
+                }
+            }
+
+            let mut c_cnt = 0usize;
+            let mut c_trunc = false;
+            let mut last_hit = u64::MAX;
+            for i in c_start..ci {
+                let hit = csg_slice.hit_at(i).0;
+                if hit != last_hit {
+                    last_hit = hit;
+                    if c_cnt < max_csg_occ {
+                        c_cnt += 1;
+                    } else {
+                        c_trunc = true;
+                        break;
+                    }
+                }
+            }
+            if !(c_cnt == 1 && !c_trunc) {
+                num_postings += c_cnt.min(u16::MAX as usize);
+            }
+
+            let d_trunc =
+                filter_base_decoys_into(base_decoys, dead_decoys, cur_hash, max_decoy_occ, &mut d_buf);
+            let d_cnt = d_buf.len();
+            let has_decoy = d_cnt > 0 || (d_trunc && max_decoy_occ > 0);
+            n += 1;
+            if has_decoy {
+                dn += 1;
+                if !(d_cnt == 1 && !d_trunc) {
+                    num_decoy_postings += d_cnt.min(u8::MAX as usize);
+                }
+            }
+        }
+
+        c_counts[bucket - b_start] = n;
+        num_keys += n as usize;
+        if dn > 0 {
+            if let Some(ref mut dc) = d_counts {
+                dc[bucket - b_start] = dn;
+            }
+            num_decoy_keys += dn as usize;
+        }
+    }
+
+    MinimizerPartPlan {
+        c_part,
+        c_lo,
+        c_hi,
+        d_part: 0,
+        d_lo: 0,
+        d_hi: 0,
+        num_keys,
+        num_postings,
+        num_decoy_keys,
+        num_decoy_postings,
+        collisions,
+        c_posting_base: 0,
+        d_posting_base: 0,
+    }
+}
+
+fn emit_minimizer_part_with_base_decoys(
+    csg_postings: &PostingVec,
+    base_decoys: MinimizerTable<'_>,
+    dead_decoys: &[bool],
+    part: &MinimizerPartPlan,
+    key_lo_u16: bool,
+    max_csg_occ: usize,
+    max_decoy_occ: usize,
+) -> MinimizerPartEmit {
+    if part.c_lo >= part.c_hi {
+        return MinimizerPartEmit {
+            min_buckets: Vec::new(),
+            postings: Vec::new(),
+            decoy_min_buckets: Vec::new(),
+            decoy_postings: Vec::new(),
+        };
+    }
+
+    let key_lo_bits: u32 = if key_lo_u16 { 16 } else { 32 };
+    let words_per_entry = if key_lo_u16 { 5usize } else { 6usize };
+
+    let mut min_buckets: Vec<u16> = Vec::with_capacity(part.num_keys * words_per_entry);
+    let mut postings: Vec<PackedSeedHit> = Vec::with_capacity(part.num_postings);
+    let mut decoy_min_buckets: Vec<u16> =
+        Vec::with_capacity(part.num_decoy_keys * words_per_entry);
+    let mut dec_postings: Vec<PackedSeedHit> = Vec::with_capacity(part.num_decoy_postings);
+
+    let mut c_uniq: Vec<PackedSeedHit> = Vec::with_capacity(max_csg_occ.min(256));
+    let mut d_uniq: Vec<PackedSeedHit> = Vec::with_capacity(max_decoy_occ.min(64));
+    let mut b_keys_u16: Vec<u16> = Vec::with_capacity(32);
+    let mut b_keys_u32: Vec<u32> = Vec::with_capacity(32);
+    let mut b_slots: Vec<u64> = Vec::with_capacity(32);
+    let mut d_keys_u16: Vec<u16> = Vec::with_capacity(16);
+    let mut d_keys_u32: Vec<u32> = Vec::with_capacity(16);
+    let mut d_slots: Vec<u64> = Vec::with_capacity(16);
+
+    let csg_slice = csg_postings.part_slice(part.c_part);
+    let mut ci = part.c_lo;
+    let c_hi = part.c_hi;
+
+    while ci < c_hi {
+        let bucket = (csg_slice.hash_at(ci) >> key_lo_bits) as usize;
+        b_keys_u16.clear();
+        b_keys_u32.clear();
+        b_slots.clear();
+        d_keys_u16.clear();
+        d_keys_u32.clear();
+        d_slots.clear();
+
+        while ci < c_hi && ((csg_slice.hash_at(ci) >> key_lo_bits) as usize) == bucket {
+            let cur_hash = csg_slice.hash_at(ci);
+            let c_start = ci;
+            while ci < c_hi && csg_slice.hash_at(ci) == cur_hash {
+                ci += 1;
+            }
+
+            c_uniq.clear();
+            let mut c_trunc = false;
+            let mut last_hit = u64::MAX;
+            for i in c_start..ci {
+                let hit = csg_slice.hit_at(i);
+                if hit.0 != last_hit {
+                    last_hit = hit.0;
+                    if c_uniq.len() < max_csg_occ {
+                        c_uniq.push(hit);
+                    } else {
+                        c_trunc = true;
+                        break;
+                    }
+                }
+            }
+
+            let d_trunc = filter_base_decoys_into(
+                base_decoys,
+                dead_decoys,
+                cur_hash,
+                max_decoy_occ,
+                &mut d_uniq,
+            );
+            let has_decoy = !d_uniq.is_empty() || (d_trunc && max_decoy_occ > 0);
+
+            if key_lo_u16 {
+                b_keys_u16.push(cur_hash as u16);
+            } else {
+                b_keys_u32.push(cur_hash as u32);
+            }
+            if c_uniq.len() == 1 && !c_trunc {
+                b_slots.push(pack_csg_inline_slot(c_uniq[0], has_decoy));
+            } else {
+                let off_abs = part.c_posting_base + (postings.len() as u64);
+                let c_cnt = c_uniq.len().min(u16::MAX as usize) as u16;
+                postings.extend_from_slice(&c_uniq[..c_cnt as usize]);
+                b_slots.push(pack_csg_multi_slot(off_abs, c_cnt, c_trunc, has_decoy));
+            }
+
+            if has_decoy {
+                if key_lo_u16 {
+                    d_keys_u16.push(cur_hash as u16);
+                } else {
+                    d_keys_u32.push(cur_hash as u32);
+                }
+                if d_uniq.len() == 1 && !d_trunc {
+                    debug_assert!((d_uniq[0].0 >> 63) == 0);
+                    d_slots.push(d_uniq[0].0);
+                } else {
+                    let d_off_abs = part.d_posting_base + (dec_postings.len() as u64);
+                    let d_cnt = d_uniq.len().min(u8::MAX as usize) as u8;
+                    dec_postings.extend_from_slice(&d_uniq[..d_cnt as usize]);
+                    d_slots.push(pack_decoy_multi_slot(d_off_abs, d_cnt, d_trunc));
+                }
+            }
+        }
+
+        if key_lo_u16 {
+            min_buckets.extend_from_slice(&b_keys_u16);
+        } else {
+            for &k32 in &b_keys_u32 {
+                write_u32_to_u16(&mut min_buckets, k32);
+            }
+        }
+        for &slot in &b_slots {
+            write_u64_to_u16(&mut min_buckets, slot);
+        }
+
+        if !d_slots.is_empty() {
+            if key_lo_u16 {
+                decoy_min_buckets.extend_from_slice(&d_keys_u16);
+            } else {
+                for &k32 in &d_keys_u32 {
+                    write_u32_to_u16(&mut decoy_min_buckets, k32);
+                }
+            }
+            for &slot in &d_slots {
+                write_u64_to_u16(&mut decoy_min_buckets, slot);
+            }
+        }
+    }
+
+    debug_assert_eq!(min_buckets.len(), part.num_keys * words_per_entry);
+    debug_assert_eq!(postings.len(), part.num_postings);
+    debug_assert_eq!(decoy_min_buckets.len(), part.num_decoy_keys * words_per_entry);
+    debug_assert_eq!(dec_postings.len(), part.num_decoy_postings);
+
+    MinimizerPartEmit {
+        min_buckets,
+        postings,
+        decoy_min_buckets,
+        decoy_postings: dec_postings,
+    }
+}
+
+/// Zero-copy delta-augment planner: pairs newly sorted `csg_postings` directly against an
+/// existing mmap'd base `.lidx` decoy minimizer table (`base_decoys`), filtering out any
+/// `dead_decoys` without ever allocating a `decoy_postings` buffer in RAM.
+#[allow(clippy::too_many_arguments)]
+pub fn plan_minimizer_table_with_base_decoys(
+    csg_postings: &PostingVec,
+    base_decoys: MinimizerTable<'_>,
+    dead_decoys: &[bool],
+    k: usize,
+    bucket_bits: u16,
+    key_lo_u16: bool,
+    max_csg_occ: usize,
+    max_decoy_occ: usize,
+) -> (MinimizerTablePlan, Vec<u32>, Vec<u32>) {
+    let key_lo_bits: u32 = if key_lo_u16 { 16 } else { 32 };
+    let hash_bits = (bucket_bits as u32) + key_lo_bits;
+    let bijective = is_bijective_hash(k, hash_bits);
+    let num_buckets = 1usize << (bucket_bits as usize);
+    let has_any_decoy_input = !base_decoys.bucket_offsets.is_empty();
+
+    let min_parts = if csg_postings
+        .radix_bucket_shift(bucket_bits, key_lo_bits)
+        .is_some()
+    {
+        NUM_RADIX_PARTS
+    } else {
+        1
+    };
+    let n_parts = (num_buckets / 4096).clamp(min_parts, 256);
+    let buckets_per_part = num_buckets.div_ceil(n_parts);
+    let words_per_entry = if key_lo_u16 { 5usize } else { 6usize };
+
+    let mut bucket_offsets = vec![0u32; num_buckets + 1];
+    let mut decoy_bucket_offsets = if has_any_decoy_input {
+        vec![0u32; num_buckets + 1]
+    } else {
+        Vec::new()
+    };
+
+    let mut parts: Vec<MinimizerPartPlan> = if has_any_decoy_input {
+        bucket_offsets[1..]
+            .par_chunks_mut(buckets_per_part)
+            .zip(decoy_bucket_offsets[1..].par_chunks_mut(buckets_per_part))
+            .enumerate()
+            .map(|(p, (c_counts, d_counts))| {
+                count_minimizer_part_with_base_decoys(
+                    csg_postings,
+                    base_decoys,
+                    dead_decoys,
+                    p,
+                    buckets_per_part,
+                    bucket_bits,
+                    num_buckets,
+                    key_lo_bits,
+                    bijective,
+                    max_csg_occ,
+                    max_decoy_occ,
+                    c_counts,
+                    Some(d_counts),
+                )
+            })
+            .collect()
+    } else {
+        bucket_offsets[1..]
+            .par_chunks_mut(buckets_per_part)
+            .enumerate()
+            .map(|(p, c_counts)| {
+                count_minimizer_part_with_base_decoys(
+                    csg_postings,
+                    base_decoys,
+                    dead_decoys,
+                    p,
+                    buckets_per_part,
+                    bucket_bits,
+                    num_buckets,
+                    key_lo_bits,
+                    bijective,
+                    max_csg_occ,
+                    max_decoy_occ,
+                    c_counts,
+                    None,
+                )
+            })
+            .collect()
+    };
+
+    let mut total_keys = 0usize;
+    let mut total_postings = 0usize;
+    let mut total_decoy_keys = 0usize;
+    let mut total_decoy_postings = 0usize;
+    let mut num_hash_collisions = 0u64;
+    for p in &mut parts {
+        p.c_posting_base = total_postings as u64;
+        p.d_posting_base = total_decoy_postings as u64;
+        total_keys += p.num_keys;
+        total_postings += p.num_postings;
+        total_decoy_keys += p.num_decoy_keys;
+        total_decoy_postings += p.num_decoy_postings;
+        num_hash_collisions += p.collisions;
+    }
+
+    assert!(
+        total_keys <= u32::MAX as usize && total_decoy_keys <= u32::MAX as usize,
+        "minimizer key count exceeds u32 bucket-offset capacity"
+    );
+    assert!(
+        total_postings < (1usize << 36),
+        "CSG posting count {total_postings} exceeds 36-bit slot offset capacity"
+    );
+    assert!(
+        total_decoy_postings < (1usize << 36),
+        "decoy posting count {total_decoy_postings} exceeds 36-bit slot offset capacity"
+    );
+
+    for i in 1..bucket_offsets.len() {
+        bucket_offsets[i] += bucket_offsets[i - 1];
+    }
+    if total_decoy_keys > 0 {
+        for i in 1..decoy_bucket_offsets.len() {
+            decoy_bucket_offsets[i] += decoy_bucket_offsets[i - 1];
+        }
+    } else {
+        decoy_bucket_offsets = Vec::new();
+    }
+
+    let plan = MinimizerTablePlan {
+        bucket_bits,
+        key_lo_u16,
+        words_per_entry,
+        total_keys,
+        total_postings,
+        total_decoy_keys,
+        total_decoy_postings,
+        num_hash_collisions,
+        hash_may_collide: !bijective,
+        parts,
+    };
+    (plan, bucket_offsets, decoy_bucket_offsets)
+}
+
+/// Stream minimizer and base-reused decoy tables in bounded-memory parallel batches,
+/// freeing finished CSG radix partitions progressively after each batch.
+pub fn stream_minimizer_table_batches_with_base_decoys<F>(
+    mut csg_postings: PostingVec,
+    base_decoys: MinimizerTable<'_>,
+    dead_decoys: &[bool],
+    plan: &MinimizerTablePlan,
+    max_csg_occ: usize,
+    max_decoy_occ: usize,
+    mut write_batch: F,
+) -> Result<()>
+where
+    F: FnMut(&[MinimizerPartEmit]) -> Result<()>,
+{
+    let batch_size = rayon::current_num_threads().clamp(1, 32);
+    let mut chunk_start = 0usize;
+    while chunk_start < plan.parts.len() {
+        let chunk_end = (chunk_start + batch_size).min(plan.parts.len());
+        let chunk = &plan.parts[chunk_start..chunk_end];
+        let batch: Vec<MinimizerPartEmit> = chunk
+            .par_iter()
+            .map(|part| {
+                emit_minimizer_part_with_base_decoys(
+                    &csg_postings,
+                    base_decoys,
+                    dead_decoys,
+                    part,
+                    plan.key_lo_u16,
+                    max_csg_occ,
+                    max_decoy_occ,
+                )
+            })
+            .collect();
+        write_batch(&batch)?;
+        let next_c_part = plan.parts.get(chunk_end).map_or(usize::MAX, |p| p.c_part);
+        csg_postings.drop_partitions_before(next_c_part);
         chunk_start = chunk_end;
     }
     Ok(())

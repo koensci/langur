@@ -11,7 +11,7 @@ use crate::align::{
     SingleAlignOutcome, StrandMode,
 };
 use crate::error::{Result, LangurError};
-use crate::events::{stream_all_events_with_double_jnc, EventConfig};
+use crate::events::{stream_all_events_formatted, EventConfig};
 use crate::index::MmapIndex;
 use crate::io::fastq::{spawn_core_paired_fastq_reader, FastqBatchReader, FastqChunk};
 use crate::io::writers::{
@@ -1967,14 +1967,23 @@ fn finish_quant_from_counts_inner(
         None
     };
 
-    let mut base_eff_lens: Vec<f64> = idx
-        .transcripts()
-        .iter()
-        .map(|t| match fld {
-            Some(ref f) => f.effective_length(t.seq_len),
-            None => single_end_effective_length(t.seq_len, mean_read_len),
-        })
-        .collect();
+    let mut base_eff_lens: Vec<f64> = if rayon::current_num_threads() > 1 {
+        idx.transcripts()
+            .par_iter()
+            .map(|t| match fld {
+                Some(ref f) => f.effective_length(t.seq_len),
+                None => single_end_effective_length(t.seq_len, mean_read_len),
+            })
+            .collect()
+    } else {
+        idx.transcripts()
+            .iter()
+            .map(|t| match fld {
+                Some(ref f) => f.effective_length(t.seq_len),
+                None => single_end_effective_length(t.seq_len, mean_read_len),
+            })
+            .collect()
+    };
 
     // 3. Finalize 5'-hexamer primer weights (reusing deterministic Wave 0 locked primer weights
     //    paired with full-sample observed GC counts `sample_counts.bias.gc_fore`)
@@ -1995,27 +2004,68 @@ fn finish_quant_from_counts_inner(
     }
 
     // 4. Stage 1 Pass 1: Connected-Component Transcript VBEM + SQUAREM (primer-weighted).
-    //    Consume `sample_counts.ec_counts` and `sample_counts.weighted_ec_counts` directly
-    //    (zero key cloning, single parallel sort) and build the connected-component graph once
-    //    for reuse in Pass 2.
-    let mut ecs_pass1: Vec<(SmallVec<[u32; 4]>, f64)> = std::mem::take(&mut sample_counts.ec_counts)
-        .into_iter()
-        .filter_map(|(k, fc)| {
-            if k.is_empty() {
-                return None;
-            }
-            let w = fc.primer_adjusted(&bias_model, cfg.bias_correct);
-            if w > 0.0 {
-                Some((k, w))
-            } else {
-                None
-            }
-        })
-        .collect();
-    if rayon::current_num_threads() > 1 {
+    //    Consume `sample_counts.ec_counts` and `sample_counts.weighted_ec_counts` concurrently
+    //    (zero key cloning, single parallel sort per map) and build the connected-component graph
+    //    once for reuse in Pass 2.
+    let ec_map = std::mem::take(&mut sample_counts.ec_counts);
+    let wec_map = std::mem::take(&mut sample_counts.weighted_ec_counts);
+    let multi_thread = rayon::current_num_threads() > 1;
+    let (mut ecs_pass1, mut raw_wecs) = if multi_thread {
+        rayon::join(
+            || {
+                ec_map
+                    .into_iter()
+                    .filter_map(|(k, fc)| {
+                        if k.is_empty() {
+                            return None;
+                        }
+                        let w = fc.primer_adjusted(&bias_model, cfg.bias_correct);
+                        (w > 0.0).then_some((k, w))
+                    })
+                    .collect::<Vec<(SmallVec<[u32; 4]>, f64)>>()
+            },
+            || {
+                wec_map
+                    .into_iter()
+                    .filter_map(|(k, fc)| {
+                        if k.is_empty() {
+                            return None;
+                        }
+                        let w = fc.primer_adjusted(&bias_model, cfg.bias_correct);
+                        (w > 0.0).then_some((k, w))
+                    })
+                    .collect::<Vec<(WeightedEcKey, f64)>>()
+            },
+        )
+    } else {
+        let ecs: Vec<(SmallVec<[u32; 4]>, f64)> = ec_map
+            .into_iter()
+            .filter_map(|(k, fc)| {
+                if k.is_empty() {
+                    return None;
+                }
+                let w = fc.primer_adjusted(&bias_model, cfg.bias_correct);
+                (w > 0.0).then_some((k, w))
+            })
+            .collect();
+        let wecs: Vec<(WeightedEcKey, f64)> = wec_map
+            .into_iter()
+            .filter_map(|(k, fc)| {
+                if k.is_empty() {
+                    return None;
+                }
+                let w = fc.primer_adjusted(&bias_model, cfg.bias_correct);
+                (w > 0.0).then_some((k, w))
+            })
+            .collect();
+        (ecs, wecs)
+    };
+    if multi_thread {
         ecs_pass1.par_sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        raw_wecs.par_sort_unstable_by(|a, b| a.0.cmp(&b.0));
     } else {
         ecs_pass1.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        raw_wecs.sort_unstable_by(|a, b| a.0.cmp(&b.0));
     }
 
     // Resolve rich weighted ECs (alignment score drop + empirical FLD probability) into canonical order.
@@ -2024,26 +2074,6 @@ fn finish_quant_from_counts_inner(
     // collapsing suboptimal processed-pseudogene / paralog hits while preserving SNP/error rescue.
     const SCORE_LAMBDA: f64 = 0.5;
     const MIN_AUX_WEIGHT: f64 = 1e-6;
-    let mut raw_wecs: Vec<(WeightedEcKey, f64)> =
-        std::mem::take(&mut sample_counts.weighted_ec_counts)
-            .into_iter()
-            .filter_map(|(k, fc)| {
-                if k.is_empty() {
-                    return None;
-                }
-                let w = fc.primer_adjusted(&bias_model, cfg.bias_correct);
-                if w > 0.0 {
-                    Some((k, w))
-                } else {
-                    None
-                }
-            })
-            .collect();
-    if rayon::current_num_threads() > 1 {
-        raw_wecs.par_sort_unstable_by(|a, b| a.0.cmp(&b.0));
-    } else {
-        raw_wecs.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-    }
 
     let score_lut: [f64; 256] =
         std::array::from_fn(|ds| (-SCORE_LAMBDA * (ds as f64)).exp());
@@ -2052,10 +2082,8 @@ fn finish_quant_from_counts_inner(
             .map_or(1.0, |f| f.frag_len_bin_prob(b as u8))
     });
     // Pure Salmon-style Rich Equivalence Classes (Patro et al., Nature Methods 2017):
-    // collapse all weighted ECs sharing the exact same transcript set `txs` (plus any overlapping
-    // unweighted EC with identical `txs`) into ONE single EC storing the count-weighted average
-    // auxiliary weight vector. Guarantees total EC count <= v1.6.0 unweighted EC count (zero EC
-    // blowup!) while iterating canonically sorted `raw_wecs` for 100% bit-for-bit determinism.
+    // collapse weighted ECs sharing the same sorted transcript set `txs` into a single
+    // `(txs, avg_aux_weights, total_count)` entry, then merge any matching unweighted EC.
     type TxKey = SmallVec<[u32; 4]>;
     type AuxVec = SmallVec<[f64; 4]>;
     let mut rich_collapsed: FxHashMap<TxKey, (f64, AuxVec)> =
@@ -2101,8 +2129,6 @@ fn finish_quant_from_counts_inner(
             }
         }
     }
-    // Fold any unweighted EC whose exact `txs` set also appears in `rich_collapsed` (weight 1.0
-    // on every member), so every unique `txs` set exists AT MOST ONCE across `ecs_pass1` + `weighted_ecs_pass1`!
     if !rich_collapsed.is_empty() {
         ecs_pass1.retain(|(txs, u_cnt)| {
             if let Some((sum_c, sum_w)) = rich_collapsed.get_mut(txs) {
@@ -2126,7 +2152,7 @@ fn finish_quant_from_counts_inner(
             (txs, sum_w, sum_c)
         })
         .collect();
-    if rayon::current_num_threads() > 1 {
+    if multi_thread {
         collapsed_vec.par_sort_unstable_by(|a, b| a.0.cmp(&b.0));
     } else {
         collapsed_vec.sort_unstable_by(|a, b| a.0.cmp(&b.0));
@@ -2151,6 +2177,9 @@ fn finish_quant_from_counts_inner(
         }
     }
 
+    // Build CC graph directly on the calling thread (`rayon::current_thread_index().is_none()`)
+    // so `VbemCcGraph::build_with_weighted` constructs the intra-component parallel CSC tables
+    // for giant components, then solve Pass 1 & Pass 2 VBEM.
     let cc_graph = VbemCcGraph::build_with_weighted(idx, &ecs_pass1, &weighted_ecs_pass1);
     drop(ecs_pass1);
     drop(weighted_ecs_pass1);
@@ -2168,7 +2197,7 @@ fn finish_quant_from_counts_inner(
     let (vbem_final, pass2_iters) = if cfg.bias_correct {
         bias_model.fit_gc_from_tx_counts(idx, &vbem_pass1.tx_counts);
 
-        let gc_eff_lens: Vec<f64> = if rayon::current_num_threads() > 1 {
+        let gc_eff_lens: Vec<f64> = if multi_thread {
             base_eff_lens
                 .par_iter()
                 .enumerate()
@@ -2183,7 +2212,6 @@ fn finish_quant_from_counts_inner(
         };
         drop(base_eff_lens);
 
-        // Under `--use-em`, 0.0 is an absorbing state so start Pass 2 fresh (no absorbing zeros from Pass 1).
         let warm_start = if cfg.vbem.use_em {
             None
         } else {
@@ -2227,6 +2255,7 @@ fn finish_quant_from_counts_inner(
     let mut ev_cfg = cfg.events.clone();
     ev_cfg.allow_circ = cfg.align.allow_circ;
     ev_cfg.mean_read_len = mean_read_len;
+    ev_cfg.mean_frag_len = fld.as_ref().map(|f| f.mean);
     ev_cfg.min_anno_overhang = cfg.align.min_anno_overhang;
     ev_cfg.min_overhang = cfg.align.min_novel_overhang;
 
@@ -2235,15 +2264,16 @@ fn finish_quant_from_counts_inner(
     let psi_path = PathBuf::from(format!("{prefix}.psi.gz"));
     let mut psi_writer = StreamingPsiGzWriter::create_with_compression(&psi_path, gz_compression)?;
     let mut psi_write_secs = 0.0f64;
-    let ev_summary = stream_all_events_with_double_jnc(
+    let ev_summary = stream_all_events_formatted(
         idx,
         &final_nodes,
         &final_edges,
         &final_double_jnc,
         &ev_cfg,
-        |batch| {
+        |evs| StreamingPsiGzWriter::format_events_bytes(idx, evs),
+        |bytes| {
             let tw = Instant::now();
-            psi_writer.push_batch(idx, batch)?;
+            psi_writer.write_formatted_bytes(bytes)?;
             psi_write_secs += tw.elapsed().as_secs_f64();
             Ok::<(), LangurError>(())
         },
@@ -2332,33 +2362,16 @@ fn finish_quant_from_counts_inner(
         None
     };
 
-    // 8. Write remaining parallel-gzip output files (plus optional .apa.gz)
+    // 8. Write remaining independent BGZF & forensic output files concurrently via `rayon::scope`
+    //    (100% deterministic & SHA-256 bit-identical across thread counts).
     let t_wr0 = Instant::now();
     let g_tpm_path = PathBuf::from(format!("{prefix}.gene.tpm.gz"));
     let i_tpm_path = PathBuf::from(format!("{prefix}.isoform.tpm.gz"));
     let jnc_path = PathBuf::from(format!("{prefix}.jnc.gz"));
     let map_path = PathBuf::from(format!("{prefix}.map.gz"));
+    let apa_path = PathBuf::from(format!("{prefix}.apa.gz"));
 
-    write_gene_tpm_gz_with_compression(&g_tpm_path, idx, &vbem_final, gz_compression)?;
-    write_isoform_tpm_gz_with_compression(&i_tpm_path, idx, &vbem_final, gz_compression)?;
-    write_jnc_gz_with_compression(&jnc_path, idx, &final_edges, gz_compression)?;
-    write_map_gz_with_compression(
-        &map_path,
-        &cfg.index_label,
-        &sample_counts.stats,
-        fld.as_ref(),
-        &vbem_final,
-        &final_nodes,
-        &final_edges,
-        idx,
-        &qc,
-        gz_compression,
-    )?;
-    if let Some(ref rows) = apa_rows {
-        let apa_path = PathBuf::from(format!("{prefix}.apa.gz"));
-        write_apa_gz_with_compression(idx, rows, &apa_path, gz_compression)?;
-    }
-    if let Some(fdb) = forensic_ref {
+    let forensic_task = forensic_ref.map(|fdb| {
         let acc = sample_counts
             .forensic
             .take()
@@ -2367,14 +2380,109 @@ fn finish_quant_from_counts_inner(
         let sname = sample_label
             .map(str::to_owned)
             .unwrap_or_else(|| derive_sample_name(&cfg.out_prefix));
-        let summary = fdb.finalize_and_write(
-            &cfg.out_prefix,
-            &sname,
+        (fdb, acc, sname)
+    });
+
+    if multi_thread {
+        let mut r_gtpm: Result<()> = Ok(());
+        let mut r_itpm: Result<()> = Ok(());
+        let mut r_jnc: Result<()> = Ok(());
+        let mut r_map: Result<()> = Ok(());
+        let mut r_apa: Result<()> = Ok(());
+        let mut r_forensic: Result<Option<crate::quant::forensic::ForensicQcSummary>> = Ok(None);
+
+        let qc_ref = &qc;
+        let stats_ref = &sample_counts.stats;
+        let fld_ref = fld.as_ref();
+        let vbem_ref = &vbem_final;
+        let fnodes_ref = &final_nodes;
+        let fedges_ref = &final_edges;
+        let apa_rows_ref = apa_rows.as_deref();
+        let index_label_ref = &cfg.index_label;
+        let out_prefix_ref = &cfg.out_prefix;
+
+        rayon::scope(|s| {
+            s.spawn(|_| {
+                r_gtpm =
+                    write_gene_tpm_gz_with_compression(&g_tpm_path, idx, vbem_ref, gz_compression);
+            });
+            s.spawn(|_| {
+                r_itpm = write_isoform_tpm_gz_with_compression(
+                    &i_tpm_path,
+                    idx,
+                    vbem_ref,
+                    gz_compression,
+                );
+            });
+            s.spawn(|_| {
+                r_jnc =
+                    write_jnc_gz_with_compression(&jnc_path, idx, fedges_ref, gz_compression);
+            });
+            s.spawn(|_| {
+                r_map = write_map_gz_with_compression(
+                    &map_path,
+                    index_label_ref,
+                    stats_ref,
+                    fld_ref,
+                    vbem_ref,
+                    fnodes_ref,
+                    fedges_ref,
+                    idx,
+                    qc_ref,
+                    gz_compression,
+                );
+            });
+            if let Some(rows) = apa_rows_ref {
+                s.spawn(|_| {
+                    r_apa = write_apa_gz_with_compression(idx, rows, &apa_path, gz_compression);
+                });
+            }
+            if let Some((fdb, acc, sname)) = forensic_task {
+                let r_forensic_slot = &mut r_forensic;
+                s.spawn(move |_| {
+                    *r_forensic_slot = fdb
+                        .finalize_and_write(out_prefix_ref, &sname, stats_ref, qc_ref, &acc)
+                        .map(Some);
+                });
+            }
+        });
+        r_gtpm?;
+        r_itpm?;
+        r_jnc?;
+        r_map?;
+        r_apa?;
+        if let Some(summary) = r_forensic? {
+            qc.forensic = Some(summary);
+        }
+    } else {
+        write_gene_tpm_gz_with_compression(&g_tpm_path, idx, &vbem_final, gz_compression)?;
+        write_isoform_tpm_gz_with_compression(&i_tpm_path, idx, &vbem_final, gz_compression)?;
+        write_jnc_gz_with_compression(&jnc_path, idx, &final_edges, gz_compression)?;
+        write_map_gz_with_compression(
+            &map_path,
+            &cfg.index_label,
             &sample_counts.stats,
+            fld.as_ref(),
+            &vbem_final,
+            &final_nodes,
+            &final_edges,
+            idx,
             &qc,
-            &acc,
+            gz_compression,
         )?;
-        qc.forensic = Some(summary);
+        if let Some(ref rows) = apa_rows {
+            write_apa_gz_with_compression(idx, rows, &apa_path, gz_compression)?;
+        }
+        if let Some((fdb, acc, sname)) = forensic_task {
+            let summary = fdb.finalize_and_write(
+                &cfg.out_prefix,
+                &sname,
+                &sample_counts.stats,
+                &qc,
+                &acc,
+            )?;
+            qc.forensic = Some(summary);
+        }
     }
     let write_secs = psi_write_secs + t_wr0.elapsed().as_secs_f64();
 

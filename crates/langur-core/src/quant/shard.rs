@@ -1408,32 +1408,91 @@ impl SampleCounts {
         let Some(store) = self.wave0_hex.take() else {
             return;
         };
-        for (k, hexes) in store.node_counts {
+        let Wave0HexStore {
+            node_counts: w_nodes,
+            edge_counts: w_edges,
+            node_double_jnc: w_dj,
+            ec_counts: w_ec,
+            weighted_ec_counts: w_wec,
+            multi_groups: w_mg,
+        } = *store;
+        if rayon::current_num_threads() > 1 {
+            let node_counts = &mut self.node_counts;
+            let edge_counts = &mut self.edge_counts;
+            let node_double_jnc = &mut self.node_double_jnc;
+            let ec_counts = &mut self.ec_counts;
+            let weighted_ec_counts = &mut self.weighted_ec_counts;
+            let multi_groups = &mut self.multi_groups;
+            rayon::scope(|s| {
+                s.spawn(move |_| {
+                    for (k, hexes) in w_nodes {
+                        if let Some(fc) = node_counts.get_mut(&k) {
+                            fc.bias.fold_wave0_hexamers(&hexes, primer_weight);
+                        }
+                    }
+                });
+                s.spawn(move |_| {
+                    for (k, hexes) in w_edges {
+                        if let Some(jst) = edge_counts.get_mut(&k) {
+                            jst.count.bias.fold_wave0_hexamers(&hexes, primer_weight);
+                        }
+                    }
+                });
+                s.spawn(move |_| {
+                    for (k, hexes) in w_dj {
+                        if let Some(fc) = node_double_jnc.get_mut(&k) {
+                            fc.bias.fold_wave0_hexamers(&hexes, primer_weight);
+                        }
+                    }
+                });
+                s.spawn(move |_| {
+                    for (k, hexes) in w_ec {
+                        if let Some(fc) = ec_counts.get_mut(&k) {
+                            fc.fold_wave0_hexamers(&hexes, primer_weight);
+                        }
+                    }
+                });
+                s.spawn(move |_| {
+                    for (k, hexes) in w_wec {
+                        if let Some(fc) = weighted_ec_counts.get_mut(&k) {
+                            fc.fold_wave0_hexamers(&hexes, primer_weight);
+                        }
+                    }
+                });
+                for (k, hexes) in w_mg {
+                    if let Some(fc) = multi_groups.get_mut(&k) {
+                        fc.bias.fold_wave0_hexamers(&hexes, primer_weight);
+                    }
+                }
+            });
+            return;
+        }
+        for (k, hexes) in w_nodes {
             if let Some(fc) = self.node_counts.get_mut(&k) {
                 fc.bias.fold_wave0_hexamers(&hexes, primer_weight);
             }
         }
-        for (k, hexes) in store.edge_counts {
+        for (k, hexes) in w_edges {
             if let Some(jst) = self.edge_counts.get_mut(&k) {
                 jst.count.bias.fold_wave0_hexamers(&hexes, primer_weight);
             }
         }
-        for (k, hexes) in store.node_double_jnc {
+        for (k, hexes) in w_dj {
             if let Some(fc) = self.node_double_jnc.get_mut(&k) {
                 fc.bias.fold_wave0_hexamers(&hexes, primer_weight);
             }
         }
-        for (k, hexes) in store.ec_counts {
+        for (k, hexes) in w_ec {
             if let Some(fc) = self.ec_counts.get_mut(&k) {
                 fc.fold_wave0_hexamers(&hexes, primer_weight);
             }
         }
-        for (k, hexes) in store.weighted_ec_counts {
+        for (k, hexes) in w_wec {
             if let Some(fc) = self.weighted_ec_counts.get_mut(&k) {
                 fc.fold_wave0_hexamers(&hexes, primer_weight);
             }
         }
-        for (k, hexes) in store.multi_groups {
+        for (k, hexes) in w_mg {
             if let Some(fc) = self.multi_groups.get_mut(&k) {
                 fc.bias.fold_wave0_hexamers(&hexes, primer_weight);
             }
