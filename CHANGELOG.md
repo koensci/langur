@@ -1,5 +1,11 @@
 # Changelog
 
+## v1.7.6
+
+Syncs **`genomics-core 0.1.6`**, **`genomics-qc 0.1.6`**, and **`genomics-anno 0.1.6`**, upgrading the built-in DepMap/CCLE authentication panel to **1,057 cell lines** (adding 15 common workhorse lines including HeLa, HEK293T, and GM12878 with `ACH-*` → canonical `CellLineName` resolution), `--interleaved` FASTQ singleton re-sync, and SV40 `Immortalization_Vector` separation in `langur quant`, `langur qc`, and `langur cohort-qc`.
+
+---
+
 ## v1.7.5
 
 Syncs **`genomics-core 0.1.5`**, **`genomics-qc 0.1.5`**, and **`genomics-anno 0.1.5`** and updates the bundled agent skill (`.agents/skills/langur/SKILL.md`).

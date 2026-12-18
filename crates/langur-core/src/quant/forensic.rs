@@ -561,7 +561,7 @@ impl<'a> ForensicDb<'a> {
     }
 
     /// Build a zero-download forensic QC context backed by `genomics-qc`'s embedded `OnceLock`
-    /// GRCh38 DepMap/CCLE panel (180 SNPs × 1,042 cell lines) and built-in microbial/viral/vector
+    /// GRCh38 DepMap/CCLE panel (180 SNPs × 1,057 cell lines) and built-in microbial/viral/vector
     /// screen (8 lab *Mycoplasma* + 6 oncogenic/lab viruses + 17 PerturbAtlas vector cassettes).
     pub fn from_builtin(idx: &MmapIndex) -> Self {
         let fp_panel = builtin_depmap_panel();

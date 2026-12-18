@@ -72,7 +72,7 @@ pub struct QuantConfig {
     /// (cell-line authentication, VerifyBamID contamination, unmapped microbial/vector screening,
     /// RNA genetic sex QC, and `.fp_sites.tsv.gz`/`.qc.tsv` emission). Overrides `enable_builtin_qc`.
     pub db_path: Option<PathBuf>,
-    /// Enable zero-download built-in GRCh38 DepMap (180 SNPs × 1,042 cell lines) + lab
+    /// Enable zero-download built-in GRCh38 DepMap (180 SNPs × 1,057 cell lines) + lab
     /// *Mycoplasma*/viral/17-vector forensic QC when `db_path` is `None`.
     ///
     /// Defaults to `false` in [`QuantConfig::default`] so library callers (such as `loris`) never
