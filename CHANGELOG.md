@@ -1,5 +1,11 @@
 # Changelog
 
+## v1.8.1
+
+Syncs **[`genomics-core 0.2.1`](https://crates.io/crates/genomics-core)**, **[`genomics-qc 0.2.1`](https://crates.io/crates/genomics-qc)**, and **[`genomics-anno 0.2.1`](https://crates.io/crates/genomics-anno)**, expanding the zero-setup built-in GRCh38 forensic panel to **2,000 SNPs × 1,067 cell lines** (1,042 DepMap + 15 workhorse lines incl. HeLa/HEK293T/GM12878 + 10 Ewing sarcoma lines) across `langur quant`, `langur qc`, and `langur cohort-qc`.
+
+---
+
 ## v1.8.0
 
 Major accuracy, memory, and throughput release synced with **[`genomics-core 0.1.7`](https://crates.io/crates/genomics-core)**, **[`genomics-qc 0.1.7`](https://crates.io/crates/genomics-qc)**, and **[`genomics-anno 0.1.7`](https://crates.io/crates/genomics-anno)** (`213/213` release tests, `0` Clippy/MSRV warnings, strict `-t 1 == -t 8 == -t 16` SHA-256 bit-identity):

@@ -1,6 +1,6 @@
 //! Opt-in forensic QC engine (`langur quant -d/--db <file.gann>`) powered by `genomics-anno`
 //! and `genomics-qc`:
-//! 1. **Targeted ~180-site DepMap/CCLE cell-line authentication + native pure-Rust reference-free
+//! 1. **Targeted 2,000-site DepMap/CCLE cell-line authentication + native pure-Rust reference-free
 //!    contamination MLE** (analogous to the sequence-only likelihood model of VerifyBamID, with no
 //!    BAM or external dependency) directly from uniquely mapped alignments overlapping companion-DB
 //!    FP SNPs (<0.1% of reads enter the lookup; zero overhead when `--db` is omitted).
@@ -562,8 +562,9 @@ impl<'a> ForensicDb<'a> {
     }
 
     /// Build a zero-download forensic QC context backed by `genomics-qc`'s embedded `OnceLock`
-    /// GRCh38 DepMap/CCLE panel (180 SNPs × 1,057 cell lines) and built-in microbial/viral/vector
-    /// screen (8 lab *Mycoplasma* + 6 oncogenic/lab viruses + 17 PerturbAtlas vector cassettes).
+    /// GRCh38 DepMap/CCLE panel (2,000 SNPs × 1,067 cell lines: 1,042 DepMap + 15 workhorse +
+    /// 10 Ewing sarcoma lines) and built-in microbial/viral/vector screen (8 lab *Mycoplasma* +
+    /// 6 oncogenic/lab viruses + 17 PerturbAtlas vector cassettes).
     pub fn from_builtin(idx: &MmapIndex) -> Self {
         let fp_panel = builtin_depmap_panel();
         let microbial = builtin_microbial_screen();
@@ -1069,8 +1070,8 @@ mod tests {
         // 7. Built-in panel loads cleanly via OnceLock and QuantConfig::default() keeps it disabled for library callers
         assert!(!crate::io::QuantConfig::default().enable_builtin_qc);
         let bdb = ForensicDb::from_builtin(&idx);
-        assert_eq!(bdb.num_fp_snps(), 180);
-        assert!(bdb.num_cell_lines() >= 1000);
+        assert_eq!(bdb.num_fp_snps(), 2000);
+        assert!(bdb.num_cell_lines() >= 1067);
         assert_eq!(bdb.num_microbial_taxa(), 14);
         assert_eq!(bdb.genes_with_fp_sites(), 0); // synthetic coordinates don't overlap GRCh38 FP SNPs
     }

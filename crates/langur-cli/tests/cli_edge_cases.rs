@@ -2976,8 +2976,8 @@ fn test_cli_quant_db_forensic_qc_determinism_and_cohort_qc() {
     assert_eq!(&bqc_hdrs[..10], &CANONICAL_QC_COLUMNS);
     let builtin_fp_txt = fs::read_to_string(dir.join("builtin_t1/sample.fingerprint.tsv")).unwrap();
     assert!(
-        builtin_fp_txt.contains("#Sites_Covered\t0/180"),
-        "expected built-in 180-SNP panel metadata in .fingerprint.tsv:\n{builtin_fp_txt}"
+        builtin_fp_txt.contains("#Sites_Covered\t0/2000"),
+        "expected built-in 2,000-SNP panel metadata in .fingerprint.tsv:\n{builtin_fp_txt}"
     );
 
     // 1c. Reject conflicting `--no-qc` + `-d`

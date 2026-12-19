@@ -72,8 +72,9 @@ pub struct QuantConfig {
     /// (cell-line authentication, reference-free contamination estimation, unmapped microbial/vector screening,
     /// RNA genetic sex QC, and `.fp_sites.tsv.gz`/`.qc.tsv` emission). Overrides `enable_builtin_qc`.
     pub db_path: Option<PathBuf>,
-    /// Enable zero-download built-in GRCh38 DepMap (180 SNPs × 1,057 cell lines) + lab
-    /// *Mycoplasma*/viral/17-vector forensic QC when `db_path` is `None`.
+    /// Enable zero-download built-in GRCh38 DepMap (2,000 SNPs × 1,067 cell lines: 1,042 DepMap +
+    /// 15 workhorse + 10 Ewing sarcoma lines) + lab *Mycoplasma*/viral/17-vector forensic QC when
+    /// `db_path` is `None`.
     ///
     /// Defaults to `false` in [`QuantConfig::default`] so library callers (such as `loris`) never
     /// double-run forensic QC; enabled by default in the standalone `langur quant` CLI unless
